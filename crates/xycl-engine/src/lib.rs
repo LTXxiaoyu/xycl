@@ -135,6 +135,38 @@ struct LaunchRequest {
     account_type: String,
 }
 
+fn build_entity_mesh(entities: &std::collections::HashMap<i32, xycl_game::Entity>, atlas: &Atlas) -> Vec<xycl_render::mesh::Vertex> {
+    use xycl_render::mesh::Vertex;
+    let [ux, uy, uw, uh] = atlas.uv_rect(atlas.cell("minecraft:block/white_wool"));
+    let uv = [ux + uw * 0.5, uy + uh * 0.5];
+    let mut out = Vec::with_capacity(entities.len() * 36);
+    for e in entities.values() {
+        // Hash the uuid into a stable pastel colour so each entity is distinguishable.
+        let h = (e.uuid[0] as u32) << 16 | (e.uuid[1] as u32) << 8 | e.uuid[2] as u32;
+        let color = [0.35 + ((h >> 16) & 0xFF) as f32 / 255.0 * 0.6, 0.35 + ((h >> 8) & 0xFF) as f32 / 255.0 * 0.6, 0.35 + (h & 0xFF) as f32 / 255.0 * 0.6];
+        let (x, y, z) = (e.pos[0] as f32, e.pos[1] as f32, e.pos[2] as f32);
+        let (hw, h) = (0.3f32, 1.8f32);
+        // 6 faces, 2 triangles each; cull_mode is None so winding does not matter.
+        let faces: [[[f32; 3]; 4]; 6] = [
+            [[-hw, 0.0, -hw], [-hw, 0.0, hw], [hw, 0.0, hw], [hw, 0.0, -hw]],
+            [[-hw, h, -hw], [hw, h, -hw], [hw, h, hw], [-hw, h, hw]],
+            [[-hw, 0.0, -hw], [hw, 0.0, -hw], [hw, h, -hw], [-hw, h, -hw]],
+            [[-hw, 0.0, hw], [-hw, h, hw], [hw, h, hw], [hw, 0.0, hw]],
+            [[-hw, 0.0, -hw], [-hw, h, -hw], [-hw, h, hw], [-hw, 0.0, hw]],
+            [[hw, 0.0, -hw], [hw, 0.0, hw], [hw, h, hw], [hw, h, -hw]],
+        ];
+        for f in faces.iter() {
+            let p = |i: usize| [x + f[i][0], y + f[i][1], z + f[i][2]];
+            for idx in [[0usize, 1, 2], [0, 2, 3]] {
+                for i in idx {
+                    out.push(Vertex { pos: p(i), uv, color });
+                }
+            }
+        }
+    }
+    out
+}
+
 fn parse_request(request_path: &str) -> Result<LaunchRequest, String> {
     let text = std::fs::read_to_string(request_path).map_err(|e| format!("读取启动请求失败: {e}"))?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("启动请求损坏: {e}"))?;
@@ -364,6 +396,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 status_with(|s| s.uses = client.uses());
             }
         }
+        let entity_verts = build_entity_mesh(client.entities(), &atlas);
+        renderer.upload_entities(&gpu, &entity_verts);
         let pos = client.position().unwrap_or([0.0, 80.0, 0.0]);
         let camera = Camera {
             eye: [pos[0] as f32, pos[1] as f32 + 1.62, pos[2] as f32],

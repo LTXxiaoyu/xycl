@@ -71,6 +71,7 @@ pub struct WorldRenderer {
     uniform_buffer: wgpu::Buffer,
     opaque: Option<(wgpu::Buffer, u32)>,
     translucent: Option<(wgpu::Buffer, u32)>,
+    entities: Option<(wgpu::Buffer, u32)>,
 }
 
 fn make_pipeline(
@@ -228,6 +229,7 @@ impl WorldRenderer {
             bind_group,
             uniform_buffer,
             opaque: None,
+            entities: None,
             translucent: None,
         }
     }
@@ -245,6 +247,22 @@ impl WorldRenderer {
         });
         queue.write_buffer(&buffer, 0, bytes);
         Some((buffer, data.len() as u32))
+    }
+
+    /// Replace the dynamic (per-frame) entity vertex list drawn with the opaque pipeline.
+    pub fn upload_entities(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
+        if vertices.is_empty() {
+            self.entities = None;
+            return;
+        }
+        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("entities"),
+            size: (vertices.len() * std::mem::size_of::<Vertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&buf, 0, bytemuck::cast_slice(vertices));
+        self.entities = Some((buf, vertices.len() as u32));
     }
 
     pub fn upload_mesh(&mut self, gpu: &Gpu, opaque: &[Vertex], translucent: &[Vertex]) {
@@ -282,6 +300,11 @@ impl WorldRenderer {
         });
         pass.set_bind_group(0, &self.bind_group, &[]);
         if let Some((buf, count)) = &self.opaque {
+            pass.set_pipeline(&self.opaque_pipeline);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+        if let Some((buf, count)) = &self.entities {
             pass.set_pipeline(&self.opaque_pipeline);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..*count, 0..1);

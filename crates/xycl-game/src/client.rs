@@ -3,6 +3,7 @@ use crate::error::{Error, Result};
 use crate::framing::Connection;
 use crate::io::{Reader, Writer};
 use crate::java::iv_pair;
+use crate::entities::Entities;
 use crate::nbt::read_component;
 use crate::player::{Player, PlayerInput};
 use crate::world::{read_chunk_data, read_light, World};
@@ -44,6 +45,12 @@ const SB_CFG_SELECT_KNOWN_PACKS: i32 = 7;
 const SB_CFG_ACCEPT_CODE_OF_CONDUCT: i32 = 9;
 
 // Play protocol (26.4).
+const CB_PLAY_ADD_ENTITY: i32 = 1;
+const CB_PLAY_REMOVE_ENTITIES: i32 = 79;
+const CB_PLAY_MOVE_ENTITY_POS: i32 = 55;
+const CB_PLAY_MOVE_ENTITY_POS_ROT: i32 = 56;
+const CB_PLAY_MOVE_ENTITY_ROT: i32 = 58;
+const CB_PLAY_ROTATE_HEAD: i32 = 86;
 const CB_PLAY_CHUNK_BATCH_FINISHED: i32 = 12;
 const CB_PLAY_CHUNK_BATCH_START: i32 = 13;
 const CB_PLAY_BLOCK_CHANGED_ACK: i32 = 5;
@@ -134,6 +141,7 @@ pub struct GameClient {
     player_id: Option<i32>,
     position: Option<[f64; 3]>,
     world: World,
+    entities: Entities,
     dimension: Option<String>,
     chunks_received: u64,
     last_tick: Instant,
@@ -204,6 +212,7 @@ impl GameClient {
             player_id: None,
             position: None,
             world: World::default(),
+            entities: Entities::default(),
             dimension: None,
             chunks_received: 0,
             last_tick: Instant::now(),
@@ -243,6 +252,9 @@ impl GameClient {
     pub fn player_id(&self) -> Option<i32> { self.player_id }
     pub fn position(&self) -> Option<[f64; 3]> { self.position }
     pub fn world(&self) -> &World { &self.world }
+
+    /// Remote entities currently tracked (excluding the local player).
+    pub fn entities(&self) -> &std::collections::HashMap<i32, crate::entities::Entity> { &self.entities.map }
     pub fn dimension(&self) -> Option<&str> { self.dimension.as_deref() }
     pub fn chunks_received(&self) -> u64 { self.chunks_received }
     pub fn player(&self) -> &Player { &self.player }
@@ -865,6 +877,12 @@ impl GameClient {
                 self.held_slot = r.read_varint()?;
                 Ok(())
             }
+            CB_PLAY_ADD_ENTITY => self.entities.add(r),
+            CB_PLAY_REMOVE_ENTITIES => self.entities.remove_all(r),
+            CB_PLAY_MOVE_ENTITY_POS => self.entities.move_pos(r, false),
+            CB_PLAY_MOVE_ENTITY_POS_ROT => self.entities.move_pos(r, true),
+            CB_PLAY_MOVE_ENTITY_ROT => self.entities.move_rot(r),
+            CB_PLAY_ROTATE_HEAD => self.entities.head_rot(r),
             CB_PLAY_SET_EXPERIENCE => {
                 self.exp_progress = r.read_f32()?;
                 self.exp_level = r.read_varint()?;
