@@ -350,6 +350,48 @@ fn missing_cube_elements() -> Vec<Element> {
     vec![Element { from: [0.0, 0.0, 0.0], to: [16.0, 16.0, 16.0], faces, rotation: None }]
 }
 
+/// Blocks that entities can pass through (no collision), matched on the path
+/// part of the block id.
+pub fn is_passable_block(path: &str) -> bool {
+    if matches!(path, "air" | "cave_air" | "void_air" | "structure_void" | "light" | "barrier") {
+        return true;
+    }
+    if matches!(
+        path,
+        "water" | "lava" | "bubble_column" | "fire" | "soul_fire" | "cobweb" | "short_grass" | "tall_grass"
+            | "fern" | "large_fern" | "dead_bush" | "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant"
+            | "sugar_cane" | "lily_pad" | "sweet_berry_bush" | "vine" | "glow_lichen" | "hanging_roots"
+            | "small_dripleaf" | "big_dripleaf_stem" | "lever" | "tripwire" | "tripwire_hook" | "redstone_wire"
+            | "snow" | "moss_carpet" | "pale_moss_carpet" | "pink_petals" | "wildflowers" | "leaf_litter"
+            | "sculk_vein" | "cave_vines" | "cave_vines_plant" | "weeping_vines" | "weeping_vines_plant"
+            | "twisting_vines" | "twisting_vines_plant" | "wheat" | "carrots" | "potatoes" | "beetroots"
+            | "pumpkin_stem" | "melon_stem" | "attached_pumpkin_stem" | "attached_melon_stem" | "nether_wart"
+            | "cocoa" | "chorus_flower" | "torchflower_crop" | "pitcher_crop" | "cactus_flower"
+    ) {
+        return true;
+    }
+    path.ends_with("_sapling")
+        || path.starts_with("potted_")
+        || path.contains("torch")
+        || path.ends_with("_sign")
+        || path.ends_with("_wall_sign")
+        || path.ends_with("_hanging_sign")
+        || path.ends_with("_wall_hanging_sign")
+        || path.ends_with("_banner")
+        || path.ends_with("_wall_banner")
+        || path.ends_with("_button")
+        || path.ends_with("_pressure_plate")
+        || path.ends_with("_rail")
+        || path.ends_with("_flower")
+        || matches!(
+            path,
+            "dandelion" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "red_tulip" | "orange_tulip"
+                | "white_tulip" | "pink_tulip" | "oxeye_daisy" | "cornflower" | "lily_of_the_valley"
+                | "wither_rose" | "torchflower" | "pitcher_plant" | "brown_mushroom" | "red_mushroom"
+                | "crimson_fungus" | "warped_fungus" | "crimson_roots" | "warped_roots" | "nether_sprouts"
+        )
+}
+
 pub struct BlockModels {
     assets: Assets,
     table: &'static BlockStateTable,
@@ -461,6 +503,24 @@ impl BlockModels {
         });
         self.resolved.insert(id.to_string(), m.clone());
         m
+    }
+
+    /// Collision-flag table indexed by block-state id. Collision is approximated
+    /// as a full cube for every passable=false block with rendered geometry;
+    /// thin shapes (slabs, stairs, fences, ...) therefore collide as full blocks.
+    pub fn collision_table(&mut self) -> Vec<bool> {
+        let count = self.table.len();
+        let mut table = vec![false; count];
+        for id in 0..count as u32 {
+            let name = self.table.block_name(id).unwrap_or("minecraft:air").to_string();
+            let path = name.split(':').nth(1).unwrap_or(&name).to_string();
+            if is_passable_block(&path) {
+                continue;
+            }
+            let g = self.state_geometry(id);
+            table[id as usize] = g.occluder || !g.quads.is_empty();
+        }
+        table
     }
 
     /// Bake all quads for a global block state id (blockstate variant dispatch).

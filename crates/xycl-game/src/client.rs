@@ -3,6 +3,7 @@ use crate::error::{Error, Result};
 use crate::framing::Connection;
 use crate::io::{Reader, Writer};
 use crate::java::iv_pair;
+use crate::player::{Player, PlayerInput};
 use crate::world::{read_chunk_data, read_light, World};
 use md5::{Digest, Md5};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -58,6 +59,8 @@ const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
 const SB_PLAY_CHUNK_BATCH_RECEIVED: i32 = 11;
 const SB_PLAY_CLIENT_TICK_END: i32 = 13;
 const SB_PLAY_KEEP_ALIVE: i32 = 28;
+const SB_PLAY_MOVE_PLAYER_POS_ROT: i32 = 31;
+const SB_PLAY_PLAYER_INPUT: i32 = 43;
 const SB_PLAY_PLAYER_LOADED: i32 = 44;
 const SB_PLAY_PONG: i32 = 45;
 const SB_PLAY_CONFIGURATION_ACKNOWLEDGED: i32 = 16;
@@ -95,6 +98,11 @@ pub struct GameClient {
     chunks_received: u64,
     last_tick: Instant,
     verbose: bool,
+    player: Player,
+    input: PlayerInput,
+    last_input: PlayerInput,
+    last_sent: Option<([f64; 3], f32, f32, bool, bool)>,
+    solid_states: Vec<bool>,
 }
 
 impl GameClient {
@@ -132,6 +140,11 @@ impl GameClient {
             chunks_received: 0,
             last_tick: Instant::now(),
             verbose: false,
+            player: Player::default(),
+            input: PlayerInput::default(),
+            last_input: PlayerInput::default(),
+            last_sent: None,
+            solid_states: Vec::new(),
         };
         let (host, port) = split_host_port(addr);
         c.send_handshake(&host, port)?;
@@ -148,6 +161,64 @@ impl GameClient {
     pub fn world(&self) -> &World { &self.world }
     pub fn dimension(&self) -> Option<&str> { self.dimension.as_deref() }
     pub fn chunks_received(&self) -> u64 { self.chunks_received }
+    pub fn player(&self) -> &Player { &self.player }
+    pub fn look(&self) -> (f32, f32) { (self.player.yaw, self.player.pitch) }
+    pub fn set_look(&mut self, yaw: f32, pitch: f32) {
+        self.player.yaw = yaw;
+        self.player.pitch = pitch.clamp(-90.0, 90.0);
+    }
+    pub fn set_input(&mut self, input: PlayerInput) { self.input = input; }
+
+    /// Solid-flag table indexed by global block-state id (built from the model
+    /// registry). Empty means "state id != 0 is solid".
+    pub fn set_solid_states(&mut self, table: Vec<bool>) { self.solid_states = table; }
+
+    fn block_is_solid(&self, x: i32, y: i32, z: i32) -> bool {
+        let state = self.world.block_state(x, y, z);
+        match self.solid_states.get(state as usize) {
+            Some(solid) => *solid,
+            None => state != 0,
+        }
+    }
+
+    fn tick_player(&mut self) -> Result<()> {
+        let world = &self.world;
+        let table = &self.solid_states;
+        let solid = |x: i32, y: i32, z: i32| -> bool {
+            let state = world.block_state(x, y, z);
+            match table.get(state as usize) {
+                Some(flag) => *flag,
+                None => state != 0,
+            }
+        };
+        self.player.tick(TICK_INTERVAL.as_secs_f64(), &self.input, &solid);
+        if self.input != self.last_input {
+            self.conn.send_packet(SB_PLAY_PLAYER_INPUT, &[self.input.flags()])?;
+            self.last_input = self.input;
+        }
+        let p = &self.player;
+        let current = (p.position, p.yaw, p.pitch, p.on_ground, p.horizontal_collision);
+        let changed = match self.last_sent {
+            None => true,
+            Some(prev) => {
+                let dpos = (prev.0[0] - current.0[0]).abs().max((prev.0[1] - current.0[1]).abs()).max((prev.0[2] - current.0[2]).abs());
+                dpos > 1e-4 || (prev.1 - current.1).abs() > 1e-3 || (prev.2 - current.2).abs() > 1e-3 || prev.3 != current.3 || prev.4 != current.4
+            }
+        };
+        if changed {
+            let mut w = Writer::new();
+            w.f64(current.0[0]); w.f64(current.0[1]); w.f64(current.0[2]);
+            w.f32(current.1); w.f32(current.2);
+            let mut flags = 0u8;
+            if current.3 { flags |= 1; }
+            if current.4 { flags |= 2; }
+            w.u8(flags);
+            self.conn.send_packet(SB_PLAY_MOVE_PLAYER_POS_ROT, &w.into_vec())?;
+            self.last_sent = Some(current);
+        }
+        self.position = Some(self.player.position);
+        Ok(())
+    }
 
     fn log(&self, msg: &str) { if self.verbose { eprintln!("[xycl-game] {msg}"); } }
 
@@ -185,6 +256,7 @@ impl GameClient {
                 Some((id, body)) => self.handle_packet(id, &body)?,
                 None => {
                     if self.state == State::Play && self.last_tick.elapsed() >= TICK_INTERVAL {
+                        self.tick_player()?;
                         self.conn.send_packet(SB_PLAY_CLIENT_TICK_END, &[])?;
                         self.last_tick = Instant::now();
                     }
@@ -399,13 +471,29 @@ impl GameClient {
             CB_PLAY_PLAYER_POSITION => {
                 let tp_id = r.read_varint()?;
                 let x = r.read_f64()?; let y = r.read_f64()?; let z = r.read_f64()?;
-                let _dx = r.read_f64()?; let _dy = r.read_f64()?; let _dz = r.read_f64()?;
+                let dx = r.read_f64()?; let dy = r.read_f64()?; let dz = r.read_f64()?;
                 let y_rot = r.read_f32()?; let x_rot = r.read_f32()?;
-                let _relatives = r.read_i32()?;
-                self.position = Some([x, y, z]);
+                let relatives = r.read_i32()?;
+                let cur = self.player.position;
+                let npos = [
+                    if relatives & 1 != 0 { cur[0] + x } else { x },
+                    if relatives & 2 != 0 { cur[1] + y } else { y },
+                    if relatives & 4 != 0 { cur[2] + z } else { z },
+                ];
+                let cur_v = self.player.velocity;
+                self.player.velocity = [
+                    if relatives & 32 != 0 { cur_v[0] + dx } else { dx },
+                    if relatives & 64 != 0 { cur_v[1] + dy } else { dy },
+                    if relatives & 128 != 0 { cur_v[2] + dz } else { dz },
+                ];
+                self.player.position = npos;
+                self.player.yaw = if relatives & 8 != 0 { self.player.yaw + y_rot } else { y_rot };
+                self.player.pitch = (if relatives & 16 != 0 { self.player.pitch + x_rot } else { x_rot }).clamp(-90.0, 90.0);
+                self.position = Some(npos);
+                self.last_sent = None;
                 let mut w = Writer::new();
-                w.varint(tp_id); w.f64(x); w.f64(y); w.f64(z); w.f32(y_rot); w.f32(x_rot);
-                self.log(&format!("teleport id={tp_id} pos=({x},{y},{z}) rot=({y_rot},{x_rot})"));
+                w.varint(tp_id); w.f64(npos[0]); w.f64(npos[1]); w.f64(npos[2]); w.f32(self.player.yaw); w.f32(self.player.pitch);
+                self.log(&format!("teleport id={tp_id} pos=({},{},{}) rot=({},{}) rel={relatives}", npos[0], npos[1], npos[2], self.player.yaw, self.player.pitch));
                 self.conn.send_packet(SB_PLAY_ACCEPT_TELEPORTATION, &w.into_vec())
             }
             CB_PLAY_SET_CHUNK_CACHE_CENTER => {

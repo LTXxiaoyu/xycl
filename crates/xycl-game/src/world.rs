@@ -123,6 +123,27 @@ impl World {
     pub fn set_light(&mut self, x: i32, z: i32, light: LightData) {
         if let Some(chunk) = self.chunks.get_mut(&(x, z)) { chunk.light = Some(light); }
     }
+
+    /// Global block-state id at world coordinates (MIN_Y = -64, 16-block sections).
+    /// Missing chunks and empty sections read as air (state 0).
+    pub fn block_state(&self, x: i32, y: i32, z: i32) -> u32 {
+        let sy = y + 64;
+        if sy < 0 {
+            return 0;
+        }
+        let si = (sy >> 4) as usize;
+        let ly = (sy & 15) as usize;
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        let Some(chunk) = self.chunks.get(&(cx, cz)) else { return 0 };
+        let Some(section) = chunk.sections.get(si) else { return 0 };
+        if section.non_empty_blocks == 0 {
+            return 0;
+        }
+        let idx = (ly << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize);
+        let v = section.states.value(idx);
+        if v < 0 { 0 } else { v as u32 }
+    }
 }
 
 pub fn read_light(r: &mut Reader<'_>) -> Result<LightData> {

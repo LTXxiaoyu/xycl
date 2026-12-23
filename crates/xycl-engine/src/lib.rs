@@ -3,7 +3,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use xycl_game::GameClient;
+use xycl_game::{GameClient, PlayerInput};
 use xycl_render::assets::Assets;
 use xycl_render::atlas::Atlas;
 use xycl_render::gpu::{Gpu, WorldRenderer};
@@ -32,6 +32,9 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
 
 /// 待应用的视角输入增量（像素）。
 static INPUT: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
+
+/// 虚拟摇杆/按钮输入：forward/strafe 取 -1..1；flags 位 0 跳、1 潜行、2 冲刺。
+static MOVE_INPUT: Mutex<(f32, f32, u32)> = Mutex::new((0.0, 0.0, 0));
 
 fn cstring(text: String) -> *mut c_char {
     CString::new(text)
@@ -147,11 +150,13 @@ fn run_game(layer: Layer, width: u32, height: u32, username: String, server: Str
     let mut renderer = WorldRenderer::new(&gpu, &atlas, config.format);
     let _ = format!("{}", gpu.adapter_info);
 
+    let solid_states = models.collision_table();
     let mut client = GameClient::connect(&server, &username, Duration::from_secs(15))
         .map_err(|e| format!("连接服务器 {server} 失败: {e}"))?;
+    client.set_solid_states(solid_states);
     status_with(|s| s.connected = true);
 
-    let (mut yaw, mut pitch) = (0.0f32, 0.0f32);
+    let (mut yaw, mut pitch) = client.look();
     let mut last_chunk_count = u64::MAX;
     let mut meshed_count = u64::MAX;
     let mut last_change = Instant::now();
@@ -181,12 +186,32 @@ fn run_game(layer: Layer, width: u32, height: u32, username: String, server: Str
             meshed_count = count;
             status_with(|s| { s.chunks = count; s.meshed = meshed_count; });
         }
+        // 服务器传送可能修改视角，先与客户端同步再叠加拖动输入。
+        {
+            let (cy, cp) = client.look();
+            if (cy - yaw).abs() > 0.01 || (cp - pitch).abs() > 0.01 {
+                yaw = cy;
+                pitch = cp;
+            }
+        }
         {
             if let Ok(mut input) = INPUT.lock() {
                 yaw -= input.0 * 0.15;
                 pitch = (pitch + input.1 * 0.15).clamp(-89.0, 89.0);
                 *input = (0.0, 0.0);
             }
+        }
+        client.set_look(yaw, pitch);
+        if let Ok(m) = MOVE_INPUT.lock() {
+            client.set_input(PlayerInput {
+                forward: m.0 > 0.2,
+                backward: m.0 < -0.2,
+                right: m.1 > 0.2,
+                left: m.1 < -0.2,
+                jump: m.2 & 1 != 0,
+                sneak: m.2 & 2 != 0,
+                sprint: m.2 & 4 != 0,
+            });
         }
         let pos = client.position().unwrap_or([0.0, 80.0, 0.0]);
         let camera = Camera {
@@ -280,6 +305,14 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "frames": frames,
     })
     .to_string())
+}
+
+/// 设置移动输入：forward/strafe 取 -1..1（前正、右正）；flags 位 0 跳、1 潜行、2 冲刺。
+#[no_mangle]
+pub extern "C" fn xycl_game_move(forward: f32, strafe: f32, flags: u32) {
+    if let Ok(mut m) = MOVE_INPUT.lock() {
+        *m = (forward.clamp(-1.0, 1.0), strafe.clamp(-1.0, 1.0), flags);
+    }
 }
 
 /// 单指拖动产生的视角增量（像素）；fingers == 1 时生效。

@@ -14,8 +14,9 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
 ## 当前状态
 
 - 已完成：启动器核心、资源下载/校验、离线与微软设备码登录流程、UI 适配（26.4 / XYCL）、
-  iOS 打包脚本与 CI（`.github/workflows/ios.yml`）、联机客户端连接 26.4 服务器并渲染世界。
-- 进行中：移动/交互输入、单机世界生成、在线模式 session 认证、更多游戏包与实体渲染。
+  iOS 打包脚本与 CI（`.github/workflows/ios.yml`）、联机客户端连接 26.4 服务器并渲染世界、玩家物理与移动输入
+  （`xycl-game/src/player.rs`；iOS 虚拟摇杆/跳跃键/拖动视角，`xycl_game_move`）。
+- 进行中：交互（挖掘/放置/攻击/聊天）、单机世界生成、在线模式 session 认证、更多游戏包与实体渲染、iOS 真机验证。
 
 ## 构建与测试
 

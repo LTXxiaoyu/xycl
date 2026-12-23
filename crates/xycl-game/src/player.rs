@@ -1,0 +1,215 @@
+//! Player physics and movement input for the 26.4 client.
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlayerInput {
+    pub forward: bool,
+    pub backward: bool,
+    pub left: bool,
+    pub right: bool,
+    pub jump: bool,
+    pub sneak: bool,
+    pub sprint: bool,
+}
+
+impl PlayerInput {
+    /// Wire flags for ServerboundPlayerInputPacket.
+    pub fn flags(&self) -> u8 {
+        let mut f = 0u8;
+        if self.forward { f |= 1; }
+        if self.backward { f |= 2; }
+        if self.left { f |= 4; }
+        if self.right { f |= 8; }
+        if self.jump { f |= 16; }
+        if self.sneak { f |= 32; }
+        if self.sprint { f |= 64; }
+        f
+    }
+}
+
+pub const PLAYER_WIDTH: f64 = 0.6;
+pub const PLAYER_HEIGHT: f64 = 1.8;
+pub const EYE_HEIGHT: f64 = 1.62;
+const WALK_SPEED: f64 = 4.317;
+const SPRINT_SPEED: f64 = 5.612;
+const SNEAK_SPEED: f64 = 1.3;
+const GRAVITY: f64 = 32.0;
+const JUMP_VELOCITY: f64 = 8.6;
+const STEP_HEIGHT: f64 = 0.6;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Player {
+    /// Feet position in world coordinates.
+    pub position: [f64; 3],
+    pub velocity: [f64; 3],
+    /// Degrees. yaw 0 looks toward +Z.
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+    pub horizontal_collision: bool,
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self { position: [0.0; 3], velocity: [0.0; 3], yaw: 0.0, pitch: 0.0, on_ground: false, horizontal_collision: false }
+    }
+}
+
+impl Player {
+    pub fn new(position: [f64; 3], yaw: f32, pitch: f32) -> Self {
+        Self { position, yaw, pitch, ..Default::default() }
+    }
+
+    pub fn eye_position(&self) -> [f64; 3] {
+        [self.position[0], self.position[1] + EYE_HEIGHT, self.position[2]]
+    }
+
+    fn collides(&self, pos: [f64; 3], solid: &dyn Fn(i32, i32, i32) -> bool) -> bool {
+        let eps = 1e-6;
+        let half = PLAYER_WIDTH / 2.0;
+        let min_x = (pos[0] - half + eps).floor() as i32;
+        let max_x = (pos[0] + half - eps).floor() as i32;
+        let min_y = (pos[1] + eps).floor() as i32;
+        let max_y = (pos[1] + PLAYER_HEIGHT - eps).floor() as i32;
+        let min_z = (pos[2] - half + eps).floor() as i32;
+        let max_z = (pos[2] + half - eps).floor() as i32;
+        for by in min_y..=max_y {
+            for bz in min_z..=max_z {
+                for bx in min_x..=max_x {
+                    if solid(bx, by, bz) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Advances physics by `dt` seconds. `solid` reports whether the block at
+    /// integer coordinates blocks movement (missing chunks count as air).
+    pub fn tick(&mut self, dt: f64, input: &PlayerInput, solid: &dyn Fn(i32, i32, i32) -> bool) {
+        let dt = dt.clamp(0.0, 0.1);
+        let fwd = (input.forward as i32 - input.backward as i32) as f64;
+        let strafe = (input.right as i32 - input.left as i32) as f64;
+        let (sin_y, cos_y) = self.yaw.to_radians().sin_cos();
+        let sin_y = sin_y as f64;
+        let cos_y = cos_y as f64;
+        let mut dir_x = -sin_y * fwd - cos_y * strafe;
+        let mut dir_z = cos_y * fwd - sin_y * strafe;
+        let len = (dir_x * dir_x + dir_z * dir_z).sqrt();
+        if len > 0.0 {
+            dir_x /= len;
+            dir_z /= len;
+        }
+        let sprinting = input.sprint && input.forward;
+        let speed = if input.sneak { SNEAK_SPEED } else if sprinting { SPRINT_SPEED } else { WALK_SPEED };
+        let accel = if self.on_ground { 0.35 } else { 0.08 };
+        self.velocity[0] += (dir_x * speed - self.velocity[0]) * accel;
+        self.velocity[2] += (dir_z * speed - self.velocity[2]) * accel;
+        if input.jump && self.on_ground {
+            self.velocity[1] = JUMP_VELOCITY;
+            self.on_ground = false;
+        }
+        self.velocity[1] = (self.velocity[1] - GRAVITY * dt).max(-60.0);
+
+        self.horizontal_collision = false;
+        // X axis
+        let mut next = self.position;
+        next[0] += self.velocity[0] * dt;
+        if self.collides(next, solid) {
+            if self.on_ground && !self.collides([next[0], self.position[1] + STEP_HEIGHT, self.position[2]], solid) {
+                self.position[1] += STEP_HEIGHT;
+                next[1] = self.position[1];
+                self.position[0] = next[0];
+            } else {
+                next[0] = self.position[0];
+                self.velocity[0] = 0.0;
+                self.horizontal_collision = true;
+            }
+        } else {
+            self.position[0] = next[0];
+        }
+        // Z axis
+        let mut next = self.position;
+        next[2] += self.velocity[2] * dt;
+        if self.collides(next, solid) {
+            if self.on_ground && !self.collides([self.position[0], self.position[1] + STEP_HEIGHT, next[2]], solid) {
+                self.position[1] += STEP_HEIGHT;
+                next[1] = self.position[1];
+                self.position[2] = next[2];
+            } else {
+                next[2] = self.position[2];
+                self.velocity[2] = 0.0;
+                self.horizontal_collision = true;
+            }
+        } else {
+            self.position[2] = next[2];
+        }
+        // Y axis
+        let mut next = self.position;
+        next[1] += self.velocity[1] * dt;
+        if self.collides(next, solid) {
+            if self.velocity[1] < 0.0 {
+                self.on_ground = true;
+            }
+            self.velocity[1] = 0.0;
+            let mut probe = self.position;
+            probe[1] -= 0.001;
+            // settle just above the blocking surface
+            while self.collides(probe, solid) && probe[1] > self.position[1] - 0.01 {
+                probe[1] -= 0.001;
+            }
+            if !self.collides(probe, solid) && (probe[1] - self.position[1]).abs() < 0.02 {
+                self.position[1] = probe[1];
+            }
+        } else {
+            self.position[1] = next[1];
+            self.on_ground = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_flags_match_protocol_bits() {
+        let input = PlayerInput { forward: true, jump: true, sprint: true, ..Default::default() };
+        assert_eq!(input.flags(), 1 | 16 | 64);
+    }
+
+    #[test]
+    fn falls_onto_flat_ground() {
+        let solid = |_x: i32, y: i32, _z: i32| y <= 63;
+        let mut p = Player::new([0.5, 70.0, 0.5], 0.0, 0.0);
+        for _ in 0..100 {
+            p.tick(0.05, &PlayerInput::default(), &solid);
+        }
+        assert!(p.on_ground);
+        assert!((p.position[1] - 64.0).abs() < 0.01, "y={}", p.position[1]);
+    }
+
+    #[test]
+    fn forward_moves_toward_positive_z() {
+        let solid = |_x: i32, y: i32, _z: i32| y <= 63;
+        let mut p = Player::new([0.5, 64.0, 0.5], 0.0, 0.0);
+        let input = PlayerInput { forward: true, ..Default::default() };
+        for _ in 0..20 {
+            p.tick(0.05, &input, &solid);
+        }
+        assert!(p.position[2] > 1.0, "z={}", p.position[2]);
+        assert!((p.position[0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wall_blocks_horizontal_movement() {
+        let solid = |_x: i32, y: i32, z: i32| y <= 63 || z == 2;
+        let mut p = Player::new([0.5, 64.0, 0.5], 0.0, 0.0);
+        let input = PlayerInput { forward: true, ..Default::default() };
+        for _ in 0..100 {
+            p.tick(0.05, &input, &solid);
+        }
+        assert!(p.position[2] < 1.7, "z={}", p.position[2]);
+        assert!(p.horizontal_collision);
+    }
+}

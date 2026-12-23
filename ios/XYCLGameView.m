@@ -4,12 +4,26 @@
 extern char *xycl_game_start(void *layer, uint32_t width, uint32_t height, const char *request_path);
 extern void xycl_game_stop(void);
 extern void xycl_game_touch(float dx, float dy, int fingers);
+extern void xycl_game_move(float forward, float strafe, uint32_t flags);
 extern void xycl_game_free_string(char *ptr);
+
+static const CGFloat kJoystickSize = 132.0;
+static const CGFloat kKnobSize = 56.0;
+static const CGFloat kJumpSize = 76.0;
+static const CGFloat kJoyRadius = 46.0;
 
 @interface XYCLGameView ()
 @property (nonatomic, copy) NSString *requestPath;
-@property (nonatomic, assign) CGPoint lastTouch;
-@property (nonatomic, assign) BOOL touchValid;
+@property (nonatomic, strong) UITouch *lookTouch;
+@property (nonatomic, strong) UITouch *moveTouch;
+@property (nonatomic, strong) UITouch *jumpTouch;
+@property (nonatomic, assign) CGPoint lastLook;
+@property (nonatomic, strong) UIView *joyBase;
+@property (nonatomic, strong) UIView *joyKnob;
+@property (nonatomic, strong) UIView *jumpButton;
+@property (nonatomic, assign) float moveForward;
+@property (nonatomic, assign) float moveStrafe;
+@property (nonatomic, assign) BOOL jumping;
 @end
 
 @implementation XYCLGameView
@@ -30,8 +44,38 @@ extern void xycl_game_free_string(char *ptr);
         layer.contentsScale = scale;
         layer.framebufferOnly = YES;
         layer.drawableSize = CGSizeMake(MAX(1, frame.size.width * scale), MAX(1, frame.size.height * scale));
+        [self buildControls];
     }
     return self;
+}
+
+- (void)buildControls {
+    self.joyBase = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kJoystickSize, kJoystickSize)];
+    self.joyBase.userInteractionEnabled = NO;
+    self.joyBase.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
+    self.joyBase.layer.cornerRadius = kJoystickSize / 2.0;
+    self.joyBase.layer.borderWidth = 1.5;
+    self.joyBase.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+    [self addSubview:self.joyBase];
+    self.joyKnob = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kKnobSize, kKnobSize)];
+    self.joyKnob.userInteractionEnabled = NO;
+    self.joyKnob.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.30];
+    self.joyKnob.layer.cornerRadius = kKnobSize / 2.0;
+    [self addSubview:self.joyKnob];
+    self.jumpButton = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kJumpSize, kJumpSize)];
+    self.jumpButton.userInteractionEnabled = NO;
+    self.jumpButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    self.jumpButton.layer.cornerRadius = kJumpSize / 2.0;
+    self.jumpButton.layer.borderWidth = 1.5;
+    self.jumpButton.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+    [self addSubview:self.jumpButton];
+    UILabel *label = [[UILabel alloc] initWithFrame:self.jumpButton.bounds];
+    label.text = @"跳";
+    label.textColor = [UIColor colorWithWhite:1.0 alpha:0.8];
+    label.font = [UIFont systemFontOfSize:24 weight:UIFontWeightSemibold];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.userInteractionEnabled = NO;
+    [self.jumpButton addSubview:label];
 }
 
 - (void)layoutSubviews {
@@ -41,9 +85,21 @@ extern void xycl_game_free_string(char *ptr);
     CGSize size = self.bounds.size;
     layer.contentsScale = scale;
     layer.drawableSize = CGSizeMake(MAX(1, size.width * scale), MAX(1, size.height * scale));
+    UIEdgeInsets safe = self.safeAreaInsets;
+    CGFloat margin = 36.0 + MAX(safe.left, safe.bottom);
+    self.joyBase.center = CGPointMake(margin + kJoystickSize / 2.0, size.height - margin - kJoystickSize / 2.0);
+    self.joyKnob.center = self.joyBase.center;
+    self.jumpButton.center = CGPointMake(size.width - margin - kJumpSize / 2.0, size.height - margin - kJumpSize / 2.0);
+    [self bringSubviewToFront:self.joyBase];
+    [self bringSubviewToFront:self.joyKnob];
+    [self bringSubviewToFront:self.jumpButton];
 }
 
 - (NSString *)start {
+    self.moveForward = 0.0f;
+    self.moveStrafe = 0.0f;
+    self.jumping = NO;
+    [self pushMove];
     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
     CGSize size = layer.drawableSize;
     char *reply = xycl_game_start((__bridge void *)layer, (uint32_t)size.width, (uint32_t)size.height, self.requestPath.UTF8String);
@@ -63,36 +119,106 @@ extern void xycl_game_free_string(char *ptr);
 }
 
 - (void)stop {
+    self.lookTouch = nil;
+    self.moveTouch = nil;
+    self.jumpTouch = nil;
+    self.moveForward = 0.0f;
+    self.moveStrafe = 0.0f;
+    self.jumping = NO;
+    [self pushMove];
     xycl_game_stop();
 }
 
+- (void)pushMove {
+    uint32_t flags = self.jumping ? 1u : 0u;
+    xycl_game_move(self.moveForward, self.moveStrafe, flags);
+}
+
+- (BOOL)inJoystickZone:(CGPoint)p {
+    return p.x < self.bounds.size.width * 0.45 && p.y > self.bounds.size.height * 0.55;
+}
+
+- (BOOL)inJumpButton:(CGPoint)p {
+    CGFloat dx = p.x - self.jumpButton.center.x;
+    CGFloat dy = p.y - self.jumpButton.center.y;
+    CGFloat r = kJumpSize * 0.75;
+    return dx * dx + dy * dy <= r * r;
+}
+
+- (void)updateJoystick:(CGPoint)p {
+    CGPoint c = self.joyBase.center;
+    CGFloat dx = p.x - c.x;
+    CGFloat dy = p.y - c.y;
+    CGFloat len = hypot(dx, dy);
+    if (len > kJoyRadius) {
+        dx *= kJoyRadius / len;
+        dy *= kJoyRadius / len;
+    }
+    self.joyKnob.center = CGPointMake(c.x + dx, c.y + dy);
+    float strafe = (float)(dx / kJoyRadius);
+    float forward = (float)(-dy / kJoyRadius);
+    if (fabsf(strafe) < 0.18f) strafe = 0.0f;
+    if (fabsf(forward) < 0.18f) forward = 0.0f;
+    self.moveStrafe = strafe;
+    self.moveForward = forward;
+    [self pushMove];
+}
+
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    UITouch *touch = touches.anyObject;
-    if (event.allTouches.count == 1 && touch) {
-        self.lastTouch = [touch locationInView:self];
-        self.touchValid = YES;
-    } else {
-        self.touchValid = NO;
+    for (UITouch *touch in touches) {
+        CGPoint p = [touch locationInView:self];
+        if (!self.moveTouch && [self inJoystickZone:p]) {
+            self.moveTouch = touch;
+            [self updateJoystick:p];
+        } else if (!self.jumpTouch && [self inJumpButton:p]) {
+            self.jumpTouch = touch;
+            self.jumping = YES;
+            [self pushMove];
+        } else if (!self.lookTouch) {
+            self.lookTouch = touch;
+            self.lastLook = p;
+        }
     }
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (event.allTouches.count != 1 || !self.touchValid) return;
-    UITouch *touch = event.allTouches.anyObject;
-    if (!touch) return;
-    CGPoint p = [touch locationInView:self];
-    CGFloat dx = p.x - self.lastTouch.x;
-    CGFloat dy = p.y - self.lastTouch.y;
-    self.lastTouch = p;
-    xycl_game_touch((float)dx, (float)dy, 1);
+    for (UITouch *touch in touches) {
+        CGPoint p = [touch locationInView:self];
+        if (touch == self.moveTouch) {
+            [self updateJoystick:p];
+        } else if (touch == self.lookTouch) {
+            CGFloat dx = p.x - self.lastLook.x;
+            CGFloat dy = p.y - self.lastLook.y;
+            self.lastLook = p;
+            xycl_game_touch((float)dx, (float)dy, 1);
+        }
+    }
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    self.touchValid = NO;
+    [self releaseTouches:touches];
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    self.touchValid = NO;
+    [self releaseTouches:touches];
+}
+
+- (void)releaseTouches:(NSSet<UITouch *> *)touches {
+    for (UITouch *touch in touches) {
+        if (touch == self.moveTouch) {
+            self.moveTouch = nil;
+            self.moveForward = 0.0f;
+            self.moveStrafe = 0.0f;
+            self.joyKnob.center = self.joyBase.center;
+            [self pushMove];
+        } else if (touch == self.jumpTouch) {
+            self.jumpTouch = nil;
+            self.jumping = NO;
+            [self pushMove];
+        } else if (touch == self.lookTouch) {
+            self.lookTouch = nil;
+        }
+    }
 }
 
 @end
