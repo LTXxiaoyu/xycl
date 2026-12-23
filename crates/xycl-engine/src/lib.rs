@@ -527,8 +527,6 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_sky_bucket: i64 = i64::MIN;
     let mut dead_since: Option<Instant> = None;
     let mut respawn_sent = false;
-    let mut opaque = Vec::new();
-    let mut translucent = Vec::new();
     let aspect = config.width as f32 / config.height.max(1) as f32;
 
     while RUNNING.load(Ordering::SeqCst) {
@@ -648,26 +646,25 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         pending_dirty.extend(client.drain_dirty_chunks());
         pending_dirty.retain(|k| client.world().chunks.contains_key(k));
         let mut geometry_changed = false;
-        let before = chunk_meshes.len();
-        chunk_meshes.retain(|k, _| client.world().chunks.contains_key(k));
-        if chunk_meshes.len() != before { geometry_changed = true; }
+        let removed: Vec<(i32, i32)> = chunk_meshes.keys().copied().filter(|k| !client.world().chunks.contains_key(k)).collect();
+        for k in removed {
+            chunk_meshes.remove(&k);
+            renderer.remove_chunk(k);
+            geometry_changed = true;
+        }
         let stable = last_change.elapsed() >= Duration::from_millis(200);
         if !pending_dirty.is_empty() && client.is_play() && (stable || pending_dirty.len() <= 2) {
             let mut batch: Vec<(i32, i32)> = pending_dirty.iter().copied().take(4).collect();
             batch.sort_unstable();
             for k in &batch { pending_dirty.remove(k); }
             let meshes = xycl_render::mesh::build_chunks_mesh(client.world(), &batch, &mut models, &atlas, &mut geom_cache);
-            for (k, m) in meshes { chunk_meshes.insert(k, m); }
+            for (k, m) in meshes {
+                renderer.upload_chunk(&gpu, k, &m);
+                chunk_meshes.insert(k, m);
+            }
             geometry_changed = true;
         }
         if geometry_changed {
-            opaque.clear();
-            translucent.clear();
-            for mesh in chunk_meshes.values() {
-                opaque.extend_from_slice(&mesh.opaque);
-                translucent.extend_from_slice(&mesh.translucent);
-            }
-            renderer.upload_mesh(&gpu, &opaque, &translucent);
             status_with(|s| { s.chunks = count; s.meshed = chunk_meshes.len() as u64; });
         }
         // 服务器传送可能修改视角，先与客户端同步再叠加拖动输入。
@@ -859,8 +856,6 @@ fn run_local_loop(
     apply_save_edits(&mut world, &edits);
     let chunks_total = world.chunks.len() as u64;
     let (mut yaw, mut pitch) = (player.yaw, player.pitch);
-    let mut opaque = Vec::new();
-    let mut translucent = Vec::new();
     let mut chunk_meshes: std::collections::HashMap<(i32, i32), xycl_render::mesh::ChunkMesh> = std::collections::HashMap::new();
     let mut geom_cache = std::collections::HashMap::new();
     let mut pending_dirty: std::collections::HashSet<(i32, i32)> = world.chunks.keys().copied().collect();
@@ -913,25 +908,24 @@ fn run_local_loop(
         pending_dirty.extend(world.take_dirty());
         pending_dirty.retain(|k| world.chunks.contains_key(k));
         let mut geometry_changed = false;
-        let before = chunk_meshes.len();
-        chunk_meshes.retain(|k, _| world.chunks.contains_key(k));
-        if chunk_meshes.len() != before { geometry_changed = true; }
+        let removed: Vec<(i32, i32)> = chunk_meshes.keys().copied().filter(|k| !world.chunks.contains_key(k)).collect();
+        for k in removed {
+            chunk_meshes.remove(&k);
+            renderer.remove_chunk(k);
+            geometry_changed = true;
+        }
         if !pending_dirty.is_empty() {
             let mut batch: Vec<(i32, i32)> = pending_dirty.iter().copied().take(4).collect();
             batch.sort_unstable();
             for k in &batch { pending_dirty.remove(k); }
             let meshes = xycl_render::mesh::build_chunks_mesh(&world, &batch, models, atlas, &mut geom_cache);
-            for (k, m) in meshes { chunk_meshes.insert(k, m); }
+            for (k, m) in meshes {
+                renderer.upload_chunk(gpu, k, &m);
+                chunk_meshes.insert(k, m);
+            }
             geometry_changed = true;
         }
         if geometry_changed && !chunk_meshes.is_empty() {
-            opaque.clear();
-            translucent.clear();
-            for mesh in chunk_meshes.values() {
-                opaque.extend_from_slice(&mesh.opaque);
-                translucent.extend_from_slice(&mesh.translucent);
-            }
-            renderer.upload_mesh(gpu, &opaque, &translucent);
             status_with(|s| { s.chunks = chunks_total; s.meshed = chunk_meshes.len() as u64; });
         }
         {

@@ -43,15 +43,11 @@ fn main() {
     let meshes = build_world_mesh(&local.world, &mut models, &atlas);
     let total: usize = meshes.values().map(|m| m.vertex_count()).sum();
     println!("meshed {} chunks, {} verts", meshes.len(), total);
-    let mut opaque = Vec::new();
-    let mut translucent = Vec::new();
-    for m in meshes.values() {
-        opaque.extend_from_slice(&m.opaque);
-        translucent.extend_from_slice(&m.translucent);
-    }
     let gpu = Gpu::new().expect("gpu");
     let mut renderer = WorldRenderer::new(&gpu, &atlas, wgpu::TextureFormat::Rgba8UnormSrgb);
-    renderer.upload_mesh(&gpu, &opaque, &translucent);
+    for (key, m) in &meshes {
+        renderer.upload_chunk(&gpu, *key, m);
+    }
     let sky_assets = Assets::open(Path::new(&jar)).expect("open client jar for sky");
     renderer.set_sky(&gpu, &sky_assets);
     renderer.upload_sky(&gpu, &xycl_render::mesh::build_sky_mesh(6000));

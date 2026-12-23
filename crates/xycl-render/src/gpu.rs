@@ -1,7 +1,7 @@
 //! wgpu world renderer (Metal on iOS, DX12 on Windows for headless tests).
 use crate::atlas::{Atlas, ATLAS_SIZE};
 use crate::math::Camera;
-use crate::mesh::Vertex;
+use crate::mesh::{ChunkMesh, Vertex, MIN_Y};
 use std::sync::Arc;
 
 const SHADER: &str = r#"
@@ -124,6 +124,14 @@ pub struct WorldRenderer {
     outline: Option<(wgpu::Buffer, u32)>,
     sky: Option<(wgpu::Buffer, u32)>,
     sky_bind_group: Option<wgpu::BindGroup>,
+    /// Per-chunk vertex buffers so incremental remeshes only upload the changed chunk.
+    chunks: Vec<ChunkBuffers>,
+}
+
+struct ChunkBuffers {
+    key: (i32, i32),
+    opaque: Option<(wgpu::Buffer, u32)>,
+    translucent: Option<(wgpu::Buffer, u32)>,
 }
 
 fn make_pipeline(
@@ -415,6 +423,7 @@ impl WorldRenderer {
             outline: None,
             sky: None,
             sky_bind_group: None,
+            chunks: Vec::new(),
         }
     }
 
@@ -493,6 +502,29 @@ impl WorldRenderer {
     pub fn upload_mesh(&mut self, gpu: &Gpu, opaque: &[Vertex], translucent: &[Vertex]) {
         self.opaque = Self::upload(&gpu.device, &gpu.queue, opaque, "opaque");
         self.translucent = Self::upload(&gpu.device, &gpu.queue, translucent, "translucent");
+    }
+
+    /// Upload (or replace) the GPU buffers of one chunk. Empty chunks remove their buffers.
+    pub fn upload_chunk(&mut self, gpu: &Gpu, key: (i32, i32), mesh: &ChunkMesh) {
+        let opaque = Self::upload(&gpu.device, &gpu.queue, &mesh.opaque, "chunk-opaque");
+        let translucent = Self::upload(&gpu.device, &gpu.queue, &mesh.translucent, "chunk-translucent");
+        self.remove_chunk(key);
+        if opaque.is_some() || translucent.is_some() {
+            self.chunks.push(ChunkBuffers { key, opaque, translucent });
+        }
+    }
+
+    /// Drop the GPU buffers of a chunk that left the world.
+    pub fn remove_chunk(&mut self, key: (i32, i32)) {
+        self.chunks.retain(|c| c.key != key);
+    }
+
+    pub fn clear_chunks(&mut self) {
+        self.chunks.clear();
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
     }
 
     /// Replace the overlay vertex list (block crack animations) drawn last with alpha blending.
@@ -632,6 +664,22 @@ impl WorldRenderer {
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..*count, 0..1);
         }
+        let frustum = crate::math::frustum_planes(&vp);
+        let chunk_visible = |key: (i32, i32)| -> bool {
+            let x0 = key.0 as f32 * 16.0;
+            let z0 = key.1 as f32 * 16.0;
+            crate::math::aabb_in_frustum(&frustum, [x0, MIN_Y as f32, z0], [x0 + 16.0, 320.0, z0 + 16.0])
+        };
+        if !self.chunks.is_empty() {
+            pass.set_pipeline(&self.opaque_pipeline);
+            for c in &self.chunks {
+                if !chunk_visible(c.key) { continue; }
+                if let Some((buf, count)) = &c.opaque {
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..*count, 0..1);
+                }
+            }
+        }
         if let Some((buf, count)) = &self.entities {
             pass.set_pipeline(&self.opaque_pipeline);
             if let Some(bg) = &self.entity_bind_group {
@@ -647,6 +695,16 @@ impl WorldRenderer {
             pass.set_pipeline(&self.translucent_pipeline);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..*count, 0..1);
+        }
+        if !self.chunks.is_empty() {
+            pass.set_pipeline(&self.translucent_pipeline);
+            for c in &self.chunks {
+                if !chunk_visible(c.key) { continue; }
+                if let Some((buf, count)) = &c.translucent {
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..*count, 0..1);
+                }
+            }
         }
         if let Some((buf, count)) = &self.overlay {
             pass.set_pipeline(&self.translucent_pipeline);

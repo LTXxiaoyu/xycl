@@ -56,7 +56,8 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
     - 天气：解析 26.4 `GameEvent` 的雨/雷等级事件（服务端只持续下发 `RAIN_LEVEL_CHANGE` / `THUNDER_LEVEL_CHANGE`，无 START/STOP_RAINING，客户端按雨量阈值判定下雨），引擎按雨量/雷量压暗天空色，状态 JSON 顶层 `weather: {raining, rain, thunder}`（`examples/weather_test` 在离线服实测下雨、停雨）。
 - iOS 游戏界面左上角有“退”按钮，点击停止引擎并返回启动器页面。
  - iOS 触控新增“潜”与“跑”两个切换按钮（发 `xycl_game_move` 的潜行/冲刺标志位），与左摇杆、跳跃、挖/放、快捷栏点击、容器/背包面板并存。
- - 引擎线程用 `catch_unwind` 包裹，panic 会转成状态 JSON 的 `error` 由宿主展示而不终止宿主进程（release 配置取消 `panic = "abort"`）。
+- 引擎线程用 `catch_unwind` 包裹，panic 会转成状态 JSON 的 `error` 由宿主展示而不终止宿主进程（release 配置取消 `panic = "abort"`）。
+ - 渲染性能：每个区块单独持有 GPU 顶点缓冲（`WorldRenderer::upload_chunk` / `remove_chunk`），引擎只上传被重新网格化的脏区块；绘制时按相机视锥剔除整块 AABB（`math::frustum_planes` / `aabb_in_frustum`），不再每帧拼接全世界上传。
 - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），
   `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛），
