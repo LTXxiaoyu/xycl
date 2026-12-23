@@ -1,5 +1,6 @@
 #import "XYCLGameView.h"
 #import <QuartzCore/CAMetalLayer.h>
+#import <AVFoundation/AVFoundation.h>
 
 extern char *xycl_game_start(void *layer, uint32_t width, uint32_t height, const char *request_path);
 extern void xycl_game_stop(void);
@@ -182,6 +183,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 @property (nonatomic, assign) NSInteger containerMode;
 @property (nonatomic, assign) BOOL showInventory;
 @property (nonatomic, strong) UIView *bagButton;
+@property (nonatomic, strong) NSMutableArray<AVAudioPlayer *> *audioPlayers;
 @end
 
 @implementation XYCLGameView
@@ -256,6 +258,33 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     self.hud.inventoryOpen = self.showInventory;
     v = status[@"cursor"];
     self.hud.cursor = [v isKindOfClass:[NSDictionary class]] ? (NSDictionary *)v : nil;
+    v = status[@"sounds"];
+    if ([v isKindOfClass:[NSArray class]]) [self playSounds:(NSArray *)v];
+}
+
+/// Plays sound events queued by the engine (pre-decoded WAV files, one AVAudioPlayer each).
+- (void)playSounds:(NSArray *)sounds {
+    if (![sounds isKindOfClass:[NSArray class]] || sounds.count == 0) return;
+    if (!self.audioPlayers) self.audioPlayers = [NSMutableArray array];
+    NSMutableArray *alive = [NSMutableArray array];
+    for (AVAudioPlayer *p in self.audioPlayers) { if (p.isPlaying) [alive addObject:p]; }
+    self.audioPlayers = alive;
+    for (NSDictionary *s in sounds) {
+        if (![s isKindOfClass:[NSDictionary class]]) continue;
+        id pathValue = s[@"path"];
+        if (![pathValue isKindOfClass:[NSString class]] || ![(NSString *)pathValue length]) continue;
+        AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:(NSString *)pathValue] error:nil];
+        if (!player) continue;
+        player.enableRate = YES;
+        float pitch = [s[@"pitch"] floatValue];
+        if (!(pitch >= 0.5f)) pitch = 1.0f;
+        player.rate = MIN(2.0f, MAX(0.5f, pitch));
+        player.volume = MIN(1.0f, MAX(0.0f, [s[@"volume"] floatValue]));
+        [player prepareToPlay];
+        [player play];
+        [self.audioPlayers addObject:player];
+    }
+    while (self.audioPlayers.count > 24) [self.audioPlayers removeObjectAtIndex:0];
 }
 
 - (void)loadItemIcons {
@@ -393,6 +422,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     xycl_game_action(0);
     [self pushMove];
     xycl_game_stop();
+    for (AVAudioPlayer *p in self.audioPlayers) [p stop];
+    [self.audioPlayers removeAllObjects];
 }
 
 - (void)pushMove {

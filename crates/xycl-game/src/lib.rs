@@ -15,6 +15,7 @@ pub mod nbt;
 pub mod particles;
 pub mod player;
 pub mod registry;
+pub mod sounds;
 pub mod world;
 pub mod entities;
 
@@ -24,3 +25,4 @@ pub use nbt::{component_text, read_component};
 pub use particles::{Particle, ParticleSystem};
 pub use player::{Player, PlayerInput, EYE_HEIGHT};
 pub use registry::Registries;
+pub use sounds::{SoundEvent, StopSound};

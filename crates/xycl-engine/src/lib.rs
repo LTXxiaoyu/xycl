@@ -10,6 +10,8 @@ use xycl_render::gpu::{Gpu, WorldRenderer};
 use xycl_render::math::Camera;
 use xycl_render::models::BlockModels;
 
+pub mod sound;
+
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -36,6 +38,8 @@ struct Status {
     screen: Option<ContainerScreen>,
     /// Item held on the cursor: (item id, display name, count).
     cursor: Option<(String, String, i32)>,
+    /// Sound playbacks queued for the host audio player (drained by status polls).
+    sounds: Vec<sound::Playback>,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -68,6 +72,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     hotbar: Vec::new(),
     screen: None,
     cursor: None,
+    sounds: Vec::new(),
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -280,6 +285,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let atlas = Atlas::build(&assets);
     let entity_atlas = xycl_render::entity::EntityAtlas::build(&assets);
     let icon_atlas = xycl_render::icons::IconAtlas::build(&assets);
+    let mut sound_registry = sound::SoundRegistry::open(std::path::Path::new(&game_dir), &version);
     let _ = icon_atlas.write_all(&game_dir);
     let mut models = BlockModels::new(assets);
 
@@ -400,6 +406,25 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             }
         }
         let count = client.chunks_received();
+        // Queue server sound events for playback by the host (WAV paths are cached per asset hash).
+        for stop in client.take_stop_sounds() {
+            status_with(|s| s.sounds.retain(|pb| {
+                let source_matches = stop.source.is_none_or(|src| src == pb.source);
+                let event_matches = stop.event.as_deref().is_none_or(|n| n == pb.event);
+                !(source_matches && event_matches)
+            }));
+        }
+        for ev in client.take_sounds() {
+            if let Some(registry) = sound_registry.as_mut() {
+                let p = client.position().unwrap_or([0.0, 0.0, 0.0]);
+                if let Some(pb) = registry.playback(&ev, [p[0], p[1] + 1.62, p[2]]) {
+                    status_with(|s| {
+                        if s.sounds.len() >= 24 { s.sounds.remove(0); }
+                        s.sounds.push(pb);
+                    });
+                }
+            }
+        }
         if count != last_chunk_count {
             last_chunk_count = count;
             last_change = Instant::now();
@@ -824,6 +849,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.dead = false; s.death_message.clear();
         s.hotbar.clear();
         s.screen = None; s.cursor = None;
+        s.sounds.clear();
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -863,6 +889,9 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         serde_json::json!({"id": sc.id, "title": sc.title, "count": sc.count, "slots": slots})
     });
     let cursor_json: Option<serde_json::Value> = cursor.map(|(id, name, count)| serde_json::json!({"id": id, "name": name, "count": count}));
+    let sounds: Vec<serde_json::Value> = STATUS.lock().map(|mut s| s.sounds.drain(..).map(|pb| serde_json::json!({
+        "path": pb.path, "volume": pb.volume, "pitch": pb.pitch, "x": pb.pos[0], "y": pb.pos[1], "z": pb.pos[2]
+    })).collect()).unwrap_or_default();
     cstring(serde_json::json!({
         "running": ACTIVE.load(Ordering::SeqCst),
         "error": error,
@@ -879,6 +908,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "hotbar": hotbar,
         "screen": screen_json,
         "cursor": cursor_json,
+        "sounds": sounds,
         "expLevel": exp_level,
         "expProgress": exp_progress,
         "chat": chat,

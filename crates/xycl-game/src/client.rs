@@ -8,6 +8,7 @@ use crate::items::{read_item_stack, ItemStack};
 use crate::nbt::read_component;
 use crate::player::{Player, PlayerInput};
 use crate::registry::Registries;
+use crate::sounds::{read_sound_entity_packet, read_sound_packet, read_stop_sound_packet, SoundEvent, StopSound};
 use crate::world::{decode_light, read_chunk_data, read_light, World};
 use md5::{Digest, Md5};
 use std::collections::VecDeque;
@@ -59,6 +60,9 @@ const CB_PLAY_CHUNK_BATCH_FINISHED: i32 = 12;
 const CB_PLAY_CHUNK_BATCH_START: i32 = 13;
 const CB_PLAY_BLOCK_CHANGED_ACK: i32 = 5;
 const CB_PLAY_LEVEL_PARTICLES: i32 = 49;
+const CB_PLAY_SOUND: i32 = 120;
+const CB_PLAY_SOUND_ENTITY: i32 = 119;
+const CB_PLAY_STOP_SOUND: i32 = 122;
 const CB_PLAY_BLOCK_DESTRUCTION: i32 = 6;
 const CB_PLAY_BLOCK_UPDATE: i32 = 9;
 const CB_PLAY_DISCONNECT: i32 = 33;
@@ -224,6 +228,9 @@ pub struct GameClient {
     /// Block destruction animations reported by the server: entity id -> (pos, progress stage 0..9).
     block_destroying: std::collections::HashMap<i32, ([i32; 3], u8)>,
     particles: crate::particles::ParticleSystem,
+    /// Sound events received from the server, in arrival order.
+    sounds: VecDeque<SoundEvent>,
+    stop_sounds: VecDeque<StopSound>,
     death_message: Option<String>,
     abilities: Abilities,
     game_mode: i32,
@@ -323,6 +330,8 @@ impl GameClient {
             inventory_state_id: 0,
             open_container: None,
             particles: crate::particles::ParticleSystem::new(),
+            sounds: VecDeque::new(),
+            stop_sounds: VecDeque::new(),
         };
         let (host, port) = split_host_port(addr);
         c.send_handshake(&host, port)?;
@@ -370,6 +379,12 @@ impl GameClient {
 
     /// Crack overlays to draw: server-reported block destruction plus our own mining.
     pub fn particles(&self) -> &crate::particles::ParticleSystem { &self.particles }
+
+    /// Take the buffered sound events received since the last call.
+    pub fn take_sounds(&mut self) -> Vec<SoundEvent> { self.sounds.drain(..).collect() }
+
+    /// Take the buffered stop-sound requests received since the last call.
+    pub fn take_stop_sounds(&mut self) -> Vec<StopSound> { self.stop_sounds.drain(..).collect() }
 
     pub fn active_cracks(&self) -> Vec<([i32; 3], u8)> {
         let mut out: Vec<([i32; 3], u8)> = self.block_destroying.values().copied().collect();
@@ -981,6 +996,43 @@ impl GameClient {
                 if let Err(e) = self.particles.handle_particle_packet(r) {
                     self.log(&format!("ignored particle packet: {e}"));
                 }
+                Ok(())
+            }
+            CB_PLAY_SOUND => {
+                let mut ev = read_sound_packet(r)?;
+                self.sounds.push_back(ev);
+                while self.sounds.len() > 64 { self.sounds.pop_front(); }
+                Ok(())
+            }
+            CB_PLAY_SOUND_ENTITY => {
+                let mut ev = read_sound_entity_packet(r)?;
+                if let Some(entity) = ev.entity {
+                    if let Some(e) = self.entities.map.get(&entity) {
+                        ev.pos = e.pos;
+                    } else if let Some(p) = self.position {
+                        ev.pos = p;
+                    } else {
+                        self.sounds.push_back(ev);
+                        return Ok(());
+                    }
+                }
+                self.sounds.push_back(ev);
+                while self.sounds.len() > 64 { self.sounds.pop_front(); }
+                Ok(())
+            }
+            CB_PLAY_STOP_SOUND => {
+                let stop = read_stop_sound_packet(r)?;
+                if stop.event.is_none() && stop.source.is_none() {
+                    self.sounds.clear();
+                } else {
+                    self.sounds.retain(|ev| {
+                        let source_matches = stop.source.is_none_or(|s| s == ev.source);
+                        let event_matches = stop.event.as_deref().is_none_or(|n| n == ev.event);
+                        !(source_matches && event_matches)
+                    });
+                }
+                self.stop_sounds.push_back(stop);
+                while self.stop_sounds.len() > 16 { self.stop_sounds.pop_front(); }
                 Ok(())
             }
             CB_PLAY_BLOCK_CHANGED_ACK => {
