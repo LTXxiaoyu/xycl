@@ -568,21 +568,35 @@ impl WorldRenderer {
         Some((buffer, data.len() as u32))
     }
 
-    /// Replace the dynamic (per-frame) entity vertex list drawn with the opaque pipeline.
-    pub fn upload_entities(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
-        if vertices.is_empty() {
-            self.entities = None;
+    /// Upload per-frame vertex data, reusing the previous buffer when it is large enough
+    /// (avoids creating a fresh GPU buffer every frame for entities/particles).
+    fn upload_dynamic(device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<(wgpu::Buffer, u32)>, data: &[Vertex], label: &str) {
+        if data.is_empty() {
+            *slot = None;
             return;
         }
-        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("entities"),
-            size: (vertices.len() * std::mem::size_of::<Vertex>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        gpu.queue.write_buffer(&buf, 0, bytemuck::cast_slice(vertices));
-        self.entities = Some((buf, vertices.len() as u32));
+        let need = (data.len() * std::mem::size_of::<Vertex>()) as u64;
+        if slot.as_ref().map_or(true, |(buf, _)| buf.size() < need) {
+            let cap = need.next_power_of_two().max(4096);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            *slot = Some((buffer, 0));
+        }
+        if let Some((buffer, count)) = slot.as_mut() {
+            queue.write_buffer(buffer, 0, bytemuck::cast_slice(data));
+            *count = data.len() as u32;
+        }
     }
+
+    /// Replace the dynamic (per-frame) entity vertex list drawn with the opaque pipeline.
+    pub fn upload_entities(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
+        Self::upload_dynamic(&gpu.device, &gpu.queue, &mut self.entities, vertices, "entities");
+    }
+
 
     /// Upload the 64x64-cell entity skin atlas; entity vertices then sample this texture.
     pub fn set_entity_atlas(&mut self, gpu: &Gpu, atlas: &crate::entity::EntityAtlas) {
@@ -655,7 +669,7 @@ impl WorldRenderer {
 
     /// Replace the overlay vertex list (block crack animations) drawn last with alpha blending.
     pub fn upload_overlay(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
-        self.overlay = Self::upload(&gpu.device, &gpu.queue, vertices, "overlay");
+        Self::upload_dynamic(&gpu.device, &gpu.queue, &mut self.overlay, vertices, "overlay");
     }
 
     /// Replace the block-selection wireframe (12 lines, drawn after everything else).
@@ -779,7 +793,7 @@ impl WorldRenderer {
 
     /// Replace world-space billboard sprites for dropped item entities (icon atlas).
     pub fn upload_item_sprites(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
-        self.item_sprites = Self::upload(&gpu.device, &gpu.queue, vertices, "item-sprites");
+        Self::upload_dynamic(&gpu.device, &gpu.queue, &mut self.item_sprites, vertices, "item-sprites");
     }
 
     pub fn render(
