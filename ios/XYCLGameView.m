@@ -196,7 +196,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     self = [super initWithFrame:frame];
     if (self) {
         self.multipleTouchEnabled = YES;
-        self.backgroundColor = UIColor.black;
+        self.backgroundColor = [UIColor blackColor];
         self.opaque = YES;
         _requestPath = [requestPath copy];
         NSData *reqData = requestPath ? [NSData dataWithContentsOfFile:requestPath] : nil;
