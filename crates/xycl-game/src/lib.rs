@@ -8,6 +8,7 @@ pub mod error;
 pub mod framing;
 pub mod io;
 pub mod java;
+pub mod local;
 pub mod nbt;
 pub mod player;
 pub mod world;

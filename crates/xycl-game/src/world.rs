@@ -52,6 +52,26 @@ impl PalettedContainer {
         }
     }
 
+    /// Build a 4096-entry container from raw global state ids.
+    pub fn from_values(values: &[i32]) -> Self {
+        let first = values.first().copied().unwrap_or(0);
+        if values.iter().all(|v| *v == first) {
+            return Self { bits: 0, palette: vec![first], data: Vec::new() };
+        }
+        let mut palette: Vec<i32> = Vec::new();
+        for v in values {
+            if !palette.contains(v) {
+                if palette.len() >= 16 { break; }
+                palette.push(*v);
+            }
+        }
+        if palette.len() <= 16 && values.iter().all(|v| palette.contains(v)) {
+            let indices: Vec<i32> = values.iter().map(|v| palette.iter().position(|p| p == v).unwrap() as i32).collect();
+            return Self { bits: 4, palette, data: encode_values(&indices, 4) };
+        }
+        Self { bits: 16, palette: Vec::new(), data: encode_values(values, 16) }
+    }
+
     /// Replace one entry, widening the palette (or falling back to a global
     /// 16-bit table) when the new value is not representable yet.
     pub fn set(&mut self, index: usize, value: i32) {

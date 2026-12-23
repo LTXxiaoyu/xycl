@@ -189,7 +189,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut models = BlockModels::new(assets);
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
-    let surface = unsafe { create_metal_surface(&instance, layer) }?;
+    let mut surface = unsafe { create_metal_surface(&instance, layer) }?;
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: Some(&surface),
@@ -228,6 +228,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let _ = format!("{}", gpu.adapter_info);
 
     let solid_states = models.collision_table();
+    if server.is_empty() {
+        return run_local_loop(&mut models, &atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states);
+    }
     let join = join_callback(&request);
     let mut client = GameClient::connect_with_join(&server, &username, Duration::from_secs(15), join)
         .map_err(|e| format!("连接服务器 {server} 失败: {e}"))?;
@@ -362,6 +365,161 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     Ok(())
 }
 
+
+/// 单机模式：本地生成地形、玩家物理与挖掘/放置，不依赖服务器。
+#[allow(clippy::too_many_arguments)]
+fn run_local_loop(
+    models: &mut BlockModels,
+    atlas: &Atlas,
+    renderer: &mut WorldRenderer,
+    gpu: &Gpu,
+    surface: &mut wgpu::Surface<'_>,
+    config: &mut wgpu::SurfaceConfiguration,
+    depth_view: &wgpu::TextureView,
+    solid_states: Vec<bool>,
+) -> Result<(), String> {
+    use xycl_game::local::{raycast, LocalWorld, TerrainIds};
+    use xycl_game::Player;
+    use xycl_render::blockstate::BlockStateTable;
+    let table = BlockStateTable::load();
+    let pick = |name: &str| table.find_state(name, &[]).ok_or_else(|| format!("客户端缺少方块状态 {name}"));
+    let ids = TerrainIds {
+        stone: pick("minecraft:stone")?,
+        dirt: pick("minecraft:dirt")?,
+        grass: table.find_state("minecraft:grass_block", &[("snowy", "false")]).ok_or_else(|| "missing grass_block".to_string())?,
+        sand: pick("minecraft:sand")?,
+        log: table.find_state("minecraft:oak_log", &[("axis", "y")]).ok_or_else(|| "missing oak_log".to_string())?,
+        leaves: table.find_state("minecraft:oak_leaves", &[("persistent", "false"), ("distance", "1"), ("waterlogged", "false")]).ok_or_else(|| "missing oak_leaves".to_string())?,
+    };
+    let local = LocalWorld::new(ids, 2);
+    let spawn = local.spawn_point();
+    let mut world = local.world;
+    let chunks_total = world.chunks.len() as u64;
+    let mut player = Player::new(spawn, 0.0, 0.0);
+    let (mut yaw, mut pitch) = (player.yaw, player.pitch);
+    let mut opaque = Vec::new();
+    let mut translucent = Vec::new();
+    let mut remesh = true;
+    let mut mining_timer = 0.0f64;
+    let mut uses = 0u64;
+    let mut destroyed = 0u64;
+    let aspect = config.width as f32 / config.height.max(1) as f32;
+    status_with(|s| { s.connected = true; s.chunks = chunks_total; s.meshed = 0; });
+    let mut last_frame = Instant::now();
+    while RUNNING.load(Ordering::SeqCst) {
+        let frame_start = Instant::now();
+        let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
+        last_frame = frame_start;
+        if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
+        if remesh {
+            let meshes = build_world_mesh(&world, models, atlas);
+            opaque.clear();
+            translucent.clear();
+            for mesh in meshes.values() {
+                opaque.extend_from_slice(&mesh.opaque);
+                translucent.extend_from_slice(&mesh.translucent);
+            }
+            renderer.upload_mesh(gpu, &opaque, &translucent);
+            remesh = false;
+            status_with(|s| { s.chunks = chunks_total; s.meshed = chunks_total; });
+        }
+        {
+            if let Ok(mut input) = INPUT.lock() {
+                yaw -= input.0 * 0.15;
+                pitch = (pitch + input.1 * 0.15).clamp(-89.0, 89.0);
+                *input = (0.0, 0.0);
+            }
+        }
+        let mut input = PlayerInput::default();
+        if let Ok(m) = MOVE_INPUT.lock() {
+            input.forward = m.0 > 0.2;
+            input.backward = m.0 < -0.2;
+            input.right = m.1 > 0.2;
+            input.left = m.1 < -0.2;
+            input.jump = m.2 & 1 != 0;
+            input.sneak = m.2 & 2 != 0;
+            input.sprint = m.2 & 4 != 0;
+        }
+        player.yaw = yaw;
+        player.pitch = pitch;
+        {
+            let world_ref = &world;
+            let solid = |x: i32, y: i32, z: i32| -> bool {
+                let state = world_ref.block_state(x, y, z);
+                state != 0 && *solid_states.get(state as usize).unwrap_or(&true)
+            };
+            player.tick(dt, &input, &solid);
+        }
+        let eye = player.eye_position();
+        let yr = (yaw as f64).to_radians();
+        let pr = (pitch as f64).to_radians();
+        let dir = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+        let (mine, place) = match ACTION_INPUT.lock() {
+            Ok(mut a) => { let p = a.1; a.1 = false; (a.0, p) }
+            Err(_) => (false, false),
+        };
+        if place {
+            if let Some((hx, hy, hz, face)) = raycast(&world, eye, dir, 5.0) {
+                let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
+                let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
+                let px = player.position[0];
+                let py = player.position[1];
+                let pz = player.position[2];
+                let half = xycl_game::player::PLAYER_WIDTH / 2.0;
+                let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
+                    && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
+                    && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
+                if !overlaps && world.block_state(tx, ty, tz) == 0 && world.set_block_state(tx, ty, tz, ids.dirt) {
+                    remesh = true;
+                    uses += 1;
+                }
+            }
+        }
+        if mine {
+            mining_timer += dt;
+            if mining_timer >= 0.25 {
+                mining_timer = 0.0;
+                if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {
+                    if world.set_block_state(hx, hy, hz, 0) {
+                        remesh = true;
+                        destroyed += 1;
+                    }
+                }
+            }
+        } else {
+            mining_timer = 0.0;
+        }
+        status_with(|s| { s.blocks = 1; s.uses = uses; s.destroyed = destroyed; });
+        let camera = Camera {
+            eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32],
+            yaw_deg: yaw,
+            pitch_deg: pitch,
+            fov_y_deg: 70.0,
+            aspect,
+        };
+        let output = match surface.get_current_texture() {
+            Ok(t) => t,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                surface.configure(&gpu.device, config);
+                continue;
+            }
+            Err(wgpu::SurfaceError::Timeout) => continue,
+            Err(e) => return Err(format!("获取绘制表面失败: {e}")),
+        };
+        let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("game-frame") });
+        renderer.render(gpu, &mut encoder, &view, depth_view, &camera);
+        gpu.queue.submit(Some(encoder.finish()));
+        output.present();
+        status_with(|s| s.frames += 1);
+        let elapsed = frame_start.elapsed();
+        if elapsed < Duration::from_millis(16) {
+            std::thread::sleep(Duration::from_millis(16) - elapsed);
+        }
+    }
+    Ok(())
+}
+
 /// 在指定 CAMetalLayer 上启动原生游戏会话。返回 {"ok":true} 或 {"ok":false,"error":"..."}。
 #[no_mangle]
 pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, request_path: *const c_char) -> *mut c_char {
@@ -379,10 +537,6 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
             return cstring(serde_json::json!({"ok":false,"error":e}).to_string());
         }
     };
-    if request.server.is_empty() {
-        ACTIVE.store(false, Ordering::SeqCst);
-        return cstring(serde_json::json!({"ok":false,"error":"尚未指定服务器：26.4 单机世界尚未接入，请先在联机页填写服务器地址"}).to_string());
-    }
     if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;

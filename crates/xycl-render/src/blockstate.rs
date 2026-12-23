@@ -61,6 +61,23 @@ impl BlockStateTable {
         self.state(id).map(|e| e.key.as_str()).unwrap_or("")
     }
 
+    /// First state id of a block matching all required properties (empty props: first state).
+    pub fn find_state(&self, block: &str, props: &[(&str, &str)]) -> Option<u32> {
+        for (id, entry) in self.states.iter().enumerate() {
+            if self.blocks.get(entry.block as usize).map(|s| s.as_str()) != Some(block) {
+                continue;
+            }
+            if props.is_empty() {
+                return Some(id as u32);
+            }
+            let map = parse_props(&entry.key);
+            if props.iter().all(|(k, v)| map.get(k).copied() == Some(*v)) {
+                return Some(id as u32);
+            }
+        }
+        None
+    }
+
     pub fn len(&self) -> usize {
         self.states.len()
     }
