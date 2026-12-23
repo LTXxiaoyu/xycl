@@ -126,6 +126,10 @@ pub struct WorldRenderer {
     sky_bind_group: Option<wgpu::BindGroup>,
     /// Per-chunk vertex buffers so incremental remeshes only upload the changed chunk.
     chunks: Vec<ChunkBuffers>,
+    hand_pipeline: wgpu::RenderPipeline,
+    hand_bind_group: wgpu::BindGroup,
+    hand_uniform_buffer: wgpu::Buffer,
+    hand: Option<(wgpu::Buffer, u32)>,
 }
 
 struct ChunkBuffers {
@@ -139,6 +143,8 @@ fn make_pipeline(
     layout: &wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
     blend: bool,
+    depth_compare: wgpu::CompareFunction,
+    depth_write: bool,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("world"),
@@ -180,8 +186,8 @@ fn make_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: !blend,
-            depth_compare: wgpu::CompareFunction::Less,
+            depth_write_enabled: depth_write,
+            depth_compare,
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -402,10 +408,26 @@ impl WorldRenderer {
             bind_group_layouts: &[&bind_group_layout],
             push_constant_ranges: &[],
         });
-        let opaque_pipeline = make_pipeline(device, &pipeline_layout, format, false);
-        let translucent_pipeline = make_pipeline(device, &pipeline_layout, format, true);
+        let opaque_pipeline = make_pipeline(device, &pipeline_layout, format, false, wgpu::CompareFunction::Less, true);
+        let translucent_pipeline = make_pipeline(device, &pipeline_layout, format, true, wgpu::CompareFunction::Less, false);
+        let hand_pipeline = make_pipeline(device, &pipeline_layout, format, false, wgpu::CompareFunction::Always, false);
         let outline_pipeline = make_outline_pipeline(device, &pipeline_layout, format);
         let sky_pipeline = make_sky_pipeline(device, &pipeline_layout, format);
+        let hand_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hand-camera"),
+            size: 96,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hand_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hand"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: hand_uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
         Self {
             opaque_pipeline,
             translucent_pipeline,
@@ -424,6 +446,10 @@ impl WorldRenderer {
             sky: None,
             sky_bind_group: None,
             chunks: Vec::new(),
+            hand_pipeline,
+            hand_bind_group,
+            hand_uniform_buffer,
+            hand: None,
         }
     }
 
@@ -609,6 +635,11 @@ impl WorldRenderer {
         self.sky = Self::upload(&gpu.device, &gpu.queue, vertices, "sky");
     }
 
+    /// Replace the first-person held block mesh (view-space vertices, drawn with depth always).
+    pub fn upload_hand(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
+        self.hand = Self::upload(&gpu.device, &gpu.queue, vertices, "hand");
+    }
+
     pub fn render(
         &self,
         gpu: &Gpu,
@@ -713,6 +744,17 @@ impl WorldRenderer {
         }
         if let Some((buf, count)) = &self.outline {
             pass.set_pipeline(&self.outline_pipeline);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+        if let Some((buf, count)) = &self.hand {
+            let proj = crate::math::perspective_rh(70f32.to_radians(), camera.aspect.max(0.01), 0.05, 10.0);
+            let mut hu = [0.0f32; 24];
+            hu[..16].copy_from_slice(&proj);
+            hu[16] = 1.0;
+            gpu.queue.write_buffer(&self.hand_uniform_buffer, 0, bytemuck::cast_slice(&hu));
+            pass.set_pipeline(&self.hand_pipeline);
+            pass.set_bind_group(0, &self.hand_bind_group, &[]);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..*count, 0..1);
         }

@@ -525,6 +525,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         let mut last_particles_present = false;
     let mut last_outline: Option<[i32; 3]> = None;
     let mut last_sky_bucket: i64 = i64::MIN;
+    let mut last_hand_state: Option<Option<u32>> = None;
     let mut dead_since: Option<Instant> = None;
     let mut respawn_sent = false;
     let aspect = config.width as f32 / config.height.max(1) as f32;
@@ -772,6 +773,12 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             last_sky_bucket = sky_bucket;
             renderer.upload_sky(&gpu, &xycl_render::mesh::build_sky_mesh(sky_bucket));
         }
+        let held_state = client.held_item().and_then(|st| st.item_id_name()).and_then(|name| models.table().find_state(name, &[]));
+        if Some(held_state) != last_hand_state {
+            last_hand_state = Some(held_state);
+            let verts = held_state.map(|s| xycl_render::mesh::build_hand_mesh(&models.state_geometry(s), &atlas)).unwrap_or_default();
+            renderer.upload_hand(&gpu, &verts);
+        }
         let weather_dim = (1.0 - 0.25 * client.rain_level() - 0.1 * client.thunder_level()).clamp(0.3, 1.0);
         renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera, (xycl_render::gpu::sky_darken_for_time(day) * weather_dim).max(0.12));
         gpu.queue.submit(Some(encoder.finish()));
@@ -875,6 +882,7 @@ fn run_local_loop(
     let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
     let mut last_outline: Option<[i32; 3]> = None;
     let mut last_local_sky_bucket: i64 = i64::MIN;
+    let mut last_hand_state: Option<Option<u32>> = None;
     let anim_start = Instant::now();
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
@@ -1061,6 +1069,12 @@ fn run_local_loop(
         if sky_bucket != last_local_sky_bucket {
             last_local_sky_bucket = sky_bucket;
             renderer.upload_sky(gpu, &xycl_render::mesh::build_sky_mesh(sky_bucket));
+        }
+        let held_state = inventory.held(local_held).map(|s| s.state);
+        if Some(held_state) != last_hand_state {
+            last_hand_state = Some(held_state);
+            let verts = held_state.map(|s| xycl_render::mesh::build_hand_mesh(&models.state_geometry(s), &atlas)).unwrap_or_default();
+            renderer.upload_hand(gpu, &verts);
         }
         renderer.render(gpu, &mut encoder, &view, depth_view, &camera, xycl_render::gpu::sky_darken_for_time(day_time as i64));
         gpu.queue.submit(Some(encoder.finish()));

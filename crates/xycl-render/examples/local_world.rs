@@ -51,6 +51,8 @@ fn main() {
     let sky_assets = Assets::open(Path::new(&jar)).expect("open client jar for sky");
     renderer.set_sky(&gpu, &sky_assets);
     renderer.upload_sky(&gpu, &xycl_render::mesh::build_sky_mesh(6000));
+    let hand_geom = models.state_geometry(ids.dirt);
+    renderer.upload_hand(&gpu, &xycl_render::mesh::build_hand_mesh(&hand_geom, &atlas));
     let eye = player.eye_position();
     let yr = 25.0f64.to_radians();
     let pr = 40.0f64.to_radians();

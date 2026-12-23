@@ -288,6 +288,45 @@ pub fn build_chunks_mesh(
     out
 }
 
+/// Build a first-person held block mesh in view space (camera looks down -Z).
+/// The block model's quads are scaled, tilted and placed at the lower right of the view.
+pub fn build_hand_mesh(geom: &StateGeometry, atlas: &Atlas) -> Vec<Vertex> {
+    let mut out = Vec::new();
+    let scale = 0.28f32;
+    let (sa, ca) = (-35f32.to_radians()).sin_cos();
+    let (sb, cb) = (20f32.to_radians()).sin_cos();
+    let center = [0.45f32, -0.42, -0.85];
+    for q in &geom.quads {
+        let cell = atlas.cell(&q.texture);
+        let rect = atlas.uv_rect(cell);
+        let sh = shade(q.normal);
+        let tint = tint_color(q.tint);
+        let mut vs = [Vertex { pos: [0.0; 3], uv: [0.0; 2], color: [0.0; 3], light: [1.0, 1.0] }; 4];
+        for i in 0..4 {
+            let p = q.positions[i];
+            let x = (p[0] - 0.5) * scale;
+            let y = (p[1] - 0.5) * scale;
+            let z = (p[2] - 0.5) * scale;
+            let xr = x * ca + z * sa;
+            let zr = -x * sa + z * ca;
+            let yr = y * cb - zr * sb;
+            let zr2 = y * sb + zr * cb;
+            let u = q.uvs[i][0].clamp(0.0, 1.0);
+            let v = q.uvs[i][1].clamp(0.0, 1.0);
+            let au = (rect[0] + 0.5 + u * (rect[2] - 1.0)) / ATLAS_SIZE as f32;
+            let av = (rect[1] + 0.5 + v * (rect[3] - 1.0)) / ATLAS_SIZE as f32;
+            vs[i] = Vertex {
+                pos: [center[0] + xr, center[1] + yr, center[2] + zr2],
+                uv: [au, av],
+                color: [tint[0] * sh, tint[1] * sh, tint[2] * sh],
+                light: [1.0, 1.0],
+            };
+        }
+        for idx in [0usize, 1, 2, 0, 2, 3] { out.push(vs[idx]); }
+    }
+    out
+}
+
 /// Convenience: mesh every chunk currently in the world.
 pub fn build_world_mesh(
     world: &World,
