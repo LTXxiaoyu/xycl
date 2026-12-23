@@ -58,7 +58,7 @@ impl EntityAtlas {
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         let mut cells = HashMap::new();
         let mut next_cell = 0u32;
-        let mut place = |key: &str, cells: &mut HashMap<String, (u32, u32)>, next: &mut u32| {
+        let place = |key: &str, cells: &mut HashMap<String, (u32, u32)>, next: &mut u32| {
             let (cx, cy) = ((*next % COLS) * CELL, (*next / COLS) * CELL);
             *next += 1;
             cells.insert(key.to_string(), (cx, cy));
@@ -170,13 +170,29 @@ fn world_light(world: &World, pos: [f64; 3]) -> [f32; 2] {
     [sl as f32 / 15.0, bl as f32 / 15.0]
 }
 
+fn rot_x_at(p: [f32; 3], pivot: [f32; 3], angle: f32) -> [f32; 3] {
+    if angle == 0.0 { return p; }
+    let (s, c) = (angle.sin(), angle.cos());
+    let (dy, dz) = (p[1] - pivot[1], p[2] - pivot[2]);
+    [p[0], pivot[1] + dy * c - dz * s, pivot[2] + dy * s + dz * c]
+}
+
+fn rot_y_at(p: [f32; 3], pivot: [f32; 3], angle: f32) -> [f32; 3] {
+    if angle == 0.0 { return p; }
+    let (s, c) = (angle.sin(), angle.cos());
+    let (dx, dz) = (p[0] - pivot[0], p[2] - pivot[2]);
+    [pivot[0] + dx * c - dz * s, p[1], pivot[2] + dx * s + dz * c]
+}
+
 /// Build vertex data for all tracked entities. Supported humanoid kinds use textured skins,
-/// everything else keeps the previous uuid-coloured 0.6x1.8 box.
+/// everything else keeps the previous uuid-coloured 0.6x1.8 box. `time` (seconds) drives the
+/// walk cycle; horizontal velocity scales the swing amplitude.
 pub fn build_entity_mesh(
     entities: &HashMap<i32, Entity>,
     kind_name: &dyn Fn(i32) -> Option<String>,
     atlas: &EntityAtlas,
     world: &World,
+    time: f32,
 ) -> Vec<Vertex> {
     let mut out = Vec::with_capacity(entities.len() * 216);
     for e in entities.values() {
@@ -187,14 +203,28 @@ pub fn build_entity_mesh(
         let yaw = e.yaw.to_radians();
         let (c, s) = (yaw.cos(), yaw.sin());
         if let Some(key) = key {
-            let rot = |p: [f32; 3]| -> [f32; 3] {
-                let px = p[0] / 16.0;
-                let py = p[1] / 16.0;
-                let pz = p[2] / 16.0;
-                [x + px * c - pz * s, y + py, z + px * s + pz * c]
-            };
-            for b in humanoid_boxes() {
-                push_box(&mut out, &b, key, atlas, &rot, [1.0, 1.0, 1.0], light);
+            let speed = ((e.velocity[0] * e.velocity[0] + e.velocity[2] * e.velocity[2]) as f32).sqrt();
+            let amp = (speed * 1.4).min(0.8);
+            let swing = (time * 7.0 * speed.max(0.15)).sin() * amp;
+            let boxes = humanoid_boxes();
+            for (bi, b) in boxes.iter().enumerate() {
+                let (pivot, ax, ay) = match bi {
+                    0 => ([0.0f32, 24.0, 0.0], e.pitch.to_radians(), (e.head_yaw - e.yaw).to_radians()),
+                    2 => ([-6.0, 22.0, 0.0], -swing, 0.0),
+                    3 => ([6.0, 22.0, 0.0], swing, 0.0),
+                    4 => ([-2.0, 12.0, 0.0], swing, 0.0),
+                    5 => ([2.0, 12.0, 0.0], -swing, 0.0),
+                    _ => ([0.0, 0.0, 0.0], 0.0, 0.0),
+                };
+                let rot = |p: [f32; 3]| -> [f32; 3] {
+                    let mut q = rot_x_at(p, pivot, ax);
+                    q = rot_y_at(q, pivot, ay);
+                    let px = q[0] / 16.0;
+                    let py = q[1] / 16.0;
+                    let pz = q[2] / 16.0;
+                    [x + px * c - pz * s, y + py, z + px * s + pz * c]
+                };
+                push_box(&mut out, b, key, atlas, &rot, [1.0, 1.0, 1.0], light);
             }
         } else {
             let h = (e.uuid[0] as u32) << 16 | (e.uuid[1] as u32) << 8 | e.uuid[2] as u32;

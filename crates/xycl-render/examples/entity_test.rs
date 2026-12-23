@@ -45,14 +45,14 @@ fn main() {
     let mut entities = HashMap::new();
     for (id, x, z, yaw) in [(1i32, 0.5f64, 3.5f64, 180.0f32), (2, -1.5, 4.5, 150.0)] {
         let gy = height_at(x.floor() as i32, z.floor() as i32) as f64 + 1.0;
-        entities.insert(id, Entity { id, uuid: [id as u8; 16], kind: 0, pos: [x, gy, z], velocity: [0.0; 3], yaw, pitch: 0.0, head_yaw: yaw, on_ground: true });
+        entities.insert(id, Entity { id, uuid: [id as u8; 16], kind: 0, pos: [x, gy, z], velocity: [if id == 1 { 0.6 } else { 0.0 }, 0.0, 0.0], yaw, pitch: 0.0, head_yaw: if id == 1 { yaw - 40.0 } else { yaw }, on_ground: true });
     }
     let gpu = Gpu::new().expect("gpu");
     let mut renderer = WorldRenderer::new(&gpu, &atlas, wgpu::TextureFormat::Rgba8UnormSrgb);
     renderer.set_entity_atlas(&gpu, &entity_atlas);
     renderer.upload_mesh(&gpu, &opaque, &translucent);
     let kinds = |_id: i32| -> Option<String> { Some("minecraft:zombie".to_string()) };
-    let verts = build_entity_mesh(&entities, &kinds, &entity_atlas, &local.world);
+    let verts = build_entity_mesh(&entities, &kinds, &entity_atlas, &local.world, 0.35);
     println!("entity verts={} entities={}", verts.len(), entities.len());
     renderer.upload_entities(&gpu, &verts);
     let eye = player.eye_position();

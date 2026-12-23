@@ -282,6 +282,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut pending_dirty: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     let mut last_block_updates = 0u64;
     let mut last_change = Instant::now();
+    let anim_start = Instant::now();
     let mut mining_was = false;
     let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
     let mut last_outline: Option<[i32; 3]> = None;
@@ -428,6 +429,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             &|kind| client.entity_type_name(kind as u32).map(String::from).or_else(|| xycl_game::builtin::entity_type_name(kind as u32).map(String::from)),
             &entity_atlas,
             client.world(),
+            anim_start.elapsed().as_secs_f32(),
         );
         renderer.upload_entities(&gpu, &entity_verts);
         let cracks = client.active_cracks();
