@@ -11,6 +11,7 @@ pub mod io;
 pub mod items;
 pub mod java;
 pub mod local;
+pub mod mobs;
 pub mod nbt;
 pub mod particles;
 pub mod player;

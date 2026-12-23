@@ -489,7 +489,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
 
     let solid_states = models.collision_table();
     if server.is_empty() {
-        return run_local_loop(&game_dir, &mut models, &atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states);
+        return run_local_loop(&game_dir, &mut models, &atlas, &entity_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states);
     }
     let join = join_callback(&request);
     let mut client = GameClient::connect_with_join(&server, &username, Duration::from_secs(15), join)
@@ -687,7 +687,12 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         }
         mining_was = want_mine;
         if want_place {
-            let _ = client.use_item();
+            // Right-click on the targeted block face places blocks / uses items on blocks;
+            // fall back to right-clicking air when nothing is in reach.
+            match client.raycast(4.5) {
+                Some(hit) => { let _ = client.use_item_on(hit.pos, hit.face); }
+                None => { let _ = client.use_item(); }
+            }
             status_with(|s| s.uses = client.uses());
         }
         let entity_verts = xycl_render::entity::build_entity_mesh(
@@ -757,6 +762,7 @@ fn run_local_loop(
     game_dir: &str,
     models: &mut BlockModels,
     atlas: &Atlas,
+    entity_atlas: &xycl_render::entity::EntityAtlas,
     renderer: &mut WorldRenderer,
     gpu: &Gpu,
     surface: &mut wgpu::Surface<'_>,
@@ -807,6 +813,12 @@ fn run_local_loop(
     let local = LocalWorld::new(ids, 2);
     let spawn = local.spawn_point();
     let mut world = local.world;
+    // Spawn a handful of passive mobs around the spawn point that wander on the terrain.
+    let mob_kinds: Vec<i32> = xycl_game::mobs::MOB_IDS
+        .iter()
+        .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
+        .collect();
+    let mut local_mobs = xycl_game::mobs::LocalMobs::spawn(spawn, &mob_kinds, 14, 0x5EED_1234_ABCD_9876);
     let mut player = Player::new(spawn, 0.0, 0.0);
     if save.player[0] != 0.0 || save.player[1] != 0.0 || save.player[2] != 0.0 {
         player.position = [save.player[0], save.player[1], save.player[2]];
@@ -835,6 +847,7 @@ fn run_local_loop(
     let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
     let mut last_outline: Option<[i32; 3]> = None;
     let mut last_local_sky_bucket: i64 = i64::MIN;
+    let anim_start = Instant::now();
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
         let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
@@ -918,6 +931,17 @@ fn run_local_loop(
                 state != 0 && *solid_states.get(state as usize).unwrap_or(&true)
             };
             player.tick(dt, &input, &solid);
+        }
+        {
+            local_mobs.tick(dt, &world);
+            let entity_verts = xycl_render::entity::build_entity_mesh(
+                &local_mobs.entities,
+                &|kind| xycl_game::builtin::entity_type_name(kind as u32).map(String::from),
+                entity_atlas,
+                &world,
+                anim_start.elapsed().as_secs_f32(),
+            );
+            renderer.upload_entities(gpu, &entity_verts);
         }
         let eye = player.eye_position();
         let yr = (yaw as f64).to_radians();
@@ -1030,6 +1054,7 @@ fn run_local_loop(
 }
 
 /// 将单机世界（玩家位置/视角、方块修改与背包）写入 JSON 存档。
+
 fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);

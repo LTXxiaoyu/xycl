@@ -16,5 +16,6 @@ pub static SOUND_EVENT_NAMES: &[&str] = &
 pub fn item_name(id: u32) -> Option<&'static str> { ITEM_NAMES.get(id as usize).copied() }
 pub fn item_id(name: &str) -> Option<u32> { ITEM_NAMES.iter().position(|n| *n == name).map(|i| i as u32) }
 pub fn entity_type_name(id: u32) -> Option<&'static str> { ENTITY_TYPE_NAMES.get(id as usize).copied() }
+pub fn entity_type_id(name: &str) -> Option<u32> { ENTITY_TYPE_NAMES.iter().position(|n| *n == name).map(|i| i as u32) }
 pub fn particle_type_name(id: u32) -> Option<&'static str> { PARTICLE_TYPE_NAMES.get(id as usize).copied() }
 pub fn sound_event_name(id: u32) -> Option<&'static str> { SOUND_EVENT_NAMES.get(id as usize).copied() }
