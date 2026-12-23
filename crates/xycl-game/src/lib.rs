@@ -11,5 +11,5 @@ pub mod java;
 pub mod player;
 pub mod world;
 
-pub use client::{connect, offline_uuid_bytes, GameClient};
+pub use client::{connect, offline_uuid_bytes, GameClient, RayHit};
 pub use player::{Player, PlayerInput, EYE_HEIGHT};

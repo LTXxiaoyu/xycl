@@ -20,6 +20,9 @@ struct Status {
     chunks: u64,
     meshed: u64,
     frames: u64,
+    blocks: u64,
+    uses: u64,
+    destroyed: u64,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -28,6 +31,9 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     chunks: 0,
     meshed: 0,
     frames: 0,
+    blocks: 0,
+    uses: 0,
+    destroyed: 0,
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -35,6 +41,9 @@ static INPUT: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
 
 /// 虚拟摇杆/按钮输入：forward/strafe 取 -1..1；flags 位 0 跳、1 潜行、2 冲刺。
 static MOVE_INPUT: Mutex<(f32, f32, u32)> = Mutex::new((0.0, 0.0, 0));
+
+/// 交互输入：(按住挖掘, 待处理的一次使用/放置)。
+static ACTION_INPUT: Mutex<(bool, bool)> = Mutex::new((false, false));
 
 fn cstring(text: String) -> *mut c_char {
     CString::new(text)
@@ -159,6 +168,8 @@ fn run_game(layer: Layer, width: u32, height: u32, username: String, server: Str
     let (mut yaw, mut pitch) = client.look();
     let mut last_chunk_count = u64::MAX;
     let mut meshed_count = u64::MAX;
+    let mut meshed_blocks = u64::MAX;
+    let mut last_block_updates = 0u64;
     let mut last_change = Instant::now();
     let mut opaque = Vec::new();
     let mut translucent = Vec::new();
@@ -174,7 +185,16 @@ fn run_game(layer: Layer, width: u32, height: u32, username: String, server: Str
             last_chunk_count = count;
             last_change = Instant::now();
         }
-        if count != meshed_count && last_change.elapsed() >= Duration::from_millis(400) && client.is_play() {
+        let block_updates = client.block_updates();
+        if block_updates != last_block_updates {
+            last_block_updates = block_updates;
+            last_change = Instant::now();
+            status_with(|s| { s.blocks = block_updates; s.destroyed = client.blocks_destroyed(); });
+        }
+        if (count != meshed_count || block_updates != meshed_blocks)
+            && last_change.elapsed() >= Duration::from_millis(200)
+            && client.is_play()
+        {
             let meshes = build_world_mesh(client.world(), &mut models, &atlas);
             opaque.clear();
             translucent.clear();
@@ -184,6 +204,7 @@ fn run_game(layer: Layer, width: u32, height: u32, username: String, server: Str
             }
             renderer.upload_mesh(&gpu, &opaque, &translucent);
             meshed_count = count;
+            meshed_blocks = block_updates;
             status_with(|s| { s.chunks = count; s.meshed = meshed_count; });
         }
         // 服务器传送可能修改视角，先与客户端同步再叠加拖动输入。
@@ -212,6 +233,14 @@ fn run_game(layer: Layer, width: u32, height: u32, username: String, server: Str
                 sneak: m.2 & 2 != 0,
                 sprint: m.2 & 4 != 0,
             });
+        }
+        if let Ok(mut a) = ACTION_INPUT.lock() {
+            client.set_mining(a.0);
+            if a.1 {
+                a.1 = false;
+                let _ = client.use_item();
+                status_with(|s| s.uses = client.uses());
+            }
         }
         let pos = client.position().unwrap_or([0.0, 80.0, 0.0]);
         let camera = Camera {
@@ -265,7 +294,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         ACTIVE.store(false, Ordering::SeqCst);
         return cstring(serde_json::json!({"ok":false,"error":"尚未指定服务器：26.4 单机世界尚未接入，请先在联机页填写服务器地址"}).to_string());
     }
-    status_with(|s| { s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; });
+    status_with(|s| { s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0; s.uses = 0; s.destroyed = 0; });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
     let spawned = std::thread::Builder::new().name("xycl-game".into()).spawn(move || {
@@ -292,9 +321,9 @@ pub extern "C" fn xycl_game_stop() {
 /// 查询会话状态：{"running":bool,"error":string|null,"connected":bool,"chunks":n,"meshed":n,"frames":n}。
 #[no_mangle]
 pub extern "C" fn xycl_game_status() -> *mut c_char {
-    let (error, connected, chunks, meshed, frames) = match STATUS.lock() {
-        Ok(s) => (s.error.clone(), s.connected, s.chunks, s.meshed, s.frames),
-        Err(_) => (Some("status unavailable".into()), false, 0, 0, 0),
+    let (error, connected, chunks, meshed, frames, blocks, uses, destroyed) = match STATUS.lock() {
+        Ok(s) => (s.error.clone(), s.connected, s.chunks, s.meshed, s.frames, s.blocks, s.uses, s.destroyed),
+        Err(_) => (Some("status unavailable".into()), false, 0, 0, 0, 0, 0, 0),
     };
     cstring(serde_json::json!({
         "running": ACTIVE.load(Ordering::SeqCst),
@@ -303,8 +332,24 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "chunks": chunks,
         "meshed": meshed,
         "frames": frames,
+        "blocks": blocks,
+        "uses": uses,
+        "destroyed": destroyed,
     })
     .to_string())
+}
+
+/// 交互输入：action 0=松开挖掘，1=按住挖掘，2=使用/放置一次。
+#[no_mangle]
+pub extern "C" fn xycl_game_action(action: u32) {
+    if let Ok(mut a) = ACTION_INPUT.lock() {
+        match action {
+            0 => a.0 = false,
+            1 => a.0 = true,
+            2 => a.1 = true,
+            _ => {}
+        }
+    }
 }
 
 /// 设置移动输入：forward/strafe 取 -1..1（前正、右正）；flags 位 0 跳、1 潜行、2 冲刺。

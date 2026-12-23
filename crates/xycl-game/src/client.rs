@@ -44,6 +44,8 @@ const SB_CFG_ACCEPT_CODE_OF_CONDUCT: i32 = 9;
 // Play protocol (26.4).
 const CB_PLAY_CHUNK_BATCH_FINISHED: i32 = 12;
 const CB_PLAY_CHUNK_BATCH_START: i32 = 13;
+const CB_PLAY_BLOCK_CHANGED_ACK: i32 = 5;
+const CB_PLAY_BLOCK_UPDATE: i32 = 9;
 const CB_PLAY_DISCONNECT: i32 = 33;
 const CB_PLAY_FORGET_LEVEL_CHUNK: i32 = 39;
 const CB_PLAY_KEEP_ALIVE: i32 = 46;
@@ -55,9 +57,14 @@ const CB_PLAY_PLAYER_POSITION: i32 = 74;
 const CB_PLAY_SET_CHUNK_CACHE_CENTER: i32 = 97;
 const CB_PLAY_SET_CHUNK_CACHE_RADIUS: i32 = 98;
 const CB_PLAY_START_CONFIGURATION: i32 = 121;
+const CB_PLAY_SECTION_BLOCKS_UPDATE: i32 = 87;
 const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
 const SB_PLAY_CHUNK_BATCH_RECEIVED: i32 = 11;
 const SB_PLAY_CLIENT_TICK_END: i32 = 13;
+const SB_PLAY_PLAYER_ACTION: i32 = 41;
+const SB_PLAY_PUNCH: i32 = 46;
+const SB_PLAY_USE_ITEM_ON: i32 = 66;
+const SB_PLAY_USE_ITEM: i32 = 67;
 const SB_PLAY_KEEP_ALIVE: i32 = 28;
 const SB_PLAY_MOVE_PLAYER_POS_ROT: i32 = 31;
 const SB_PLAY_PLAYER_INPUT: i32 = 43;
@@ -66,6 +73,30 @@ const SB_PLAY_PONG: i32 = 45;
 const SB_PLAY_CONFIGURATION_ACKNOWLEDGED: i32 = 16;
 
 pub const TICK_INTERVAL: Duration = Duration::from_millis(50);
+
+const ACTION_START_DESTROY_BLOCK: u8 = 0;
+const ACTION_ABORT_DESTROY_BLOCK: u8 = 2;
+const ACTION_STOP_DESTROY_BLOCK: u8 = 3;
+
+/// Result of a voxel ray cast from the player's eye.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayHit {
+    pub pos: [i32; 3],
+    /// Direction 3D data value of the face that was entered:
+    /// 0=down 1=up 2=north 3=south 4=west 5=east.
+    pub face: u8,
+    /// World-space hit location.
+    pub location: [f32; 3],
+    pub inside: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Mining {
+    pos: [i32; 3],
+    face: u8,
+    started: Instant,
+    stop_sent: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State { Login, Configuration, Play }
@@ -103,6 +134,14 @@ pub struct GameClient {
     last_input: PlayerInput,
     last_sent: Option<([f64; 3], f32, f32, bool, bool)>,
     solid_states: Vec<bool>,
+    sequence: i32,
+    acked_sequence: i32,
+    mining: Option<Mining>,
+    mining_held: bool,
+    last_hit: Option<RayHit>,
+    block_updates: u64,
+    uses: u64,
+    blocks_destroyed: u64,
 }
 
 impl GameClient {
@@ -139,12 +178,20 @@ impl GameClient {
             dimension: None,
             chunks_received: 0,
             last_tick: Instant::now(),
-            verbose: false,
+            verbose: std::env::var_os("XYCL_DEBUG").is_some(),
             player: Player::default(),
             input: PlayerInput::default(),
             last_input: PlayerInput::default(),
             last_sent: None,
             solid_states: Vec::new(),
+            sequence: 0,
+            acked_sequence: 0,
+            mining: None,
+            mining_held: false,
+            last_hit: None,
+            block_updates: 0,
+            uses: 0,
+            blocks_destroyed: 0,
         };
         let (host, port) = split_host_port(addr);
         c.send_handshake(&host, port)?;
@@ -168,6 +215,155 @@ impl GameClient {
         self.player.pitch = pitch.clamp(-90.0, 90.0);
     }
     pub fn set_input(&mut self, input: PlayerInput) { self.input = input; }
+
+    pub fn last_hit(&self) -> Option<RayHit> { self.last_hit }
+    pub fn block_updates(&self) -> u64 { self.block_updates }
+    pub fn uses(&self) -> u64 { self.uses }
+    pub fn blocks_destroyed(&self) -> u64 { self.blocks_destroyed }
+    pub fn acked_sequence(&self) -> i32 { self.acked_sequence }
+    pub fn mining_target(&self) -> Option<[i32; 3]> { self.mining.map(|m| m.pos) }
+
+    /// Hold-to-mine flag: while true the client keeps breaking the block under
+    /// the crosshair; releasing aborts the break.
+    pub fn set_mining(&mut self, on: bool) { self.mining_held = on; }
+
+    /// Cast a ray from the eye along the look direction and return the first
+    /// solid block within `reach` blocks.
+    pub fn raycast(&self, reach: f64) -> Option<RayHit> {
+        let pos = self.player.position;
+        let origin = [pos[0], pos[1] + crate::player::EYE_HEIGHT, pos[2]];
+        let yaw = (self.player.yaw as f64).to_radians();
+        let pitch = (self.player.pitch as f64).to_radians();
+        let dir = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+        let mut block = [origin[0].floor() as i32, origin[1].floor() as i32, origin[2].floor() as i32];
+        if self.block_is_solid(block[0], block[1], block[2]) {
+            self.last_hit_dummy();
+            return Some(RayHit {
+                pos: block,
+                face: 1,
+                location: [origin[0] as f32, origin[1] as f32, origin[2] as f32],
+                inside: true,
+            });
+        }
+        let mut step = [0i32; 3];
+        let mut t_max = [f64::INFINITY; 3];
+        let mut t_delta = [f64::INFINITY; 3];
+        for a in 0..3 {
+            if dir[a] > 0.0 {
+                step[a] = 1;
+                t_max[a] = ((block[a] + 1) as f64 - origin[a]) / dir[a];
+                t_delta[a] = 1.0 / dir[a];
+            } else if dir[a] < 0.0 {
+                step[a] = -1;
+                t_max[a] = (block[a] as f64 - origin[a]) / dir[a];
+                t_delta[a] = -1.0 / dir[a];
+            }
+        }
+        let face_for = |axis: usize, step: i32| -> u8 {
+            match axis {
+                0 => if step > 0 { 4 } else { 5 },
+                1 => if step > 0 { 0 } else { 1 },
+                _ => if step > 0 { 2 } else { 3 },
+            }
+        };
+        let mut t = 0.0;
+        for _ in 0..64 {
+            let axis = if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] { 0 } else if t_max[1] <= t_max[2] { 1 } else { 2 };
+            t = t_max[axis];
+            if t > reach { return None; }
+            block[axis] += step[axis];
+            t_max[axis] += t_delta[axis];
+            if self.block_is_solid(block[0], block[1], block[2]) {
+                return Some(RayHit {
+                    pos: block,
+                    face: face_for(axis, step[axis]),
+                    location: [
+                        (origin[0] + dir[0] * t) as f32,
+                        (origin[1] + dir[1] * t) as f32,
+                        (origin[2] + dir[2] * t) as f32,
+                    ],
+                    inside: false,
+                });
+            }
+        }
+        None
+    }
+
+    fn last_hit_dummy(&self) {}
+
+    /// Right click: place/use against the targeted block, or use the held item
+    /// in the air. Returns the block that was targeted, if any.
+    pub fn use_item(&mut self) -> Result<Option<RayHit>> {
+        let hit = self.raycast(4.5);
+        self.last_hit = hit;
+        let seq = self.sequence;
+        self.sequence += 1;
+        let mut w = Writer::new();
+        w.varint(0); // MAIN_HAND
+        match hit {
+            Some(h) => {
+                w.i64(block_pos_long(h.pos));
+                w.varint(h.face as i32);
+                w.f32(h.location[0] - h.pos[0] as f32);
+                w.f32(h.location[1] - h.pos[1] as f32);
+                w.f32(h.location[2] - h.pos[2] as f32);
+                w.bool(h.inside);
+                w.bool(false);
+                w.varint(seq);
+                self.conn.send_packet(SB_PLAY_USE_ITEM_ON, &w.into_vec())?;
+            }
+            None => {
+                w.varint(seq);
+                w.f32(self.player.yaw);
+                w.f32(self.player.pitch);
+                self.conn.send_packet(SB_PLAY_USE_ITEM, &w.into_vec())?;
+            }
+        }
+        self.conn.send_packet(SB_PLAY_PUNCH, &[])?;
+        self.uses += 1;
+        Ok(hit)
+    }
+
+    fn send_player_action(&mut self, action: u8, pos: [i32; 3], face: u8, seq: i32) -> Result<()> {
+        let mut w = Writer::new();
+        w.varint(action as i32);
+        w.i64(block_pos_long(pos));
+        w.u8(face);
+        w.varint(seq);
+        self.conn.send_packet(SB_PLAY_PLAYER_ACTION, &w.into_vec())
+    }
+
+    fn tick_action(&mut self) -> Result<()> {
+        if self.mining_held {
+            if self.mining.is_none() {
+                let hit = self.raycast(4.5);
+                self.last_hit = hit;
+                if let Some(h) = hit {
+                    let seq = self.sequence;
+                    self.sequence += 1;
+                    self.send_player_action(ACTION_START_DESTROY_BLOCK, h.pos, h.face, seq)?;
+                    self.conn.send_packet(SB_PLAY_PUNCH, &[])?;
+                    self.mining = Some(Mining { pos: h.pos, face: h.face, started: Instant::now(), stop_sent: false });
+                }
+            } else if let Some(m) = self.mining {
+                let state = self.world.block_state(m.pos[0], m.pos[1], m.pos[2]);
+                if state == 0 {
+                    self.mining = None;
+                } else if !m.stop_sent && m.started.elapsed() >= Duration::from_millis(650) {
+                    let seq = self.sequence;
+                    self.sequence += 1;
+                    self.send_player_action(ACTION_STOP_DESTROY_BLOCK, m.pos, m.face, seq)?;
+                    self.conn.send_packet(SB_PLAY_PUNCH, &[])?;
+                    if let Some(mm) = self.mining.as_mut() { mm.stop_sent = true; }
+                }
+            }
+        } else if let Some(m) = self.mining.take() {
+            let seq = self.sequence;
+            self.sequence += 1;
+            self.send_player_action(ACTION_ABORT_DESTROY_BLOCK, m.pos, m.face, seq)?;
+        }
+        Ok(())
+    }
 
     /// Solid-flag table indexed by global block-state id (built from the model
     /// registry). Empty means "state id != 0 is solid".
@@ -217,6 +413,7 @@ impl GameClient {
             self.last_sent = Some(current);
         }
         self.position = Some(self.player.position);
+        self.tick_action()?;
         Ok(())
     }
 
@@ -266,12 +463,14 @@ impl GameClient {
     }
 
     fn handle_packet(&mut self, id: i32, body: &[u8]) -> Result<()> {
+        self.log(&format!("recv state={:?} id={id} len={}", self.state, body.len()));
         let mut r = Reader::new(body);
         match self.state {
             State::Login => self.handle_login(id, &mut r),
             State::Configuration => self.handle_configuration(id, &mut r),
             State::Play => self.handle_play(id, &mut r),
         }
+        .map_err(|e| Error::Protocol(format!("state={:?} id={id} len={}: {e}", self.state, body.len())))
     }
 
     fn handle_login(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {
@@ -422,6 +621,49 @@ impl GameClient {
 
     fn handle_play(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {
         match id {
+            CB_PLAY_BLOCK_CHANGED_ACK => {
+                self.acked_sequence = r.read_varint()?;
+                Ok(())
+            }
+            CB_PLAY_BLOCK_UPDATE => {
+                let packed = r.read_i64()?;
+                let state = r.read_varint()? as u32;
+                let pos = unpack_block_pos(packed);
+                if self.world.set_block_state(pos[0], pos[1], pos[2], state) {
+                    self.block_updates += 1;
+                    if state == 0 {
+                        if let Some(m) = self.mining {
+                            if m.pos == pos { self.mining = None; self.blocks_destroyed += 1; }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            CB_PLAY_SECTION_BLOCKS_UPDATE => {
+                let packed = r.read_i64()? as u64;
+                let sx = sign_extend(packed >> 42, 22) as i32;
+                let sy = sign_extend(packed & 0xF_FFFF, 20) as i32;
+                let sz = sign_extend((packed >> 20) & 0x3F_FFFF, 22) as i32;
+                let count = r.read_varint()?;
+                if count < 0 || count > 4096 { return Err(Error::Protocol(format!("bad section update count {count}"))); }
+                for _ in 0..count {
+                    let change = read_var_long(r)? as u64;
+                    let local = (change & 0xFFF) as usize;
+                    let state = (change >> 12) as u32;
+                    let x = sx * 16 + (local & 15) as i32;
+                    let z = sz * 16 + ((local >> 4) & 15) as i32;
+                    let y = sy * 16 + ((local >> 8) & 15) as i32;
+                    if self.world.set_block_state(x, y, z, state) {
+                        self.block_updates += 1;
+                        if state == 0 {
+                            if let Some(m) = self.mining {
+                                if m.pos == [x, y, z] { self.mining = None; self.blocks_destroyed += 1; }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
             CB_PLAY_CHUNK_BATCH_FINISHED => {
                 let batch_size = r.read_varint()?;
                 let mut w = Writer::new(); w.f32(1.0);
@@ -522,7 +764,8 @@ impl GameClient {
                 let _dimension_type = r.read_varint()?;
                 let dimension = r.read_utf(32767)?;
                 let _game_type = r.read_varint()?;
-                if r.read_bool()? { let _previous_game_type = r.read_varint()?; }
+                let previous_game_type = r.read_varint()?;
+                let _previous_game_type = if previous_game_type == 0 { None } else { Some(previous_game_type - 1) };
                 let _is_flat = r.read_bool()?;
                 if r.read_bool()? { let _death_dimension = r.read_utf(32767)?; let _death_pos = r.read_i64()?; }
                 let _portal_cooldown = r.read_varint()?;
@@ -556,6 +799,34 @@ fn split_host_port(addr: &str) -> (String, u16) {
         if let Ok(port) = port.parse::<u16>() { return (host.to_string(), port); }
     }
     (addr.to_string(), 25565)
+}
+
+/// Minecraft's packed BlockPos: x in bits 38.., z in bits 12..37, y in bits 0..11 (signed).
+fn block_pos_long(pos: [i32; 3]) -> i64 {
+    ((((pos[0] as i64) & 0x3FF_FFFF) << 38) | (((pos[2] as i64) & 0x3FF_FFFF) << 12) | ((pos[1] as i64) & 0xFFF))
+}
+
+fn unpack_block_pos(packed: i64) -> [i32; 3] {
+    [
+        (packed >> 38) as i32,
+        (packed << 52 >> 52) as i32,
+        (packed << 26 >> 38) as i32,
+    ]
+}
+
+fn sign_extend(value: u64, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((value << shift) as i64) >> shift
+}
+
+fn read_var_long(r: &mut Reader<'_>) -> Result<i64> {
+    let mut value = 0i64;
+    for i in 0..10 {
+        let b = r.read_u8()?;
+        value |= ((b & 0x7F) as i64) << (7 * i);
+        if b & 0x80 == 0 { return Ok(value); }
+    }
+    Err(Error::Protocol("varlong too long".into()))
 }
 
 /// Convenience: connect and wait until the play-state Login packet arrives.

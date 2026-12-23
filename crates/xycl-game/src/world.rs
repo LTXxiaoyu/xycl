@@ -51,6 +51,63 @@ impl PalettedContainer {
             raw
         }
     }
+
+    /// Replace one entry, widening the palette (or falling back to a global
+    /// 16-bit table) when the new value is not representable yet.
+    pub fn set(&mut self, index: usize, value: i32) {
+        if index >= 4096 { return; }
+        if self.bits == 0 {
+            if self.palette[0] == value { return; }
+            let old = self.palette[0];
+            self.bits = 4;
+            self.palette = vec![old, value];
+            let mut values = vec![old; 4096];
+            values[index] = value;
+            self.data = encode_values(&values, 4);
+            return;
+        }
+        let bits = self.bits as usize;
+        let values_per_long = 64 / bits;
+        let shift = (index % values_per_long) * bits;
+        let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        if bits <= 8 {
+            if let Some(pos) = self.palette.iter().position(|v| *v == value) {
+                let slot = &mut self.data[index / values_per_long];
+                *slot = (*slot & !(mask << shift)) | ((pos as u64 & mask) << shift);
+                return;
+            }
+            let cap = 1usize << bits;
+            if self.palette.len() < cap {
+                let pos = self.palette.len() as u64;
+                self.palette.push(value);
+                let slot = &mut self.data[index / values_per_long];
+                *slot = (*slot & !(mask << shift)) | ((pos & mask) << shift);
+                return;
+            }
+            // Palette full: convert to a 16-bit global-id table.
+            let mut values = vec![0i32; 4096];
+            for (i, slot) in values.iter_mut().enumerate() { *slot = self.value(i); }
+            values[index] = value;
+            self.bits = 16;
+            self.palette.clear();
+            self.data = encode_values(&values, 16);
+            return;
+        }
+        let slot = &mut self.data[index / values_per_long];
+        *slot = (*slot & !(mask << shift)) | ((value as u64 & mask) << shift);
+    }
+}
+
+fn encode_values(values: &[i32], bits: usize) -> Vec<u64> {
+    let values_per_long = 64 / bits;
+    let longs = (values.len() + values_per_long - 1) / values_per_long;
+    let mut data = vec![0u64; longs];
+    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    for (i, v) in values.iter().enumerate() {
+        let shift = (i % values_per_long) * bits;
+        data[i / values_per_long] |= (*v as u64 & mask) << shift;
+    }
+    data
 }
 
 pub struct ChunkSection {
@@ -143,6 +200,25 @@ impl World {
         let idx = (ly << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize);
         let v = section.states.value(idx);
         if v < 0 { 0 } else { v as u32 }
+    }
+
+    /// Update one block state locally (server block updates / optimistic edits).
+    /// Returns true when the state actually changed.
+    pub fn set_block_state(&mut self, x: i32, y: i32, z: i32, state: u32) -> bool {
+        let sy = y + 64;
+        if sy < 0 { return false; }
+        let si = (sy >> 4) as usize;
+        let ly = (sy & 15) as usize;
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        let Some(chunk) = self.chunks.get_mut(&(cx, cz)) else { return false };
+        let Some(section) = chunk.sections.get_mut(si) else { return false };
+        let idx = (ly << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize);
+        let old = section.states.value(idx);
+        if old == state as i32 { return false; }
+        section.states.set(idx, state as i32);
+        if state != 0 && section.non_empty_blocks == 0 { section.non_empty_blocks = 1; }
+        true
     }
 }
 
