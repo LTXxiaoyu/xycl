@@ -26,6 +26,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
    光照：解码服务端区块天空光/方块光 nibble 数据（光照 section 比区块多 2 层，按位掩码顺序读取），
   区块网格生成逐顶点平滑光照（`sky`/`block` 两路写入顶点属性），wgpu 着色器按天空/方块光计算亮度；
   `SetTime` 驱动昼夜（单机时间自动推进），天空清屏色与天光随 `sky_darken_for_time` 变化。
+  天空：渲染器新增太阳/月亮加法混合管线（`build_sky_mesh` 生成相机相对的两面片，UV 采样 128x64 天体纹理，`upload_sky` 上传），引擎每 20 tick 按 `day_time` 更新一次（`examples/sky_test` 离屏验证）。
   方块破坏进度：解析 26.4 `ClientboundBlockDestructionPacket`（其他玩家）与自身挖掘计时，用 `destroy_stage_*` 纹理生成外扩裂纹叠加层并在渲染末尾混合绘制（`build_crack_mesh` / `upload_overlay`）。
   区块脏标记：新增区块、方块修改、光照更新只标记相关区块（含相邻区块），引擎按批增量重建网格（`build_chunks_mesh` + 复用状态几何缓存，`examples/incremental_test` 验证增量结果与全量一致）。
   方块选择框：渲染器新增线框管线（`upload_outline`），联机/单机按准心射线命中方块绘制 12 条边线框。

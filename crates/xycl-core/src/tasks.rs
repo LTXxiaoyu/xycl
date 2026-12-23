@@ -56,13 +56,13 @@ impl Launcher {
 
     /// getLoaderVersions(loader, mc, seq)：XYCL 引擎只有一个内置版本。
     pub(crate) fn start_loader_versions(&self, loader: &str, _mc: &str, seq: &str) {
-        let arr: Vec<&str> = if loader == "xycl" || loader == "horizon" { vec!["base"] } else { Vec::new() };
+        let arr: Vec<&str> = if loader == "xycl" { vec!["base"] } else { Vec::new() };
         event::emit("onLoaderVersions", &[json!(seq), json!(loader), json!(arr)]);
     }
 
     /// installLoader(loader, mc, ver, seq)：下载 26.4 版本 JSON、client jar、库与资源。
     pub(crate) fn start_install_loader(&self, loader: &str, mc: &str, _ver: &str, seq: &str) {
-        if loader != "xycl" && loader != "horizon" && loader != "vanilla" {
+        if loader != "xycl" && loader != "vanilla" {
             event::emit(
                 "onLoaderInstalled",
                 &[json!(seq), json!(false), json!(format!("不支持的加载器: {}", loader))],

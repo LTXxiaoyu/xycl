@@ -51,6 +51,9 @@ fn main() {
     let gpu = Gpu::new().expect("gpu");
     let mut renderer = WorldRenderer::new(&gpu, &atlas, wgpu::TextureFormat::Rgba8UnormSrgb);
     renderer.upload_mesh(&gpu, &opaque, &translucent);
+    let sky_assets = Assets::open(Path::new(&jar)).expect("open client jar for sky");
+    renderer.set_sky(&gpu, &sky_assets);
+    renderer.upload_sky(&gpu, &xycl_render::mesh::build_sky_mesh(6000));
     let eye = player.eye_position();
     let yr = 25.0f64.to_radians();
     let pr = 40.0f64.to_radians();

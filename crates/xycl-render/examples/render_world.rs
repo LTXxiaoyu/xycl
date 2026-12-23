@@ -90,6 +90,9 @@ fn main() {
         aspect: 1280.0 / 720.0,
     };
     let day_time = day_override.unwrap_or(client.day_time());
+    let sky_assets = Assets::open(Path::new(&jar)).expect("open client jar for sky");
+    renderer.set_sky(&gpu, &sky_assets);
+    renderer.upload_sky(&gpu, &xycl_render::mesh::build_sky_mesh(day_time));
     render_offscreen_png(&gpu, &renderer, &camera, xycl_render::gpu::sky_darken_for_time(day_time), 1280, 720, &out).expect("render");
     println!("wrote {out}");
 }

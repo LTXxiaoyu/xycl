@@ -287,7 +287,6 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let icon_atlas = xycl_render::icons::IconAtlas::build(&assets);
     let mut sound_registry = sound::SoundRegistry::open(std::path::Path::new(&game_dir), &version);
     let _ = icon_atlas.write_all(&game_dir);
-    let mut models = BlockModels::new(assets);
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
     let mut surface = unsafe { create_metal_surface(&instance, layer) }?;
@@ -327,6 +326,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
     let mut renderer = WorldRenderer::new(&gpu, &atlas, config.format);
     renderer.set_entity_atlas(&gpu, &entity_atlas);
+    renderer.set_sky(&gpu, &assets);
+    let mut models = BlockModels::new(assets);
     let _ = format!("{}", gpu.adapter_info);
 
     let solid_states = models.collision_table();
@@ -351,6 +352,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
         let mut last_particles_present = false;
     let mut last_outline: Option<[i32; 3]> = None;
+    let mut last_sky_bucket: i64 = i64::MIN;
     let mut dead_since: Option<Instant> = None;
     let mut respawn_sent = false;
     let mut opaque = Vec::new();
@@ -573,7 +575,13 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         };
         let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("game-frame") });
-        renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera, xycl_render::gpu::sky_darken_for_time(client.day_time()));
+        let day = client.day_time();
+        let sky_bucket = day - day.rem_euclid(20);
+        if sky_bucket != last_sky_bucket {
+            last_sky_bucket = sky_bucket;
+            renderer.upload_sky(&gpu, &xycl_render::mesh::build_sky_mesh(sky_bucket));
+        }
+        renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera, xycl_render::gpu::sky_darken_for_time(day));
         gpu.queue.submit(Some(encoder.finish()));
         output.present();
         status_with(|s| s.frames += 1);
@@ -648,6 +656,7 @@ fn run_local_loop(
     let mut day_time = 6000.0f64;
     let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
     let mut last_outline: Option<[i32; 3]> = None;
+    let mut last_local_sky_bucket: i64 = i64::MIN;
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
         let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
@@ -794,6 +803,11 @@ fn run_local_loop(
         };
         let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("game-frame") });
+        let sky_bucket = (day_time as i64) - (day_time as i64).rem_euclid(20);
+        if sky_bucket != last_local_sky_bucket {
+            last_local_sky_bucket = sky_bucket;
+            renderer.upload_sky(gpu, &xycl_render::mesh::build_sky_mesh(sky_bucket));
+        }
         renderer.render(gpu, &mut encoder, &view, depth_view, &camera, xycl_render::gpu::sky_darken_for_time(day_time as i64));
         gpu.queue.submit(Some(encoder.finish()));
         output.present();

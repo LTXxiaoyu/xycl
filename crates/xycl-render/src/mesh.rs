@@ -296,3 +296,61 @@ pub fn build_world_mesh(
     }
     out
 }
+
+/// Celestial quads (sun and moon) for the sky pass, in camera-relative coordinates.
+/// The sun rises at +X at day_time 0 and peeks at +Y at 6000 (noon); the moon is opposite.
+pub fn build_sky_mesh(day_time: i64) -> Vec<Vertex> {
+    const DIST: f32 = 400.0;
+    const HALF: f32 = 28.0;
+    let angle = (day_time.rem_euclid(24000) as f32 / 24000.0) * std::f32::consts::TAU;
+    let sun = [angle.cos(), angle.sin(), 0.0f32];
+    let moon = [-sun[0], -sun[1], -sun[2]];
+    let mut out = Vec::with_capacity(12);
+    for (dir, u0, u1) in [(sun, 0.0f32, 0.5f32), (moon, 0.5f32, 1.0f32)] {
+        let center = [dir[0] * DIST, dir[1] * DIST, dir[2] * DIST];
+        let up = if dir[1].abs() > 0.99 { [0.0, 0.0, 1.0f32] } else { [0.0, 1.0, 0.0f32] };
+        let r = normalize(cross(dir, up));
+        let u = cross(r, dir);
+        let mut corner = |sr: f32, su: f32, tu: f32, tv: f32| Vertex {
+            pos: [
+                center[0] + (r[0] * sr + u[0] * su) * HALF,
+                center[1] + (r[1] * sr + u[1] * su) * HALF,
+                center[2] + (r[2] * sr + u[2] * su) * HALF,
+            ],
+            uv: [tu, tv],
+            color: [1.0, 1.0, 1.0],
+            light: [1.0, 1.0],
+        };
+        // Corners: (-1,+1) top-left, (+1,+1) top-right, (+1,-1), (-1,-1).
+        let a = corner(-1.0, 1.0, u0, 0.0);
+        let b = corner(1.0, 1.0, u1, 0.0);
+        let c = corner(1.0, -1.0, u1, 1.0);
+        let d = corner(-1.0, -1.0, u0, 1.0);
+        out.extend_from_slice(&[a, b, c, a, c, d]);
+    }
+    out
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len <= 1e-6 { [1.0, 0.0, 0.0] } else { [v[0] / len, v[1] / len, v[2] / len] }
+}
+
+#[cfg(test)]
+mod sky_tests {
+    use super::*;
+    #[test]
+    fn sky_mesh_has_sun_and_moon_quads_at_noon() {
+        let v = build_sky_mesh(6000);
+        assert_eq!(v.len(), 12);
+        // Sun quad vertices are above the horizon, moon quad below it.
+        assert!(v[..6].iter().all(|p| p.pos[1] > 300.0));
+        assert!(v[6..].iter().all(|p| p.pos[1] < -300.0));
+        assert!(v[..6].iter().all(|p| p.uv[0] <= 0.5));
+        assert!(v[6..].iter().all(|p| p.uv[0] >= 0.5));
+    }
+}

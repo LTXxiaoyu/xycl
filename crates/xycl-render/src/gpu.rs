@@ -55,6 +55,28 @@ struct VsOut { @builtin(position) clip: vec4<f32> };
 }
 "#;
 
+const SKY_SHADER: &str = r#"
+struct Camera { view_proj: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
+@group(0) @binding(0) var<uniform> camera: Camera;
+@group(0) @binding(1) var sky_tex: texture_2d<f32>;
+@group(0) @binding(2) var sky_sampler: sampler;
+struct VsIn { @location(0) pos: vec3<f32>, @location(1) uv: vec2<f32> };
+struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) alpha: f32 };
+@vertex fn vs(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip = camera.view_proj * vec4<f32>(camera.eye.xyz + in.pos, 1.0);
+    out.uv = in.uv;
+    let day = clamp((camera.light.x - 0.2) / 0.8, 0.0, 1.0);
+    out.alpha = 0.35 + 0.65 * day;
+    return out;
+}
+@fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(sky_tex, sky_sampler, in.uv);
+    if (c.a < 0.05) { discard; }
+    return vec4<f32>(c.rgb * in.alpha, c.a);
+}
+"#;
+
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -89,6 +111,7 @@ pub struct WorldRenderer {
     opaque_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
     outline_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -99,6 +122,8 @@ pub struct WorldRenderer {
     entities: Option<(wgpu::Buffer, u32)>,
     overlay: Option<(wgpu::Buffer, u32)>,
     outline: Option<(wgpu::Buffer, u32)>,
+    sky: Option<(wgpu::Buffer, u32)>,
+    sky_bind_group: Option<wgpu::BindGroup>,
 }
 
 fn make_pipeline(
@@ -212,6 +237,72 @@ fn make_outline_pipeline(
     })
 }
 
+fn make_sky_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sky"),
+        source: wgpu::ShaderSource::Wgsl(SKY_SHADER.into()),
+    });
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
+    };
+    let targets = [Some(wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        write_mask: wgpu::ColorWrites::ALL,
+    })];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sky"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vs",
+            compilation_options: Default::default(),
+            buffers: &[vertex_layout],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: "fs",
+            compilation_options: Default::default(),
+            targets: &targets,
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    })
+}
+
 impl WorldRenderer {
     pub fn new(gpu: &Gpu, atlas: &Atlas, format: wgpu::TextureFormat) -> Self {
         let device = &gpu.device;
@@ -254,7 +345,7 @@ impl WorldRenderer {
         });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera"),
-            size: 80,
+            size: 96,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -306,10 +397,12 @@ impl WorldRenderer {
         let opaque_pipeline = make_pipeline(device, &pipeline_layout, format, false);
         let translucent_pipeline = make_pipeline(device, &pipeline_layout, format, true);
         let outline_pipeline = make_outline_pipeline(device, &pipeline_layout, format);
+        let sky_pipeline = make_sky_pipeline(device, &pipeline_layout, format);
         Self {
             opaque_pipeline,
             translucent_pipeline,
             outline_pipeline,
+            sky_pipeline,
             bind_group,
             bind_group_layout,
             sampler,
@@ -320,6 +413,8 @@ impl WorldRenderer {
             translucent: None,
             overlay: None,
             outline: None,
+            sky: None,
+            sky_bind_group: None,
         }
     }
 
@@ -410,6 +505,78 @@ impl WorldRenderer {
         self.outline = Self::upload(&gpu.device, &gpu.queue, vertices, "outline");
     }
 
+    /// Build the sun/moon sky texture (64x64 cells: sun left, full moon right) from the client jar.
+    pub fn set_sky(&mut self, gpu: &Gpu, assets: &crate::assets::Assets) {
+        let sun = assets
+            .read("assets/minecraft/textures/environment/celestial/sun.png")
+            .and_then(|b| crate::atlas::decode_png(&b))
+            .map(|(w, h, px)| (w, h, px));
+        let moon = assets
+            .read("assets/minecraft/textures/environment/celestial/moon/full_moon.png")
+            .and_then(|b| crate::atlas::decode_png(&b));
+        let mut pixels = vec![0u8; 128 * 64 * 4];
+        if let Some((w, h, px)) = &sun {
+            for y in 0..64 {
+                for x in 0..64 {
+                    let sx = x * *w / 64;
+                    let sy = y * *h / 64;
+                    let s = ((sy * *w + sx) * 4) as usize;
+                    let d = ((y * 128 + x) * 4) as usize;
+                    pixels[d..d + 4].copy_from_slice(&px[s..s + 4]);
+                }
+            }
+        }
+        if let Some((w, h, px)) = &moon {
+            for y in 0..64 {
+                for x in 0..64 {
+                    let sx = x * *w / 64;
+                    let sy = y * *h / 64;
+                    let s = ((sy * *w + sx) * 4) as usize;
+                    let d = ((y * 128 + 64 + x) * 4) as usize;
+                    pixels[d..d + 4].copy_from_slice(&px[s..s + 4]);
+                }
+            }
+        }
+        let device = &gpu.device;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sky"),
+            size: wgpu::Extent3d { width: 128, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu.queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(128 * 4), rows_per_image: Some(64) },
+            wgpu::Extent3d { width: 128, height: 64, depth_or_array_layers: 1 },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sky"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        self.sky_bind_group = Some(bind_group);
+    }
+
+    /// Replace the celestial (sun/moon) quad list; positions are relative to the camera eye.
+    pub fn upload_sky(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
+        self.sky = Self::upload(&gpu.device, &gpu.queue, vertices, "sky");
+    }
+
     pub fn render(
         &self,
         gpu: &Gpu,
@@ -420,9 +587,12 @@ impl WorldRenderer {
         sky_darken: f32,
     ) {
         let vp = camera.view_proj();
-        let mut uniform = [0.0f32; 20];
+        let mut uniform = [0.0f32; 24];
         uniform[..16].copy_from_slice(&vp);
         uniform[16] = sky_darken.clamp(0.0, 1.0);
+        uniform[20] = camera.eye[0];
+        uniform[21] = camera.eye[1];
+        uniform[22] = camera.eye[2];
         gpu.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&uniform));
         let t = ((sky_darken - 0.2) / 0.8).clamp(0.0, 1.0);
         let clear = wgpu::Color {
@@ -450,6 +620,13 @@ impl WorldRenderer {
             occlusion_query_set: None,
         });
         pass.set_bind_group(0, &self.bind_group, &[]);
+        if let (Some((buf, count)), Some(bg)) = (&self.sky, &self.sky_bind_group) {
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(0, bg, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..*count, 0..1);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+        }
         if let Some((buf, count)) = &self.opaque {
             pass.set_pipeline(&self.opaque_pipeline);
             pass.set_vertex_buffer(0, buf.slice(..));
