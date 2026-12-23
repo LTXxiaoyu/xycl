@@ -65,6 +65,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   （`set_entity_atlas`），引擎每帧上传实体网格（`examples/entity_test` 与 `examples/mob_lineup` 离屏验证）。
   `ClientboundEntityEvent`（id 35）驱动受击红闪（event 2，10 tick）与倒地死亡动画（event 3，20 tick），由 `Entities::tick` 每 tick 递减。
   实体移动/转向包写入目标值，客户端每帧按时间常数指数插值（`Entities::smooth`，大幅传送直接吸附），并用位移/步数估算速度驱动行走动画。
+  `ClientboundSetEntityData`（id 102）解析实体共享标志位（index 0）：隐身（0x10）不渲染、着火（0x01）偏橙色、受击（`EntityEvent` 2）红闪；其余数据项在标志位之后忽略。
 
 ## 构建与测试
 

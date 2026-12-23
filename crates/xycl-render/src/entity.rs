@@ -367,6 +367,7 @@ pub fn build_entity_mesh(
 ) -> Vec<Vertex> {
     let mut out = Vec::with_capacity(entities.len() * 216);
     for e in entities.values() {
+        if e.shared_flags & 0x10 != 0 { continue; }
         let kind = kind_name(e.kind);
         let key = kind.as_deref().filter(|k| atlas.has(k) && model_for(k).is_some());
         let light = world_light(world, e.pos);
@@ -375,7 +376,11 @@ pub fn build_entity_mesh(
         let (c, s) = (yaw.cos(), yaw.sin());
         // Red hurt flash and sideways death fall (20 ticks).
         let flash = if e.hurt_ticks > 0 { 0.55 } else { 0.0 };
-        let base_color = [1.0, 1.0 - flash, 1.0 - flash];
+        let base_color: [f32; 3] = if e.shared_flags & 0x01 != 0 {
+            [1.0, (0.72f32 - flash * 0.4).max(0.2), (0.42f32 - flash * 0.25).max(0.12)]
+        } else {
+            [1.0, 1.0 - flash, 1.0 - flash]
+        };
         let tilt = if e.death_ticks > 0 {
             std::f32::consts::FRAC_PI_2 * (1.0 - e.death_ticks as f32 / 20.0)
         } else {
@@ -482,7 +487,7 @@ mod tests {
     #[test]
     fn build_entity_mesh_produces_faces() {
         let mut entities = HashMap::new();
-        entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0 });
+        entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0 });
         let world = World::default();
         let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("minecraft:zombie".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         let verts = build_entity_mesh(&entities, &|_| Some("minecraft:zombie".to_string()), &atlas, &world, 0.0);

@@ -23,6 +23,9 @@ pub struct Entity {
     pub hurt_ticks: u8,
     /// Ticks of death animation remaining (from ClientboundEntityEvent 3).
     pub death_ticks: u8,
+    /// Entity shared flags (SynchedEntityData index 0): 0x01 on fire, 0x02 crouching,
+    /// 0x04 sprinting, 0x08 swimming, 0x10 invisible, 0x20 glowing, 0x40 fall flying.
+    pub shared_flags: u8,
 }
 
 #[derive(Default)]
@@ -90,6 +93,7 @@ impl Entities {
             id, uuid, kind, pos: [x, y, z], goal_pos: [x, y, z], velocity,
             yaw, goal_yaw: yaw, pitch, goal_pitch: pitch, head_yaw, goal_head_yaw: head_yaw,
             on_ground: false, hurt_ticks: 0, death_ticks: 0,
+            shared_flags: 0,
         });
         Ok(())
     }
@@ -199,6 +203,33 @@ impl Entities {
             e.hurt_ticks = e.hurt_ticks.saturating_sub(1);
             e.death_ticks = e.death_ticks.saturating_sub(1);
         }
+    }
+
+    /// ClientboundSetEntityData (play id 102): int entity id, then entries of
+    /// u8 index (0xFF terminates), VarInt serializer id and serializer value.
+    /// Index 0 is the entity shared-flags byte; once parsed the rest is skipped.
+    pub fn set_entity_data(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let id = r.read_varint()?;
+        loop {
+            let index = r.read_u8()?;
+            if index == 0xFF { break; }
+            let serializer = r.read_varint()?;
+            if index == 0 && serializer == 0 {
+                let flags = r.read_u8()?;
+                if let Some(e) = self.map.get_mut(&id) { e.shared_flags = flags; }
+                break;
+            }
+            match serializer {
+                0 => { r.read_u8()?; }
+                1 | 12 | 14 | 15 | 19 | 20 | 42 | 43 => { r.read_varint()?; }
+                2 => { r.read_varlong()?; }
+                3 => { r.read_f32()?; }
+                4 => { r.read_utf(32767)?; }
+                8 => { r.read_bool()?; }
+                _ => break,
+            }
+        }
+        Ok(())
     }
 
     /// Ease render position/rotation toward server targets (exponential smoothing per frame).
@@ -353,5 +384,18 @@ mod tests {
         assert_eq!(ents.map.get(&1).unwrap().yaw, 0.0);
         ents.smooth(0.05);
         assert_eq!(ents.map.get(&1).unwrap().pos[0], 100.0);
+    }
+
+    #[test]
+    fn entity_data_reads_shared_flags() {
+        let mut ents = Entities::default();
+        let pkt = add_packet();
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        // entity 1: index 0, serializer 0 (byte), flags 0x12, terminator
+        ents.set_entity_data(&mut Reader::new(&[1u8, 0, 0, 0x12, 255])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().shared_flags, 0x12);
+        // int entry (index 5, serializer 1) is skipped before the flags entry
+        ents.set_entity_data(&mut Reader::new(&[1u8, 5, 1, 7, 0, 0, 0x08, 255])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().shared_flags, 0x08);
     }
 }

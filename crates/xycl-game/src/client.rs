@@ -56,6 +56,7 @@ const CB_PLAY_MOVE_ENTITY_POS_ROT: i32 = 56;
 const CB_PLAY_MOVE_ENTITY_ROT: i32 = 58;
 const CB_PLAY_ROTATE_HEAD: i32 = 86;
 const CB_PLAY_ENTITY_EVENT: i32 = 35;
+const CB_PLAY_SET_ENTITY_DATA: i32 = 102;
 const CB_PLAY_TELEPORT_ENTITY: i32 = 129;
 const CB_PLAY_CHUNK_BATCH_FINISHED: i32 = 12;
 const CB_PLAY_CHUNK_BATCH_START: i32 = 13;
@@ -1442,6 +1443,7 @@ impl GameClient {
             CB_PLAY_MOVE_ENTITY_ROT => self.entities.move_rot(r),
         CB_PLAY_ROTATE_HEAD => self.entities.head_rot(r),
         CB_PLAY_ENTITY_EVENT => self.entities.event(r),
+        CB_PLAY_SET_ENTITY_DATA => self.entities.set_entity_data(r),
             CB_PLAY_TELEPORT_ENTITY => self.entities.teleport(r),
             CB_PLAY_SET_EXPERIENCE => {
                 self.exp_progress = r.read_f32()?;
