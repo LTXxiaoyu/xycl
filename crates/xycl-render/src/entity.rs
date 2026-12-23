@@ -115,13 +115,18 @@ struct Part {
     rot: [f32; 3],
     boxes: Vec<PartBox>,
     anim: Anim,
+    /// 0 = not an arm, 1 = main (right) arm, 2 = offhand (left) arm.
+    arm: u8,
 }
 
 fn part(pivot: [f32; 3], boxes: Vec<PartBox>, anim: Anim) -> Part {
-    Part { pivot, rot: [0.0; 3], boxes, anim }
+    Part { pivot, rot: [0.0; 3], boxes, anim, arm: 0 }
 }
 fn part_rot(pivot: [f32; 3], rot: [f32; 3], boxes: Vec<PartBox>, anim: Anim) -> Part {
-    Part { pivot, rot, boxes, anim }
+    Part { pivot, rot, boxes, anim, arm: 0 }
+}
+fn part_arm(pivot: [f32; 3], boxes: Vec<PartBox>, anim: Anim, arm: u8) -> Part {
+    Part { pivot, rot: [0.0; 3], boxes, anim, arm }
 }
 
 pub struct ModelDef {
@@ -142,8 +147,8 @@ fn humanoid_parts() -> Vec<Part> {
     vec![
         part([0.0, 24.0, 0.0], vec![bx(0.0, 0.0, -4.0, 0.0, -4.0, 8.0, 8.0, 8.0)], Anim::Head),
         part([0.0, 24.0, 0.0], vec![bx(16.0, 16.0, -4.0, -12.0, -2.0, 8.0, 12.0, 4.0)], Anim::None),
-        part([-6.0, 22.0, 0.0], vec![bx(40.0, 16.0, -2.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }),
-        part([6.0, 22.0, 0.0], vec![bx(32.0, 48.0, -2.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }),
+        part_arm([-6.0, 22.0, 0.0], vec![bx(40.0, 16.0, -2.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }, 1),
+        part_arm([6.0, 22.0, 0.0], vec![bx(32.0, 48.0, -2.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }, 2),
         part([-2.0, 12.0, 0.0], vec![bx(0.0, 16.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }),
         part([2.0, 12.0, 0.0], vec![bx(16.0, 48.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }),
     ]
@@ -153,8 +158,8 @@ fn skeleton_parts() -> Vec<Part> {
     vec![
         part([0.0, 24.0, 0.0], vec![bx(0.0, 0.0, -4.0, 0.0, -4.0, 8.0, 8.0, 8.0)], Anim::Head),
         part([0.0, 24.0, 0.0], vec![bx(16.0, 16.0, -4.0, -12.0, -2.0, 8.0, 12.0, 4.0)], Anim::None),
-        part([-5.0, 22.0, 0.0], vec![bx(40.0, 16.0, -1.0, -10.0, -1.0, 2.0, 12.0, 2.0)], Anim::Limb { phase: PI }),
-        part([5.0, 22.0, 0.0], vec![bxm(40.0, 16.0, -1.0, -10.0, -1.0, 2.0, 12.0, 2.0)], Anim::Limb { phase: 0.0 }),
+        part_arm([-5.0, 22.0, 0.0], vec![bx(40.0, 16.0, -1.0, -10.0, -1.0, 2.0, 12.0, 2.0)], Anim::Limb { phase: PI }, 1),
+        part_arm([5.0, 22.0, 0.0], vec![bxm(40.0, 16.0, -1.0, -10.0, -1.0, 2.0, 12.0, 2.0)], Anim::Limb { phase: 0.0 }, 2),
         part([-2.0, 12.0, 0.0], vec![bx(0.0, 16.0, -1.0, -12.0, -1.0, 2.0, 12.0, 2.0)], Anim::Limb { phase: 0.0 }),
         part([2.0, 12.0, 0.0], vec![bxm(0.0, 16.0, -1.0, -12.0, -1.0, 2.0, 12.0, 2.0)], Anim::Limb { phase: PI }),
     ]
@@ -409,6 +414,12 @@ pub fn build_entity_mesh(
                         rot[2] += side * (walk * 2.0 + phase).sin().abs() * 0.35 * amp;
                     }
                 }
+                if e.swing_ticks > 0
+                    && ((p.arm == 1 && !e.swing_offhand) || (p.arm == 2 && e.swing_offhand))
+                {
+                    let p0 = 1.0 - e.swing_ticks as f32 / 6.0;
+                    rot[0] -= (p0 * std::f32::consts::PI).sin() * 1.1;
+                }
                 let pivot = p.pivot;
                 let xf = |q: [f32; 3]| -> [f32; 3] {
                     let r = rotate_local(q, rot);
@@ -487,7 +498,7 @@ mod tests {
     #[test]
     fn build_entity_mesh_produces_faces() {
         let mut entities = HashMap::new();
-        entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0 });
+        entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false });
         let world = World::default();
         let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("minecraft:zombie".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         let verts = build_entity_mesh(&entities, &|_| Some("minecraft:zombie".to_string()), &atlas, &world, 0.0);

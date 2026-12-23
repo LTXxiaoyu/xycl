@@ -26,6 +26,10 @@ pub struct Entity {
     /// Entity shared flags (SynchedEntityData index 0): 0x01 on fire, 0x02 crouching,
     /// 0x04 sprinting, 0x08 swimming, 0x10 invisible, 0x20 glowing, 0x40 fall flying.
     pub shared_flags: u8,
+    /// Ticks of arm swing animation remaining (from ClientboundAnimate 3).
+    pub swing_ticks: u8,
+    /// True when the offhand arm is the one swinging.
+    pub swing_offhand: bool,
 }
 
 #[derive(Default)]
@@ -93,7 +97,7 @@ impl Entities {
             id, uuid, kind, pos: [x, y, z], goal_pos: [x, y, z], velocity,
             yaw, goal_yaw: yaw, pitch, goal_pitch: pitch, head_yaw, goal_head_yaw: head_yaw,
             on_ground: false, hurt_ticks: 0, death_ticks: 0,
-            shared_flags: 0,
+            shared_flags: 0, swing_ticks: 0, swing_offhand: false,
         });
         Ok(())
     }
@@ -202,7 +206,23 @@ impl Entities {
         for e in self.map.values_mut() {
             e.hurt_ticks = e.hurt_ticks.saturating_sub(1);
             e.death_ticks = e.death_ticks.saturating_sub(1);
+            e.swing_ticks = e.swing_ticks.saturating_sub(1);
         }
+    }
+
+    /// ClientboundAnimate (play id 3): VarInt entity id, u8 action.
+    /// 0 = swing main hand, 1 = swing offhand, 2 = wake up, 3 = crit, 4 = magic crit.
+    pub fn animate(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let id = r.read_varint()?;
+        let action = r.read_u8()?;
+        if let Some(e) = self.map.get_mut(&id) {
+            match action {
+                0 | 3 | 4 => { e.swing_ticks = 6; e.swing_offhand = false; }
+                1 => { e.swing_ticks = 6; e.swing_offhand = true; }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// ClientboundSetEntityData (play id 102): int entity id, then entries of
@@ -397,5 +417,21 @@ mod tests {
         // int entry (index 5, serializer 1) is skipped before the flags entry
         ents.set_entity_data(&mut Reader::new(&[1u8, 5, 1, 7, 0, 0, 0x08, 255])).unwrap();
         assert_eq!(ents.map.get(&1).unwrap().shared_flags, 0x08);
+    }
+
+    #[test]
+    fn animate_sets_swing_timer_on_main_or_offhand() {
+        let mut ents = Entities::default();
+        let pkt = add_packet();
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        ents.animate(&mut Reader::new(&[1u8, 0])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().swing_ticks, 6);
+        assert!(!ents.map.get(&1).unwrap().swing_offhand);
+        ents.animate(&mut Reader::new(&[1u8, 1])).unwrap();
+        assert!(ents.map.get(&1).unwrap().swing_offhand);
+        for _ in 0..2 { ents.tick(); }
+        assert_eq!(ents.map.get(&1).unwrap().swing_ticks, 4);
+        ents.animate(&mut Reader::new(&[1u8, 2])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().swing_ticks, 4);
     }
 }
