@@ -1,6 +1,6 @@
 //! Chunk meshing from decoded 26.4 chunk sections and baked block models.
 use crate::atlas::{Atlas, ATLAS_SIZE};
-use crate::models::BlockModels;
+use crate::models::{BlockModels, StateGeometry};
 use std::collections::HashMap;
 use std::rc::Rc;
 use xycl_game::world::World;
@@ -175,7 +175,6 @@ pub fn build_chunk_mesh(
     mesh
 }
 
-/// Convenience: mesh every chunk currently in the world.
 /// Crack overlay cubes for blocks currently being mined (stage 0..9).
 pub fn build_crack_mesh(blocks: &[([i32; 3], u8)], atlas: &Atlas) -> Vec<Vertex> {
     let eps = 0.002f32;
@@ -210,6 +209,22 @@ pub fn build_crack_mesh(blocks: &[([i32; 3], u8)], atlas: &Atlas) -> Vec<Vertex>
     out
 }
 
+/// Mesh a subset of chunks, reusing a caller-owned state geometry cache (for incremental rebuilds).
+pub fn build_chunks_mesh(
+    world: &World,
+    coords: &[(i32, i32)],
+    models: &mut BlockModels,
+    atlas: &Atlas,
+    cache: &mut HashMap<u32, Rc<StateGeometry>>,
+) -> HashMap<(i32, i32), ChunkMesh> {
+    let mut out = HashMap::new();
+    for &(cx, cz) in coords {
+        out.insert((cx, cz), build_chunk_mesh(world, cx, cz, models, atlas, cache));
+    }
+    out
+}
+
+/// Convenience: mesh every chunk currently in the world.
 pub fn build_world_mesh(
     world: &World,
     models: &mut BlockModels,

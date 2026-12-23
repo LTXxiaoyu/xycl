@@ -156,6 +156,7 @@ impl LocalWorld {
                 local.world.chunks.insert((cx, cz), generate_chunk(cx, cz, &ids));
             }
         }
+        local.world.dirty.extend(local.world.chunks.keys().copied());
         local
     }
 
@@ -173,12 +174,19 @@ pub fn ensure_around(world: &mut World, ids: &TerrainIds, center: (i32, i32), ra
         for cx in (center.0 - radius)..=(center.0 + radius) {
             if !world.chunks.contains_key(&(cx, cz)) {
                 world.chunks.insert((cx, cz), generate_chunk(cx, cz, ids));
+                world.mark_chunk_dirty(cx, cz);
                 changed = true;
             }
         }
     }
     let before = world.chunks.len();
-    world.chunks.retain(|(cx, cz), _| (*cx - center.0).abs() <= radius + 1 && (*cz - center.1).abs() <= radius + 1);
+    let far: Vec<(i32, i32)> = world
+        .chunks
+        .keys()
+        .copied()
+        .filter(|(cx, cz)| (*cx - center.0).abs() > radius + 1 || (*cz - center.1).abs() > radius + 1)
+        .collect();
+    for (cx, cz) in far { world.forget(cx, cz); }
     if world.chunks.len() != before { changed = true; }
     world.center = Some(center);
     changed
@@ -266,5 +274,24 @@ mod tests {
         assert_eq!(local.world.block_state(0, y, 0), 1);
         assert!(local.world.set_block_state(0, y, 0, 0));
         assert_eq!(local.world.block_state(0, y, 0), 0);
+    }
+
+    #[test]
+    fn dirty_chunks_track_edits_and_streaming() {
+        let ids = test_ids();
+        let mut local = LocalWorld::new(ids, 0);
+        let first = local.world.take_dirty();
+        assert!(first.contains(&(0, 0)));
+        assert!(local.world.take_dirty().is_empty());
+        let y = height_at(3, 3) + 1;
+        assert!(local.world.set_block_state(3, y, 3, ids.stone));
+        let dirty = local.world.take_dirty();
+        assert_eq!(dirty, vec![(0, 0)]);
+        assert!(local.world.set_block_state(0, y, 0, ids.stone));
+        let dirty = local.world.take_dirty();
+        assert!(dirty.contains(&(0, 0)) && dirty.contains(&(-1, 0)) && dirty.contains(&(0, -1)));
+        assert!(ensure_around(&mut local.world, &ids, (1, 0), 0));
+        let dirty = local.world.take_dirty();
+        assert!(dirty.contains(&(1, 0)), "new chunk should be dirty: {dirty:?}");
     }
 }

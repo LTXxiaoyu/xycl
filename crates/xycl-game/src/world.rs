@@ -1,7 +1,7 @@
 //! World storage and chunk/light packet decoding for Minecraft 26.4.
 use crate::error::{Error, Result};
 use crate::io::Reader;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_SECTIONS: usize = 24;
 
@@ -180,19 +180,31 @@ pub struct World {
     pub center: Option<(i32, i32)>,
     pub radius: Option<i32>,
     pub section_count: usize,
+    /// Chunks whose geometry or lighting changed since the last `take_dirty`.
+    pub dirty: HashSet<(i32, i32)>,
 }
 
 impl Default for World {
     fn default() -> Self {
-        Self { chunks: HashMap::new(), center: None, radius: None, section_count: DEFAULT_SECTIONS }
+        Self { chunks: HashMap::new(), center: None, radius: None, section_count: DEFAULT_SECTIONS, dirty: HashSet::new() }
     }
 }
 
 impl World {
     pub fn get(&self, x: i32, z: i32) -> Option<&Chunk> { self.chunks.get(&(x, z)) }
-    pub fn forget(&mut self, x: i32, z: i32) { self.chunks.remove(&(x, z)); }
+    pub fn forget(&mut self, x: i32, z: i32) { self.chunks.remove(&(x, z)); self.mark_chunk_dirty(x, z); }
+
+    /// Mark a chunk and its four neighbours dirty (face culling depends on neighbours).
+    pub fn mark_chunk_dirty(&mut self, cx: i32, cz: i32) {
+        for (dx, dz) in [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)] {
+            self.dirty.insert((cx + dx, cz + dz));
+        }
+    }
+
+    pub fn take_dirty(&mut self) -> Vec<(i32, i32)> { self.dirty.drain().collect() }
 
     pub fn insert_chunk(&mut self, mut chunk: Chunk) {
+        let (cx, cz) = (chunk.x, chunk.z);
         if chunk.light.is_none() {
             if let Some(old) = self.chunks.remove(&(chunk.x, chunk.z)) {
                 chunk.light = old.light;
@@ -201,15 +213,19 @@ impl World {
             }
         }
         self.chunks.insert((chunk.x, chunk.z), chunk);
+        self.mark_chunk_dirty(cx, cz);
     }
 
     pub fn set_light(&mut self, x: i32, z: i32, light: LightData) {
+        let mut changed = false;
         if let Some(chunk) = self.chunks.get_mut(&(x, z)) {
             let (sky, block) = decode_light(&light, chunk.sections.len());
             chunk.sky_light = sky;
             chunk.block_light = block;
             chunk.light = Some(light);
+            changed = true;
         }
+        if changed { self.dirty.insert((x, z)); }
     }
 
     /// (sky light, block light) at world coordinates, each 0..=15. Missing chunks and
@@ -259,13 +275,23 @@ impl World {
         let cx = x.div_euclid(16);
         let cz = z.div_euclid(16);
         let Some(chunk) = self.chunks.get_mut(&(cx, cz)) else { return false };
-        let Some(section) = chunk.sections.get_mut(si) else { return false };
-        let idx = (ly << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize);
-        let old = section.states.value(idx);
-        if old == state as i32 { return false; }
-        section.states.set(idx, state as i32);
-        if state != 0 && section.non_empty_blocks == 0 { section.non_empty_blocks = 1; }
-        true
+        let changed = {
+            let Some(section) = chunk.sections.get_mut(si) else { return false };
+            let idx = (ly << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize);
+            let old = section.states.value(idx);
+            if old == state as i32 { return false; }
+            section.states.set(idx, state as i32);
+            if state != 0 && section.non_empty_blocks == 0 { section.non_empty_blocks = 1; }
+            true
+        };
+        if changed {
+            self.dirty.insert((cx, cz));
+            let lx = x & 15;
+            let lz = z & 15;
+            if lx == 0 { self.dirty.insert((cx - 1, cz)); } else if lx == 15 { self.dirty.insert((cx + 1, cz)); }
+            if lz == 0 { self.dirty.insert((cx, cz - 1)); } else if lz == 15 { self.dirty.insert((cx, cz + 1)); }
+        }
+        changed
     }
 }
 

@@ -265,6 +265,9 @@ impl GameClient {
     pub fn position(&self) -> Option<[f64; 3]> { self.position }
     pub fn world(&self) -> &World { &self.world }
 
+    /// Take the set of chunks whose geometry needs to be rebuilt (block edits, new chunks, light).
+    pub fn drain_dirty_chunks(&mut self) -> Vec<(i32, i32)> { self.world.take_dirty() }
+
     /// Remote entities currently tracked (excluding the local player).
     pub fn entities(&self) -> &std::collections::HashMap<i32, crate::entities::Entity> { &self.entities.map }
     pub fn dimension(&self) -> Option<&str> { self.dimension.as_deref() }

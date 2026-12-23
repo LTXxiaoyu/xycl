@@ -8,7 +8,6 @@ use xycl_render::assets::Assets;
 use xycl_render::atlas::Atlas;
 use xycl_render::gpu::{Gpu, WorldRenderer};
 use xycl_render::math::Camera;
-use xycl_render::mesh::build_world_mesh;
 use xycl_render::models::BlockModels;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -303,8 +302,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
 
     let (mut yaw, mut pitch) = client.look();
     let mut last_chunk_count = u64::MAX;
-    let mut meshed_count = u64::MAX;
-    let mut meshed_blocks = u64::MAX;
+    let mut chunk_meshes: std::collections::HashMap<(i32, i32), xycl_render::mesh::ChunkMesh> = std::collections::HashMap::new();
+    let mut geom_cache = std::collections::HashMap::new();
+    let mut pending_dirty: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     let mut last_block_updates = 0u64;
     let mut last_change = Instant::now();
     let mut mining_was = false;
@@ -349,21 +349,30 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 }
             });
         }
-        if (count != meshed_count || block_updates != meshed_blocks)
-            && last_change.elapsed() >= Duration::from_millis(200)
-            && client.is_play()
-        {
-            let meshes = build_world_mesh(client.world(), &mut models, &atlas);
+        pending_dirty.extend(client.drain_dirty_chunks());
+        pending_dirty.retain(|k| client.world().chunks.contains_key(k));
+        let mut geometry_changed = false;
+        let before = chunk_meshes.len();
+        chunk_meshes.retain(|k, _| client.world().chunks.contains_key(k));
+        if chunk_meshes.len() != before { geometry_changed = true; }
+        let stable = last_change.elapsed() >= Duration::from_millis(200);
+        if !pending_dirty.is_empty() && client.is_play() && (stable || pending_dirty.len() <= 2) {
+            let mut batch: Vec<(i32, i32)> = pending_dirty.iter().copied().take(4).collect();
+            batch.sort_unstable();
+            for k in &batch { pending_dirty.remove(k); }
+            let meshes = xycl_render::mesh::build_chunks_mesh(client.world(), &batch, &mut models, &atlas, &mut geom_cache);
+            for (k, m) in meshes { chunk_meshes.insert(k, m); }
+            geometry_changed = true;
+        }
+        if geometry_changed {
             opaque.clear();
             translucent.clear();
-            for mesh in meshes.values() {
+            for mesh in chunk_meshes.values() {
                 opaque.extend_from_slice(&mesh.opaque);
                 translucent.extend_from_slice(&mesh.translucent);
             }
             renderer.upload_mesh(&gpu, &opaque, &translucent);
-            meshed_count = count;
-            meshed_blocks = block_updates;
-            status_with(|s| { s.chunks = count; s.meshed = meshed_count; });
+            status_with(|s| { s.chunks = count; s.meshed = chunk_meshes.len() as u64; });
         }
         // 服务器传送可能修改视角，先与客户端同步再叠加拖动输入。
         {
@@ -501,7 +510,9 @@ fn run_local_loop(
     let (mut yaw, mut pitch) = (player.yaw, player.pitch);
     let mut opaque = Vec::new();
     let mut translucent = Vec::new();
-    let mut remesh = true;
+    let mut chunk_meshes: std::collections::HashMap<(i32, i32), xycl_render::mesh::ChunkMesh> = std::collections::HashMap::new();
+    let mut geom_cache = std::collections::HashMap::new();
+    let mut pending_dirty: std::collections::HashSet<(i32, i32)> = world.chunks.keys().copied().collect();
     let mut mining_timer = 0.0f64;
     let mut uses = 0u64;
     let mut destroyed = 0u64;
@@ -523,21 +534,32 @@ fn run_local_loop(
             if ensure_around(&mut world, &ids, center, 2) {
                 apply_save_edits(&mut world, &edits);
                 chunks_total = world.chunks.len() as u64;
-                remesh = true;
             }
         }
         if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
-        if remesh {
-            let meshes = build_world_mesh(&world, models, atlas);
+        pending_dirty.extend(world.take_dirty());
+        pending_dirty.retain(|k| world.chunks.contains_key(k));
+        let mut geometry_changed = false;
+        let before = chunk_meshes.len();
+        chunk_meshes.retain(|k, _| world.chunks.contains_key(k));
+        if chunk_meshes.len() != before { geometry_changed = true; }
+        if !pending_dirty.is_empty() {
+            let mut batch: Vec<(i32, i32)> = pending_dirty.iter().copied().take(4).collect();
+            batch.sort_unstable();
+            for k in &batch { pending_dirty.remove(k); }
+            let meshes = xycl_render::mesh::build_chunks_mesh(&world, &batch, models, atlas, &mut geom_cache);
+            for (k, m) in meshes { chunk_meshes.insert(k, m); }
+            geometry_changed = true;
+        }
+        if geometry_changed && !chunk_meshes.is_empty() {
             opaque.clear();
             translucent.clear();
-            for mesh in meshes.values() {
+            for mesh in chunk_meshes.values() {
                 opaque.extend_from_slice(&mesh.opaque);
                 translucent.extend_from_slice(&mesh.translucent);
             }
             renderer.upload_mesh(gpu, &opaque, &translucent);
-            remesh = false;
-            status_with(|s| { s.chunks = chunks_total; s.meshed = chunks_total; });
+            status_with(|s| { s.chunks = chunks_total; s.meshed = chunk_meshes.len() as u64; });
         }
         {
             if let Ok(mut input) = INPUT.lock() {
@@ -587,7 +609,6 @@ fn run_local_loop(
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
                 if !overlaps && world.block_state(tx, ty, tz) == 0 && world.set_block_state(tx, ty, tz, ids.dirt) {
                     record_edit(&mut edits, tx, ty, tz, ids.dirt);
-                    remesh = true;
                     uses += 1;
                 }
             }
@@ -599,7 +620,6 @@ fn run_local_loop(
                 if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {
                     if world.set_block_state(hx, hy, hz, 0) {
                         record_edit(&mut edits, hx, hy, hz, 0);
-                        remesh = true;
                         destroyed += 1;
                     }
                 }
