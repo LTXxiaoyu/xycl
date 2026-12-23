@@ -60,6 +60,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
  - 渲染性能：每个区块单独持有 GPU 顶点缓冲（`WorldRenderer::upload_chunk` / `remove_chunk`），引擎只上传被重新网格化的脏区块；绘制时按相机视锥剔除整块 AABB（`math::frustum_planes` / `aabb_in_frustum`），不再每帧拼接全世界上传。
 - 第一人称手持方块：`xycl-render/src/mesh.rs::build_hand_mesh` 把当前快捷栏方块的模型放到视图右下角（独立透视 uniform、`WorldRenderer::upload_hand`，深度始终通过不写深度），单机与联机分别按本地背包/服务器快捷栏的 `held_item` 更新（`examples/local_world` 离屏验证）。
 - 实体手臂摆动：解析 CB Animate（play id 3，main/offhand）写入 `Entity::swing_ticks`，人形/骷髅模型主手或副手在 6 tick 内前摆 1.1 rad（`entity.rs` 的 `Part::arm`），`examples/entity_test` 展示受击+摆动僵尸。
+- 第一人称手持物品精灵：非方块物品（剑/工具/食物等）用物品图标图集按 NDC 四边形画在右下角（`mesh.rs::build_hand_item_mesh` + `gpu.rs` 无 uniform 的 hand-item 管线 + `WorldRenderer::set_icon_atlas`/`upload_hand_item`）；引擎在快捷栏物品不是方块模型时上传精灵，否则显示手持方块（`examples/local_world` 展示钻石剑）。
 - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），
   `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛），

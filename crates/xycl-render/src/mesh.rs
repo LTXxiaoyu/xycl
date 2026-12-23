@@ -288,6 +288,24 @@ pub fn build_chunks_mesh(
     out
 }
 
+/// Build a first-person held item sprite as an NDC quad in the lower-right corner.
+/// `cell` is the icon atlas cell coordinate `[column, row]`.
+pub fn build_hand_item_mesh(cell: [u32; 2], atlas_width: u32, atlas_height: u32, cell_px: u32) -> Vec<Vertex> {
+    let u0 = cell[0] as f32 * cell_px as f32 / atlas_width.max(1) as f32;
+    let v0 = cell[1] as f32 * cell_px as f32 / atlas_height.max(1) as f32;
+    let u1 = (cell[0] + 1) as f32 * cell_px as f32 / atlas_width.max(1) as f32;
+    let v1 = (cell[1] + 1) as f32 * cell_px as f32 / atlas_height.max(1) as f32;
+    let (x0, x1, y0, y1) = (0.30f32, 0.86f32, -0.90f32, -0.34f32);
+    let quad = |x: f32, y: f32, u: f32, v: f32| Vertex { pos: [x, y, 0.0], uv: [u, v], color: [1.0, 1.0, 1.0], light: [1.0, 1.0] };
+    let mut out = Vec::with_capacity(6);
+    out.push(quad(x0, y0, u0, v1));
+    out.push(quad(x1, y0, u1, v1));
+    out.push(quad(x1, y1, u1, v0));
+    out.push(quad(x0, y0, u0, v1));
+    out.push(quad(x1, y1, u1, v0));
+    out.push(quad(x0, y1, u0, v0));
+    out
+}
 /// Build a first-person held block mesh in view space (camera looks down -Z).
 /// The block model's quads are scaled, tilted and placed at the lower right of the view.
 pub fn build_hand_mesh(geom: &StateGeometry, atlas: &Atlas) -> Vec<Vertex> {
@@ -397,5 +415,21 @@ mod sky_tests {
         assert!(v[6..].iter().all(|p| p.pos[1] < -300.0));
         assert!(v[..6].iter().all(|p| p.uv[0] <= 0.5));
         assert!(v[6..].iter().all(|p| p.uv[0] >= 0.5));
+    }
+}
+
+#[cfg(test)]
+mod hand_item_tests {
+    use super::*;
+
+    #[test]
+    fn hand_item_quad_samples_the_requested_atlas_cell() {
+        let v = build_hand_item_mesh([1, 2], 64, 128, 32);
+        assert_eq!(v.len(), 6);
+        // u0 = 1*32/64 = 0.5, u1 = 1.0, v0 = 2*32/128 = 0.5, v1 = 0.75
+        assert_eq!(v[0].uv, [0.5, 0.75]);
+        assert_eq!(v[2].uv, [1.0, 0.5]);
+        assert_eq!(v[5].uv, [0.5, 0.5]);
+        assert!(v.iter().all(|vertex| vertex.pos[2] == 0.0 && vertex.light == [1.0, 1.0]));
     }
 }

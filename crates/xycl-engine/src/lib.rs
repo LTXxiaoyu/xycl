@@ -499,12 +499,13 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut renderer = WorldRenderer::new(&gpu, &atlas, config.format);
     renderer.set_entity_atlas(&gpu, &entity_atlas);
     renderer.set_sky(&gpu, &assets);
+    renderer.set_icon_atlas(&gpu, &icon_atlas);
     let mut models = BlockModels::new(assets);
     let _ = format!("{}", gpu.adapter_info);
 
     let solid_states = models.collision_table();
     if server.is_empty() {
-        return run_local_loop(&game_dir, &mut models, &atlas, &entity_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states);
+        return run_local_loop(&game_dir, &mut models, &atlas, &entity_atlas, &icon_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states);
     }
     let join = join_callback(&request);
     let mut client = GameClient::connect_with_join(&server, &username, Duration::from_secs(15), join)
@@ -525,7 +526,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         let mut last_particles_present = false;
     let mut last_outline: Option<[i32; 3]> = None;
     let mut last_sky_bucket: i64 = i64::MIN;
-    let mut last_hand_state: Option<Option<u32>> = None;
+    let mut last_hand_state: Option<(Option<u32>, Option<[u32; 2]>)> = None;
     let mut dead_since: Option<Instant> = None;
     let mut respawn_sent = false;
     let aspect = config.width as f32 / config.height.max(1) as f32;
@@ -773,11 +774,20 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             last_sky_bucket = sky_bucket;
             renderer.upload_sky(&gpu, &xycl_render::mesh::build_sky_mesh(sky_bucket));
         }
-        let held_state = client.held_item().and_then(|st| st.item_id_name()).and_then(|name| models.table().find_state(name, &[]));
-        if Some(held_state) != last_hand_state {
-            last_hand_state = Some(held_state);
-            let verts = held_state.map(|s| xycl_render::mesh::build_hand_mesh(&models.state_geometry(s), &atlas)).unwrap_or_default();
-            renderer.upload_hand(&gpu, &verts);
+        let held_name = client.held_item().filter(|st| !st.is_empty()).and_then(|st| st.item_id_name());
+        let held_state = held_name.and_then(|name| models.table().find_state(name, &[]));
+        let held_icon = if held_state.is_none() { held_name.and_then(|n| icon_atlas.cells.get(n).copied()) } else { None };
+        if Some((held_state, held_icon)) != last_hand_state {
+            last_hand_state = Some((held_state, held_icon));
+            if let Some(s) = held_state {
+                let verts = xycl_render::mesh::build_hand_mesh(&models.state_geometry(s), &atlas);
+                renderer.upload_hand(&gpu, &verts);
+                renderer.upload_hand_item(&gpu, &[]);
+            } else {
+                renderer.upload_hand(&gpu, &[]);
+                let verts = held_icon.map(|cell| xycl_render::mesh::build_hand_item_mesh(cell, icon_atlas.width, icon_atlas.height, icon_atlas.cell)).unwrap_or_default();
+                renderer.upload_hand_item(&gpu, &verts);
+            }
         }
         let weather_dim = (1.0 - 0.25 * client.rain_level() - 0.1 * client.thunder_level()).clamp(0.3, 1.0);
         renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera, (xycl_render::gpu::sky_darken_for_time(day) * weather_dim).max(0.12));
@@ -800,6 +810,7 @@ fn run_local_loop(
     models: &mut BlockModels,
     atlas: &Atlas,
     entity_atlas: &xycl_render::entity::EntityAtlas,
+    icon_atlas: &xycl_render::icons::IconAtlas,
     renderer: &mut WorldRenderer,
     gpu: &Gpu,
     surface: &mut wgpu::Surface<'_>,
@@ -882,7 +893,7 @@ fn run_local_loop(
     let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
     let mut last_outline: Option<[i32; 3]> = None;
     let mut last_local_sky_bucket: i64 = i64::MIN;
-    let mut last_hand_state: Option<Option<u32>> = None;
+    let mut last_hand_state: Option<(Option<u32>, Option<[u32; 2]>)> = None;
     let anim_start = Instant::now();
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
@@ -1070,11 +1081,20 @@ fn run_local_loop(
             last_local_sky_bucket = sky_bucket;
             renderer.upload_sky(gpu, &xycl_render::mesh::build_sky_mesh(sky_bucket));
         }
-        let held_state = inventory.held(local_held).map(|s| s.state);
-        if Some(held_state) != last_hand_state {
-            last_hand_state = Some(held_state);
-            let verts = held_state.map(|s| xycl_render::mesh::build_hand_mesh(&models.state_geometry(s), &atlas)).unwrap_or_default();
-            renderer.upload_hand(gpu, &verts);
+        let held_stack = inventory.held(local_held);
+        let held_state = held_stack.map(|s| s.state);
+        let held_icon = if held_state.is_none() { held_stack.and_then(|s| icon_atlas.cells.get(&s.item).copied()) } else { None };
+        if Some((held_state, held_icon)) != last_hand_state {
+            last_hand_state = Some((held_state, held_icon));
+            if let Some(s) = held_state {
+                let verts = xycl_render::mesh::build_hand_mesh(&models.state_geometry(s), &atlas);
+                renderer.upload_hand(gpu, &verts);
+                renderer.upload_hand_item(gpu, &[]);
+            } else {
+                renderer.upload_hand(gpu, &[]);
+                let verts = held_icon.map(|cell| xycl_render::mesh::build_hand_item_mesh(cell, icon_atlas.width, icon_atlas.height, icon_atlas.cell)).unwrap_or_default();
+                renderer.upload_hand_item(gpu, &verts);
+            }
         }
         renderer.render(gpu, &mut encoder, &view, depth_view, &camera, xycl_render::gpu::sky_darken_for_time(day_time as i64));
         gpu.queue.submit(Some(encoder.finish()));

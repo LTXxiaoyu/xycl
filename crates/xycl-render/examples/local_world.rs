@@ -53,6 +53,14 @@ fn main() {
     renderer.upload_sky(&gpu, &xycl_render::mesh::build_sky_mesh(6000));
     let hand_geom = models.state_geometry(ids.dirt);
     renderer.upload_hand(&gpu, &xycl_render::mesh::build_hand_mesh(&hand_geom, &atlas));
+    let icon_assets = Assets::open(Path::new(&jar)).expect("open client jar for icons");
+    let icons = xycl_render::icons::IconAtlas::build(&icon_assets);
+    renderer.set_icon_atlas(&gpu, &icons);
+    if let Some(cell) = icons.cells.get("minecraft:diamond_sword").copied() {
+        println!("hand item icon cell={cell:?}");
+        renderer.upload_hand(&gpu, &[]);
+        renderer.upload_hand_item(&gpu, &xycl_render::mesh::build_hand_item_mesh(cell, icons.width, icons.height, icons.cell));
+    }
     let eye = player.eye_position();
     let yr = 25.0f64.to_radians();
     let pr = 40.0f64.to_radians();

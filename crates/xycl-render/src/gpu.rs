@@ -77,6 +77,24 @@ struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>, @
 }
 "#;
 
+const ITEM_HAND_SHADER: &str = r#"
+@group(0) @binding(1) var icon_tex: texture_2d<f32>;
+@group(0) @binding(2) var icon_sampler: sampler;
+struct VsIn { @location(0) pos: vec3<f32>, @location(1) uv: vec2<f32> };
+struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip = vec4<f32>(in.pos.x, in.pos.y, 0.0, 1.0);
+    out.uv = in.uv;
+    return out;
+}
+@fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(icon_tex, icon_sampler, in.uv);
+    if (c.a < 0.1) { discard; }
+    return vec4<f32>(c.rgb, 1.0);
+}
+"#;
+
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -130,6 +148,9 @@ pub struct WorldRenderer {
     hand_bind_group: wgpu::BindGroup,
     hand_uniform_buffer: wgpu::Buffer,
     hand: Option<(wgpu::Buffer, u32)>,
+    item_pipeline: wgpu::RenderPipeline,
+    icon_bind_group: Option<wgpu::BindGroup>,
+    hand_item: Option<(wgpu::Buffer, u32)>,
 }
 
 struct ChunkBuffers {
@@ -246,6 +267,29 @@ fn make_outline_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    })
+}
+
+fn make_item_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("hand-item"),
+        source: wgpu::ShaderSource::Wgsl(ITEM_HAND_SHADER.into()),
+    });
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
+    };
+    let targets = [Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("hand-item"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: "vs", compilation_options: Default::default(), buffers: &[vertex_layout] },
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: "fs", compilation_options: Default::default(), targets: &targets }),
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, strip_index_format: None, front_face: wgpu::FrontFace::Ccw, cull_mode: None, unclipped_depth: false, polygon_mode: wgpu::PolygonMode::Fill, conservative: false },
+        depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::Always, stencil: wgpu::StencilState::default(), bias: wgpu::DepthBiasState::default() }),
         multisample: wgpu::MultisampleState::default(),
         multiview: None,
     })
@@ -413,6 +457,7 @@ impl WorldRenderer {
         let hand_pipeline = make_pipeline(device, &pipeline_layout, format, false, wgpu::CompareFunction::Always, false);
         let outline_pipeline = make_outline_pipeline(device, &pipeline_layout, format);
         let sky_pipeline = make_sky_pipeline(device, &pipeline_layout, format);
+        let item_pipeline = make_item_pipeline(device, &pipeline_layout, format);
         let hand_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("hand-camera"),
             size: 96,
@@ -450,6 +495,9 @@ impl WorldRenderer {
             hand_bind_group,
             hand_uniform_buffer,
             hand: None,
+            item_pipeline,
+            icon_bind_group: None,
+            hand_item: None,
         }
     }
 
@@ -640,6 +688,43 @@ impl WorldRenderer {
         self.hand = Self::upload(&gpu.device, &gpu.queue, vertices, "hand");
     }
 
+    /// Upload the item icon atlas and bind it for first-person held item sprites.
+    pub fn set_icon_atlas(&mut self, gpu: &Gpu, icons: &crate::icons::IconAtlas) {
+        if icons.pixels.len() < (icons.width * icons.height * 4) as usize { return; }
+        let device = &gpu.device;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("icon-atlas"),
+            size: wgpu::Extent3d { width: icons.width, height: icons.height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu.queue.write_texture(
+            wgpu::ImageCopyTexture { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &icons.pixels,
+            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(icons.width * 4), rows_per_image: Some(icons.height) },
+            wgpu::Extent3d { width: icons.width, height: icons.height, depth_or_array_layers: 1 },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.icon_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("icon-atlas"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        }));
+    }
+
+    /// Replace the first-person held item sprite (NDC quad).
+    pub fn upload_hand_item(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
+        self.hand_item = Self::upload(&gpu.device, &gpu.queue, vertices, "hand-item");
+    }
+
     pub fn render(
         &self,
         gpu: &Gpu,
@@ -755,6 +840,12 @@ impl WorldRenderer {
             gpu.queue.write_buffer(&self.hand_uniform_buffer, 0, bytemuck::cast_slice(&hu));
             pass.set_pipeline(&self.hand_pipeline);
             pass.set_bind_group(0, &self.hand_bind_group, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+        if let (Some((buf, count)), Some(bg)) = (&self.hand_item, &self.icon_bind_group) {
+            pass.set_pipeline(&self.item_pipeline);
+            pass.set_bind_group(0, bg, &[]);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..*count, 0..1);
         }
