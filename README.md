@@ -52,6 +52,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   iOS HUD 绘制容器/背包网格、物品图标、数量、光标与模式切换，“包”按钮打开玩家背包（`examples/container_test` 在离线服实测箱子拿取/放置/快速移动）。
   声音：解析 26.4 `Sound` / `SoundEntity` / `StopSound` 包，`sounds.rs` + 引擎 `sound.rs` 从 asset index 对象读取 `minecraft/sounds.json`，按权重与 `type=event` 解析音效条目，`lewton` 纯 Rust 解码 Ogg Vorbis 并写出 16-bit WAV 缓存（`<gameDirectory>/sounds_cache`），按距离/衰减计算音量与音高；状态 JSON 的 `sounds` 由 iOS `AVAudioPlayer` 播放（`examples/sound_test` 验证 2042 个事件解析与 WAV 生成）。
    - 标题/副标题/动作栏：解析 26.4 `SetTitleText` / `SetSubtitleText` / `ClearTitles` / `SetActionBarText` 组件，状态 JSON 的 `title`/`subtitle`/`actionBar` 由 iOS HUD 绘制（`examples/title_test` 在离线服实测）。
+    - Boss 血条：解析 26.4 `BossEvent` 的 ADD/REMOVE/UPDATE 操作，状态 JSON 的 `bossBars` 由 iOS HUD 顶部居中绘制（`examples/boss_test` 在离线服实测，需先 `bossbar set <id> players <name>`）。
 - iOS 游戏界面左上角有“退”按钮，点击停止引擎并返回启动器页面。
 - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），

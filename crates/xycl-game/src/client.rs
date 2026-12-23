@@ -94,6 +94,7 @@ const CB_PLAY_SET_PLAYER_INVENTORY: i32 = 111;
 const CB_PLAY_SYSTEM_CHAT: i32 = 125;
 const CB_PLAY_CLEAR_TITLES: i32 = 15;
 const CB_PLAY_SET_ACTION_BAR_TEXT: i32 = 90;
+const CB_PLAY_BOSS_EVENT: i32 = 10;
 const CB_PLAY_SET_SUBTITLE_TEXT: i32 = 115;
 const CB_PLAY_SET_TITLE_TEXT: i32 = 117;
 const CB_PLAY_SET_CHUNK_CACHE_CENTER: i32 = 97;
@@ -147,6 +148,16 @@ pub struct OpenContainer {
     pub title: String,
     pub slots: Vec<ItemStack>,
     pub state_id: i32,
+}
+
+/// One boss bar as sent by ClientboundBossEventPacket.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossBar {
+    pub id: [u8; 16],
+    pub name: String,
+    pub progress: f32,
+    pub color: i32,
+    pub overlay: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -232,6 +243,7 @@ pub struct GameClient {
     title_ticks: i32,
     action_bar: Option<String>,
     action_bar_ticks: i32,
+    boss_bars: Vec<BossBar>,
     game_time: i64,
     /// Overworld clock total ticks (0 = sunrise, 6000 = noon, 18000 = midnight).
     day_time: i64,
@@ -330,6 +342,7 @@ impl GameClient {
             title_ticks: 0,
             action_bar: None,
             action_bar_ticks: 0,
+            boss_bars: Vec::new(),
             game_time: 0,
             day_time: 6000,
             block_destroying: std::collections::HashMap::new(),
@@ -419,6 +432,8 @@ impl GameClient {
         (self.title.as_deref().unwrap_or(""), self.subtitle.as_deref().unwrap_or(""))
     }
     pub fn action_bar(&self) -> &str { self.action_bar.as_deref().unwrap_or("") }
+    /// Active boss bars in insertion order (server-sent, max 4 kept).
+    pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     /// Death screen message, set by ClientboundPlayerCombatKillPacket and cleared on respawn.
     pub fn death_message(&self) -> Option<&str> { self.death_message.as_deref() }
     pub fn is_dead(&self) -> bool { self.death_message.is_some() }
@@ -1458,6 +1473,39 @@ impl GameClient {
             CB_PLAY_SET_ACTION_BAR_TEXT => {
                 self.action_bar = Some(read_component(r)?);
                 self.action_bar_ticks = 60;
+                Ok(())
+            }
+            CB_PLAY_BOSS_EVENT => {
+                let id = r.read_uuid()?;
+                let op = r.read_varint()?;
+                match op {
+                    0 => {
+                        let name = read_component(r)?;
+                        let progress = r.read_f32()?;
+                        let color = r.read_varint()?;
+                        let overlay = r.read_varint()?;
+                        let _flags = r.read_u8()?;
+                        self.boss_bars.retain(|b| b.id != id);
+                        self.boss_bars.push(BossBar { id, name, progress, color, overlay });
+                        while self.boss_bars.len() > 4 { self.boss_bars.remove(0); }
+                    }
+                    1 => self.boss_bars.retain(|b| b.id != id),
+                    2 => {
+                        let progress = r.read_f32()?;
+                        if let Some(b) = self.boss_bars.iter_mut().find(|b| b.id == id) { b.progress = progress; }
+                    }
+                    3 => {
+                        let name = read_component(r)?;
+                        if let Some(b) = self.boss_bars.iter_mut().find(|b| b.id == id) { b.name = name; }
+                    }
+                    4 => {
+                        let color = r.read_varint()?;
+                        let overlay = r.read_varint()?;
+                        if let Some(b) = self.boss_bars.iter_mut().find(|b| b.id == id) { b.color = color; b.overlay = overlay; }
+                    }
+                    5 => { let _flags = r.read_u8()?; }
+                    _ => return Err(Error::Protocol(format!("bad boss event op {op}"))),
+                }
                 Ok(())
             }
             CB_PLAY_SET_CHUNK_CACHE_CENTER => {

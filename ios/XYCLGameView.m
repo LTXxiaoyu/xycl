@@ -31,6 +31,7 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, copy) NSString *titleText;
 @property (nonatomic, copy) NSString *subtitleText;
 @property (nonatomic, copy) NSString *actionBarText;
+@property (nonatomic, copy) NSArray<NSDictionary *> *bossBars;
 @property (nonatomic, copy) NSArray<NSDictionary *> *hotbar;
 @property (nonatomic, strong) UIImage *iconAtlas;
 @property (nonatomic, copy) NSDictionary *iconIndex;
@@ -247,6 +248,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     if ([v isKindOfClass:[NSString class]]) self.hud.subtitleText = v;
     v = status[@"actionBar"];
     if ([v isKindOfClass:[NSString class]]) self.hud.actionBarText = v;
+    v = status[@"bossBars"];
+    if ([v isKindOfClass:[NSArray class]]) self.hud.bossBars = v;
     v = status[@"hotbar"];
     if ([v isKindOfClass:[NSArray class]]) {
         self.hud.hotbar = v;
@@ -650,6 +653,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 @synthesize titleText = _titleText;
 @synthesize subtitleText = _subtitleText;
 @synthesize actionBarText = _actionBarText;
+@synthesize bossBars = _bossBars;
 @synthesize hotbar = _hotbar;
 @synthesize iconAtlas = _iconAtlas;
 @synthesize iconIndex = _iconIndex;
@@ -677,6 +681,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         _titleText = @"";
         _subtitleText = @"";
         _actionBarText = @"";
+        _bossBars = @[];
         _hotbar = @[];
         _iconCell = 32.0;
         _menuScreen = nil;
@@ -709,6 +714,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 - (void)setTitleText:(NSString *)titleText { _titleText = [titleText copy] ?: @""; [self setNeedsDisplay]; }
 - (void)setSubtitleText:(NSString *)subtitleText { _subtitleText = [subtitleText copy] ?: @""; [self setNeedsDisplay]; }
 - (void)setActionBarText:(NSString *)actionBarText { _actionBarText = [actionBarText copy] ?: @""; [self setNeedsDisplay]; }
+- (void)setBossBars:(NSArray<NSDictionary *> *)bossBars { _bossBars = [bossBars copy] ?: @[]; [self setNeedsDisplay]; }
 - (void)setHotbar:(NSArray<NSDictionary *> *)hotbar { _hotbar = [hotbar copy] ?: @[]; [self setNeedsDisplay]; }
 - (void)setIconAtlas:(UIImage *)iconAtlas { if (_iconAtlas != iconAtlas) { _iconAtlas = iconAtlas; [self setNeedsDisplay]; } }
 - (void)setIconIndex:(NSDictionary *)iconIndex { if (_iconIndex != iconIndex) { _iconIndex = [iconIndex copy]; [self setNeedsDisplay]; } }
@@ -749,6 +755,49 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
             UIFont *f = [UIFont systemFontOfSize:MAX(14.0, MIN(26.0, w * 0.028))];
             NSDictionary *attrs = @{ NSFontAttributeName: f, NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85], NSParagraphStyleAttributeName: ps };
             [self.subtitleText drawInRect:CGRectMake(w * 0.1, safe.top + h * 0.14 + MAX(34.0, MIN(60.0, w * 0.06)), w * 0.8, 40.0) withAttributes:attrs];
+        }
+    }
+
+    // Boss 血条（服务器事件）
+    if (self.bossBars.count > 0) {
+        CGFloat bw = MIN(w * 0.42, 320.0);
+        CGFloat bx = (w - bw) * 0.5;
+        CGFloat by = safe.top + 14.0;
+        for (NSDictionary *bar in self.bossBars) {
+            if (![bar isKindOfClass:[NSDictionary class]]) continue;
+            NSString *name = [bar[@"name"] isKindOfClass:[NSString class]] ? bar[@"name"] : @"";
+            float prog = [bar[@"progress"] floatValue];
+            if (prog < 0.0f) prog = 0.0f;
+            if (prog > 1.0f) prog = 1.0f;
+            NSInteger color = [bar[@"color"] integerValue];
+            CGFloat cr = 0.9, cg = 0.3, cb = 0.9;
+            switch (color) {
+                case 0: cr = 1.0; cg = 0.5; cb = 0.7; break;
+                case 1: cr = 0.3; cg = 0.5; cb = 1.0; break;
+                case 2: cr = 0.9; cg = 0.2; cb = 0.2; break;
+                case 3: cr = 0.2; cg = 0.85; cb = 0.3; break;
+                case 4: cr = 0.95; cg = 0.85; cb = 0.2; break;
+                case 5: cr = 0.7; cg = 0.3; cb = 0.9; break;
+                case 6: cr = 0.95; cg = 0.95; cb = 0.95; break;
+                default: break;
+            }
+            if (name.length > 0) {
+                NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+                ps.alignment = NSTextAlignmentCenter;
+                NSDictionary *attrs = @{
+                    NSFontAttributeName: [UIFont systemFontOfSize:MAX(12.0, MIN(18.0, h * 0.028))],
+                    NSForegroundColorAttributeName: [UIColor whiteColor],
+                    NSParagraphStyleAttributeName: ps
+                };
+                [name drawInRect:CGRectMake(bx, by - 2.0, bw, 22.0) withAttributes:attrs];
+            }
+            CGRect barRect = CGRectMake(bx, by + 20.0, bw, 7.0);
+            [[UIColor colorWithWhite:0.0 alpha:0.5] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:barRect cornerRadius:2.0] fill];
+            CGRect fillRect = CGRectMake(bx, by + 20.0, bw * prog, 7.0);
+            [[UIColor colorWithRed:cr green:cg blue:cb alpha:0.95] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:fillRect cornerRadius:2.0] fill];
+            by += 44.0;
         }
     }
 
