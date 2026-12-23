@@ -42,6 +42,8 @@ xcrun --sdk iphoneos clang \
   -framework CoreFoundation -framework SystemConfiguration -framework Network \
   -framework QuartzCore \
   -framework AVFoundation \
+  -framework CoreGraphics \
+  -framework Metal \
   -o "$APP/XYCL"
 
 echo "[3/5] Packaging resources"
