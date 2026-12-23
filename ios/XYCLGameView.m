@@ -179,6 +179,10 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 @property (nonatomic, assign) float moveForward;
 @property (nonatomic, assign) float moveStrafe;
 @property (nonatomic, assign) BOOL jumping;
+@property (nonatomic, assign) BOOL sneaking;
+@property (nonatomic, assign) BOOL sprinting;
+@property (nonatomic, strong) UIView *sneakButton;
+@property (nonatomic, strong) UIView *sprintButton;
 @property (nonatomic, copy) NSString *gameDirectory;
 @property (nonatomic, strong) UIImage *iconAtlas;
 @property (nonatomic, copy) NSDictionary *iconIndex;
@@ -358,6 +362,10 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     [self addSubview:self.bagButton];
     self.exitButton = [self makeRoundButton:@"退" size:kActionSize];
     [self addSubview:self.exitButton];
+    self.sneakButton = [self makeRoundButton:@"潜" size:kActionSize];
+    [self addSubview:self.sneakButton];
+    self.sprintButton = [self makeRoundButton:@"跑" size:kActionSize];
+    [self addSubview:self.sprintButton];
 }
 
 - (UIView *)makeRoundButton:(NSString *)text size:(CGFloat)size {
@@ -402,12 +410,20 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     [self bringSubviewToFront:self.bagButton];
     self.exitButton.center = CGPointMake(safe.left + 24.0 + kActionSize / 2.0, safe.top + 24.0 + kActionSize / 2.0);
     [self bringSubviewToFront:self.exitButton];
+    self.sneakButton.center = CGPointMake(self.joyBase.center.x + kJoystickSize / 2.0 + 14.0 + kActionSize / 2.0, self.joyBase.center.y - kActionSize / 2.0 - 6.0);
+    [self bringSubviewToFront:self.sneakButton];
+    self.sprintButton.center = CGPointMake(self.sneakButton.center.x, self.joyBase.center.y + kActionSize / 2.0 + 6.0);
+    [self bringSubviewToFront:self.sprintButton];
 }
 
 - (NSString *)start {
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
+    self.sneaking = NO;
+    self.sprinting = NO;
+    self.sneakButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    self.sprintButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
     self.mineTouch = nil;
     [self pushMove];
     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
@@ -444,7 +460,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 }
 
 - (void)pushMove {
-    uint32_t flags = self.jumping ? 1u : 0u;
+    uint32_t flags = (self.jumping ? 1u : 0u) | (self.sneaking ? 2u : 0u) | (self.sprinting ? 4u : 0u);
     xycl_game_move(self.moveForward, self.moveStrafe, flags);
 }
 
@@ -561,6 +577,18 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         CGPoint p = [touch locationInView:self];
         if ([self inButton:self.exitButton point:p]) {
             [self stop];
+            continue;
+        }
+        if ([self inButton:self.sneakButton point:p]) {
+            self.sneaking = !self.sneaking;
+            self.sneakButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:self.sneaking ? 0.45 : 0.18];
+            [self pushMove];
+            continue;
+        }
+        if ([self inButton:self.sprintButton point:p]) {
+            self.sprinting = !self.sprinting;
+            self.sprintButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:self.sprinting ? 0.45 : 0.18];
+            [self pushMove];
             continue;
         }
         if ([self containerVisible]) {
