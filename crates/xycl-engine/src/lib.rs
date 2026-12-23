@@ -114,6 +114,130 @@ fn record_edit(edits: &mut Vec<[i64; 4]>, x: i32, y: i32, z: i32, state: u32) {
     }
 }
 
+/// 单机模式物品堆（物品名、放置用方块状态、数量）。
+#[derive(Clone, PartialEq, Debug)]
+struct LocalStack {
+    item: String,
+    state: u32,
+    count: i32,
+}
+
+/// 单机背包：46 槽（9..=35 主背包、36..=44 快捷栏、45 副手）加光标物品。
+struct LocalInventory {
+    slots: Vec<Option<LocalStack>>,
+    cursor: Option<LocalStack>,
+}
+
+impl LocalInventory {
+    fn new(hotbar: &[(String, u32)]) -> Self {
+        let mut slots: Vec<Option<LocalStack>> = vec![None; 46];
+        for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
+            slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64 });
+        }
+        Self { slots, cursor: None }
+    }
+
+    fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
+
+    fn held(&self, hotbar: i32) -> Option<&LocalStack> {
+        if !(0..9).contains(&hotbar) { return None; }
+        self.slots[36 + hotbar as usize].as_ref()
+    }
+
+    fn consume_held(&mut self, hotbar: i32) {
+        if !(0..9).contains(&hotbar) { return; }
+        let cell = &mut self.slots[36 + hotbar as usize];
+        if let Some(s) = cell { s.count -= 1; if s.count <= 0 { *cell = None; } }
+    }
+
+    /// mode 0 拿放/交换/合并，mode 1 在快捷栏与主背包之间快速移动。
+    fn click(&mut self, slot: i32, mode: i32) {
+        if !Self::is_slot(slot) { return; }
+        let idx = slot as usize;
+        match mode {
+            0 => {
+                let cur = self.cursor.take();
+                match (cur, self.slots[idx].take()) {
+                    (None, Some(s)) => self.cursor = Some(s),
+                    (Some(c), None) => self.slots[idx] = Some(c),
+                    (Some(mut c), Some(mut s)) => {
+                        if c.item == s.item && c.state == s.state {
+                            let moved = (64 - s.count).min(c.count);
+                            s.count += moved;
+                            c.count -= moved;
+                            self.slots[idx] = Some(s);
+                            if c.count > 0 { self.cursor = Some(c); }
+                        } else {
+                            self.cursor = Some(s);
+                            self.slots[idx] = Some(c);
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+            1 => {
+                let (lo, hi) = if (9..=35).contains(&slot) { (36usize, 45usize) } else { (9usize, 36usize) };
+                let Some(mut stack) = self.slots[idx].take() else { return; };
+                for i in lo..hi {
+                    if stack.count == 0 { break; }
+                    if let Some(s) = &mut self.slots[i] {
+                        if s.item == stack.item && s.state == stack.state && s.count < 64 {
+                            let moved = (64 - s.count).min(stack.count);
+                            s.count += moved;
+                            stack.count -= moved;
+                        }
+                    }
+                }
+                for i in lo..hi {
+                    if stack.count == 0 { break; }
+                    if self.slots[i].is_none() {
+                        self.slots[i] = Some(LocalStack { item: stack.item.clone(), state: stack.state, count: stack.count });
+                        stack.count = 0;
+                    }
+                }
+                if stack.count > 0 { self.slots[idx] = Some(stack); }
+            }
+            _ => {}
+        }
+    }
+
+    /// 关闭界面时把光标物品放回背包（放不下的留在光标上）。
+    fn return_cursor(&mut self) {
+        let Some(mut c) = self.cursor.take() else { return; };
+        for i in 9..=44 {
+            if c.count == 0 { break; }
+            if let Some(s) = &mut self.slots[i] {
+                if s.item == c.item && s.state == c.state && s.count < 64 {
+                    let moved = (64 - s.count).min(c.count);
+                    s.count += moved;
+                    c.count -= moved;
+                }
+            }
+        }
+        for i in 9..=44 {
+            if c.count == 0 { break; }
+            if self.slots[i].is_none() {
+                self.slots[i] = Some(LocalStack { item: c.item.clone(), state: c.state, count: c.count });
+                c.count = 0;
+            }
+        }
+        if c.count > 0 { self.cursor = Some(c); }
+    }
+}
+
+fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Option<(String, String, i32)>) {
+    let mut slots = Vec::new();
+    for (i, s) in inv.slots.iter().enumerate() {
+        if let Some(st) = s {
+            slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+        }
+    }
+    (
+        Some(ContainerScreen { id: 0, title: "container.inventory".to_string(), count: inv.slots.len(), slots }),
+        inv.cursor.as_ref().map(|c| (c.item.clone(), c.item.clone(), c.count)),
+    )
+}
+
 /// 待发送的聊天/命令文本（UI 线程写入，游戏线程发送）。
 static CHAT_QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -620,6 +744,18 @@ fn run_local_loop(
         log: table.find_state("minecraft:oak_log", &[("axis", "y")]).ok_or_else(|| "missing oak_log".to_string())?,
         leaves: table.find_state("minecraft:oak_leaves", &[("persistent", "false"), ("distance", "1"), ("waterlogged", "false")]).ok_or_else(|| "missing oak_leaves".to_string())?,
     };
+    let mut inventory = LocalInventory::new(&[
+        ("minecraft:dirt".to_string(), ids.dirt),
+        ("minecraft:stone".to_string(), ids.stone),
+        ("minecraft:sand".to_string(), ids.sand),
+        ("minecraft:oak_log".to_string(), ids.log),
+        ("minecraft:oak_leaves".to_string(), ids.leaves),
+        ("minecraft:grass_block".to_string(), ids.grass),
+        ("minecraft:oak_planks".to_string(), pick("minecraft:oak_planks")?),
+        ("minecraft:cobblestone".to_string(), pick("minecraft:cobblestone")?),
+        ("minecraft:glass".to_string(), pick("minecraft:glass")?),
+    ]);
+    let mut local_held = 0i32;
     let save_path = local_save_path(game_dir);
     let save = std::fs::read_to_string(&save_path)
         .ok()
@@ -673,8 +809,22 @@ fn run_local_loop(
         if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
         if let Ok(mut slot) = SLOT_QUEUE.lock() {
             if let Some(index) = slot.take() {
-                status_with(|s| { s.held_slot = index; });
+                if (0..9).contains(&index) { local_held = index; }
+                status_with(|s| { s.held_slot = local_held; });
             }
+        }
+        if let Ok(mut q) = CLICK_QUEUE.lock() {
+            let clicks: Vec<(i32, i32, i32)> = q.drain(..).collect();
+            for (slot, _button, mode) in clicks { inventory.click(slot, mode); }
+        }
+        if CLOSE_SCREEN.swap(false, Ordering::SeqCst) { inventory.return_cursor(); }
+        {
+            let (screen, cursor) = local_screen_snapshot(&inventory);
+            let mut hotbar: Vec<(i32, String, String, i32)> = Vec::new();
+            for i in 0..9 {
+                if let Some(st) = inventory.held(i) { hotbar.push((i, st.item.clone(), st.item.clone(), st.count)); }
+            }
+            status_with(|s| { s.held_slot = local_held; s.screen = screen.clone(); s.cursor = cursor.clone(); s.hotbar = hotbar.clone(); });
         }
         pending_dirty.extend(world.take_dirty());
         pending_dirty.retain(|k| world.chunks.contains_key(k));
@@ -746,9 +896,14 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !overlaps && world.block_state(tx, ty, tz) == 0 && world.set_block_state(tx, ty, tz, ids.dirt) {
-                    record_edit(&mut edits, tx, ty, tz, ids.dirt);
-                    uses += 1;
+                if !overlaps && world.block_state(tx, ty, tz) == 0 {
+                    if let Some(st) = inventory.held(local_held).cloned() {
+                        if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
+                            inventory.consume_held(local_held);
+                            record_edit(&mut edits, tx, ty, tz, st.state);
+                            uses += 1;
+                        }
+                    }
                 }
             }
         }
@@ -1039,5 +1194,33 @@ mod tests {
         assert_eq!(parsed.blocks, edits);
         assert_eq!(parsed.player, [1.5, 70.0, -2.5, 45.0, -10.0]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_inventory_pickup_place_merge_and_quick_move() {
+        let mut inv = LocalInventory::new(&[("minecraft:dirt".to_string(), 10)]);
+        assert_eq!(inv.held(0).map(|s| s.count), Some(64));
+        // pickup into cursor, place into main inventory
+        inv.click(36, 0);
+        assert!(inv.slots[36].is_none());
+        assert_eq!(inv.cursor.as_ref().map(|s| s.count), Some(64));
+        inv.click(9, 0);
+        assert_eq!(inv.slots[9].as_ref().map(|s| s.count), Some(64));
+        assert!(inv.cursor.is_none());
+        // consume one from hotbar does not affect main slot 9
+        inv.consume_held(0);
+        assert_eq!(inv.slots[9].as_ref().map(|s| s.count), Some(64));
+        // quick move main -> hotbar (empty now)
+        inv.click(9, 1);
+        assert!(inv.slots[9].is_none());
+        assert_eq!(inv.slots[36].as_ref().map(|s| s.count), Some(64));
+        // pickup partial merge: cursor 10, slot has 64 -> fills 64 cap
+        inv.slots[10] = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 10, count: 60 });
+        inv.cursor = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 10, count: 10 });
+        inv.click(10, 0);
+        assert_eq!(inv.slots[10].as_ref().map(|s| s.count), Some(64));
+        assert_eq!(inv.cursor.as_ref().map(|s| s.count), Some(6));
+        inv.return_cursor();
+        assert!(inv.cursor.is_none());
     }
 }

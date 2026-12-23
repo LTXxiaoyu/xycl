@@ -23,6 +23,8 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   单机模式：内置地形生成（丘陵/草方块/沙地/橡树，随玩家移动流式生成/回收区块）、玩家物理、挖掘/放置与本地网格重建（`xycl-game/src/local.rs`，
   未指定服务器时由引擎自动使用），桌面示例 `cargo run -p xycl-render --example local_world` 可离屏渲染验证；
   单机进度（玩家位置/视角与方块修改）保存到 `<gameDirectory>/saves/xycl_local.json`，下次启动自动恢复。
+  单机背包：46 槽本地物品栏（快捷栏 9 格初始为泥土/石头/沙子/橡木原木/橡树树叶/草方块/橡木木板/圆石/玻璃），
+  “包”按钮打开背包并支持拿放/合并/快速移动（与联机容器同一套 `screen`/`cursor` 状态与 C ABI），放置时使用当前选中的快捷栏物品并消耗 1 个。
    光照：解码服务端区块天空光/方块光 nibble 数据（光照 section 比区块多 2 层，按位掩码顺序读取），
   区块网格生成逐顶点平滑光照（`sky`/`block` 两路写入顶点属性），wgpu 着色器按天空/方块光计算亮度；
   `SetTime` 驱动昼夜（单机时间自动推进），天空清屏色与天光随 `sky_darken_for_time` 变化。
@@ -43,7 +45,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   引擎状态 JSON 增加 `screen`（容器或玩家背包的原始菜单槽位）与 `cursor`，C ABI `xycl_game_click` / `xycl_game_close_screen`；
   iOS HUD 绘制容器/背包网格、物品图标、数量、光标与模式切换，“包”按钮打开玩家背包（`examples/container_test` 在离线服实测箱子拿取/放置/快速移动）。
   声音：解析 26.4 `Sound` / `SoundEntity` / `StopSound` 包，`sounds.rs` + 引擎 `sound.rs` 从 asset index 对象读取 `minecraft/sounds.json`，按权重与 `type=event` 解析音效条目，`lewton` 纯 Rust 解码 Ogg Vorbis 并写出 16-bit WAV 缓存（`<gameDirectory>/sounds_cache`），按距离/衰减计算音量与音高；状态 JSON 的 `sounds` 由 iOS `AVAudioPlayer` 播放（`examples/sound_test` 验证 2042 个事件解析与 WAV 生成）。
-  - 进行中：iOS 真机验证、单机背包界面与更多游戏包。
+   - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），
   `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛），
   行走肢体摆动与头部转向/俯仰动画由实体速度与视角驱动；未知类型保留 uuid 色调盒；渲染器新增实体图集绑定
