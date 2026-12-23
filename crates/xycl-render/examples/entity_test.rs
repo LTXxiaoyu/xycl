@@ -46,9 +46,9 @@ fn main() {
     let mut entities = HashMap::new();
     for (id, x, z, yaw) in [(1i32, 0.5f64, 3.5f64, 180.0f32), (2, -1.5, 4.5, 150.0)] {
         let gy = height_at(x.floor() as i32, z.floor() as i32) as f64 + 1.0;
-        entities.insert(id, Entity { id, uuid: [id as u8; 16], kind: 0, pos: [x, gy, z], velocity: [if id == 1 { 0.6 } else { 0.0 }, 0.0, 0.0], yaw, pitch: 0.0, head_yaw: if id == 1 { yaw - 40.0 } else { yaw }, on_ground: true, hurt_ticks: if id == 2 { 10 } else { 0 }, death_ticks: 0 });
+        entities.insert(id, Entity { id, uuid: [id as u8; 16], kind: 0, pos: [x, gy, z], goal_pos: [x, gy, z], velocity: [if id == 1 { 0.6 } else { 0.0 }, 0.0, 0.0], yaw, goal_yaw: yaw, pitch: 0.0, goal_pitch: 0.0, head_yaw: if id == 1 { yaw - 40.0 } else { yaw }, goal_head_yaw: if id == 1 { yaw - 40.0 } else { yaw }, on_ground: true, hurt_ticks: if id == 2 { 10 } else { 0 }, death_ticks: 0 });
     }
-    entities.insert(3, Entity { id: 3, uuid: [3; 16], kind: 0, pos: [-3.5, height_at(-4, 4) as f64 + 1.0, 4.5], velocity: [0.0; 3], yaw: 180.0, pitch: 0.0, head_yaw: 180.0, on_ground: true, hurt_ticks: 0, death_ticks: 10 });
+    entities.insert(3, Entity { id: 3, uuid: [3; 16], kind: 0, pos: [-3.5, height_at(-4, 4) as f64 + 1.0, 4.5], goal_pos: [-3.5, height_at(-4, 4) as f64 + 1.0, 4.5], velocity: [0.0; 3], yaw: 180.0, goal_yaw: 180.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 180.0, goal_head_yaw: 180.0, on_ground: true, hurt_ticks: 0, death_ticks: 10 });
     let gpu = Gpu::new().expect("gpu");
     let mut renderer = WorldRenderer::new(&gpu, &atlas, wgpu::TextureFormat::Rgba8UnormSrgb);
     renderer.set_entity_atlas(&gpu, &entity_atlas);

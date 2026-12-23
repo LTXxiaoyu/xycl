@@ -380,6 +380,8 @@ impl GameClient {
 
     /// Remote entities currently tracked (excluding the local player).
     pub fn entities(&self) -> &std::collections::HashMap<i32, crate::entities::Entity> { &self.entities.map }
+    /// Ease remote entity positions/rotations toward their last server targets (call once per frame).
+    pub fn smooth_entities(&mut self, dt: f64) { self.entities.smooth(dt); }
     pub fn dimension(&self) -> Option<&str> { self.dimension.as_deref() }
     pub fn chunks_received(&self) -> u64 { self.chunks_received }
     pub fn player(&self) -> &Player { &self.player }

@@ -528,12 +528,16 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut dead_since: Option<Instant> = None;
     let mut respawn_sent = false;
     let aspect = config.width as f32 / config.height.max(1) as f32;
+    let mut last_frame = Instant::now();
 
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
+        let frame_dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.1);
+        last_frame = frame_start;
         if let Err(e) = client.run_for(Duration::from_millis(12)) {
             return Err(format!("连接中断: {e}"));
         }
+        client.smooth_entities(frame_dt);
         // 死亡后显示死亡信息，1.5 秒后自动发送重生请求并等待服务器 Respawn 包。
         if let Some(message) = client.death_message().map(str::to_string) {
             if !respawn_sent {

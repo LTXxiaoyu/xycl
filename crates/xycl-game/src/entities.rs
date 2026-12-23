@@ -9,10 +9,15 @@ pub struct Entity {
     pub uuid: [u8; 16],
     pub kind: i32,
     pub pos: [f64; 3],
+    /// Server target position that `pos` eases toward (see `smooth`).
+    pub goal_pos: [f64; 3],
     pub velocity: [f64; 3],
     pub yaw: f32,
+    pub goal_yaw: f32,
     pub pitch: f32,
+    pub goal_pitch: f32,
     pub head_yaw: f32,
+    pub goal_head_yaw: f32,
     pub on_ground: bool,
     /// Ticks of red hurt flash remaining (from ClientboundEntityEvent 2).
     pub hurt_ticks: u8,
@@ -81,7 +86,11 @@ impl Entities {
         let yaw = angle(r.read_u8()?);
         let head_yaw = angle(r.read_u8()?);
         let _data = r.read_varint()?;
-        self.map.insert(id, Entity { id, uuid, kind, pos: [x, y, z], velocity, yaw, pitch, head_yaw, on_ground: false, hurt_ticks: 0, death_ticks: 0 });
+        self.map.insert(id, Entity {
+            id, uuid, kind, pos: [x, y, z], goal_pos: [x, y, z], velocity,
+            yaw, goal_yaw: yaw, pitch, goal_pitch: pitch, head_yaw, goal_head_yaw: head_yaw,
+            on_ground: false, hurt_ticks: 0, death_ticks: 0,
+        });
         Ok(())
     }
 
@@ -101,9 +110,12 @@ impl Entities {
         let on_ground = props & 1 != 0;
         let (yaw, pitch) = if has_rot { (Some(angle(r.read_u8()?)), Some(angle(r.read_u8()?))) } else { (None, None) };
         if let Some(e) = self.map.get_mut(&id) {
-            for i in 0..3 { e.pos[i] += delta[i]; }
-            if let Some(y) = yaw { e.yaw = y; }
-            if let Some(p) = pitch { e.pitch = p; }
+            for i in 0..3 { e.goal_pos[i] += delta[i]; }
+            // vec_delta accumulates `steps` server ticks, so this is the per-tick velocity.
+            let steps = (props >> 1).max(1) as f64;
+            e.velocity = [delta[0] / steps, delta[1] / steps, delta[2] / steps];
+            if let Some(y) = yaw { e.goal_yaw = y; }
+            if let Some(p) = pitch { e.goal_pitch = p; }
             e.on_ground = on_ground;
         }
         Ok(())
@@ -115,8 +127,8 @@ impl Entities {
         let yaw = angle(r.read_u8()?);
         let pitch = angle(r.read_u8()?);
         if let Some(e) = self.map.get_mut(&id) {
-            e.yaw = yaw;
-            e.pitch = pitch;
+            e.goal_yaw = yaw;
+            e.goal_pitch = pitch;
             e.on_ground = on_ground;
         }
         Ok(())
@@ -139,10 +151,11 @@ impl Entities {
         if let Some(e) = self.map.get_mut(&id) {
             let rel = |bit: u32| mask & (1 << bit) != 0;
             e.pos = [
-                if rel(0) { e.pos[0] + x } else { x },
-                if rel(1) { e.pos[1] + y } else { y },
-                if rel(2) { e.pos[2] + z } else { z },
+                if rel(0) { e.goal_pos[0] + x } else { x },
+                if rel(1) { e.goal_pos[1] + y } else { y },
+                if rel(2) { e.goal_pos[2] + z } else { z },
             ];
+            e.goal_pos = e.pos;
             e.velocity = [
                 if rel(5) { e.velocity[0] + dx } else { dx },
                 if rel(6) { e.velocity[1] + dy } else { dy },
@@ -150,6 +163,8 @@ impl Entities {
             ];
             e.yaw = if rel(3) { e.yaw + y_rot } else { y_rot };
             e.pitch = if rel(4) { e.pitch + x_rot } else { x_rot };
+            e.goal_yaw = e.yaw;
+            e.goal_pitch = e.pitch;
             e.on_ground = on_ground;
         }
         Ok(())
@@ -159,7 +174,7 @@ impl Entities {
         let id = r.read_varint()?;
         let head_yaw = angle(r.read_u8()?);
         if let Some(e) = self.map.get_mut(&id) {
-            e.head_yaw = head_yaw;
+            e.goal_head_yaw = head_yaw;
         }
         Ok(())
     }
@@ -185,6 +200,33 @@ impl Entities {
             e.death_ticks = e.death_ticks.saturating_sub(1);
         }
     }
+
+    /// Ease render position/rotation toward server targets (exponential smoothing per frame).
+    pub fn smooth(&mut self, dt: f64) {
+        if dt <= 0.0 { return; }
+        let k = (1.0 - (-dt * 16.0).exp()) as f32;
+        let kp = k as f64;
+        for e in self.map.values_mut() {
+            let mut jump = 0.0f64;
+            for i in 0..3 {
+                let d = e.goal_pos[i] - e.pos[i];
+                jump += d * d;
+                e.pos[i] += d * kp;
+            }
+            if jump > 64.0 { e.pos = e.goal_pos; }
+            e.yaw += shortest_angle(e.goal_yaw - e.yaw) * k;
+            e.pitch += (e.goal_pitch - e.pitch) * k;
+            e.head_yaw += shortest_angle(e.goal_head_yaw - e.head_yaw) * k;
+        }
+    }
+}
+
+/// Signed shortest rotation from `delta` degrees to the (-180, 180] range.
+fn shortest_angle(delta: f32) -> f32 {
+    let mut d = delta % 360.0;
+    if d > 180.0 { d -= 360.0; }
+    if d < -180.0 { d += 360.0; }
+    d
 }
 #[cfg(test)]
 mod tests {
@@ -219,8 +261,13 @@ mod tests {
         let mv = [1u8, 1u8, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         ents.move_pos(&mut Reader::new(&mv), false).unwrap();
         let e = ents.map.get(&1).unwrap();
-        assert!((e.pos[0] - 2.0).abs() < 1e-6);
+        assert!((e.goal_pos[0] - 2.0).abs() < 1e-6);
+        assert!((e.pos[0] - 1.0).abs() < 1e-6, "render position eases toward the goal");
+        assert!((e.velocity[0] - 1.0).abs() < 1e-6);
         assert!(e.on_ground);
+        for _ in 0..40 { ents.smooth(0.1); }
+        let e = ents.map.get(&1).unwrap();
+        assert!((e.pos[0] - 2.0).abs() < 1e-4);
         // remove id 1
         ents.remove_all(&mut Reader::new(&[1u8, 1u8])).unwrap();
         assert!(ents.map.is_empty());
@@ -282,5 +329,29 @@ mod tests {
         // unknown id is ignored
         ents.event(&mut Reader::new(&[0, 0, 0, 9, 2])).unwrap();
         assert_eq!(ents.map.get(&1).unwrap().hurt_ticks, 0);
+    }
+
+    #[test]
+    fn smooth_rotates_shortest_way_and_snaps_big_jumps() {
+        let mut ents = Entities::default();
+        let pkt = add_packet();
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        // yaw 90 -> ~99.84 degrees (one byte step), pitch 0
+        ents.move_rot(&mut Reader::new(&[1u8, 1, 71, 0])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().yaw, 90.0);
+        ents.smooth(0.05);
+        let y = ents.map.get(&1).unwrap().yaw;
+        assert!(y > 90.0 && y < 99.84, "got {y}");
+        // teleport far away snaps immediately instead of dragging across the world
+        let mut w = crate::io::Writer::new();
+        w.varint(1);
+        for v in [100.0, 64.0, 100.0, 0.0, 0.0, 0.0] { w.f64(v); }
+        w.f32(0.0); w.f32(0.0); w.i32(0); w.bool(false);
+        let bytes = w.into_vec();
+        ents.teleport(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().pos[0], 100.0);
+        assert_eq!(ents.map.get(&1).unwrap().yaw, 0.0);
+        ents.smooth(0.05);
+        assert_eq!(ents.map.get(&1).unwrap().pos[0], 100.0);
     }
 }

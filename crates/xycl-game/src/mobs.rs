@@ -45,8 +45,8 @@ impl LocalMobs {
             let yaw = (xorshift(&mut rng) % 360) as f32;
             let id = 10_000 + spawned as i32;
             entities.insert(id, Entity {
-                id, uuid: [spawned as u8; 16], kind, pos: [mx, h as f64 + 1.0, mz], velocity: [0.0; 3],
-                yaw, pitch: 0.0, head_yaw: yaw, on_ground: true, hurt_ticks: 0, death_ticks: 0,
+                id, uuid: [spawned as u8; 16], kind, pos: [mx, h as f64 + 1.0, mz], goal_pos: [mx, h as f64 + 1.0, mz], velocity: [0.0; 3],
+                yaw, goal_yaw: yaw, pitch: 0.0, goal_pitch: 0.0, head_yaw: yaw, goal_head_yaw: yaw, on_ground: true, hurt_ticks: 0, death_ticks: 0,
             });
             timers.insert(id, (xorshift(&mut rng) % 30) as f32 / 10.0);
             spawned += 1;
@@ -81,6 +81,9 @@ impl LocalMobs {
                 m.pos = [nx, h as f64 + 1.0, nz];
                 m.yaw = (vx as f32).atan2(vz as f32).to_degrees();
                 m.head_yaw = m.yaw;
+                m.goal_pos = m.pos;
+                m.goal_yaw = m.yaw;
+                m.goal_head_yaw = m.head_yaw;
             }
         }
     }
