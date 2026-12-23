@@ -30,6 +30,7 @@ fn main() {
         sand: pick("minecraft:sand"),
         log: table.find_state("minecraft:oak_log", &[("axis", "y")]).expect("oak_log"),
         leaves: table.find_state("minecraft:oak_leaves", &[("persistent", "false"), ("distance", "1"), ("waterlogged", "false")]).expect("oak_leaves"),
+    water: table.find_state("minecraft:water", &[]).expect("water"),
     };
     let local = LocalWorld::new(ids, 2);
     let spawn = local.spawn_point();

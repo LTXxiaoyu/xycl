@@ -11,7 +11,11 @@ pub struct TerrainIds {
     pub sand: u32,
     pub log: u32,
     pub leaves: u32,
+    pub water: u32,
 }
+
+/// Sea level used by the single-player terrain generator.
+pub const SEA_LEVEL: i32 = 66;
 
 fn hash(a: i64, b: i64) -> u64 {
     let mut x = (a as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ (b as u64).wrapping_mul(0xC2B2AE3D27D4EB4F);
@@ -58,10 +62,16 @@ pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
                 let ly = sy & 15;
                 values[si][(ly << 8) | ((lz as usize) << 4) | lx as usize] = state as i32;
             }
+            for y in (h + 1)..=SEA_LEVEL {
+                let sy = (y + 64) as usize;
+                let si = sy >> 4;
+                let ly = sy & 15;
+                values[si][(ly << 8) | ((lz as usize) << 4) | lx as usize] = ids.water as i32;
+            }
         }
     }
     let hv = hash(cx as i64, cz as i64);
-    if hv % 7 == 0 {
+    if hv % 7 == 0 && height_at(cx * 16 + 4 + ((hv >> 8) % 8) as i32, cz * 16 + 4 + ((hv >> 16) % 8) as i32) > SEA_LEVEL {
         let tx = 4 + ((hv >> 8) % 8) as i32;
         let tz = 4 + ((hv >> 16) % 8) as i32;
         let wy = height_at(cx * 16 + tx, cz * 16 + tz);
@@ -94,7 +104,7 @@ pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
             while y >= -64 {
                 let sy = (y + 64) as usize;
                 let v = values[sy >> 4][((sy & 15) << 8) | (lz << 4) | lx];
-                if v != 0 && v != ids.leaves as i32 { break; }
+                if v != 0 && v != ids.leaves as i32 && v != ids.water as i32 { break; }
                 y -= 1;
             }
             opaque_top[lz][lx] = y;
@@ -127,9 +137,10 @@ pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
     let mut sections = Vec::with_capacity(DEFAULT_SECTIONS);
     for vals in &values {
         let non_empty = vals.iter().filter(|v| **v != 0).count() as u16;
+        let fluid = vals.iter().filter(|v| **v == ids.water as i32).count() as u16;
         sections.push(ChunkSection {
             non_empty_blocks: non_empty,
-            fluid_count: 0,
+            fluid_count: fluid,
             states: PalettedContainer::from_values(vals),
             biomes: PalettedContainer { bits: 0, palette: vec![0], data: Vec::new() },
         });
@@ -233,7 +244,7 @@ pub fn raycast(world: &World, origin: [f64; 3], dir: [f64; 3], max_dist: f64) ->
 mod tests {
     use super::*;
 
-    fn test_ids() -> TerrainIds { TerrainIds { stone: 1, dirt: 2, grass: 3, sand: 4, log: 5, leaves: 6 } }
+    fn test_ids() -> TerrainIds { TerrainIds { stone: 1, dirt: 2, grass: 3, sand: 4, log: 5, leaves: 6, water: 7 } }
 
     #[test]
     fn generated_chunk_has_surface_layers() {
@@ -249,6 +260,31 @@ mod tests {
         assert_eq!(above, 0);
         let below = world_block(&chunk, 3, h - 1, 5);
         assert_eq!(below, ids.dirt as i32);
+    }
+
+    #[test]
+    fn generated_low_columns_fill_with_water_up_to_sea_level() {
+        let ids = test_ids();
+        // find a column below sea level by scanning a bounded area
+        let mut found = None;
+        'outer: for cx in -2..=2 {
+            for cz in -2..=2 {
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        let h = height_at(cx * 16 + lx, cz * 16 + lz);
+                        if h < SEA_LEVEL {
+                            let chunk = generate_chunk(cx, cz, &ids);
+                            assert_eq!(world_block(&chunk, lx, h + 1, lz), ids.water as i32);
+                            assert_eq!(world_block(&chunk, lx, SEA_LEVEL, lz), ids.water as i32);
+                            assert_eq!(world_block(&chunk, lx, SEA_LEVEL + 1, lz), 0);
+                            found = Some((cx, cz));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found.is_some(), "no column below sea level in scanned area");
     }
 
     fn world_block(chunk: &Chunk, x: i32, y: i32, z: i32) -> i32 {

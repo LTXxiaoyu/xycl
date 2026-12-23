@@ -114,6 +114,12 @@ pub fn build_chunk_mesh(
                         if let Some(c) = q.cull {
                             let nb = block_state_at(world, wx + c[0], wy + c[1], wz + c[2]);
                             if nb != 0 {
+                                let cur_name = models.table().block_name(state_id);
+                                let nb_name = models.table().block_name(nb);
+                                let same_fluid = matches!((cur_name, nb_name),
+                                    (Some("minecraft:water"), Some("minecraft:water"))
+                                    | (Some("minecraft:lava"), Some("minecraft:lava")));
+                                if same_fluid { continue; }
                                 let ngeom = cache
                                     .entry(nb)
                                     .or_insert_with(|| models.state_geometry(nb))
