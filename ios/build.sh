@@ -32,7 +32,6 @@ SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 xcrun --sdk iphoneos clang \
   -arch arm64 -miphoneos-version-min="$DEPLOY" -isysroot "$SDK" \
   -fobjc-arc -O2 -DNDEBUG \
-  -fapplication-extension=no \
   "$ROOT/ios/main.m" \
   "$ROOT/ios/XYCLAppDelegate.m" \
   "$ROOT/ios/XYCLHostViewController.m" \

@@ -116,7 +116,7 @@ struct Layer(*mut c_void);
 unsafe impl Send for Layer {}
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
-unsafe fn create_metal_surface(instance: &wgpu::Instance, layer: Layer) -> Result<wgpu::Surface, String> {
+unsafe fn create_metal_surface(instance: &wgpu::Instance, layer: Layer) -> Result<wgpu::Surface<'_>, String> {
     instance
         .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer.0))
         .map_err(|e| format!("创建 Metal 表面失败: {e}"))
