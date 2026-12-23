@@ -69,6 +69,10 @@ const CB_PLAY_PLAYER_POSITION: i32 = 74;
 const CB_PLAY_SET_EXPERIENCE: i32 = 106;
 const CB_PLAY_SET_HEALTH: i32 = 107;
 const CB_PLAY_SET_HELD_SLOT: i32 = 108;
+const CB_PLAY_PLAYER_ABILITIES: i32 = 66;
+const CB_PLAY_PLAYER_COMBAT_KILL: i32 = 70;
+const CB_PLAY_RESPAWN: i32 = 85;
+const CB_PLAY_GAME_EVENT: i32 = 40;
 const CB_PLAY_SYSTEM_CHAT: i32 = 125;
 const CB_PLAY_SET_CHUNK_CACHE_CENTER: i32 = 97;
 const CB_PLAY_SET_TIME: i32 = 116;
@@ -81,6 +85,7 @@ const SB_PLAY_CHAT_COMMAND: i32 = 7;
 const SB_PLAY_CHAT: i32 = 9;
 const SB_PLAY_CHUNK_BATCH_RECEIVED: i32 = 11;
 const SB_PLAY_CLIENT_TICK_END: i32 = 13;
+const SB_PLAY_CLIENT_COMMAND: i32 = 12;
 const SB_PLAY_PLAYER_ACTION: i32 = 41;
 const SB_PLAY_PUNCH: i32 = 46;
 const SB_PLAY_USE_ITEM_ON: i32 = 66;
@@ -122,6 +127,23 @@ struct Mining {
 enum State { Login, Configuration, Play }
 
 struct PendingKeys { a_to_b: [u8; 16], b_to_a: [u8; 16] }
+
+/// Player abilities as sent by the server (ClientboundPlayerAbilitiesPacket).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Abilities {
+    pub invulnerable: bool,
+    pub flying: bool,
+    pub can_fly: bool,
+    pub instabuild: bool,
+    pub flying_speed: f32,
+    pub walking_speed: f32,
+}
+
+impl Default for Abilities {
+    fn default() -> Self {
+        Self { invulnerable: false, flying: false, can_fly: false, instabuild: false, flying_speed: 0.05, walking_speed: 0.1 }
+    }
+}
 
 /// Offline-mode UUID bytes: MD5("OfflinePlayer:" + name) with version 3 / variant 2.
 pub fn offline_uuid_bytes(name: &str) -> [u8; 16] {
@@ -176,6 +198,12 @@ pub struct GameClient {
     day_time: i64,
     /// Block destruction animations reported by the server: entity id -> (pos, progress stage 0..9).
     block_destroying: std::collections::HashMap<i32, ([i32; 3], u8)>,
+    death_message: Option<String>,
+    abilities: Abilities,
+    game_mode: i32,
+    is_raining: bool,
+    rain_level: f32,
+    thunder_level: f32,
 }
 
 impl GameClient {
@@ -250,6 +278,12 @@ impl GameClient {
             game_time: 0,
             day_time: 6000,
             block_destroying: std::collections::HashMap::new(),
+            death_message: None,
+            abilities: Abilities::default(),
+            game_mode: 0,
+            is_raining: false,
+            rain_level: 0.0,
+            thunder_level: 0.0,
         };
         let (host, port) = split_host_port(addr);
         c.send_handshake(&host, port)?;
@@ -309,6 +343,24 @@ impl GameClient {
     pub fn game_time(&self) -> i64 { self.game_time }
     pub fn day_time(&self) -> i64 { self.day_time }
     pub fn chat(&self) -> &VecDeque<String> { &self.chat }
+    /// Death screen message, set by ClientboundPlayerCombatKillPacket and cleared on respawn.
+    pub fn death_message(&self) -> Option<&str> { self.death_message.as_deref() }
+    pub fn is_dead(&self) -> bool { self.death_message.is_some() }
+    pub fn abilities(&self) -> Abilities { self.abilities }
+    pub fn game_mode(&self) -> i32 { self.game_mode }
+    pub fn is_raining(&self) -> bool { self.is_raining }
+    pub fn rain_level(&self) -> f32 { self.rain_level }
+    pub fn thunder_level(&self) -> f32 { self.thunder_level }
+
+    /// Ask the server to respawn the player (ClientCommand PERFORM_RESPAWN).
+    pub fn respawn(&mut self) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("respawn can only be sent in play state".into()));
+        }
+        let mut w = Writer::new();
+        w.varint(0);
+        self.conn.send_packet(SB_PLAY_CLIENT_COMMAND, &w.into_vec())
+    }
 
     /// Send a chat message (or a command when the text starts with '/') to the server.
     pub fn send_chat(&mut self, message: &str) -> Result<()> {
@@ -604,7 +656,9 @@ impl GameClient {
                 Some((id, body)) => self.handle_packet(id, &body)?,
                 None => {
                     if self.state == State::Play && self.last_tick.elapsed() >= TICK_INTERVAL {
-                        self.tick_player()?;
+                        if !self.is_dead() {
+                            self.tick_player()?;
+                        }
                         self.conn.send_packet(SB_PLAY_CLIENT_TICK_END, &[])?;
                         self.last_tick = Instant::now();
                     }
@@ -953,6 +1007,63 @@ impl GameClient {
                 self.held_slot = r.read_varint()?;
                 Ok(())
             }
+            CB_PLAY_PLAYER_ABILITIES => {
+                let flags = r.read_u8()?;
+                let flying_speed = r.read_f32()?;
+                let walking_speed = r.read_f32()?;
+                self.abilities = Abilities {
+                    invulnerable: flags & 1 != 0,
+                    flying: flags & 2 != 0,
+                    can_fly: flags & 4 != 0,
+                    instabuild: flags & 8 != 0,
+                    flying_speed,
+                    walking_speed,
+                };
+                Ok(())
+            }
+            CB_PLAY_PLAYER_COMBAT_KILL => {
+                let _player_id = r.read_varint()?;
+                let message = read_component(r)?;
+                self.log(&format!("death message: {message}"));
+                if !message.trim().is_empty() {
+                    self.chat.push_back(message.clone());
+                    while self.chat.len() > 50 { self.chat.pop_front(); }
+                }
+                self.death_message = Some(message);
+                self.health = 0.0;
+                self.mining = None;
+                Ok(())
+            }
+            CB_PLAY_RESPAWN => {
+                let (dimension, game_type) = read_spawn_info(r)?;
+                let _data_kept = r.read_u8()?;
+                self.log(&format!("respawn dimension={dimension} game_mode={game_type}"));
+                self.dimension = Some(dimension);
+                self.game_mode = game_type;
+                self.death_message = None;
+                self.health = 20.0;
+                self.food = 20;
+                self.world = World::default();
+                self.entities = Entities::default();
+                self.block_destroying.clear();
+                self.mining = None;
+                self.last_hit = None;
+                self.last_sent = None;
+                Ok(())
+            }
+            CB_PLAY_GAME_EVENT => {
+                let event = r.read_u8()?;
+                let param = r.read_f32()?;
+                match event {
+                    1 => self.is_raining = true,
+                    2 => { self.is_raining = false; self.rain_level = 0.0; self.thunder_level = 0.0; }
+                    3 => self.game_mode = param as i32,
+                    7 => self.rain_level = param.clamp(0.0, 1.0),
+                    8 => self.thunder_level = param.clamp(0.0, 1.0),
+                    _ => {}
+                }
+                Ok(())
+            }
             CB_PLAY_ADD_ENTITY => self.entities.add(r),
             CB_PLAY_REMOVE_ENTITIES => self.entities.remove_all(r),
             CB_PLAY_MOVE_ENTITY_POS => self.entities.move_pos(r, false),
@@ -1014,15 +1125,7 @@ impl GameClient {
                 let _reduced_debug = r.read_bool()?;
                 let _show_death_screen = r.read_bool()?;
                 let _limited_crafting = r.read_bool()?;
-                let _dimension_type = r.read_varint()?;
-                let dimension = r.read_utf(32767)?;
-                let _game_type = r.read_varint()?;
-                let previous_game_type = r.read_varint()?;
-                let _previous_game_type = if previous_game_type == 0 { None } else { Some(previous_game_type - 1) };
-                let _is_flat = r.read_bool()?;
-                if r.read_bool()? { let _death_dimension = r.read_utf(32767)?; let _death_pos = r.read_i64()?; }
-                let _portal_cooldown = r.read_varint()?;
-                let _sea_level = r.read_varint()?;
+                let (dimension, _game_type) = read_spawn_info(r)?;
                 let _online_mode = r.read_bool()?;
                 let _enforces_secure_chat = r.read_bool()?;
                 self.player_id = Some(player_id);
@@ -1041,6 +1144,25 @@ impl GameClient {
             other => { self.log(&format!("ignoring play packet id {other} ({} bytes)", r.remaining())); Ok(()) }
         }
     }
+}
+
+/// CommonPlayerSpawnInfo (26.4): dimension type holder id, dimension id,
+/// game mode, optional previous game mode, flat flag, optional last death
+/// location, portal cooldown and sea level. Returns (dimension, game_mode).
+fn read_spawn_info(r: &mut Reader<'_>) -> Result<(String, i32)> {
+    let _dimension_type = r.read_varint()?;
+    let dimension = r.read_utf(32767)?;
+    let game_type = r.read_varint()?;
+    let previous_game_type = r.read_varint()?;
+    let _previous_game_type = if previous_game_type == 0 { None } else { Some(previous_game_type - 1) };
+    let _is_flat = r.read_bool()?;
+    if r.read_bool()? {
+        let _death_dimension = r.read_utf(32767)?;
+        let _death_pos = r.read_i64()?;
+    }
+    let _portal_cooldown = r.read_varint()?;
+    let _sea_level = r.read_varint()?;
+    Ok((dimension, game_type))
 }
 
 fn split_host_port(addr: &str) -> (String, u16) {
@@ -1095,6 +1217,25 @@ mod tests {
         let b = offline_uuid_bytes("Steve");
         let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
         assert_eq!(hex, "5627dd98e6be3c21b8a8e92344183641");
+    }
+
+    #[test]
+    fn spawn_info_reads_dimension_and_game_mode() {
+        let mut w = Writer::new();
+        w.varint(0);
+        w.utf("minecraft:overworld");
+        w.varint(1);
+        w.varint(0);
+        w.bool(false);
+        w.bool(false);
+        w.varint(0);
+        w.varint(63);
+        let bytes = w.into_vec();
+        let mut r = Reader::new(&bytes);
+        let (dim, mode) = read_spawn_info(&mut r).unwrap();
+        assert_eq!(dim, "minecraft:overworld");
+        assert_eq!(mode, 1);
+        assert_eq!(r.remaining(), 0);
     }
 }
 

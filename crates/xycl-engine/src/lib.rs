@@ -28,6 +28,8 @@ struct Status {
     exp_level: i32,
     exp_progress: f32,
     chat: Vec<String>,
+    dead: bool,
+    death_message: String,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -45,6 +47,8 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     exp_level: 0,
     exp_progress: 0.0,
     chat: Vec::new(),
+    dead: false,
+    death_message: String::new(),
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -310,6 +314,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut mining_was = false;
     let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
     let mut last_outline: Option<[i32; 3]> = None;
+    let mut dead_since: Option<Instant> = None;
+    let mut respawn_sent = false;
     let mut opaque = Vec::new();
     let mut translucent = Vec::new();
     let aspect = config.width as f32 / config.height.max(1) as f32;
@@ -318,6 +324,22 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         let frame_start = Instant::now();
         if let Err(e) = client.run_for(Duration::from_millis(12)) {
             return Err(format!("连接中断: {e}"));
+        }
+        // 死亡后显示死亡信息，1.5 秒后自动发送重生请求并等待服务器 Respawn 包。
+        if let Some(message) = client.death_message().map(str::to_string) {
+            if !respawn_sent {
+                let since = *dead_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(1500) {
+                    if client.respawn().is_ok() {
+                        respawn_sent = true;
+                    }
+                }
+            }
+            status_with(|s| { s.dead = true; s.death_message = message; });
+        } else if respawn_sent || dead_since.is_some() {
+            dead_since = None;
+            respawn_sent = false;
+            status_with(|s| { s.dead = false; s.death_message.clear(); });
         }
         if let Ok(mut queue) = CHAT_QUEUE.lock() {
             for text in queue.drain(..) {
@@ -721,6 +743,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
         s.uses = 0; s.destroyed = 0; s.health = 20.0; s.food = 20; s.held_slot = 0;
         s.exp_level = 0; s.exp_progress = 0.0; s.chat.clear();
+        s.dead = false; s.death_message.clear();
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -748,10 +771,10 @@ pub extern "C" fn xycl_game_stop() {
 /// 查询会话状态：{"running":bool,"error":string|null,"connected":bool,"chunks":n,"meshed":n,"frames":n}。
 #[no_mangle]
 pub extern "C" fn xycl_game_status() -> *mut c_char {
-    let (error, connected, chunks, meshed, frames, blocks, uses, destroyed, health, food, held_slot, exp_level, exp_progress, chat) = match STATUS.lock() {
+    let (error, connected, chunks, meshed, frames, blocks, uses, destroyed, health, food, held_slot, exp_level, exp_progress, chat, dead, death_message) = match STATUS.lock() {
         Ok(s) => (s.error.clone(), s.connected, s.chunks, s.meshed, s.frames, s.blocks, s.uses, s.destroyed,
-                  s.health, s.food, s.held_slot, s.exp_level, s.exp_progress, s.chat.clone()),
-        Err(_) => (Some("status unavailable".into()), false, 0, 0, 0, 0, 0, 0, 20.0, 20, 0, 0, 0.0, Vec::new()),
+                  s.health, s.food, s.held_slot, s.exp_level, s.exp_progress, s.chat.clone(), s.dead, s.death_message.clone()),
+        Err(_) => (Some("status unavailable".into()), false, 0, 0, 0, 0, 0, 0, 20.0, 20, 0, 0, 0.0, Vec::new(), false, String::new()),
     };
     cstring(serde_json::json!({
         "running": ACTIVE.load(Ordering::SeqCst),
@@ -769,6 +792,8 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "expLevel": exp_level,
         "expProgress": exp_progress,
         "chat": chat,
+        "dead": dead,
+        "deathMessage": death_message,
     })
     .to_string())
 }

@@ -29,6 +29,8 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   方块破坏进度：解析 26.4 `ClientboundBlockDestructionPacket`（其他玩家）与自身挖掘计时，用 `destroy_stage_*` 纹理生成外扩裂纹叠加层并在渲染末尾混合绘制（`build_crack_mesh` / `upload_overlay`）。
   区块脏标记：新增区块、方块修改、光照更新只标记相关区块（含相邻区块），引擎按批增量重建网格（`build_chunks_mesh` + 复用状态几何缓存，`examples/incremental_test` 验证增量结果与全量一致）。
   方块选择框：渲染器新增线框管线（`upload_outline`），联机/单机按准心射线命中方块绘制 12 条边线框。
+  死亡与重生：解析 `ClientboundPlayerAbilitiesPacket` / `ClientboundPlayerCombatKillPacket` / `ClientboundGameEventPacket` / `ClientboundRespawnPacket`，
+  死亡时引擎自动发送 `ClientCommand` 重生请求（1.5 秒后）并重置世界与实体数据，iOS HUD 绘制死亡覆盖层（`examples/death_test` 在本机离线服验证）。
  - 进行中：实体贴图渲染与动画、背包/容器与物品组件、声音与粒子、iOS 真机验证。
 
 ## 构建与测试

@@ -22,6 +22,8 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, assign) NSInteger expLevel;
 @property (nonatomic, assign) NSInteger heldSlot;
 @property (nonatomic, copy) NSArray<NSString *> *chatLines;
+@property (nonatomic, assign) BOOL dead;
+@property (nonatomic, copy) NSString *deathMessage;
 @end
 
 @interface XYCLGameView ()
@@ -83,6 +85,10 @@ static const CGFloat kJoyRadius = 46.0;
     if ([v isKindOfClass:[NSNumber class]]) self.hud.heldSlot = [v integerValue];
     v = status[@"chat"];
     if ([v isKindOfClass:[NSArray class]]) self.hud.chatLines = v;
+    v = status[@"dead"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.dead = [v boolValue];
+    v = status[@"deathMessage"];
+    if ([v isKindOfClass:[NSString class]]) self.hud.deathMessage = v;
 }
 
 - (void)buildControls {
@@ -336,6 +342,8 @@ static const CGFloat kJoyRadius = 46.0;
 @synthesize expLevel = _expLevel;
 @synthesize heldSlot = _heldSlot;
 @synthesize chatLines = _chatLines;
+@synthesize dead = _dead;
+@synthesize deathMessage = _deathMessage;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -350,6 +358,8 @@ static const CGFloat kJoyRadius = 46.0;
         _expLevel = 0;
         _heldSlot = 0;
         _chatLines = @[];
+        _dead = NO;
+        _deathMessage = @"";
     }
     return self;
 }
@@ -360,6 +370,8 @@ static const CGFloat kJoyRadius = 46.0;
 - (void)setExpLevel:(NSInteger)expLevel { _expLevel = expLevel; [self setNeedsDisplay]; }
 - (void)setHeldSlot:(NSInteger)heldSlot { _heldSlot = heldSlot; [self setNeedsDisplay]; }
 - (void)setChatLines:(NSArray<NSString *> *)chatLines { _chatLines = [chatLines copy] ?: @[]; [self setNeedsDisplay]; }
+- (void)setDead:(BOOL)dead { if (_dead != dead) { _dead = dead; [self setNeedsDisplay]; } }
+- (void)setDeathMessage:(NSString *)deathMessage { _deathMessage = [deathMessage copy] ?: @""; [self setNeedsDisplay]; }
 
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -475,7 +487,35 @@ static const CGFloat kJoyRadius = 46.0;
             y += lineH;
         }
     }
+
+    // 死亡界面
+    if (self.dead) {
+        [[UIColor colorWithRed:0.45 green:0.0 blue:0.0 alpha:0.55] setFill];
+        UIRectFill(bounds);
+        NSString *title = @"你死了！";
+        NSDictionary *titleAttrs = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:MAX(28.0, MIN(48.0, w * 0.07))],
+            NSForegroundColorAttributeName: [UIColor whiteColor]
+        };
+        CGSize titleSize = [title sizeWithAttributes:titleAttrs];
+        [title drawInRect:CGRectMake(cx - titleSize.width * 0.5, cy - titleSize.height - 12.0, titleSize.width, titleSize.height) withAttributes:titleAttrs];
+        if (self.deathMessage.length > 0) {
+            NSDictionary *msgAttrs = @{
+                NSFontAttributeName: [UIFont systemFontOfSize:MAX(14.0, MIN(20.0, w * 0.032))],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.95]
+            };
+            NSString *msg = [self.deathMessage stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+            CGSize msgSize = [msg sizeWithAttributes:msgAttrs];
+            [msg drawInRect:CGRectMake(MAX(8.0, cx - msgSize.width * 0.5), cy + 4.0, MIN(msgSize.width, w - 16.0), msgSize.height) withAttributes:msgAttrs];
+        }
+        NSString *hint = @"即将自动重生…";
+        NSDictionary *hintAttrs = @{
+            NSFontAttributeName: [UIFont systemFontOfSize:MAX(12.0, MIN(16.0, w * 0.026))],
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.8]
+        };
+        CGSize hintSize = [hint sizeWithAttributes:hintAttrs];
+        [hint drawInRect:CGRectMake(cx - hintSize.width * 0.5, cy + 44.0, hintSize.width, hintSize.height) withAttributes:hintAttrs];
+    }
 }
 
 @end
-
