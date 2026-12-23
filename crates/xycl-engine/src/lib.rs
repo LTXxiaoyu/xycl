@@ -378,7 +378,7 @@ fn run_local_loop(
     depth_view: &wgpu::TextureView,
     solid_states: Vec<bool>,
 ) -> Result<(), String> {
-    use xycl_game::local::{raycast, LocalWorld, TerrainIds};
+    use xycl_game::local::{ensure_around, raycast, LocalWorld, TerrainIds};
     use xycl_game::Player;
     use xycl_render::blockstate::BlockStateTable;
     let table = BlockStateTable::load();
@@ -406,10 +406,20 @@ fn run_local_loop(
     let aspect = config.width as f32 / config.height.max(1) as f32;
     status_with(|s| { s.connected = true; s.chunks = chunks_total; s.meshed = 0; });
     let mut last_frame = Instant::now();
+    let mut last_recenter = Instant::now();
+    let mut chunks_total = chunks_total;
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
         let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
         last_frame = frame_start;
+        if last_recenter.elapsed() >= Duration::from_millis(500) {
+            last_recenter = Instant::now();
+            let center = ((player.position[0].floor() as i32) >> 4, (player.position[2].floor() as i32) >> 4);
+            if ensure_around(&mut world, &ids, center, 2) {
+                chunks_total = world.chunks.len() as u64;
+                remesh = true;
+            }
+        }
         if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
         if remesh {
             let meshes = build_world_mesh(&world, models, atlas);

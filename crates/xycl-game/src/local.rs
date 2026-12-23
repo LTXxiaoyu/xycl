@@ -126,6 +126,25 @@ impl LocalWorld {
     }
 }
 
+/// Generate missing chunks in a (2*radius+1)^2 window around the center chunk and
+/// drop chunks farther away. Returns true when the set of chunks changed.
+pub fn ensure_around(world: &mut World, ids: &TerrainIds, center: (i32, i32), radius: i32) -> bool {
+    let mut changed = false;
+    for cz in (center.1 - radius)..=(center.1 + radius) {
+        for cx in (center.0 - radius)..=(center.0 + radius) {
+            if !world.chunks.contains_key(&(cx, cz)) {
+                world.chunks.insert((cx, cz), generate_chunk(cx, cz, ids));
+                changed = true;
+            }
+        }
+    }
+    let before = world.chunks.len();
+    world.chunks.retain(|(cx, cz), _| (*cx - center.0).abs() <= radius + 1 && (*cz - center.1).abs() <= radius + 1);
+    if world.chunks.len() != before { changed = true; }
+    world.center = Some(center);
+    changed
+}
+
 /// Voxel DDA raycast against non-air blocks. Returns (x, y, z, face) where face uses the
 /// protocol order DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5.
 pub fn raycast(world: &World, origin: [f64; 3], dir: [f64; 3], max_dist: f64) -> Option<(i32, i32, i32, i32)> {
