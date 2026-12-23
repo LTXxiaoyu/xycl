@@ -5,6 +5,10 @@ on:
 
 jobs:
   probe:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-13, macos-14, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - run: echo probe-ok
