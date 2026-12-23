@@ -635,6 +635,13 @@ impl BlockModels {
             }
         }
 
+        // Fluids are rendered procedurally in 26.4 (their JSON models carry no elements),
+        // so always replace whatever was baked with our own fluid cube.
+        let path = block_name.strip_prefix("minecraft:").unwrap_or(&block_name);
+        if let Some(fluid) = fluid_quads(path) {
+            quads = fluid;
+        }
+
         let translucent = block_name.contains("water")
             || block_name.contains("portal")
             || block_name.contains("slime")
@@ -647,6 +654,40 @@ impl BlockModels {
         self.geometry.insert(state_id, g.clone());
         g
     }
+}
+
+/// Fallback fluid cube for blocks whose model carries no elements (26.4 renders fluids procedurally).
+fn fluid_quads(path: &str) -> Option<Vec<Quad>> {
+    let (texture, tint) = if path == "water" || path.starts_with("water_") {
+        ("minecraft:block/water_still", 2)
+    } else if path == "lava" || path.starts_with("lava_") {
+        ("minecraft:block/lava_still", -1)
+    } else {
+        return None;
+    };
+    let from = [0.0f32, 0.0, 0.0];
+    let to = [16.0f32, 14.0, 16.0];
+    let mut quads = Vec::new();
+    for dir in [FaceDir::Down, FaceDir::Up, FaceDir::North, FaceDir::South, FaceDir::West, FaceDir::East] {
+        let r = dir.default_uv(from, to);
+        let (min_u, max_u) = (r[0].min(r[2]) / 16.0, r[0].max(r[2]) / 16.0);
+        let (min_v, max_v) = (r[1].min(r[3]) / 16.0, r[1].max(r[3]) / 16.0);
+        let mut uvs = [[0.0f32; 2]; 4];
+        for i in 0..4 {
+            let u = if i == 0 || i == 1 { min_u } else { max_u };
+            let v = if i == 0 || i == 3 { min_v } else { max_v };
+            uvs[i] = [u, v];
+        }
+        quads.push(Quad {
+            positions: dir.vertices(from, to),
+            uvs,
+            normal: dir.normal(),
+            texture: texture.to_string(),
+            cull: Some(dir.vec()),
+            tint,
+        });
+    }
+    Some(quads)
 }
 
 fn is_transparent_name(name: &str) -> bool {
