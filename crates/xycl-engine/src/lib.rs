@@ -223,6 +223,28 @@ impl LocalInventory {
         }
         if c.count > 0 { self.cursor = Some(c); }
     }
+
+    /// 把物品放入背包（先合并同类堆，再找空槽：主背包 9..=35 后快捷栏 36..=44）。
+    fn add(&mut self, item: &str, state: u32, count: i32) {
+        let mut left = count;
+        for i in 9..=44 {
+            if left <= 0 { break; }
+            if let Some(s) = &mut self.slots[i] {
+                if s.item == item && s.state == state && s.count < 64 {
+                    let moved = (64 - s.count).min(left);
+                    s.count += moved;
+                    left -= moved;
+                }
+            }
+        }
+        for i in (36..=44).chain(9..=35) {
+            if left <= 0 { break; }
+            if self.slots[i].is_none() {
+                self.slots[i] = Some(LocalStack { item: item.to_string(), state, count: left });
+                left = 0;
+            }
+        }
+    }
 }
 
 fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Option<(String, String, i32)>) {
@@ -912,9 +934,15 @@ fn run_local_loop(
             if mining_timer >= 0.25 {
                 mining_timer = 0.0;
                 if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {
-                    if world.set_block_state(hx, hy, hz, 0) {
+                    let broken = world.block_state(hx, hy, hz);
+                    if broken != 0 && world.set_block_state(hx, hy, hz, 0) {
                         record_edit(&mut edits, hx, hy, hz, 0);
                         destroyed += 1;
+                        if let Some(name) = table.block_name(broken) {
+                            if xycl_game::builtin::item_id(name).is_some() {
+                                inventory.add(name, broken, 1);
+                            }
+                        }
                     }
                 }
             }
@@ -1222,5 +1250,17 @@ mod tests {
         assert_eq!(inv.cursor.as_ref().map(|s| s.count), Some(6));
         inv.return_cursor();
         assert!(inv.cursor.is_none());
+    }
+
+    #[test]
+    fn local_inventory_add_merges_then_fills_empty() {
+        let mut inv = LocalInventory::new(&[("minecraft:dirt".to_string(), 10)]);
+        inv.add("minecraft:dirt", 10, 40);
+        assert_eq!(inv.slots[37].as_ref().map(|s| s.count), Some(40));
+        inv.add("minecraft:dirt", 10, 30);
+        assert_eq!(inv.slots[37].as_ref().map(|s| s.count), Some(64));
+        assert_eq!(inv.slots[38].as_ref().map(|s| s.count), Some(6));
+        inv.add("minecraft:glass", 0, 5);
+        assert_eq!(inv.slots[39].as_ref().map(|s| s.item.as_str()), Some("minecraft:glass"));
     }
 }
