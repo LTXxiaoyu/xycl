@@ -93,6 +93,17 @@ struct LocalSave {
     /// x, y, z, block state id
     #[serde(default)]
     blocks: Vec<[i64; 4]>,
+    /// 背包物品（槽位、物品名、方块状态、数量）
+    #[serde(default)]
+    inventory: Vec<LocalSaveStack>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+struct LocalSaveStack {
+    slot: i64,
+    item: String,
+    state: i64,
+    count: i64,
 }
 
 fn local_save_path(game_dir: &str) -> std::path::PathBuf {
@@ -783,6 +794,14 @@ fn run_local_loop(
         .ok()
         .and_then(|t| serde_json::from_str::<LocalSave>(&t).ok())
         .unwrap_or_default();
+    if !save.inventory.is_empty() {
+        inventory.slots = vec![None; 46];
+        for s in &save.inventory {
+            if (0..46).contains(&s.slot) {
+                inventory.slots[s.slot as usize] = Some(LocalStack { item: s.item.clone(), state: s.state as u32, count: s.count as i32 });
+            }
+        }
+    }
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let local = LocalWorld::new(ids, 2);
     let spawn = local.spawn_point();
@@ -1000,18 +1019,24 @@ fn run_local_loop(
             std::thread::sleep(Duration::from_millis(16) - elapsed);
         }
     }
-    save_local_world(&save_path, &player, yaw, pitch, &edits);
+    {
+        let inv_save: Vec<LocalSaveStack> = inventory.slots.iter().enumerate().filter_map(|(i, s)| {
+            s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64 })
+        }).collect();
+        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save);
+    }
     Ok(())
 }
 
-/// 将单机世界（玩家位置/视角与方块修改）写入 JSON 存档。
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]]) {
+/// 将单机世界（玩家位置/视角、方块修改与背包）写入 JSON 存档。
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let out = LocalSave {
         player: [player.position[0], player.position[1], player.position[2], yaw as f64, pitch as f64],
         blocks: edits.to_vec(),
+        inventory: inventory.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -1216,11 +1241,13 @@ mod tests {
         let path = dir.join("saves").join("xycl_local.json");
         let player = xycl_game::Player::new([1.5, 70.0, -2.5], 0.0, 0.0);
         let edits = vec![[1, 69, -3, 10]];
-        save_local_world(&path, &player, 45.0, -10.0, &edits);
+        let inventory = vec![LocalSaveStack { slot: 36, item: "minecraft:dirt".to_string(), state: 10, count: 64 }];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
         assert_eq!(parsed.player, [1.5, 70.0, -2.5, 45.0, -10.0]);
+        assert_eq!(parsed.inventory, inventory);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
