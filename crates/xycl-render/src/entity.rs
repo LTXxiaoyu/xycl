@@ -374,6 +374,8 @@ pub fn build_entity_mesh(
     for e in entities.values() {
         if e.shared_flags & 0x10 != 0 { continue; }
         let kind = kind_name(e.kind);
+        // Dropped items are drawn as icon billboards by the engine, not as box models.
+        if kind.as_deref() == Some("minecraft:item") { continue; }
         let key = kind.as_deref().filter(|k| atlas.has(k) && model_for(k).is_some());
         let light = world_light(world, e.pos);
         let (x, y, z) = (e.pos[0] as f32, e.pos[1] as f32, e.pos[2] as f32);
@@ -498,7 +500,7 @@ mod tests {
     #[test]
     fn build_entity_mesh_produces_faces() {
         let mut entities = HashMap::new();
-        entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false });
+        entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None });
         let world = World::default();
         let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("minecraft:zombie".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         let verts = build_entity_mesh(&entities, &|_| Some("minecraft:zombie".to_string()), &atlas, &world, 0.0);

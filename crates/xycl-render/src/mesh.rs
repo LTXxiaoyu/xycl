@@ -240,6 +240,57 @@ pub fn build_particle_mesh(particles: &[xycl_game::Particle], atlas: &Atlas, yaw
     out
 }
 
+/// World-space billboard sprites for dropped item entities, sampled from the icon atlas.
+pub fn build_item_sprite_mesh(
+    entities: &HashMap<i32, xycl_game::Entity>,
+    kinds: &dyn Fn(i32) -> Option<String>,
+    icons: &crate::icons::IconAtlas,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    time: f32,
+) -> Vec<Vertex> {
+    let yaw = yaw_deg.to_radians();
+    let pitch = pitch_deg.to_radians();
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let forward = [-sy * cp, -sp, cy * cp];
+    let right = [-cy, 0.0, -sy];
+    let up = [
+        right[1] * forward[2] - right[2] * forward[1],
+        right[2] * forward[0] - right[0] * forward[2],
+        right[0] * forward[1] - right[1] * forward[0],
+    ];
+    let mut out = Vec::new();
+    for e in entities.values() {
+        if kinds(e.kind).as_deref() != Some("minecraft:item") { continue; }
+        let Some((item_id, count)) = e.item else { continue };
+        if count <= 0 { continue; }
+        let Some(name) = xycl_game::builtin::item_name(item_id) else { continue };
+        let Some([cx, cy_cell]) = icons.cells.get(name).copied() else { continue };
+        let u0 = cx as f32 * icons.cell as f32 / icons.width.max(1) as f32;
+        let v0 = cy_cell as f32 * icons.cell as f32 / icons.height.max(1) as f32;
+        let u1 = (cx + 1) as f32 * icons.cell as f32 / icons.width.max(1) as f32;
+        let v1 = (cy_cell + 1) as f32 * icons.cell as f32 / icons.height.max(1) as f32;
+        let h = 0.14f64;
+        let bob = ((time * 2.5) + e.id as f32 * 0.7).sin() as f64 * 0.05;
+        let cx_p = e.pos[0];
+        let cy_p = e.pos[1] + 0.18 + bob;
+        let cz_p = e.pos[2];
+        let corner = |sr: f64, su: f64| -> [f32; 3] {
+            [
+                (cx_p + right[0] as f64 * sr + up[0] as f64 * su) as f32,
+                (cy_p + right[1] as f64 * sr + up[1] as f64 * su) as f32,
+                (cz_p + right[2] as f64 * sr + up[2] as f64 * su) as f32,
+            ]
+        };
+        let v = [corner(-h, -h), corner(h, -h), corner(h, h), corner(-h, h)];
+        let uvs = [[u0, v1], [u1, v1], [u1, v0], [u0, v0]];
+        for i in [0usize, 1, 2, 0, 2, 3] {
+            out.push(Vertex { pos: v[i], uv: uvs[i], color: [1.0, 1.0, 1.0], light: [1.0, 1.0] });
+        }
+    }
+    out
+}
 /// Wireframe outline (12 edges) around one block, slightly expanded to avoid z-fighting.
 pub fn build_block_outline(pos: [i32; 3]) -> Vec<Vertex> {
     let eps = 0.004f32;

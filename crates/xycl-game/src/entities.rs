@@ -30,6 +30,8 @@ pub struct Entity {
     pub swing_ticks: u8,
     /// True when the offhand arm is the one swinging.
     pub swing_offhand: bool,
+    /// For item entities (SynchedEntityData index 8): (item registry id, count).
+    pub item: Option<(u32, i32)>,
 }
 
 #[derive(Default)]
@@ -97,7 +99,7 @@ impl Entities {
             id, uuid, kind, pos: [x, y, z], goal_pos: [x, y, z], velocity,
             yaw, goal_yaw: yaw, pitch, goal_pitch: pitch, head_yaw, goal_head_yaw: head_yaw,
             on_ground: false, hurt_ticks: 0, death_ticks: 0,
-            shared_flags: 0, swing_ticks: 0, swing_offhand: false,
+            shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None,
         });
         Ok(())
     }
@@ -227,24 +229,39 @@ impl Entities {
 
     /// ClientboundSetEntityData (play id 102): int entity id, then entries of
     /// u8 index (0xFF terminates), VarInt serializer id and serializer value.
-    /// Index 0 is the entity shared-flags byte; once parsed the rest is skipped.
+    /// Index 0 is the entity shared-flags byte; index 8 on item entities is the held
+    /// ItemStack (serializer 7). Unknown serializers stop parsing the rest of the packet.
     pub fn set_entity_data(&mut self, r: &mut Reader<'_>) -> Result<()> {
         let id = r.read_varint()?;
         loop {
             let index = r.read_u8()?;
             if index == 0xFF { break; }
             let serializer = r.read_varint()?;
-            if index == 0 && serializer == 0 {
-                let flags = r.read_u8()?;
-                if let Some(e) = self.map.get_mut(&id) { e.shared_flags = flags; }
-                break;
-            }
             match serializer {
-                0 => { r.read_u8()?; }
+                0 => {
+                    let flags = r.read_u8()?;
+                    if index == 0 {
+                        if let Some(e) = self.map.get_mut(&id) { e.shared_flags = flags; }
+                    }
+                }
                 1 | 12 | 14 | 15 | 19 | 20 | 42 | 43 => { r.read_varint()?; }
                 2 => { r.read_varlong()?; }
                 3 => { r.read_f32()?; }
                 4 => { r.read_utf(32767)?; }
+                7 => {
+                    if index == 8 {
+                        match crate::items::read_item_stack(r) {
+                            Ok(stack) => {
+                                if let Some(e) = self.map.get_mut(&id) {
+                                    e.item = if stack.is_empty() { None } else { Some((stack.item_id as u32, stack.count)) };
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    } else {
+                        break;
+                    }
+                }
                 8 => { r.read_bool()?; }
                 _ => break,
             }
@@ -433,5 +450,17 @@ mod tests {
         assert_eq!(ents.map.get(&1).unwrap().swing_ticks, 4);
         ents.animate(&mut Reader::new(&[1u8, 2])).unwrap();
         assert_eq!(ents.map.get(&1).unwrap().swing_ticks, 4);
+    }
+    #[test]
+    fn entity_data_reads_item_stack_at_index_8() {
+        let mut ents = Entities::default();
+        let pkt = add_packet();
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        // entity 1: index 8, serializer 7 (item stack): count 3, item id 2, empty patch, terminator
+        ents.set_entity_data(&mut Reader::new(&[1u8, 8, 7, 3, 2, 0, 0, 255])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().item, Some((2, 3)));
+        // empty stack clears the tracked item
+        ents.set_entity_data(&mut Reader::new(&[1u8, 8, 7, 0, 255])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().item, None);
     }
 }

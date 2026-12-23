@@ -734,6 +734,15 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             anim_start.elapsed().as_secs_f32(),
         );
         renderer.upload_entities(&gpu, &entity_verts);
+        let item_verts = xycl_render::mesh::build_item_sprite_mesh(
+            client.entities(),
+            &|kind| client.entity_type_name(kind as u32).map(String::from).or_else(|| xycl_game::builtin::entity_type_name(kind as u32).map(String::from)),
+            &icon_atlas,
+            yaw,
+            pitch,
+            anim_start.elapsed().as_secs_f32(),
+        );
+        renderer.upload_item_sprites(&gpu, &item_verts);
         let cracks = client.active_cracks();
         let particles_present = !client.particles().is_empty();
         if cracks != last_cracks || particles_present || last_particles_present {

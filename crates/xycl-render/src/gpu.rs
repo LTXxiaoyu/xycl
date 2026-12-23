@@ -95,6 +95,31 @@ struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
 }
 "#;
 
+const ITEM_WORLD_SHADER: &str = r#"
+struct Camera { view_proj: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
+@group(0) @binding(0) var<uniform> camera: Camera;
+@group(0) @binding(1) var icon_tex: texture_2d<f32>;
+@group(0) @binding(2) var icon_sampler: sampler;
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec3<f32>,
+};
+struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec3<f32> };
+@vertex fn vs(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip = camera.view_proj * vec4<f32>(in.pos, 1.0);
+    out.uv = in.uv;
+    out.color = in.color;
+    return out;
+}
+@fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(icon_tex, icon_sampler, in.uv);
+    if (c.a < 0.1) { discard; }
+    return vec4<f32>(c.rgb * in.color, c.a);
+}
+"#;
+
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -149,8 +174,10 @@ pub struct WorldRenderer {
     hand_uniform_buffer: wgpu::Buffer,
     hand: Option<(wgpu::Buffer, u32)>,
     item_pipeline: wgpu::RenderPipeline,
+    item_world_pipeline: wgpu::RenderPipeline,
     icon_bind_group: Option<wgpu::BindGroup>,
     hand_item: Option<(wgpu::Buffer, u32)>,
+    item_sprites: Option<(wgpu::Buffer, u32)>,
 }
 
 struct ChunkBuffers {
@@ -295,6 +322,28 @@ fn make_item_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, form
     })
 }
 
+fn make_item_world_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("item-world"),
+        source: wgpu::ShaderSource::Wgsl(ITEM_WORLD_SHADER.into()),
+    });
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x3],
+    };
+    let targets = [Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("item-world"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: "vs", compilation_options: Default::default(), buffers: &[vertex_layout] },
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: "fs", compilation_options: Default::default(), targets: &targets }),
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, strip_index_format: None, front_face: wgpu::FrontFace::Ccw, cull_mode: None, unclipped_depth: false, polygon_mode: wgpu::PolygonMode::Fill, conservative: false },
+        depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::LessEqual, stencil: wgpu::StencilState::default(), bias: wgpu::DepthBiasState::default() }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    })
+}
 fn make_sky_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -458,6 +507,7 @@ impl WorldRenderer {
         let outline_pipeline = make_outline_pipeline(device, &pipeline_layout, format);
         let sky_pipeline = make_sky_pipeline(device, &pipeline_layout, format);
         let item_pipeline = make_item_pipeline(device, &pipeline_layout, format);
+        let item_world_pipeline = make_item_world_pipeline(device, &pipeline_layout, format);
         let hand_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("hand-camera"),
             size: 96,
@@ -496,8 +546,10 @@ impl WorldRenderer {
             hand_uniform_buffer,
             hand: None,
             item_pipeline,
+            item_world_pipeline,
             icon_bind_group: None,
             hand_item: None,
+            item_sprites: None,
         }
     }
 
@@ -725,6 +777,11 @@ impl WorldRenderer {
         self.hand_item = Self::upload(&gpu.device, &gpu.queue, vertices, "hand-item");
     }
 
+    /// Replace world-space billboard sprites for dropped item entities (icon atlas).
+    pub fn upload_item_sprites(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
+        self.item_sprites = Self::upload(&gpu.device, &gpu.queue, vertices, "item-sprites");
+    }
+
     pub fn render(
         &self,
         gpu: &Gpu,
@@ -806,6 +863,13 @@ impl WorldRenderer {
             if self.entity_bind_group.is_some() {
                 pass.set_bind_group(0, &self.bind_group, &[]);
             }
+        }
+        if let (Some((buf, count)), Some(bg)) = (&self.item_sprites, &self.icon_bind_group) {
+            pass.set_pipeline(&self.item_world_pipeline);
+            pass.set_bind_group(0, bg, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..*count, 0..1);
+            pass.set_bind_group(0, &self.bind_group, &[]);
         }
         if let Some((buf, count)) = &self.translucent {
             pass.set_pipeline(&self.translucent_pipeline);
