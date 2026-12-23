@@ -35,7 +35,9 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
 - 物品图标与快捷栏：`xycl-render/src/icons.rs` 从 client.jar 的 `item/`、`block/` 纹理或 26.4 `items/<name>.json` 物品模型定义解析每个内置物品的 16x16 图标，
   打包成 2048x864 的 32px 图标图集，引擎启动时写出 `<gameDirectory>/xycl_item_icons.png` 与 `xycl_item_icons.json`；
   状态 JSON 新增 `hotbar`（各格物品 id/名称/数量），iOS HUD 在快捷栏格内绘制图标与堆叠数字（`examples/item_icons` 生成并检查图集，1594/1686 物品有图标）。
-- 进行中：容器界面、声音与粒子、iOS 真机验证。
+ - 粒子：解析 26.4 `ClientboundLevelParticlesPacket`（含 `RandomizationType` 三种散布模式与 block/dust/item/trail 等带负载类型），
+   `xycl-game/src/particles.rs` 本地模拟粒子寿命/重力/阻力；`build_particle_mesh` 生成相机朝向 billboard，引擎与裂纹共用叠加层上传（`examples/particle_test` + RCON `/particle` 离线服验证）。
+ - 进行中：容器界面、声音、iOS 真机验证。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），
   `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛），
   行走肢体摆动与头部转向/俯仰动画由实体速度与视角驱动；未知类型保留 uuid 色调盒；渲染器新增实体图集绑定

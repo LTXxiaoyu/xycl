@@ -12,3 +12,4 @@ tmp_*.png
 tmp_inv*.txt
 xycl_item_icons.json
 xycl_item_icons.png
+logs/

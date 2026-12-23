@@ -58,6 +58,7 @@ const CB_PLAY_TELEPORT_ENTITY: i32 = 129;
 const CB_PLAY_CHUNK_BATCH_FINISHED: i32 = 12;
 const CB_PLAY_CHUNK_BATCH_START: i32 = 13;
 const CB_PLAY_BLOCK_CHANGED_ACK: i32 = 5;
+const CB_PLAY_LEVEL_PARTICLES: i32 = 49;
 const CB_PLAY_BLOCK_DESTRUCTION: i32 = 6;
 const CB_PLAY_BLOCK_UPDATE: i32 = 9;
 const CB_PLAY_DISCONNECT: i32 = 33;
@@ -206,6 +207,7 @@ pub struct GameClient {
     day_time: i64,
     /// Block destruction animations reported by the server: entity id -> (pos, progress stage 0..9).
     block_destroying: std::collections::HashMap<i32, ([i32; 3], u8)>,
+    particles: crate::particles::ParticleSystem,
     death_message: Option<String>,
     abilities: Abilities,
     game_mode: i32,
@@ -300,6 +302,7 @@ impl GameClient {
             registries: Registries::default(),
             inventory: std::collections::HashMap::new(),
             cursor_item: ItemStack::default(),
+            particles: crate::particles::ParticleSystem::new(),
         };
         let (host, port) = split_host_port(addr);
         c.send_handshake(&host, port)?;
@@ -346,6 +349,8 @@ impl GameClient {
     }
 
     /// Crack overlays to draw: server-reported block destruction plus our own mining.
+    pub fn particles(&self) -> &crate::particles::ParticleSystem { &self.particles }
+
     pub fn active_cracks(&self) -> Vec<([i32; 3], u8)> {
         let mut out: Vec<([i32; 3], u8)> = self.block_destroying.values().copied().collect();
         if let Some(hit) = self.mining_progress() { out.push(hit); }
@@ -703,6 +708,7 @@ impl GameClient {
                         if !self.is_dead() {
                             self.tick_player()?;
                         }
+                        self.particles.tick(TICK_INTERVAL.as_secs_f32());
                         self.conn.send_packet(SB_PLAY_CLIENT_TICK_END, &[])?;
                         self.last_tick = Instant::now();
                     }
@@ -879,6 +885,12 @@ impl GameClient {
 
     fn handle_play(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {
         match id {
+            CB_PLAY_LEVEL_PARTICLES => {
+                if let Err(e) = self.particles.handle_particle_packet(r) {
+                    self.log(&format!("ignored particle packet: {e}"));
+                }
+                Ok(())
+            }
             CB_PLAY_BLOCK_CHANGED_ACK => {
                 self.acked_sequence = r.read_varint()?;
                 Ok(())

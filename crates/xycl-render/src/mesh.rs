@@ -176,6 +176,42 @@ pub fn build_chunk_mesh(
 }
 
 /// Crack overlay cubes for blocks currently being mined (stage 0..9).
+/// Camera-facing quads for client particles, drawn with the translucent atlas pipeline.
+pub fn build_particle_mesh(particles: &[xycl_game::Particle], atlas: &Atlas, yaw_deg: f32, pitch_deg: f32) -> Vec<Vertex> {
+    if particles.is_empty() { return Vec::new(); }
+    let yaw = yaw_deg.to_radians();
+    let pitch = pitch_deg.to_radians();
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let forward = [-sy * cp, -sp, cy * cp];
+    let right = [-cy, 0.0, -sy];
+    let up = [
+        right[1] * forward[2] - right[2] * forward[1],
+        right[2] * forward[0] - right[0] * forward[2],
+        right[0] * forward[1] - right[1] * forward[0],
+    ];
+    let rect = atlas.uv_rect(atlas.cell("minecraft:block/white_wool"));
+    let uv = [(rect[0] + 0.5 + 8.0) / ATLAS_SIZE as f32, (rect[1] + 0.5 + 8.0) / ATLAS_SIZE as f32];
+    let mut out = Vec::with_capacity(particles.len() * 6);
+    for p in particles {
+        let h = (p.size * 0.5) as f64;
+        let fade = (1.0 - (p.age / p.lifetime.max(0.01)).clamp(0.0, 1.0)).powf(0.5) as f32;
+        let color = [p.color[0] * fade, p.color[1] * fade, p.color[2] * fade];
+        let corner = |sr: f64, su: f64| -> [f32; 3] {
+            [
+                (p.pos[0] + right[0] as f64 * sr + up[0] as f64 * su) as f32,
+                (p.pos[1] + right[1] as f64 * sr + up[1] as f64 * su) as f32,
+                (p.pos[2] + right[2] as f64 * sr + up[2] as f64 * su) as f32,
+            ]
+        };
+        let v = [corner(-h, -h), corner(h, -h), corner(h, h), corner(-h, h)];
+        for i in [0usize, 1, 2, 0, 2, 3] {
+            out.push(Vertex { pos: v[i], uv, color, light: [1.0, 1.0] });
+        }
+    }
+    out
+}
+
 /// Wireframe outline (12 edges) around one block, slightly expanded to avoid z-fighting.
 pub fn build_block_outline(pos: [i32; 3]) -> Vec<Vertex> {
     let eps = 0.004f32;
@@ -197,6 +233,7 @@ pub fn build_block_outline(pos: [i32; 3]) -> Vec<Vertex> {
     out
 }
 
+/// Crack overlay cubes for blocks currently being mined (stage 0..9).
 pub fn build_crack_mesh(blocks: &[([i32; 3], u8)], atlas: &Atlas) -> Vec<Vertex> {
     let eps = 0.002f32;
     let mut out = Vec::with_capacity(blocks.len() * 36);

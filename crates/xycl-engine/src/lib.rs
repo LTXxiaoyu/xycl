@@ -289,7 +289,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_change = Instant::now();
     let anim_start = Instant::now();
     let mut mining_was = false;
-    let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
+        let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
+        let mut last_particles_present = false;
     let mut last_outline: Option<[i32; 3]> = None;
     let mut dead_since: Option<Instant> = None;
     let mut respawn_sent = false;
@@ -445,10 +446,13 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         );
         renderer.upload_entities(&gpu, &entity_verts);
         let cracks = client.active_cracks();
-        if cracks != last_cracks {
-            let overlay = xycl_render::mesh::build_crack_mesh(&cracks, &atlas);
+        let particles_present = !client.particles().is_empty();
+        if cracks != last_cracks || particles_present || last_particles_present {
+            let mut overlay = xycl_render::mesh::build_crack_mesh(&cracks, &atlas);
+            overlay.extend(xycl_render::mesh::build_particle_mesh(client.particles().particles(), &atlas, yaw, pitch));
             renderer.upload_overlay(&gpu, &overlay);
             last_cracks = cracks;
+            last_particles_present = particles_present;
         }
         let outline = if client.is_play() { client.raycast(4.5).map(|h| h.pos) } else { None };
         if outline != last_outline {
