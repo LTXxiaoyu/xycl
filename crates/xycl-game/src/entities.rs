@@ -14,6 +14,10 @@ pub struct Entity {
     pub pitch: f32,
     pub head_yaw: f32,
     pub on_ground: bool,
+    /// Ticks of red hurt flash remaining (from ClientboundEntityEvent 2).
+    pub hurt_ticks: u8,
+    /// Ticks of death animation remaining (from ClientboundEntityEvent 3).
+    pub death_ticks: u8,
 }
 
 #[derive(Default)]
@@ -77,7 +81,7 @@ impl Entities {
         let yaw = angle(r.read_u8()?);
         let head_yaw = angle(r.read_u8()?);
         let _data = r.read_varint()?;
-        self.map.insert(id, Entity { id, uuid, kind, pos: [x, y, z], velocity, yaw, pitch, head_yaw, on_ground: false });
+        self.map.insert(id, Entity { id, uuid, kind, pos: [x, y, z], velocity, yaw, pitch, head_yaw, on_ground: false, hurt_ticks: 0, death_ticks: 0 });
         Ok(())
     }
 
@@ -159,6 +163,28 @@ impl Entities {
         }
         Ok(())
     }
+
+    /// ClientboundEntityEventPacket: int entityId, byte eventId. 2 = hurt flash, 3 = death.
+    pub fn event(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let id = r.read_i32()?;
+        let ev = r.read_u8()? as i8;
+        if let Some(e) = self.map.get_mut(&id) {
+            match ev {
+                2 => e.hurt_ticks = 10,
+                3 => e.death_ticks = 20,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Advance per-entity animation timers by one server tick.
+    pub fn tick(&mut self) {
+        for e in self.map.values_mut() {
+            e.hurt_ticks = e.hurt_ticks.saturating_sub(1);
+            e.death_ticks = e.death_ticks.saturating_sub(1);
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -238,5 +264,23 @@ mod tests {
         // lowest=1 (scale 1), middle=0, highest=0 -> x component of buffer >> 3 is 0 -> -1
         assert_eq!(lp_vec3(&mut Reader::new(&[1u8, 0, 0, 0, 0, 0])).unwrap()[0], -1.0);
     }
-}
 
+    #[test]
+    fn entity_event_sets_hurt_and_death_timers() {
+        let mut ents = Entities::default();
+        let pkt = add_packet();
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        // int entityId=1, byte event=2 (hurt)
+        ents.event(&mut Reader::new(&[0, 0, 0, 1, 2])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().hurt_ticks, 10);
+        for _ in 0..3 { ents.tick(); }
+        assert_eq!(ents.map.get(&1).unwrap().hurt_ticks, 7);
+        ents.event(&mut Reader::new(&[0, 0, 0, 1, 3])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().death_ticks, 20);
+        for _ in 0..25 { ents.tick(); }
+        assert_eq!(ents.map.get(&1).unwrap().death_ticks, 0);
+        // unknown id is ignored
+        ents.event(&mut Reader::new(&[0, 0, 0, 9, 2])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().hurt_ticks, 0);
+    }
+}

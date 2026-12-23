@@ -373,6 +373,18 @@ pub fn build_entity_mesh(
         let (x, y, z) = (e.pos[0] as f32, e.pos[1] as f32, e.pos[2] as f32);
         let yaw = e.yaw.to_radians();
         let (c, s) = (yaw.cos(), yaw.sin());
+        // Red hurt flash and sideways death fall (20 ticks).
+        let flash = if e.hurt_ticks > 0 { 0.55 } else { 0.0 };
+        let base_color = [1.0, 1.0 - flash, 1.0 - flash];
+        let tilt = if e.death_ticks > 0 {
+            std::f32::consts::FRAC_PI_2 * (1.0 - e.death_ticks as f32 / 20.0)
+        } else {
+            0.0
+        };
+        let (ts, tc) = tilt.sin_cos();
+        let tilt_xy = move |dx: f32, dy: f32| -> (f32, f32) {
+            if tilt == 0.0 { (dx, dy) } else { (dx * tc - dy * ts, dx * ts + dy * tc) }
+        };
         if let Some(key) = key {
             let speed = ((e.velocity[0] * e.velocity[0] + e.velocity[2] * e.velocity[2]) as f32).sqrt();
             let amp = (speed * 1.4).min(0.8);
@@ -398,18 +410,28 @@ pub fn build_entity_mesh(
                     let px = (r[0] + pivot[0]) / 16.0;
                     let py = (r[1] + pivot[1]) / 16.0;
                     let pz = (r[2] + pivot[2]) / 16.0;
-                    [x + px * c - pz * s, y + py, z + px * s + pz * c]
+                    let dx = px * c - pz * s;
+                    let dz = px * s + pz * c;
+                    let (tx, ty) = tilt_xy(dx, py);
+                    [x + tx, y + ty, z + dz]
                 };
                 for b in &p.boxes {
-                    push_box(&mut out, b, key, atlas, [1.0, 1.0, 1.0], light, &xf);
+                    push_box(&mut out, b, key, atlas, base_color, light, &xf);
                 }
             }
         } else {
             let h = (e.uuid[0] as u32) << 16 | (e.uuid[1] as u32) << 8 | e.uuid[2] as u32;
-            let color = [0.35 + ((h >> 16) & 0xFF) as f32 / 255.0 * 0.6, 0.35 + ((h >> 8) & 0xFF) as f32 / 255.0 * 0.6, 0.35 + (h & 0xFF) as f32 / 255.0 * 0.6];
+            let color = [
+                (0.35 + ((h >> 16) & 0xFF) as f32 / 255.0 * 0.6) * base_color[0],
+                (0.35 + ((h >> 8) & 0xFF) as f32 / 255.0 * 0.6) * base_color[1],
+                (0.35 + (h & 0xFF) as f32 / 255.0 * 0.6) * base_color[2],
+            ];
             let uv = atlas.skin_uv("white", 32.0, 32.0);
             let (hw, ph) = (4.8f32, 28.8f32);
-            let xf = |q: [f32; 3]| -> [f32; 3] { [x + q[0] / 16.0, y + q[1] / 16.0, z + q[2] / 16.0] };
+            let xf = |q: [f32; 3]| -> [f32; 3] {
+                let (tx, ty) = tilt_xy(q[0] / 16.0, q[1] / 16.0);
+                [x + tx, y + ty, z + q[2] / 16.0]
+            };
             let faces: [[[f32; 3]; 4]; 6] = [
                 [[-hw, 0.0, -hw], [-hw, 0.0, hw], [hw, 0.0, hw], [hw, 0.0, -hw]],
                 [[-hw, ph, -hw], [hw, ph, -hw], [hw, ph, hw], [-hw, ph, hw]],
@@ -460,7 +482,7 @@ mod tests {
     #[test]
     fn build_entity_mesh_produces_faces() {
         let mut entities = HashMap::new();
-        entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, pitch: 0.0, head_yaw: 0.0, on_ground: true });
+        entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, pitch: 0.0, head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0 });
         let world = World::default();
         let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("minecraft:zombie".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         let verts = build_entity_mesh(&entities, &|_| Some("minecraft:zombie".to_string()), &atlas, &world, 0.0);

@@ -53,6 +53,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛），
   行走肢体摆动与头部转向/俯仰动画由实体速度与视角驱动；未知类型保留 uuid 色调盒；渲染器新增实体图集绑定
   （`set_entity_atlas`），引擎每帧上传实体网格（`examples/entity_test` 与 `examples/mob_lineup` 离屏验证）。
+  `ClientboundEntityEvent`（id 35）驱动受击红闪（event 2，10 tick）与倒地死亡动画（event 3，20 tick），由 `Entities::tick` 每 tick 递减。
 
 ## 构建与测试
 
