@@ -183,6 +183,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 @property (nonatomic, assign) NSInteger containerMode;
 @property (nonatomic, assign) BOOL showInventory;
 @property (nonatomic, strong) UIView *bagButton;
+@property (nonatomic, strong) UIView *exitButton;
 @property (nonatomic, strong) NSMutableArray<AVAudioPlayer *> *audioPlayers;
 @end
 
@@ -343,6 +344,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     [self addSubview:self.chatButton];
     self.bagButton = [self makeRoundButton:@"包" size:kActionSize];
     [self addSubview:self.bagButton];
+    self.exitButton = [self makeRoundButton:@"退" size:kActionSize];
+    [self addSubview:self.exitButton];
 }
 
 - (UIView *)makeRoundButton:(NSString *)text size:(CGFloat)size {
@@ -385,6 +388,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     [self bringSubviewToFront:self.chatButton];
     self.bagButton.center = CGPointMake(self.chatButton.center.x - kActionSize - 8.0, self.chatButton.center.y);
     [self bringSubviewToFront:self.bagButton];
+    self.exitButton.center = CGPointMake(safe.left + 24.0 + kActionSize / 2.0, safe.top + 24.0 + kActionSize / 2.0);
+    [self bringSubviewToFront:self.exitButton];
 }
 
 - (NSString *)start {
@@ -542,6 +547,10 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *touch in touches) {
         CGPoint p = [touch locationInView:self];
+        if ([self inButton:self.exitButton point:p]) {
+            [self stop];
+            continue;
+        }
         if ([self containerVisible]) {
             [self handleContainerTouch:p];
             continue;
