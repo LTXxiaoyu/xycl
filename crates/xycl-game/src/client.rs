@@ -77,8 +77,13 @@ const CB_PLAY_PLAYER_ABILITIES: i32 = 66;
 const CB_PLAY_PLAYER_COMBAT_KILL: i32 = 70;
 const CB_PLAY_RESPAWN: i32 = 85;
 const CB_PLAY_GAME_EVENT: i32 = 40;
+const CB_PLAY_CONTAINER_CLOSE: i32 = 18;
 const CB_PLAY_CONTAINER_SET_CONTENT: i32 = 19;
+const CB_PLAY_CONTAINER_SET_DATA: i32 = 20;
 const CB_PLAY_CONTAINER_SET_SLOT: i32 = 21;
+const CB_PLAY_OPEN_SCREEN: i32 = 61;
+const SB_PLAY_CONTAINER_CLICK: i32 = 18;
+const SB_PLAY_CONTAINER_CLOSE: i32 = 19;
 const CB_PLAY_SET_CURSOR_ITEM: i32 = 99;
 const CB_PLAY_SET_PLAYER_INVENTORY: i32 = 111;
 const CB_PLAY_SYSTEM_CHAT: i32 = 125;
@@ -122,6 +127,17 @@ pub struct RayHit {
     /// World-space hit location.
     pub location: [f32; 3],
     pub inside: bool,
+}
+
+/// Menu opened by the server (container id != 0). Item slots use the menu's own
+/// raw slot numbering (container slots first, then the player inventory part).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenContainer {
+    pub id: i32,
+    pub menu_type: i32,
+    pub title: String,
+    pub slots: Vec<ItemStack>,
+    pub state_id: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -219,6 +235,8 @@ pub struct GameClient {
     /// 40 offhand. Only non-empty stacks are stored.
     inventory: std::collections::HashMap<i32, ItemStack>,
     cursor_item: ItemStack,
+    inventory_state_id: i32,
+    open_container: Option<OpenContainer>,
 }
 
 impl GameClient {
@@ -302,6 +320,8 @@ impl GameClient {
             registries: Registries::default(),
             inventory: std::collections::HashMap::new(),
             cursor_item: ItemStack::default(),
+            inventory_state_id: 0,
+            open_container: None,
             particles: crate::particles::ParticleSystem::new(),
         };
         let (host, port) = split_host_port(addr);
@@ -380,6 +400,54 @@ impl GameClient {
     /// 36..39 armor, 40 offhand).
     pub fn inventory_item(&self, slot: i32) -> Option<&ItemStack> { self.inventory.get(&slot) }
     pub fn cursor_item(&self) -> &ItemStack { &self.cursor_item }
+    /// Menu currently opened by the server, if any.
+    pub fn open_container(&self) -> Option<&OpenContainer> { self.open_container.as_ref() }
+    /// Raw container-0 (player inventory) slot for a normalized inventory slot.
+    pub fn inventory_to_container_slot(inv_slot: i32) -> Option<i32> {
+        match inv_slot {
+            0..=8 => Some(36 + inv_slot),
+            9..=35 => Some(inv_slot),
+            36..=39 => Some(5 + (inv_slot - 36)),
+            40 => Some(45),
+            _ => None,
+        }
+    }
+    /// Send a container click. mode: 0 pickup, 1 quick move, 2 swap, 3 clone, 4 throw, 5 quick craft, 6 pickup all.
+    pub fn container_click(&mut self, slot: i32, button: i32, mode: i32) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("container click can only be sent in play state".into()));
+        }
+        let (container_id, state_id) = match &self.open_container {
+            Some(c) => (c.id, c.state_id),
+            None => (0, self.inventory_state_id),
+        };
+        let mut w = Writer::new();
+        w.varint(container_id);
+        w.varint(state_id);
+        w.u16(slot as u16);
+        w.u8(button as u8 & 0xff);
+        w.varint(mode);
+        w.varint(0);
+        // Deliberately send a carried-item hash that never matches the server's
+        // real cursor (air with count 1). The server only uses this field to
+        // track what the client already knows, so a mismatch makes it resend the
+        // authoritative cursor item after every click.
+        w.bool(true);
+        w.varint(0);
+        w.varint(1);
+        w.varint(0);
+        w.varint(0);
+        self.log(&format!("send container click id={container_id} state={state_id} slot={slot} button={button} mode={mode}"));
+        self.conn.send_packet(SB_PLAY_CONTAINER_CLICK, &w.into_vec())
+    }
+    /// Close the server-opened container (no-op when none is open).
+    pub fn close_container(&mut self) -> Result<()> {
+        let Some(open) = self.open_container.take() else { return Ok(()); };
+        self.cursor_item = ItemStack::default();
+        let mut w = Writer::new();
+        w.varint(open.id);
+        self.conn.send_packet(SB_PLAY_CONTAINER_CLOSE, &w.into_vec())
+    }
     /// Non-empty hotbar stacks as (hotbar index 0..8, stack).
     pub fn hotbar(&self) -> Vec<(i32, ItemStack)> {
         (0..9).filter_map(|s| self.inventory.get(&s).map(|st| (s, st.clone()))).collect()
@@ -542,6 +610,30 @@ impl GameClient {
     }
 
     fn last_hit_dummy(&self) {}
+
+    /// Right click a specific block face (used by the touch UI / tests).
+    pub fn use_item_on(&mut self, pos: [i32; 3], face: u8) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("use_item can only be sent in play state".into()));
+        }
+        let seq = self.sequence;
+        self.sequence += 1;
+        let mut w = Writer::new();
+        w.varint(0); // MAIN_HAND
+        w.i64(block_pos_long(pos));
+        w.varint(face as i32);
+        w.f32(0.5);
+        w.f32(0.5);
+        w.f32(0.5);
+        w.bool(false);
+        w.bool(false);
+        w.varint(seq);
+        self.log(&format!("send use_item_on pos={pos:?} face={face} seq={seq}"));
+        self.conn.send_packet(SB_PLAY_USE_ITEM_ON, &w.into_vec())?;
+        self.conn.send_packet(SB_PLAY_PUNCH, &[])?;
+        self.uses += 1;
+        Ok(())
+    }
 
     /// Right click: place/use against the targeted block, or use the held item
     /// in the air. Returns the block that was targeted, if any.
@@ -1143,44 +1235,97 @@ impl GameClient {
             }
             CB_PLAY_CONTAINER_SET_SLOT => {
                 let container = r.read_varint()?;
-                let _state = r.read_varint()?;
+                let state = r.read_varint()?;
                 let slot = r.read_i16()? as i32;
-                if container != 0 { return Ok(()); }
-                let Some(inv_slot) = container_slot_to_inventory(slot) else { return Ok(()); };
-                match read_item_stack(r) {
-                    Ok(stack) => {
-                        if stack.is_empty() { self.inventory.remove(&inv_slot); } else { self.inventory.insert(inv_slot, stack); }
-                        Ok(())
-                    }
+                let stack = match read_item_stack(r) {
+                    Ok(stack) => stack,
                     Err(e) if e.to_string().contains("unsupported item component") => {
                         self.log(&format!("skipping inventory item: {e}"));
-                        Ok(())
+                        return Ok(());
                     }
-                    Err(e) => Err(e),
+                    Err(e) => return Err(e),
+                };
+                if container == 0 {
+                    self.inventory_state_id = state;
+                    if slot == -1 {
+                        self.cursor_item = stack;
+                    } else if let Some(inv_slot) = container_slot_to_inventory(slot) {
+                        if stack.is_empty() { self.inventory.remove(&inv_slot); } else { self.inventory.insert(inv_slot, stack); }
+                    }
+                } else if let Some(open) = &mut self.open_container {
+                    if open.id == container {
+                        open.state_id = state;
+                        if slot == -1 {
+                            self.cursor_item = stack;
+                        } else if slot >= 0 && (slot as usize) < open.slots.len() {
+                            open.slots[slot as usize] = stack;
+                        }
+                    }
                 }
+                Ok(())
             }
             CB_PLAY_CONTAINER_SET_CONTENT => {
                 let container = r.read_varint()?;
-                let _state = r.read_varint()?;
-                if container != 0 { return Ok(()); }
+                let state = r.read_varint()?;
                 let count = r.read_varint()?;
                 if count < 0 || count > 256 { return Err(Error::Protocol(format!("bad container size {count}"))); }
-                let mut fresh = std::collections::HashMap::new();
-                for i in 0..count {
+                let mut stacks = Vec::with_capacity(count as usize);
+                for _ in 0..count {
                     match read_item_stack(r) {
-                        Ok(stack) => {
-                            if !stack.is_empty() {
-                                if let Some(inv_slot) = container_slot_to_inventory(i) { fresh.insert(inv_slot, stack); }
-                            }
-                        }
+                        Ok(stack) => stacks.push(stack),
                         Err(e) if e.to_string().contains("unsupported item component") => {
-                            self.log(&format!("skipping inventory content: {e}"));
+                            self.log(&format!("skipping container content: {e}"));
                             return Ok(());
                         }
                         Err(e) => return Err(e),
                     }
                 }
-                self.inventory = fresh;
+                let carried = match read_item_stack(r) {
+                    Ok(stack) => stack,
+                    Err(_) => return Ok(()),
+                };
+                self.cursor_item = carried;
+                if container == 0 {
+                    self.inventory_state_id = state;
+                    let mut fresh = std::collections::HashMap::new();
+                    for (i, stack) in stacks.iter().enumerate() {
+                        if !stack.is_empty() {
+                            if let Some(inv_slot) = container_slot_to_inventory(i as i32) { fresh.insert(inv_slot, stack.clone()); }
+                        }
+                    }
+                    self.inventory = fresh;
+                } else if let Some(open) = &mut self.open_container {
+                    if open.id == container {
+                        open.state_id = state;
+                        open.slots = stacks;
+                    }
+                }
+                Ok(())
+            }
+            CB_PLAY_OPEN_SCREEN => {
+                let id = r.read_varint()?;
+                let menu_type = r.read_varint()?;
+                let title = read_component(r)?;
+                self.log(&format!("open screen id={id} type={menu_type} title={title}"));
+                self.open_container = if id == 0 {
+                    None
+                } else {
+                    Some(OpenContainer { id, menu_type, title, slots: Vec::new(), state_id: 0 })
+                };
+                Ok(())
+            }
+            CB_PLAY_CONTAINER_CLOSE => {
+                let id = r.read_varint()?;
+                if self.open_container.as_ref().map(|c| c.id) == Some(id) {
+                    self.open_container = None;
+                    self.cursor_item = ItemStack::default();
+                }
+                Ok(())
+            }
+            CB_PLAY_CONTAINER_SET_DATA => {
+                let _container = r.read_varint()?;
+                let _id = r.read_i16()?;
+                let _value = r.read_i16()?;
                 Ok(())
             }
             CB_PLAY_SET_CURSOR_ITEM => match read_item_stack(r) {

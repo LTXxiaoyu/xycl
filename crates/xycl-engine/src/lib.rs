@@ -32,6 +32,20 @@ struct Status {
     death_message: String,
     /// Hotbar slots 0..8: (slot, item id, display name, count) for non-empty slots.
     hotbar: Vec<(i32, String, String, i32)>,
+    /// Currently open screen (server container, or the player inventory with container id 0).
+    screen: Option<ContainerScreen>,
+    /// Item held on the cursor: (item id, display name, count).
+    cursor: Option<(String, String, i32)>,
+}
+
+#[derive(Clone, PartialEq, Default)]
+struct ContainerScreen {
+    id: i32,
+    title: String,
+    /// Total number of menu slots (including empty ones).
+    count: usize,
+    /// Menu slot index, item id, display name, count for non-empty slots.
+    slots: Vec<(i32, String, String, i32)>,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -52,6 +66,8 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     dead: false,
     death_message: String::new(),
     hotbar: Vec::new(),
+    screen: None,
+    cursor: None,
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -99,6 +115,12 @@ static CHAT_QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// 待应用的快捷栏选择（UI 线程写入，游戏线程处理）。
 static SLOT_QUEUE: Mutex<Option<i32>> = Mutex::new(None);
 
+/// 待发送的容器点击：(slot, button, mode)。UI 线程写入，游戏线程发送。
+static CLICK_QUEUE: Mutex<Vec<(i32, i32, i32)>> = Mutex::new(Vec::new());
+
+/// 请求关闭当前打开的服务器容器（UI 线程置位，游戏线程处理）。
+static CLOSE_SCREEN: AtomicBool = AtomicBool::new(false);
+
 fn cstring(text: String) -> *mut c_char {
     CString::new(text)
         .unwrap_or_else(|_| CString::new("{}").unwrap())
@@ -115,6 +137,37 @@ fn status_with<F: FnOnce(&mut Status)>(f: F) {
     if let Ok(mut s) = STATUS.lock() {
         f(&mut s);
     }
+}
+
+/// 当前屏幕快照：打开的服务器容器，或未打开容器时的玩家背包（container 0 编号）。
+fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, Option<(String, String, i32)>) {
+    let stack_entry = |slot: i32, st: &xycl_game::items::ItemStack| (
+        slot,
+        st.item_id_name().unwrap_or("minecraft:air").to_string(),
+        st.display_name().unwrap_or("item").to_string(),
+        st.count,
+    );
+    let cursor = {
+        let c = client.cursor_item();
+        if c.is_empty() { None } else { Some((c.item_id_name().unwrap_or("minecraft:air").to_string(), c.display_name().unwrap_or("item").to_string(), c.count)) }
+    };
+    let screen = if let Some(open) = client.open_container() {
+        let slots = open.slots.iter().enumerate().filter(|(_, st)| !st.is_empty()).map(|(i, st)| stack_entry(i as i32, st)).collect();
+        Some(ContainerScreen { id: open.id, title: open.title.clone(), count: open.slots.len(), slots })
+    } else {
+        let mut slots = Vec::new();
+        for inv in 0..=40 {
+            if let Some(st) = client.inventory_item(inv) {
+                if !st.is_empty() {
+                    if let Some(slot) = xycl_game::GameClient::inventory_to_container_slot(inv) {
+                        slots.push(stack_entry(slot, st));
+                    }
+                }
+            }
+        }
+        Some(ContainerScreen { id: 0, title: "container.inventory".into(), count: 46, slots })
+    };
+    (screen, cursor)
 }
 
 #[cfg_attr(not(any(target_os = "ios", target_os = "macos")), allow(dead_code))]
@@ -333,6 +386,19 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 }
             }
         }
+        if let Ok(mut clicks) = CLICK_QUEUE.lock() {
+            for (slot, button, mode) in clicks.drain(..) {
+                if client.open_container().is_none() && slot < 0 { continue; }
+                if let Err(e) = client.container_click(slot, button, mode) {
+                    return Err(format!("容器操作失败: {e}"));
+                }
+            }
+        }
+        if CLOSE_SCREEN.swap(false, Ordering::SeqCst) && client.open_container().is_some() {
+            if let Err(e) = client.close_container() {
+                return Err(format!("关闭容器失败: {e}"));
+            }
+        }
         let count = client.chunks_received();
         if count != last_chunk_count {
             last_chunk_count = count;
@@ -349,9 +415,12 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             let food = client.food();
             let held_slot = client.held_slot();
             let (exp_progress, exp_level) = client.experience();
+            let (screen, cursor) = screen_snapshot(&client);
             status_with(|s| {
                 s.health = health; s.food = food; s.held_slot = held_slot;
                 s.exp_progress = exp_progress; s.exp_level = exp_level;
+                if s.screen != screen { s.screen = screen; }
+                if s.cursor != cursor { s.cursor = cursor; }
                 let hotbar: Vec<(i32, String, String, i32)> = client.hotbar().into_iter().map(|(slot, stack)| (
                     slot,
                     stack.item_id_name().unwrap_or("minecraft:air").to_string(),
@@ -746,12 +815,15 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     };
     if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
     if let Ok(mut slot) = SLOT_QUEUE.lock() { *slot = None; }
+    if let Ok(mut clicks) = CLICK_QUEUE.lock() { clicks.clear(); }
+    CLOSE_SCREEN.store(false, Ordering::SeqCst);
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
         s.uses = 0; s.destroyed = 0; s.health = 20.0; s.food = 20; s.held_slot = 0;
         s.exp_level = 0; s.exp_progress = 0.0; s.chat.clear();
         s.dead = false; s.death_message.clear();
         s.hotbar.clear();
+        s.screen = None; s.cursor = None;
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -785,6 +857,12 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         Err(_) => (Some("status unavailable".into()), false, 0, 0, 0, 0, 0, 0, 20.0, 20, 0, 0, 0.0, Vec::new(), false, String::new()),
     };
     let hotbar: Vec<serde_json::Value> = STATUS.lock().map(|s| s.hotbar.iter().map(|(slot, id, name, count)| serde_json::json!({"slot": slot, "id": id, "name": name, "count": count})).collect()).unwrap_or_default();
+    let (screen, cursor) = STATUS.lock().map(|s| (s.screen.clone(), s.cursor.clone())).unwrap_or((None, None));
+    let screen_json: Option<serde_json::Value> = screen.map(|sc| {
+        let slots: Vec<serde_json::Value> = sc.slots.iter().map(|(slot, id, name, count)| serde_json::json!({"slot": slot, "id": id, "name": name, "count": count})).collect();
+        serde_json::json!({"id": sc.id, "title": sc.title, "count": sc.count, "slots": slots})
+    });
+    let cursor_json: Option<serde_json::Value> = cursor.map(|(id, name, count)| serde_json::json!({"id": id, "name": name, "count": count}));
     cstring(serde_json::json!({
         "running": ACTIVE.load(Ordering::SeqCst),
         "error": error,
@@ -799,6 +877,8 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "food": food,
         "heldSlot": held_slot,
         "hotbar": hotbar,
+        "screen": screen_json,
+        "cursor": cursor_json,
         "expLevel": exp_level,
         "expProgress": exp_progress,
         "chat": chat,
@@ -846,6 +926,22 @@ pub extern "C" fn xycl_game_select_slot(slot: i32) {
             *s = Some(slot);
         }
     }
+}
+
+/// 点击当前屏幕槽位：slot 为菜单槽位（-1 表示光标），button 0=左键 1=右键，mode 0=拿起/放置、1=快速移动、2=交换、4=丢弃、6=收集全部。
+#[no_mangle]
+pub extern "C" fn xycl_game_click(slot: i32, button: i32, mode: i32) {
+    if let Ok(mut queue) = CLICK_QUEUE.lock() {
+        if queue.len() < 32 {
+            queue.push((slot, button, mode));
+        }
+    }
+}
+
+/// 请求关闭当前打开的服务器容器。
+#[no_mangle]
+pub extern "C" fn xycl_game_close_screen() {
+    CLOSE_SCREEN.store(true, Ordering::SeqCst);
 }
 
 /// 设置移动输入：forward/strafe 取 -1..1（前正、右正）；flags 位 0 跳、1 潜行、2 冲刺。

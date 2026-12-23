@@ -8,6 +8,8 @@ extern void xycl_game_move(float forward, float strafe, uint32_t flags);
 extern void xycl_game_action(uint32_t action);
 extern void xycl_game_chat(const char *text);
 extern void xycl_game_select_slot(int32_t slot);
+extern void xycl_game_click(int32_t slot, int32_t button, int32_t mode);
+extern void xycl_game_close_screen(void);
 extern void xycl_game_free_string(char *ptr);
 
 static const CGFloat kJoystickSize = 132.0;
@@ -29,7 +31,131 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, strong) UIImage *iconAtlas;
 @property (nonatomic, copy) NSDictionary *iconIndex;
 @property (nonatomic, assign) CGFloat iconCell;
+@property (nonatomic, copy) NSDictionary *menuScreen;
+@property (nonatomic, copy) NSDictionary *cursor;
+@property (nonatomic, assign) BOOL inventoryOpen;
+@property (nonatomic, assign) NSInteger containerMode;
++ (NSArray<NSDictionary *> *)slotLayoutForScreen:(NSDictionary *)screen bounds:(CGRect)bounds safeInsets:(UIEdgeInsets)safe;
++ (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout;
 @end
+
+static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, CGRect bounds, UIEdgeInsets safe) {
+    NSMutableArray<NSNumber *> *order = [NSMutableArray array];
+    if (server) {
+        NSInteger containerSlots = count - 36;
+        if (containerSlots < 0) containerSlots = 0;
+        NSInteger i = 0;
+        while (i < containerSlots) {
+            for (int k = 0; k < 9; k++) {
+                [order addObject:(i < containerSlots ? @(i) : @(-1))];
+                i++;
+            }
+        }
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = containerSlots; s < count; s++) [order addObject:@(s)];
+    } else {
+        for (NSInteger s = 9; s <= 35; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 36; s <= 44; s++) [order addObject:@(s)];
+    }
+    NSInteger rows = (NSInteger)(order.count / 9);
+    CGFloat margin = 16.0;
+    CGFloat avail = bounds.size.width - margin * 2.0 - safe.left - safe.right;
+    CGFloat cell = MIN(40.0, avail / 9.0);
+    if (cell < 16.0) cell = 16.0;
+    CGFloat gap = 3.0;
+    CGFloat gridW = cell * 9.0 + gap * 8.0;
+    CGFloat x0 = (bounds.size.width - gridW) * 0.5;
+    CGFloat sep = cell * 0.45;
+    NSInteger separators = 0;
+    for (NSInteger r = 0; r < rows; r++) {
+        if ([order[r * 9] integerValue] == -2) separators++;
+    }
+    CGFloat totalH = rows * cell + (rows - 1) * gap + separators * sep;
+    CGFloat y = (bounds.size.height - totalH) * 0.5;
+    NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
+    for (NSInteger r = 0; r < rows; r++) {
+        if ([order[r * 9] integerValue] == -2) {
+            y += sep;
+            continue;
+        }
+        for (int c = 0; c < 9; c++) {
+            NSInteger s = [order[r * 9 + c] integerValue];
+            if (s < 0) continue;
+            CGRect rect = CGRectMake(x0 + c * (cell + gap), y, cell, cell);
+            [result addObject:@{@"slot": @(s), @"rect": [NSValue valueWithCGRect:rect]}];
+        }
+        y += cell + gap;
+    }
+    return result;
+}
+
+static CGRect XYCLPanelRectForLayout(NSArray<NSDictionary *> *layout) {
+    CGRect u = CGRectNull;
+    for (NSDictionary *e in layout) {
+        u = CGRectUnion(u, [e[@"rect"] CGRectValue]);
+    }
+    if (CGRectIsNull(u)) return CGRectZero;
+    return CGRectInset(u, -10.0, -10.0);
+}
+
+static CGRect XYCLCloseButtonRect(CGRect panel) {
+    return CGRectMake(CGRectGetMaxX(panel) - 64.0, CGRectGetMinY(panel) - 38.0, 64.0, 30.0);
+}
+
+static CGRect XYCLModeButtonRect(CGRect panel) {
+    return CGRectMake(CGRectGetMinX(panel), CGRectGetMinY(panel) - 38.0, 104.0, 30.0);
+}
+
+static CGRect XYCLCursorRect(CGRect panel) {
+    return CGRectMake(CGRectGetMidX(panel) - 17.0, CGRectGetMinY(panel) - 42.0, 34.0, 34.0);
+}
+
+static void XYCLDrawCenteredText(NSString *text, CGRect r, NSDictionary *attrs) {
+    CGSize sz = [text sizeWithAttributes:attrs];
+    [text drawInRect:CGRectMake(CGRectGetMidX(r) - sz.width * 0.5, CGRectGetMidY(r) - sz.height * 0.5, sz.width, sz.height) withAttributes:attrs];
+}
+
+static void XYCLDrawItemEntry(NSDictionary *entry, CGRect r, UIImage *atlas, NSDictionary *index, CGFloat cell) {
+    if (![entry isKindOfClass:[NSDictionary class]]) return;
+    NSString *itemId = [entry[@"id"] isKindOfClass:[NSString class]] ? entry[@"id"] : nil;
+    if (itemId && atlas && cell > 0.0) {
+        NSArray *pos = index[itemId];
+        if ([pos isKindOfClass:[NSArray class]] && pos.count == 2) {
+            CGImageRef sub = CGImageCreateWithImageInRect(atlas.CGImage, CGRectMake([pos[0] doubleValue], [pos[1] doubleValue], cell, cell));
+            if (sub) {
+                UIImage *icon = [UIImage imageWithCGImage:sub scale:2.0 orientation:UIImageOrientationUp];
+                CGImageRelease(sub);
+                CGFloat inset = MAX(1.5, r.size.width * 0.08);
+                [icon drawInRect:CGRectInset(r, inset, inset)];
+            }
+        }
+    }
+    NSInteger n = [entry[@"count"] integerValue];
+    if (n > 1) {
+        NSString *cs = [NSString stringWithFormat:@"%ld", (long)n];
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:MAX(9.0, r.size.width * 0.32)],
+            NSForegroundColorAttributeName: [UIColor whiteColor]
+        };
+        CGSize sz = [cs sizeWithAttributes:attrs];
+        [cs drawInRect:CGRectMake(CGRectGetMaxX(r) - sz.width - 2.0, CGRectGetMaxY(r) - sz.height, sz.width, sz.height) withAttributes:attrs];
+    }
+}
+
+static void XYCLDrawPanelButton(CGRect r, NSString *title) {
+    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:6.0];
+    [[UIColor colorWithWhite:0.0 alpha:0.55] setFill];
+    [p fill];
+    [[UIColor colorWithWhite:1.0 alpha:0.4] setStroke];
+    p.lineWidth = 1.0;
+    [p stroke];
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium],
+        NSForegroundColorAttributeName: [UIColor whiteColor]
+    };
+    XYCLDrawCenteredText(title, r, attrs);
+}
 
 @interface XYCLGameView ()
 @property (nonatomic, copy) NSString *requestPath;
@@ -52,6 +178,10 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, strong) UIImage *iconAtlas;
 @property (nonatomic, copy) NSDictionary *iconIndex;
 @property (nonatomic, assign) CGFloat iconCell;
+@property (nonatomic, copy) NSDictionary *containerScreen;
+@property (nonatomic, assign) NSInteger containerMode;
+@property (nonatomic, assign) BOOL showInventory;
+@property (nonatomic, strong) UIView *bagButton;
 @end
 
 @implementation XYCLGameView
@@ -111,6 +241,21 @@ static const CGFloat kJoyRadius = 46.0;
         if (!self.iconAtlas) [self loadItemIcons];
         [self syncHudIcons];
     }
+    v = status[@"screen"];
+    NSDictionary *screen = [v isKindOfClass:[NSDictionary class]] ? (NSDictionary *)v : nil;
+    NSInteger oldId = [self.containerScreen isKindOfClass:[NSDictionary class]] ? [self.containerScreen[@"id"] integerValue] : 0;
+    NSInteger newId = screen ? [screen[@"id"] integerValue] : 0;
+    if (newId != oldId) {
+        self.showInventory = NO;
+        self.containerMode = 0;
+        self.hud.containerMode = 0;
+    }
+    if (newId != 0) self.showInventory = NO;
+    self.containerScreen = screen;
+    self.hud.menuScreen = screen;
+    self.hud.inventoryOpen = self.showInventory;
+    v = status[@"cursor"];
+    self.hud.cursor = [v isKindOfClass:[NSDictionary class]] ? (NSDictionary *)v : nil;
 }
 
 - (void)loadItemIcons {
@@ -167,6 +312,8 @@ static const CGFloat kJoyRadius = 46.0;
     [self addSubview:self.useButton];
     self.chatButton = [self makeRoundButton:@"聊" size:kActionSize];
     [self addSubview:self.chatButton];
+    self.bagButton = [self makeRoundButton:@"包" size:kActionSize];
+    [self addSubview:self.bagButton];
 }
 
 - (UIView *)makeRoundButton:(NSString *)text size:(CGFloat)size {
@@ -207,6 +354,8 @@ static const CGFloat kJoyRadius = 46.0;
     [self bringSubviewToFront:self.useButton];
     self.chatButton.center = CGPointMake(size.width - margin - kActionSize / 2.0, safe.top + 24.0 + kActionSize / 2.0);
     [self bringSubviewToFront:self.chatButton];
+    self.bagButton.center = CGPointMake(self.chatButton.center.x - kActionSize - 8.0, self.chatButton.center.y);
+    [self bringSubviewToFront:self.bagButton];
 }
 
 - (NSString *)start {
@@ -249,6 +398,37 @@ static const CGFloat kJoyRadius = 46.0;
 - (void)pushMove {
     uint32_t flags = self.jumping ? 1u : 0u;
     xycl_game_move(self.moveForward, self.moveStrafe, flags);
+}
+
+- (BOOL)containerVisible {
+    NSDictionary *screen = self.containerScreen;
+    if (![screen isKindOfClass:[NSDictionary class]]) return NO;
+    NSInteger sid = [screen[@"id"] integerValue];
+    return sid != 0 || self.showInventory;
+}
+
+- (void)handleContainerTouch:(CGPoint)p {
+    NSDictionary *screen = self.containerScreen;
+    if (![screen isKindOfClass:[NSDictionary class]]) return;
+    NSArray<NSDictionary *> *layout = [XYCLHUDView slotLayoutForScreen:screen bounds:self.bounds safeInsets:self.safeAreaInsets];
+    CGRect panel = [XYCLHUDView panelRectForLayout:layout];
+    if (CGRectContainsPoint(XYCLCloseButtonRect(panel), p)) {
+        self.showInventory = NO;
+        self.hud.inventoryOpen = NO;
+        xycl_game_close_screen();
+        return;
+    }
+    if (CGRectContainsPoint(XYCLModeButtonRect(panel), p)) {
+        self.containerMode = self.containerMode == 0 ? 1 : 0;
+        self.hud.containerMode = self.containerMode;
+        return;
+    }
+    for (NSDictionary *e in layout) {
+        if (CGRectContainsPoint([e[@"rect"] CGRectValue], p)) {
+            xycl_game_click((int32_t)[e[@"slot"] integerValue], 0, (int32_t)self.containerMode);
+            return;
+        }
+    }
 }
 
 - (void)promptChat {
@@ -331,6 +511,10 @@ static const CGFloat kJoyRadius = 46.0;
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *touch in touches) {
         CGPoint p = [touch locationInView:self];
+        if ([self containerVisible]) {
+            [self handleContainerTouch:p];
+            continue;
+        }
         if (!self.moveTouch && [self inJoystickZone:p]) {
             self.moveTouch = touch;
             [self updateJoystick:p];
@@ -345,6 +529,11 @@ static const CGFloat kJoyRadius = 46.0;
             xycl_game_action(2);
         } else if ([self inButton:self.chatButton point:p]) {
             [self promptChat];
+        } else if ([self inButton:self.bagButton point:p]) {
+            if (![self.containerScreen isKindOfClass:[NSDictionary class]] || [self.containerScreen[@"id"] integerValue] == 0) {
+                self.showInventory = !self.showInventory;
+                self.hud.inventoryOpen = self.showInventory;
+            }
         } else if ([self hotbarSlotAtPoint:p] >= 0) {
             xycl_game_select_slot((int32_t)[self hotbarSlotAtPoint:p]);
         } else if (!self.lookTouch) {
@@ -411,6 +600,10 @@ static const CGFloat kJoyRadius = 46.0;
 @synthesize iconAtlas = _iconAtlas;
 @synthesize iconIndex = _iconIndex;
 @synthesize iconCell = _iconCell;
+@synthesize menuScreen = _menuScreen;
+@synthesize cursor = _cursor;
+@synthesize inventoryOpen = _inventoryOpen;
+@synthesize containerMode = _containerMode;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -429,8 +622,23 @@ static const CGFloat kJoyRadius = 46.0;
         _deathMessage = @"";
         _hotbar = @[];
         _iconCell = 32.0;
+        _menuScreen = nil;
+        _cursor = nil;
+        _inventoryOpen = NO;
+        _containerMode = 0;
     }
     return self;
+}
+
++ (NSArray<NSDictionary *> *)slotLayoutForScreen:(NSDictionary *)screen bounds:(CGRect)bounds safeInsets:(UIEdgeInsets)safe {
+    if (![screen isKindOfClass:[NSDictionary class]]) return @[];
+    NSInteger count = [screen[@"count"] integerValue];
+    BOOL server = [screen[@"id"] integerValue] != 0;
+    return XYCLSlotLayout(count, server, bounds, safe);
+}
+
++ (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout {
+    return XYCLPanelRectForLayout(layout);
 }
 
 - (void)setHealth:(float)health { _health = health; [self setNeedsDisplay]; }
@@ -444,6 +652,10 @@ static const CGFloat kJoyRadius = 46.0;
 - (void)setHotbar:(NSArray<NSDictionary *> *)hotbar { _hotbar = [hotbar copy] ?: @[]; [self setNeedsDisplay]; }
 - (void)setIconAtlas:(UIImage *)iconAtlas { if (_iconAtlas != iconAtlas) { _iconAtlas = iconAtlas; [self setNeedsDisplay]; } }
 - (void)setIconIndex:(NSDictionary *)iconIndex { if (_iconIndex != iconIndex) { _iconIndex = [iconIndex copy]; [self setNeedsDisplay]; } }
+- (void)setMenuScreen:(NSDictionary *)screen { _menuScreen = [screen copy]; [self setNeedsDisplay]; }
+- (void)setCursor:(NSDictionary *)cursor { _cursor = [cursor copy]; [self setNeedsDisplay]; }
+- (void)setInventoryOpen:(BOOL)inventoryOpen { if (_inventoryOpen != inventoryOpen) { _inventoryOpen = inventoryOpen; [self setNeedsDisplay]; } }
+- (void)setContainerMode:(NSInteger)containerMode { if (_containerMode != containerMode) { _containerMode = containerMode; [self setNeedsDisplay]; } }
 
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -588,6 +800,56 @@ static const CGFloat kJoyRadius = 46.0;
             UIRectFill(bg);
             [clean drawInRect:CGRectMake(13.0, y, w - 26.0, lineH) withAttributes:attrs];
             y += lineH;
+        }
+    }
+
+    // 容器 / 背包界面
+    NSDictionary *screen = self.menuScreen;
+    if ([screen isKindOfClass:[NSDictionary class]]) {
+        NSInteger screenId = [screen[@"id"] integerValue];
+        if (screenId != 0 || self.inventoryOpen) {
+            NSArray<NSDictionary *> *layout = XYCLSlotLayout([screen[@"count"] integerValue], screenId != 0, bounds, safe);
+            if (layout.count > 0) {
+                [[UIColor colorWithWhite:0.0 alpha:0.45] setFill];
+                UIRectFill(bounds);
+                CGRect panel = XYCLPanelRectForLayout(layout);
+                UIBezierPath *panelPath = [UIBezierPath bezierPathWithRoundedRect:panel cornerRadius:10.0];
+                [[UIColor colorWithWhite:0.1 alpha:0.9] setFill];
+                [panelPath fill];
+                [[UIColor colorWithWhite:1.0 alpha:0.35] setStroke];
+                panelPath.lineWidth = 1.5;
+                [panelPath stroke];
+                NSArray *items = [screen[@"slots"] isKindOfClass:[NSArray class]] ? screen[@"slots"] : @[];
+                CGFloat iconCell = self.iconCell > 0.0 ? self.iconCell : 32.0;
+                for (NSDictionary *e in layout) {
+                    CGRect r = [e[@"rect"] CGRectValue];
+                    NSInteger slot = [e[@"slot"] integerValue];
+                    UIBezierPath *sp = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:3.0];
+                    [[UIColor colorWithWhite:0.0 alpha:0.4] setFill];
+                    [sp fill];
+                    [[UIColor colorWithWhite:1.0 alpha:0.3] setStroke];
+                    sp.lineWidth = 1.0;
+                    [sp stroke];
+                    for (NSDictionary *it in items) {
+                        if ([it isKindOfClass:[NSDictionary class]] && [it[@"slot"] integerValue] == slot) {
+                            XYCLDrawItemEntry(it, r, self.iconAtlas, self.iconIndex, iconCell);
+                            break;
+                        }
+                    }
+                }
+                CGRect cr = XYCLCursorRect(panel);
+                UIBezierPath *cp = [UIBezierPath bezierPathWithRoundedRect:cr cornerRadius:3.0];
+                [[UIColor colorWithWhite:0.0 alpha:0.5] setFill];
+                [cp fill];
+                [[UIColor colorWithWhite:1.0 alpha:0.3] setStroke];
+                cp.lineWidth = 1.0;
+                [cp stroke];
+                if ([self.cursor isKindOfClass:[NSDictionary class]]) {
+                    XYCLDrawItemEntry(self.cursor, cr, self.iconAtlas, self.iconIndex, iconCell);
+                }
+                XYCLDrawPanelButton(XYCLCloseButtonRect(panel), @"关闭");
+                XYCLDrawPanelButton(XYCLModeButtonRect(panel), self.containerMode == 0 ? @"点击拿放" : @"快速移动");
+            }
         }
     }
 

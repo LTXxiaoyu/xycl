@@ -37,7 +37,11 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   状态 JSON 新增 `hotbar`（各格物品 id/名称/数量），iOS HUD 在快捷栏格内绘制图标与堆叠数字（`examples/item_icons` 生成并检查图集，1594/1686 物品有图标）。
  - 粒子：解析 26.4 `ClientboundLevelParticlesPacket`（含 `RandomizationType` 三种散布模式与 block/dust/item/trail 等带负载类型），
    `xycl-game/src/particles.rs` 本地模拟粒子寿命/重力/阻力；`build_particle_mesh` 生成相机朝向 billboard，引擎与裂纹共用叠加层上传（`examples/particle_test` + RCON `/particle` 离线服验证）。
- - 进行中：容器界面、声音、iOS 真机验证。
+  - 容器交互：解析 26.4 `OpenScreen` / `ContainerSetContent` / `ContainerSetSlot` / `ContainerClose`，发送 `ContainerClick`（点击/快速移动）与 `ContainerClose`；
+  点击包的 carried 哈希故意与真实光标不匹配，使服务端在每次点击后回发权威光标（修复光标残留）；
+  引擎状态 JSON 增加 `screen`（容器或玩家背包的原始菜单槽位）与 `cursor`，C ABI `xycl_game_click` / `xycl_game_close_screen`；
+  iOS HUD 绘制容器/背包网格、物品图标、数量、光标与模式切换，“包”按钮打开玩家背包（`examples/container_test` 在离线服实测箱子拿取/放置/快速移动）。
+  - 进行中：声音、iOS 真机验证。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），
   `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛），
   行走肢体摆动与头部转向/俯仰动画由实体速度与视角驱动；未知类型保留 uuid 色调盒；渲染器新增实体图集绑定

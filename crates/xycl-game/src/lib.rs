@@ -18,7 +18,7 @@ pub mod registry;
 pub mod world;
 pub mod entities;
 
-pub use client::{connect, offline_uuid_bytes, GameClient, RayHit};
+pub use client::{connect, offline_uuid_bytes, GameClient, OpenContainer, RayHit};
 pub use entities::Entity;
 pub use nbt::{component_text, read_component};
 pub use particles::{Particle, ParticleSystem};
