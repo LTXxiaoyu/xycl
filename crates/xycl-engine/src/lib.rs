@@ -93,6 +93,9 @@ fn record_edit(edits: &mut Vec<[i64; 4]>, x: i32, y: i32, z: i32, state: u32) {
 /// 待发送的聊天/命令文本（UI 线程写入，游戏线程发送）。
 static CHAT_QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// 待应用的快捷栏选择（UI 线程写入，游戏线程处理）。
+static SLOT_QUEUE: Mutex<Option<i32>> = Mutex::new(None);
+
 fn cstring(text: String) -> *mut c_char {
     CString::new(text)
         .unwrap_or_else(|_| CString::new("{}").unwrap())
@@ -348,6 +351,13 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 }
             }
         }
+        if let Ok(mut slot) = SLOT_QUEUE.lock() {
+            if let Some(index) = slot.take() {
+                if let Err(e) = client.select_hotbar(index) {
+                    return Err(format!("切换快捷栏失败: {e}"));
+                }
+            }
+        }
         let count = client.chunks_received();
         if count != last_chunk_count {
             last_chunk_count = count;
@@ -567,6 +577,11 @@ fn run_local_loop(
             }
         }
         if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
+        if let Ok(mut slot) = SLOT_QUEUE.lock() {
+            if let Some(index) = slot.take() {
+                status_with(|s| { s.held_slot = index; });
+            }
+        }
         pending_dirty.extend(world.take_dirty());
         pending_dirty.retain(|k| world.chunks.contains_key(k));
         let mut geometry_changed = false;
@@ -739,6 +754,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         }
     };
     if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
+    if let Ok(mut slot) = SLOT_QUEUE.lock() { *slot = None; }
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
         s.uses = 0; s.destroyed = 0; s.health = 20.0; s.food = 20; s.held_slot = 0;
@@ -824,6 +840,16 @@ pub extern "C" fn xycl_game_chat(text: *const c_char) {
     if let Ok(mut queue) = CHAT_QUEUE.lock() {
         if queue.len() < 16 {
             queue.push(message);
+        }
+    }
+}
+
+/// 选择快捷栏格子（0..=8）。
+#[no_mangle]
+pub extern "C" fn xycl_game_select_slot(slot: i32) {
+    if (0..=8).contains(&slot) {
+        if let Ok(mut s) = SLOT_QUEUE.lock() {
+            *s = Some(slot);
         }
     }
 }

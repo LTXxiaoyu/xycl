@@ -88,6 +88,7 @@ const CB_PLAY_START_CONFIGURATION: i32 = 121;
 const CB_PLAY_SECTION_BLOCKS_UPDATE: i32 = 87;
 const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
 const SB_PLAY_ATTACK: i32 = 1;
+const SB_PLAY_SET_CARRIED_ITEM: i32 = 54;
 const SB_PLAY_CHAT_COMMAND: i32 = 7;
 const SB_PLAY_CHAT: i32 = 9;
 const SB_PLAY_CHUNK_BATCH_RECEIVED: i32 = 11;
@@ -388,6 +389,21 @@ impl GameClient {
         let mut w = Writer::new();
         w.varint(0);
         self.conn.send_packet(SB_PLAY_CLIENT_COMMAND, &w.into_vec())
+    }
+
+    /// Select a hotbar slot (0..=8) by sending `ServerboundSetCarriedItem`.
+    pub fn select_hotbar(&mut self, slot: i32) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("hotbar selection can only be sent in play state".into()));
+        }
+        if !(0..=8).contains(&slot) {
+            return Err(Error::Protocol(format!("hotbar slot out of range: {slot}")));
+        }
+        self.held_slot = slot;
+        let mut w = Writer::new();
+        w.u16(slot as u16);
+        self.log(&format!("send select hotbar {slot}"));
+        self.conn.send_packet(SB_PLAY_SET_CARRIED_ITEM, &w.into_vec())
     }
 
     /// Send a chat message (or a command when the text starts with '/') to the server.

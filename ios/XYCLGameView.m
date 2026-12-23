@@ -7,6 +7,7 @@ extern void xycl_game_touch(float dx, float dy, int fingers);
 extern void xycl_game_move(float forward, float strafe, uint32_t flags);
 extern void xycl_game_action(uint32_t action);
 extern void xycl_game_chat(const char *text);
+extern void xycl_game_select_slot(int32_t slot);
 extern void xycl_game_free_string(char *ptr);
 
 static const CGFloat kJoystickSize = 132.0;
@@ -241,6 +242,24 @@ static const CGFloat kJoyRadius = 46.0;
     return dx * dx + dy * dy <= r * r;
 }
 
+/// 快捷栏 9 格在底部的点击区域；命中返回 0..8，否则 -1。
+- (NSInteger)hotbarSlotAtPoint:(CGPoint)p {
+    CGSize size = self.bounds.size;
+    CGFloat slot = MIN(42.0, size.height * 0.075);
+    slot = MAX(slot, 22.0);
+    CGFloat gap = 2.0;
+    CGFloat barW = slot * 9.0 + gap * 8.0;
+    CGFloat barX = (size.width - barW) * 0.5;
+    CGFloat barY = size.height - self.safeAreaInsets.bottom - 10.0 - slot;
+    if (p.y < barY - 8.0 || p.y > barY + slot + 8.0) return -1;
+    for (int i = 0; i < 9; i++) {
+        CGFloat x0 = barX + i * (slot + gap) - gap * 0.5;
+        CGFloat x1 = x0 + slot + gap;
+        if (p.x >= x0 && p.x <= x1) return i;
+    }
+    return -1;
+}
+
 - (BOOL)inButton:(UIView *)button point:(CGPoint)p {
     CGFloat dx = p.x - button.center.x;
     CGFloat dy = p.y - button.center.y;
@@ -284,6 +303,8 @@ static const CGFloat kJoyRadius = 46.0;
             xycl_game_action(2);
         } else if ([self inButton:self.chatButton point:p]) {
             [self promptChat];
+        } else if ([self hotbarSlotAtPoint:p] >= 0) {
+            xycl_game_select_slot((int32_t)[self hotbarSlotAtPoint:p]);
         } else if (!self.lookTouch) {
             self.lookTouch = touch;
             self.lastLook = p;
