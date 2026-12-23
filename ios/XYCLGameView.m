@@ -14,6 +14,15 @@ static const CGFloat kJumpSize = 76.0;
 static const CGFloat kActionSize = 68.0;
 static const CGFloat kJoyRadius = 46.0;
 
+@interface XYCLHUDView : UIView
+@property (nonatomic, assign) float health;
+@property (nonatomic, assign) NSInteger food;
+@property (nonatomic, assign) float expProgress;
+@property (nonatomic, assign) NSInteger expLevel;
+@property (nonatomic, assign) NSInteger heldSlot;
+@property (nonatomic, copy) NSArray<NSString *> *chatLines;
+@end
+
 @interface XYCLGameView ()
 @property (nonatomic, copy) NSString *requestPath;
 @property (nonatomic, strong) UITouch *lookTouch;
@@ -26,6 +35,7 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, strong) UIView *jumpButton;
 @property (nonatomic, strong) UIView *mineButton;
 @property (nonatomic, strong) UIView *useButton;
+@property (nonatomic, strong) XYCLHUDView *hud;
 @property (nonatomic, assign) float moveForward;
 @property (nonatomic, assign) float moveStrafe;
 @property (nonatomic, assign) BOOL jumping;
@@ -50,8 +60,27 @@ static const CGFloat kJoyRadius = 46.0;
         layer.framebufferOnly = YES;
         layer.drawableSize = CGSizeMake(MAX(1, frame.size.width * scale), MAX(1, frame.size.height * scale));
         [self buildControls];
+        _hud = [[XYCLHUDView alloc] initWithFrame:self.bounds];
+        _hud.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self addSubview:_hud];
     }
     return self;
+}
+
+- (void)applyStatus:(NSDictionary *)status {
+    if (![status isKindOfClass:[NSDictionary class]]) return;
+    id v = status[@"health"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.health = [v floatValue];
+    v = status[@"food"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.food = [v integerValue];
+    v = status[@"expProgress"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.expProgress = [v floatValue];
+    v = status[@"expLevel"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.expLevel = [v integerValue];
+    v = status[@"heldSlot"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.heldSlot = [v integerValue];
+    v = status[@"chat"];
+    if ([v isKindOfClass:[NSArray class]]) self.hud.chatLines = v;
 }
 
 - (void)buildControls {
@@ -269,4 +298,154 @@ static const CGFloat kJoyRadius = 46.0;
     }
 }
 
+@implementation XYCLHUDView
+
+@synthesize health = _health;
+@synthesize food = _food;
+@synthesize expProgress = _expProgress;
+@synthesize expLevel = _expLevel;
+@synthesize heldSlot = _heldSlot;
+@synthesize chatLines = _chatLines;
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.opaque = NO;
+        self.backgroundColor = UIColor.clearColor;
+        self.contentMode = UIViewContentModeRedraw;
+        _health = 20.0f;
+        _food = 20;
+        _expProgress = 0.0f;
+        _expLevel = 0;
+        _heldSlot = 0;
+        _chatLines = @[];
+    }
+    return self;
+}
+
+- (void)setHealth:(float)health { _health = health; [self setNeedsDisplay]; }
+- (void)setFood:(NSInteger)food { _food = food; [self setNeedsDisplay]; }
+- (void)setExpProgress:(float)expProgress { _expProgress = expProgress; [self setNeedsDisplay]; }
+- (void)setExpLevel:(NSInteger)expLevel { _expLevel = expLevel; [self setNeedsDisplay]; }
+- (void)setHeldSlot:(NSInteger)heldSlot { _heldSlot = heldSlot; [self setNeedsDisplay]; }
+- (void)setChatLines:(NSArray<NSString *> *)chatLines { _chatLines = [chatLines copy] ?: @[]; [self setNeedsDisplay]; }
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGRect bounds = self.bounds;
+    CGFloat w = bounds.size.width;
+    CGFloat h = bounds.size.height;
+    UIEdgeInsets safe = self.safeAreaInsets;
+
+    // 准星
+    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.85);
+    CGContextSetLineWidth(ctx, 1.5);
+    CGFloat cx = w * 0.5;
+    CGFloat cy = h * 0.5;
+    CGContextMoveToPoint(ctx, cx - 9.0, cy);
+    CGContextAddLineToPoint(ctx, cx + 9.0, cy);
+    CGContextMoveToPoint(ctx, cx, cy - 9.0);
+    CGContextAddLineToPoint(ctx, cx, cy + 9.0);
+    CGContextStrokePath(ctx);
+
+    // 快捷栏
+    CGFloat slot = MIN(42.0, h * 0.075);
+    slot = MAX(slot, 22.0);
+    CGFloat gap = 2.0;
+    CGFloat barW = slot * 9.0 + gap * 8.0;
+    CGFloat barX = (w - barW) * 0.5;
+    CGFloat barY = h - safe.bottom - 10.0 - slot;
+    NSInteger held = self.heldSlot;
+    if (held < 0 || held > 8) held = 0;
+    for (int i = 0; i < 9; i++) {
+        CGRect r = CGRectMake(barX + i * (slot + gap), barY, slot, slot);
+        UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:3.0];
+        [[UIColor colorWithWhite:0.0 alpha:0.35] setFill];
+        [p fill];
+        [[UIColor colorWithWhite:1.0 alpha:(i == held ? 0.95 : 0.35)] setStroke];
+        p.lineWidth = (i == held ? 2.5 : 1.0);
+        [p stroke];
+    }
+
+    // 经验条
+    CGFloat expY = barY - 8.0;
+    CGRect expRect = CGRectMake(barX, expY, barW, 4.0);
+    [[UIColor colorWithWhite:0.0 alpha:0.45] setFill];
+    [[UIBezierPath bezierPathWithRoundedRect:expRect cornerRadius:2.0] fill];
+    float prog = self.expProgress;
+    if (prog < 0.0f) prog = 0.0f;
+    if (prog > 1.0f) prog = 1.0f;
+    CGRect expFill = CGRectMake(barX, expY, barW * prog, 4.0);
+    [[UIColor colorWithRed:0.45 green:0.95 blue:0.25 alpha:0.95] setFill];
+    [[UIBezierPath bezierPathWithRoundedRect:expFill cornerRadius:2.0] fill];
+    if (self.expLevel > 0) {
+        NSString *lv = [NSString stringWithFormat:@"%ld", (long)self.expLevel];
+        NSDictionary *lvAttrs = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:MAX(11.0, slot * 0.42)],
+            NSForegroundColorAttributeName: [UIColor colorWithRed:0.6 green:1.0 blue:0.3 alpha:1.0]
+        };
+        CGSize lvSize = [lv sizeWithAttributes:lvAttrs];
+        [lv drawInRect:CGRectMake(cx - lvSize.width * 0.5, expY - lvSize.height - 1.0, lvSize.width, lvSize.height) withAttributes:lvAttrs];
+    }
+
+    // 生命值
+    NSInteger hearts = (NSInteger)ceilf(self.health / 2.0f);
+    if (hearts < 0) hearts = 0;
+    if (hearts > 10) hearts = 10;
+    CGFloat icon = MAX(7.0, MIN(10.0, slot * 0.28));
+    CGFloat hpY = expY - icon - 7.0;
+    for (int i = 0; i < 10; i++) {
+        CGRect r = CGRectMake(barX + i * (icon + 2.0), hpY, icon, icon);
+        [[UIColor colorWithWhite:0.0 alpha:0.4] setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
+        if (i < hearts) {
+            [[UIColor colorWithRed:0.9 green:0.15 blue:0.15 alpha:0.95] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
+        }
+    }
+
+    // 饥饿值
+    NSInteger foodIcons = (self.food + 1) / 2;
+    if (foodIcons < 0) foodIcons = 0;
+    if (foodIcons > 10) foodIcons = 10;
+    for (int i = 0; i < 10; i++) {
+        CGFloat x = barX + barW - (i + 1) * (icon + 2.0);
+        CGRect r = CGRectMake(x, hpY, icon, icon);
+        [[UIColor colorWithWhite:0.0 alpha:0.4] setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
+        if (i < foodIcons) {
+            [[UIColor colorWithRed:0.85 green:0.55 blue:0.2 alpha:0.95] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
+        }
+    }
+
+    // 聊天
+    NSArray<NSString *> *lines = self.chatLines;
+    if (lines.count > 6) {
+        lines = [lines subarrayWithRange:NSMakeRange(lines.count - 6, 6)];
+    }
+    if (lines.count > 0) {
+        UIFont *font = [UIFont systemFontOfSize:MAX(11.0, MIN(15.0, h * 0.022))];
+        NSDictionary *attrs = @{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.95]
+        };
+        CGFloat lineH = font.lineHeight + 3.0;
+        CGFloat y = hpY - 8.0 - lines.count * lineH;
+        if (y < safe.top + 8.0) y = safe.top + 8.0;
+        for (NSString *line in lines) {
+            NSString *clean = [[line stringByReplacingOccurrencesOfString:@"\n" withString:@" "] copy];
+            CGSize sz = [clean sizeWithAttributes:attrs];
+            CGRect bg = CGRectMake(8.0, y - 1.0, MIN(sz.width + 10.0, w - 16.0), lineH + 2.0);
+            [[UIColor colorWithWhite:0.0 alpha:0.35] setFill];
+            UIRectFill(bg);
+            [clean drawInRect:CGRectMake(13.0, y, w - 26.0, lineH) withAttributes:attrs];
+            y += lineH;
+        }
+    }
+}
+
 @end
+

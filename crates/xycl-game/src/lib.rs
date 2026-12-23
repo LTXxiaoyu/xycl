@@ -8,8 +8,10 @@ pub mod error;
 pub mod framing;
 pub mod io;
 pub mod java;
+pub mod nbt;
 pub mod player;
 pub mod world;
 
 pub use client::{connect, offline_uuid_bytes, GameClient, RayHit};
+pub use nbt::{component_text, read_component};
 pub use player::{Player, PlayerInput, EYE_HEIGHT};

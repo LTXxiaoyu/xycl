@@ -18,7 +18,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   （`xycl-game/src/player.rs`；iOS 虚拟摇杆/跳跃键/拖动视角，`xycl_game_move`）、
   射线拾取与挖掘/放置/使用方块（已在本机 26.4 离线服务器验证）、在线模式 joinServer 会话认证
   （`xycl-engine` 的 `online` feature，由 `xycl-core` 的 `tls`/`tls-native` 启用；尚未用正版账号实测）、
-  iOS 挖/放触控按钮。
+  iOS 挖/放触控按钮、HUD 数据链路（生命/饥饿/经验/快捷栏选中格/聊天，组件文本按 26.4 NBT 解码）与 iOS HUD 绘制。
 - 进行中：攻击/聊天等其余交互、单机世界生成、更多游戏包与实体渲染、iOS 真机验证。
 
 ## 构建与测试

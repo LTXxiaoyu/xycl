@@ -3,9 +3,11 @@ use crate::error::{Error, Result};
 use crate::framing::Connection;
 use crate::io::{Reader, Writer};
 use crate::java::iv_pair;
+use crate::nbt::read_component;
 use crate::player::{Player, PlayerInput};
 use crate::world::{read_chunk_data, read_light, World};
 use md5::{Digest, Md5};
+use std::collections::VecDeque;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -54,6 +56,10 @@ const CB_PLAY_LIGHT_UPDATE: i32 = 50;
 const CB_PLAY_LOGIN: i32 = 51;
 const CB_PLAY_PING: i32 = 63;
 const CB_PLAY_PLAYER_POSITION: i32 = 74;
+const CB_PLAY_SET_EXPERIENCE: i32 = 106;
+const CB_PLAY_SET_HEALTH: i32 = 107;
+const CB_PLAY_SET_HELD_SLOT: i32 = 108;
+const CB_PLAY_SYSTEM_CHAT: i32 = 125;
 const CB_PLAY_SET_CHUNK_CACHE_CENTER: i32 = 97;
 const CB_PLAY_SET_CHUNK_CACHE_RADIUS: i32 = 98;
 const CB_PLAY_START_CONFIGURATION: i32 = 121;
@@ -143,6 +149,13 @@ pub struct GameClient {
     block_updates: u64,
     uses: u64,
     blocks_destroyed: u64,
+    health: f32,
+    food: i32,
+    saturation: f32,
+    exp_progress: f32,
+    exp_level: i32,
+    held_slot: i32,
+    chat: VecDeque<String>,
 }
 
 impl GameClient {
@@ -206,6 +219,13 @@ impl GameClient {
             block_updates: 0,
             uses: 0,
             blocks_destroyed: 0,
+            health: 20.0,
+            food: 20,
+            saturation: 0.0,
+            exp_progress: 0.0,
+            exp_level: 0,
+            held_slot: 0,
+            chat: VecDeque::new(),
         };
         let (host, port) = split_host_port(addr);
         c.send_handshake(&host, port)?;
@@ -236,6 +256,12 @@ impl GameClient {
     pub fn blocks_destroyed(&self) -> u64 { self.blocks_destroyed }
     pub fn acked_sequence(&self) -> i32 { self.acked_sequence }
     pub fn mining_target(&self) -> Option<[i32; 3]> { self.mining.map(|m| m.pos) }
+    pub fn health(&self) -> f32 { self.health }
+    pub fn food(&self) -> i32 { self.food }
+    pub fn saturation(&self) -> f32 { self.saturation }
+    pub fn experience(&self) -> (f32, i32) { (self.exp_progress, self.exp_level) }
+    pub fn held_slot(&self) -> i32 { self.held_slot }
+    pub fn chat(&self) -> &VecDeque<String> { &self.chat }
 
     /// Hold-to-mine flag: while true the client keeps breaking the block under
     /// the crosshair; releasing aborts the break.
@@ -607,7 +633,7 @@ impl GameClient {
                 let mut w = Writer::new(); w.utf(&key); w.bool(false);
                 self.conn.send_packet(SB_CFG_COOKIE_RESPONSE, &w.into_vec())
             }
-            CB_CFG_DISCONNECT => { let reason = r.read_utf(32767)?; Err(Error::Disconnected(reason)) }
+            CB_CFG_DISCONNECT => { let reason = read_component(r)?; Err(Error::Disconnected(reason)) }
             CB_CFG_FINISH_CONFIGURATION => {
                 self.conn.send_packet(SB_CFG_FINISH_CONFIGURATION, &[])?;
                 self.state = State::Play;
@@ -690,7 +716,7 @@ impl GameClient {
                 Ok(())
             }
             CB_PLAY_CHUNK_BATCH_START => Ok(()),
-            CB_PLAY_DISCONNECT => { let reason = r.read_utf(32767)?; Err(Error::Disconnected(reason)) }
+            CB_PLAY_DISCONNECT => { let reason = read_component(r)?; Err(Error::Disconnected(reason)) }
             CB_PLAY_FORGET_LEVEL_CHUNK => {
                 let packed = r.read_i64()? as u64;
                 let x = packed as i32;
@@ -755,6 +781,33 @@ impl GameClient {
                 w.varint(tp_id); w.f64(npos[0]); w.f64(npos[1]); w.f64(npos[2]); w.f32(self.player.yaw); w.f32(self.player.pitch);
                 self.log(&format!("teleport id={tp_id} pos=({},{},{}) rot=({},{}) rel={relatives}", npos[0], npos[1], npos[2], self.player.yaw, self.player.pitch));
                 self.conn.send_packet(SB_PLAY_ACCEPT_TELEPORTATION, &w.into_vec())
+            }
+            CB_PLAY_SET_HEALTH => {
+                self.health = r.read_f32()?;
+                self.food = r.read_varint()?;
+                self.saturation = r.read_f32()?;
+                self.log(&format!("health={} food={} saturation={}", self.health, self.food, self.saturation));
+                Ok(())
+            }
+            CB_PLAY_SET_HELD_SLOT => {
+                self.held_slot = r.read_varint()?;
+                Ok(())
+            }
+            CB_PLAY_SET_EXPERIENCE => {
+                self.exp_progress = r.read_f32()?;
+                self.exp_level = r.read_varint()?;
+                let _total = r.read_varint()?;
+                Ok(())
+            }
+            CB_PLAY_SYSTEM_CHAT => {
+                let text = read_component(r)?;
+                let overlay = r.read_bool()?;
+                if !overlay && !text.trim().is_empty() {
+                    self.log(&format!("chat: {text}"));
+                    self.chat.push_back(text);
+                    while self.chat.len() > 50 { self.chat.pop_front(); }
+                }
+                Ok(())
             }
             CB_PLAY_SET_CHUNK_CACHE_CENTER => {
                 let x = r.read_varint()?;

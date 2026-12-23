@@ -23,6 +23,12 @@ struct Status {
     blocks: u64,
     uses: u64,
     destroyed: u64,
+    health: f32,
+    food: i32,
+    held_slot: i32,
+    exp_level: i32,
+    exp_progress: f32,
+    chat: Vec<String>,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -34,6 +40,12 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     blocks: 0,
     uses: 0,
     destroyed: 0,
+    health: 20.0,
+    food: 20,
+    held_slot: 0,
+    exp_level: 0,
+    exp_progress: 0.0,
+    chat: Vec::new(),
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -245,6 +257,19 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             last_change = Instant::now();
             status_with(|s| { s.blocks = block_updates; s.destroyed = client.blocks_destroyed(); });
         }
+        {
+            let health = client.health();
+            let food = client.food();
+            let held_slot = client.held_slot();
+            let (exp_progress, exp_level) = client.experience();
+            status_with(|s| {
+                s.health = health; s.food = food; s.held_slot = held_slot;
+                s.exp_progress = exp_progress; s.exp_level = exp_level;
+                if s.chat.len() != client.chat().len() {
+                    s.chat = client.chat().iter().rev().take(6).rev().cloned().collect();
+                }
+            });
+        }
         if (count != meshed_count || block_updates != meshed_blocks)
             && last_change.elapsed() >= Duration::from_millis(200)
             && client.is_play()
@@ -348,7 +373,11 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         ACTIVE.store(false, Ordering::SeqCst);
         return cstring(serde_json::json!({"ok":false,"error":"尚未指定服务器：26.4 单机世界尚未接入，请先在联机页填写服务器地址"}).to_string());
     }
-    status_with(|s| { s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0; s.uses = 0; s.destroyed = 0; });
+    status_with(|s| {
+        s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
+        s.uses = 0; s.destroyed = 0; s.health = 20.0; s.food = 20; s.held_slot = 0;
+        s.exp_level = 0; s.exp_progress = 0.0; s.chat.clear();
+    });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
     let spawned = std::thread::Builder::new().name("xycl-game".into()).spawn(move || {
@@ -375,9 +404,10 @@ pub extern "C" fn xycl_game_stop() {
 /// 查询会话状态：{"running":bool,"error":string|null,"connected":bool,"chunks":n,"meshed":n,"frames":n}。
 #[no_mangle]
 pub extern "C" fn xycl_game_status() -> *mut c_char {
-    let (error, connected, chunks, meshed, frames, blocks, uses, destroyed) = match STATUS.lock() {
-        Ok(s) => (s.error.clone(), s.connected, s.chunks, s.meshed, s.frames, s.blocks, s.uses, s.destroyed),
-        Err(_) => (Some("status unavailable".into()), false, 0, 0, 0, 0, 0, 0),
+    let (error, connected, chunks, meshed, frames, blocks, uses, destroyed, health, food, held_slot, exp_level, exp_progress, chat) = match STATUS.lock() {
+        Ok(s) => (s.error.clone(), s.connected, s.chunks, s.meshed, s.frames, s.blocks, s.uses, s.destroyed,
+                  s.health, s.food, s.held_slot, s.exp_level, s.exp_progress, s.chat.clone()),
+        Err(_) => (Some("status unavailable".into()), false, 0, 0, 0, 0, 0, 0, 20.0, 20, 0, 0, 0.0, Vec::new()),
     };
     cstring(serde_json::json!({
         "running": ACTIVE.load(Ordering::SeqCst),
@@ -389,6 +419,12 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "blocks": blocks,
         "uses": uses,
         "destroyed": destroyed,
+        "health": health,
+        "food": food,
+        "heldSlot": held_slot,
+        "expLevel": exp_level,
+        "expProgress": exp_progress,
+        "chat": chat,
     })
     .to_string())
 }

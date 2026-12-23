@@ -267,7 +267,7 @@ static void xycl_event_callback(void *user_data, const char *event_json);
         [self showLaunchFailure:error];
         return;
     }
-    self.gameTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(pollGameStatus:) userInfo:nil repeats:YES];
+    self.gameTimer = [NSTimer scheduledTimerWithTimeInterval:0.15 target:self selector:@selector(pollGameStatus:) userInfo:nil repeats:YES];
 }
 
 - (void)pollGameStatus:(NSTimer *)timer {
@@ -285,6 +285,7 @@ static void xycl_event_callback(void *user_data, const char *event_json);
         [self showLaunchFailure:error];
         return;
     }
+    [self.gameView applyStatus:status];
     if (![status[@"running"] boolValue]) {
         [self stopGame];
     }
