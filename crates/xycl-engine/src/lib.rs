@@ -57,6 +57,36 @@ static MOVE_INPUT: Mutex<(f32, f32, u32)> = Mutex::new((0.0, 0.0, 0));
 /// 交互输入：(按住挖掘, 待处理的一次使用/放置)。
 static ACTION_INPUT: Mutex<(bool, bool)> = Mutex::new((false, false));
 
+/// 单机存档：玩家位置/视角 + 相对确定性地形生成器的方块修改列表。
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct LocalSave {
+    /// x, y, z, yaw, pitch
+    #[serde(default)]
+    player: [f64; 5],
+    /// x, y, z, block state id
+    #[serde(default)]
+    blocks: Vec<[i64; 4]>,
+}
+
+fn local_save_path(game_dir: &str) -> std::path::PathBuf {
+    std::path::Path::new(game_dir).join("saves").join("xycl_local.json")
+}
+
+fn apply_save_edits(world: &mut xycl_game::world::World, edits: &[[i64; 4]]) {
+    for e in edits {
+        let _ = world.set_block_state(e[0] as i32, e[1] as i32, e[2] as i32, e[3] as u32);
+    }
+}
+
+fn record_edit(edits: &mut Vec<[i64; 4]>, x: i32, y: i32, z: i32, state: u32) {
+    let key = [x as i64, y as i64, z as i64];
+    if let Some(e) = edits.iter_mut().find(|e| e[0] == key[0] && e[1] == key[1] && e[2] == key[2]) {
+        e[3] = state as i64;
+    } else {
+        edits.push([key[0], key[1], key[2], state as i64]);
+    }
+}
+
 /// 待发送的聊天/命令文本（UI 线程写入，游戏线程发送）。
 static CHAT_QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -229,7 +259,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
 
     let solid_states = models.collision_table();
     if server.is_empty() {
-        return run_local_loop(&mut models, &atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states);
+        return run_local_loop(&game_dir, &mut models, &atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states);
     }
     let join = join_callback(&request);
     let mut client = GameClient::connect_with_join(&server, &username, Duration::from_secs(15), join)
@@ -369,6 +399,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
 /// 单机模式：本地生成地形、玩家物理与挖掘/放置，不依赖服务器。
 #[allow(clippy::too_many_arguments)]
 fn run_local_loop(
+    game_dir: &str,
     models: &mut BlockModels,
     atlas: &Atlas,
     renderer: &mut WorldRenderer,
@@ -391,11 +422,25 @@ fn run_local_loop(
         log: table.find_state("minecraft:oak_log", &[("axis", "y")]).ok_or_else(|| "missing oak_log".to_string())?,
         leaves: table.find_state("minecraft:oak_leaves", &[("persistent", "false"), ("distance", "1"), ("waterlogged", "false")]).ok_or_else(|| "missing oak_leaves".to_string())?,
     };
+    let save_path = local_save_path(game_dir);
+    let save = std::fs::read_to_string(&save_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<LocalSave>(&t).ok())
+        .unwrap_or_default();
+    let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let local = LocalWorld::new(ids, 2);
     let spawn = local.spawn_point();
     let mut world = local.world;
-    let chunks_total = world.chunks.len() as u64;
     let mut player = Player::new(spawn, 0.0, 0.0);
+    if save.player[0] != 0.0 || save.player[1] != 0.0 || save.player[2] != 0.0 {
+        player.position = [save.player[0], save.player[1], save.player[2]];
+        player.yaw = save.player[3] as f32;
+        player.pitch = save.player[4] as f32;
+    }
+    let start_center = ((player.position[0].floor() as i32) >> 4, (player.position[2].floor() as i32) >> 4);
+    ensure_around(&mut world, &ids, start_center, 2);
+    apply_save_edits(&mut world, &edits);
+    let chunks_total = world.chunks.len() as u64;
     let (mut yaw, mut pitch) = (player.yaw, player.pitch);
     let mut opaque = Vec::new();
     let mut translucent = Vec::new();
@@ -416,6 +461,7 @@ fn run_local_loop(
             last_recenter = Instant::now();
             let center = ((player.position[0].floor() as i32) >> 4, (player.position[2].floor() as i32) >> 4);
             if ensure_around(&mut world, &ids, center, 2) {
+                apply_save_edits(&mut world, &edits);
                 chunks_total = world.chunks.len() as u64;
                 remesh = true;
             }
@@ -480,6 +526,7 @@ fn run_local_loop(
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
                 if !overlaps && world.block_state(tx, ty, tz) == 0 && world.set_block_state(tx, ty, tz, ids.dirt) {
+                    record_edit(&mut edits, tx, ty, tz, ids.dirt);
                     remesh = true;
                     uses += 1;
                 }
@@ -491,6 +538,7 @@ fn run_local_loop(
                 mining_timer = 0.0;
                 if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {
                     if world.set_block_state(hx, hy, hz, 0) {
+                        record_edit(&mut edits, hx, hy, hz, 0);
                         remesh = true;
                         destroyed += 1;
                     }
@@ -527,7 +575,22 @@ fn run_local_loop(
             std::thread::sleep(Duration::from_millis(16) - elapsed);
         }
     }
+    save_local_world(&save_path, &player, yaw, pitch, &edits);
     Ok(())
+}
+
+/// 将单机世界（玩家位置/视角与方块修改）写入 JSON 存档。
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let out = LocalSave {
+        player: [player.position[0], player.position[1], player.position[2], yaw as f64, pitch as f64],
+        blocks: edits.to_vec(),
+    };
+    if let Ok(text) = serde_json::to_string(&out) {
+        let _ = std::fs::write(path, text);
+    }
 }
 
 /// 在指定 CAMetalLayer 上启动原生游戏会话。返回 {"ok":true} 或 {"ok":false,"error":"..."}。
@@ -657,5 +720,33 @@ pub extern "C" fn xycl_game_touch(dx: f32, dy: f32, fingers: i32) {
 pub extern "C" fn xycl_game_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe { let _ = CString::from_raw(ptr); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_save_edits_replace_and_append() {
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        record_edit(&mut edits, 1, 70, -3, 10);
+        record_edit(&mut edits, 1, 70, -3, 0);
+        record_edit(&mut edits, 2, 70, -3, 10);
+        assert_eq!(edits, vec![[1, 70, -3, 0], [2, 70, -3, 10]]);
+    }
+
+    #[test]
+    fn local_save_roundtrip_json() {
+        let dir = std::env::temp_dir().join(format!("xycl-save-test-{}", std::process::id()));
+        let path = dir.join("saves").join("xycl_local.json");
+        let player = xycl_game::Player::new([1.5, 70.0, -2.5], 0.0, 0.0);
+        let edits = vec![[1, 69, -3, 10]];
+        save_local_world(&path, &player, 45.0, -10.0, &edits);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: LocalSave = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.blocks, edits);
+        assert_eq!(parsed.player, [1.5, 70.0, -2.5, 45.0, -10.0]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

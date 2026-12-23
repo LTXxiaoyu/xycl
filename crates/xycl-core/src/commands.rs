@@ -733,7 +733,8 @@ impl Launcher {
                 "name": name, "uuid": uuid, "type": "microsoft", "accessToken": access_token
             }),
         };
-        let server = self.inner.lock().ok().and_then(|g| g.pending_server.clone());
+        // 取走待连接的联机地址：一次启动后清空，后续单机启动不会误连上次的服务器。
+        let server = self.inner.lock().ok().and_then(|mut g| g.pending_server.take());
         let plan = json!({
             "version": version,
             "server": server,

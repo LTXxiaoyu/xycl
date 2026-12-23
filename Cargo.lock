@@ -2060,6 +2060,7 @@ name = "xycl-engine"
 version = "0.1.0"
 dependencies = [
  "pollster",
+ "serde",
  "serde_json",
  "ureq",
  "wgpu",
