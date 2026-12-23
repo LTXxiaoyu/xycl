@@ -1,0 +1,19 @@
+[package]
+name = "xycl-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "XYCL native Minecraft 26.4 asset, block-model and world meshing pipeline"
+
+[lib]
+name = "xycl_render"
+
+[dependencies]
+xycl-game = { path = "../xycl-game" }
+serde_json = "1"
+flate2 = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+png = "0.17"
+bytemuck = { version = "1", features = ["derive"] }
+wgpu = { version = "0.20", default-features = false, features = ["dx12", "metal", "wgsl"] }
+pollster = "0.3"

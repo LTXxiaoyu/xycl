@@ -1,0 +1,160 @@
+//! Chunk meshing from decoded 26.4 chunk sections and baked block models.
+use crate::atlas::{Atlas, ATLAS_SIZE};
+use crate::models::BlockModels;
+use std::collections::HashMap;
+use std::rc::Rc;
+use xycl_game::world::World;
+
+/// Overworld minimum build height in 26.4 (sections are 24 * 16 = 384 blocks).
+pub const MIN_Y: i32 = -64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 3],
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct ChunkMesh {
+    pub opaque: Vec<Vertex>,
+    pub translucent: Vec<Vertex>,
+}
+
+impl ChunkMesh {
+    pub fn vertex_count(&self) -> usize {
+        self.opaque.len() + self.translucent.len()
+    }
+}
+
+fn shade(normal: [f32; 3]) -> f32 {
+    let ay = normal[1].abs();
+    let ax = normal[0].abs();
+    let az = normal[2].abs();
+    if ay >= ax && ay >= az {
+        if normal[1] >= 0.0 { 1.0 } else { 0.55 }
+    } else if ax >= az {
+        0.65
+    } else {
+        0.82
+    }
+}
+
+fn tint_color(tint: i32) -> [f32; 3] {
+    match tint {
+        0 => [0.55, 0.74, 0.33],
+        1 => [0.40, 0.68, 0.22],
+        2 => [0.25, 0.46, 0.89],
+        _ => [1.0, 1.0, 1.0],
+    }
+}
+
+pub fn block_state_at(world: &World, x: i32, y: i32, z: i32) -> u32 {
+    let sy = y - MIN_Y;
+    if sy < 0 {
+        return 0;
+    }
+    let si = (sy >> 4) as usize;
+    let ly = (sy & 15) as usize;
+    let cx = x.div_euclid(16);
+    let cz = z.div_euclid(16);
+    let Some(chunk) = world.chunks.get(&(cx, cz)) else { return 0 };
+    let Some(section) = chunk.sections.get(si) else { return 0 };
+    if section.non_empty_blocks == 0 {
+        return 0;
+    }
+    let idx = (ly << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize);
+    let v = section.states.value(idx);
+    if v < 0 { 0 } else { v as u32 }
+}
+
+pub fn build_chunk_mesh(
+    world: &World,
+    cx: i32,
+    cz: i32,
+    models: &mut BlockModels,
+    atlas: &Atlas,
+    cache: &mut HashMap<u32, Rc<crate::models::StateGeometry>>,
+) -> ChunkMesh {
+    let mut mesh = ChunkMesh::default();
+    let Some(chunk) = world.chunks.get(&(cx, cz)) else { return mesh };
+    for (si, section) in chunk.sections.iter().enumerate() {
+        if section.non_empty_blocks == 0 {
+            continue;
+        }
+        let base_y = MIN_Y + (si as i32) * 16;
+        for ly in 0..16usize {
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let idx = (ly << 8) | (lz << 4) | lx;
+                    let val = section.states.value(idx);
+                    if val <= 0 {
+                        continue;
+                    }
+                    let state_id = val as u32;
+                    let geom = cache
+                        .entry(state_id)
+                        .or_insert_with(|| models.state_geometry(state_id))
+                        .clone();
+                    if geom.quads.is_empty() {
+                        continue;
+                    }
+                    let wx = cx * 16 + lx as i32;
+                    let wy = base_y + ly as i32;
+                    let wz = cz * 16 + lz as i32;
+                    for q in &geom.quads {
+                        if let Some(c) = q.cull {
+                            let nb = block_state_at(world, wx + c[0], wy + c[1], wz + c[2]);
+                            if nb != 0 {
+                                let ngeom = cache
+                                    .entry(nb)
+                                    .or_insert_with(|| models.state_geometry(nb))
+                                    .clone();
+                                if ngeom.occluder {
+                                    continue;
+                                }
+                            }
+                        }
+                        let cell = atlas.cell(&q.texture);
+                        let rect = atlas.uv_rect(cell);
+                        let sh = shade(q.normal);
+                        let tint = tint_color(q.tint);
+                        let color = [tint[0] * sh, tint[1] * sh, tint[2] * sh];
+                        let mut vs = [Vertex { pos: [0.0; 3], uv: [0.0; 2], color: [0.0; 3] }; 4];
+                        for i in 0..4 {
+                            let p = q.positions[i];
+                            let u = q.uvs[i][0].clamp(0.0, 1.0);
+                            let v = q.uvs[i][1].clamp(0.0, 1.0);
+                            let au = (rect[0] + 0.5 + u * (rect[2] - 1.0)) / ATLAS_SIZE as f32;
+                            let av = (rect[1] + 0.5 + v * (rect[3] - 1.0)) / ATLAS_SIZE as f32;
+                            vs[i] = Vertex {
+                                pos: [wx as f32 + p[0], wy as f32 + p[1], wz as f32 + p[2]],
+                                uv: [au, av],
+                                color,
+                            };
+                        }
+                        let target = if geom.translucent { &mut mesh.translucent } else { &mut mesh.opaque };
+                        target.extend_from_slice(&[vs[0], vs[1], vs[2], vs[0], vs[2], vs[3]]);
+                    }
+                }
+            }
+        }
+    }
+    mesh
+}
+
+/// Convenience: mesh every chunk currently in the world.
+pub fn build_world_mesh(
+    world: &World,
+    models: &mut BlockModels,
+    atlas: &Atlas,
+) -> HashMap<(i32, i32), ChunkMesh> {
+    let mut cache = HashMap::new();
+    let mut out = HashMap::new();
+    let coords: Vec<(i32, i32)> = world.chunks.keys().copied().collect();
+    for (cx, cz) in coords {
+        out.insert((cx, cz), build_chunk_mesh(world, cx, cz, models, atlas, &mut cache));
+    }
+    out
+}

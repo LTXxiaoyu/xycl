@@ -1,0 +1,301 @@
+//! 原生 26.4 客户端运行时：连接服务器、维护世界、上传网格并在 iOS CAMetalLayer 上渲染。
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use xycl_game::GameClient;
+use xycl_render::assets::Assets;
+use xycl_render::atlas::Atlas;
+use xycl_render::gpu::{Gpu, WorldRenderer};
+use xycl_render::math::Camera;
+use xycl_render::mesh::build_world_mesh;
+use xycl_render::models::BlockModels;
+
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct Status {
+    error: Option<String>,
+    connected: bool,
+    chunks: u64,
+    meshed: u64,
+    frames: u64,
+}
+
+static STATUS: Mutex<Status> = Mutex::new(Status {
+    error: None,
+    connected: false,
+    chunks: 0,
+    meshed: 0,
+    frames: 0,
+});
+
+/// 待应用的视角输入增量（像素）。
+static INPUT: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
+
+fn cstring(text: String) -> *mut c_char {
+    CString::new(text)
+        .unwrap_or_else(|_| CString::new("{}").unwrap())
+        .into_raw()
+}
+
+fn set_error(message: String) {
+    if let Ok(mut s) = STATUS.lock() {
+        s.error = Some(message);
+    }
+}
+
+fn status_with<F: FnOnce(&mut Status)>(f: F) {
+    if let Ok(mut s) = STATUS.lock() {
+        f(&mut s);
+    }
+}
+
+struct Layer(*mut c_void);
+unsafe impl Send for Layer {}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+unsafe fn create_metal_surface(instance: &wgpu::Instance, layer: Layer) -> Result<wgpu::Surface, String> {
+    instance
+        .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer.0))
+        .map_err(|e| format!("创建 Metal 表面失败: {e}"))
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "macos")))]
+unsafe fn create_metal_surface(_instance: &wgpu::Instance, _layer: Layer) -> Result<wgpu::Surface, String> {
+    Err("Metal 表面仅支持 Apple 平台".into())
+}
+
+fn parse_request(request_path: &str) -> Result<(String, String, String, String), String> {
+    let text = std::fs::read_to_string(request_path).map_err(|e| format!("读取启动请求失败: {e}"))?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("启动请求损坏: {e}"))?;
+    let username = value
+        .get("account")
+        .and_then(|a| a.get("name"))
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+        .to_string();
+    if username.is_empty() {
+        return Err("启动请求缺少账户名称".into());
+    }
+    let server = value
+        .get("server")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let version = value
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("26.4")
+        .to_string();
+    let game_dir = value
+        .get("gameDirectory")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if game_dir.is_empty() {
+        return Err("启动请求缺少游戏目录".into());
+    }
+    Ok((username, server, version, game_dir))
+}
+
+fn run_game(layer: Layer, width: u32, height: u32, username: String, server: String, version: String, game_dir: String) -> Result<(), String> {
+    let jar_path = std::path::Path::new(&game_dir).join("versions").join(&version).join(format!("{version}.jar"));
+    if !jar_path.is_file() {
+        return Err(format!("缺少客户端资源: {}", jar_path.display()));
+    }
+    let assets = Assets::open(&jar_path)?;
+    let atlas = Atlas::build(&assets);
+    let mut models = BlockModels::new(assets);
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+    let surface = unsafe { create_metal_surface(&instance, layer) }?;
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: Some(&surface),
+        force_fallback_adapter: false,
+    }))
+    .ok_or_else(|| "没有可用的 Metal 设备".to_string())?;
+    let info = adapter.get_info();
+    let adapter_info = format!("{:?} {} ({:?})", info.backend, info.name, info.device_type);
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("xycl-game"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        },
+        None,
+    ))
+    .map_err(|e| format!("创建设备失败: {e}"))?;
+    let gpu = Gpu { device, queue, adapter_info };
+    let mut config = surface
+        .get_default_config(&adapter, width.max(1), height.max(1))
+        .ok_or_else(|| "当前设备不支持该表面配置".to_string())?;
+    config.present_mode = wgpu::PresentMode::Fifo;
+    surface.configure(&gpu.device, &config);
+    let depth = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("game-depth"),
+        size: wgpu::Extent3d { width: config.width, height: config.height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut renderer = WorldRenderer::new(&gpu, &atlas, config.format);
+    let _ = format!("{}", gpu.adapter_info);
+
+    let mut client = GameClient::connect(&server, &username, Duration::from_secs(15))
+        .map_err(|e| format!("连接服务器 {server} 失败: {e}"))?;
+    status_with(|s| s.connected = true);
+
+    let (mut yaw, mut pitch) = (0.0f32, 0.0f32);
+    let mut last_chunk_count = u64::MAX;
+    let mut meshed_count = u64::MAX;
+    let mut last_change = Instant::now();
+    let mut opaque = Vec::new();
+    let mut translucent = Vec::new();
+    let aspect = config.width as f32 / config.height.max(1) as f32;
+
+    while RUNNING.load(Ordering::SeqCst) {
+        let frame_start = Instant::now();
+        if let Err(e) = client.run_for(Duration::from_millis(12)) {
+            return Err(format!("连接中断: {e}"));
+        }
+        let count = client.chunks_received();
+        if count != last_chunk_count {
+            last_chunk_count = count;
+            last_change = Instant::now();
+        }
+        if count != meshed_count && last_change.elapsed() >= Duration::from_millis(400) && client.is_play() {
+            let meshes = build_world_mesh(client.world(), &mut models, &atlas);
+            opaque.clear();
+            translucent.clear();
+            for mesh in meshes.values() {
+                opaque.extend_from_slice(&mesh.opaque);
+                translucent.extend_from_slice(&mesh.translucent);
+            }
+            renderer.upload_mesh(&gpu, &opaque, &translucent);
+            meshed_count = count;
+            status_with(|s| { s.chunks = count; s.meshed = meshed_count; });
+        }
+        {
+            if let Ok(mut input) = INPUT.lock() {
+                yaw -= input.0 * 0.15;
+                pitch = (pitch + input.1 * 0.15).clamp(-89.0, 89.0);
+                *input = (0.0, 0.0);
+            }
+        }
+        let pos = client.position().unwrap_or([0.0, 80.0, 0.0]);
+        let camera = Camera {
+            eye: [pos[0] as f32, pos[1] as f32 + 1.62, pos[2] as f32],
+            yaw_deg: yaw,
+            pitch_deg: pitch,
+            fov_y_deg: 70.0,
+            aspect,
+        };
+        let output = match surface.get_current_texture() {
+            Ok(t) => t,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                surface.configure(&gpu.device, &config);
+                continue;
+            }
+            Err(wgpu::SurfaceError::Timeout) => continue,
+            Err(e) => return Err(format!("获取绘制表面失败: {e}")),
+        };
+        let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("game-frame") });
+        renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera);
+        gpu.queue.submit(Some(encoder.finish()));
+        output.present();
+        status_with(|s| s.frames += 1);
+        let elapsed = frame_start.elapsed();
+        if elapsed < Duration::from_millis(16) {
+            std::thread::sleep(Duration::from_millis(16) - elapsed);
+        }
+    }
+    Ok(())
+}
+
+/// 在指定 CAMetalLayer 上启动原生游戏会话。返回 {"ok":true} 或 {"ok":false,"error":"..."}。
+#[no_mangle]
+pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, request_path: *const c_char) -> *mut c_char {
+    if layer.is_null() || request_path.is_null() {
+        return cstring(serde_json::json!({"ok":false,"error":"invalid arguments"}).to_string());
+    }
+    if ACTIVE.swap(true, Ordering::SeqCst) {
+        return cstring(serde_json::json!({"ok":false,"error":"游戏已在运行"}).to_string());
+    }
+    let request_path = unsafe { CStr::from_ptr(request_path) }.to_string_lossy().to_string();
+    let (username, server, version, game_dir) = match parse_request(&request_path) {
+        Ok(v) => v,
+        Err(e) => {
+            ACTIVE.store(false, Ordering::SeqCst);
+            return cstring(serde_json::json!({"ok":false,"error":e}).to_string());
+        }
+    };
+    if server.is_empty() {
+        ACTIVE.store(false, Ordering::SeqCst);
+        return cstring(serde_json::json!({"ok":false,"error":"尚未指定服务器：26.4 单机世界尚未接入，请先在联机页填写服务器地址"}).to_string());
+    }
+    status_with(|s| { s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; });
+    RUNNING.store(true, Ordering::SeqCst);
+    let layer = Layer(layer);
+    let spawned = std::thread::Builder::new().name("xycl-game".into()).spawn(move || {
+        if let Err(e) = run_game(layer, width, height, username, server, version, game_dir) {
+            set_error(e);
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+        ACTIVE.store(false, Ordering::SeqCst);
+    });
+    if let Err(e) = spawned {
+        RUNNING.store(false, Ordering::SeqCst);
+        ACTIVE.store(false, Ordering::SeqCst);
+        return cstring(serde_json::json!({"ok":false,"error":format!("无法启动游戏线程: {e}")}).to_string());
+    }
+    cstring(serde_json::json!({"ok":true}).to_string())
+}
+
+/// 请求停止游戏会话（线程会在当前帧结束后退出）。
+#[no_mangle]
+pub extern "C" fn xycl_game_stop() {
+    RUNNING.store(false, Ordering::SeqCst);
+}
+
+/// 查询会话状态：{"running":bool,"error":string|null,"connected":bool,"chunks":n,"meshed":n,"frames":n}。
+#[no_mangle]
+pub extern "C" fn xycl_game_status() -> *mut c_char {
+    let (error, connected, chunks, meshed, frames) = match STATUS.lock() {
+        Ok(s) => (s.error.clone(), s.connected, s.chunks, s.meshed, s.frames),
+        Err(_) => (Some("status unavailable".into()), false, 0, 0, 0),
+    };
+    cstring(serde_json::json!({
+        "running": ACTIVE.load(Ordering::SeqCst),
+        "error": error,
+        "connected": connected,
+        "chunks": chunks,
+        "meshed": meshed,
+        "frames": frames,
+    })
+    .to_string())
+}
+
+/// 单指拖动产生的视角增量（像素）；fingers == 1 时生效。
+#[no_mangle]
+pub extern "C" fn xycl_game_touch(dx: f32, dy: f32, fingers: i32) {
+    if fingers == 1 {
+        if let Ok(mut input) = INPUT.lock() {
+            input.0 += dx;
+            input.1 += dy;
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn xycl_game_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        unsafe { let _ = CString::from_raw(ptr); }
+    }
+}

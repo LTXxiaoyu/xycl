@@ -1,0 +1,13 @@
+[package]
+name = "xycl-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "xycl"
+path = "src/main.rs"
+
+[dependencies]
+xycl-core = { path = "../xycl-core" }
+serde_json = "1"

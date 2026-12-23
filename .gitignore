@@ -1,0 +1,12 @@
+target/
+build/
+dist/
+*.ipa
+*.part
+.DS_Store
+Thumbs.db
+
+tmpjar/
+tmp_*.png
+*.bak
+

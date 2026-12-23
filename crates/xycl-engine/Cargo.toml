@@ -1,0 +1,16 @@
+[package]
+name = "xycl-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "XYCL native Minecraft 26.4 client runtime: network, world, rendering and iOS surface host"
+
+[lib]
+name = "xycl_engine"
+
+[dependencies]
+xycl-game = { path = "../xycl-game" }
+xycl-render = { path = "../xycl-render" }
+serde_json = "1"
+wgpu = { version = "0.20", default-features = false, features = ["dx12", "metal", "wgsl"] }
+pollster = "0.3"

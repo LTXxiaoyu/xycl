@@ -1,0 +1,487 @@
+use crate::crypto::KeyExchange;
+use crate::error::{Error, Result};
+use crate::framing::Connection;
+use crate::io::{Reader, Writer};
+use crate::java::iv_pair;
+use crate::world::{read_chunk_data, read_light, World};
+use md5::{Digest, Md5};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+// Login protocol (26.4, protocol 778).
+const CB_LOGIN_DISCONNECT: i32 = 0;
+const CB_LOGIN_KEY: i32 = 1;
+const CB_LOGIN_FINISHED: i32 = 2;
+const CB_LOGIN_SETUP_COMPRESSION: i32 = 3;
+const CB_LOGIN_CUSTOM_QUERY: i32 = 4;
+const CB_LOGIN_COOKIE_REQUEST: i32 = 5;
+const CB_LOGIN_APPLY_OPTIONS: i32 = 6;
+const SB_LOGIN_HELLO: i32 = 0;
+const SB_LOGIN_KEY: i32 = 1;
+const SB_LOGIN_CUSTOM_QUERY_ANSWER: i32 = 2;
+const SB_LOGIN_ACKNOWLEDGED: i32 = 3;
+const SB_LOGIN_COOKIE_RESPONSE: i32 = 4;
+const SB_LOGIN_OPTIONS_APPLIED: i32 = 5;
+
+// Configuration protocol.
+const CB_CFG_COOKIE_REQUEST: i32 = 0;
+const CB_CFG_DISCONNECT: i32 = 2;
+const CB_CFG_FINISH_CONFIGURATION: i32 = 3;
+const CB_CFG_KEEP_ALIVE: i32 = 4;
+const CB_CFG_PING: i32 = 5;
+const CB_CFG_SELECT_KNOWN_PACKS: i32 = 15;
+const CB_CFG_CODE_OF_CONDUCT: i32 = 20;
+const SB_CFG_CLIENT_INFORMATION: i32 = 0;
+const SB_CFG_COOKIE_RESPONSE: i32 = 1;
+const SB_CFG_CUSTOM_PAYLOAD: i32 = 2;
+const SB_CFG_FINISH_CONFIGURATION: i32 = 3;
+const SB_CFG_KEEP_ALIVE: i32 = 4;
+const SB_CFG_PONG: i32 = 5;
+const SB_CFG_SELECT_KNOWN_PACKS: i32 = 7;
+const SB_CFG_ACCEPT_CODE_OF_CONDUCT: i32 = 9;
+
+// Play protocol (26.4).
+const CB_PLAY_CHUNK_BATCH_FINISHED: i32 = 12;
+const CB_PLAY_CHUNK_BATCH_START: i32 = 13;
+const CB_PLAY_DISCONNECT: i32 = 33;
+const CB_PLAY_FORGET_LEVEL_CHUNK: i32 = 39;
+const CB_PLAY_KEEP_ALIVE: i32 = 46;
+const CB_PLAY_LEVEL_CHUNK_WITH_LIGHT: i32 = 47;
+const CB_PLAY_LIGHT_UPDATE: i32 = 50;
+const CB_PLAY_LOGIN: i32 = 51;
+const CB_PLAY_PING: i32 = 63;
+const CB_PLAY_PLAYER_POSITION: i32 = 74;
+const CB_PLAY_SET_CHUNK_CACHE_CENTER: i32 = 97;
+const CB_PLAY_SET_CHUNK_CACHE_RADIUS: i32 = 98;
+const CB_PLAY_START_CONFIGURATION: i32 = 121;
+const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
+const SB_PLAY_CHUNK_BATCH_RECEIVED: i32 = 11;
+const SB_PLAY_CLIENT_TICK_END: i32 = 13;
+const SB_PLAY_KEEP_ALIVE: i32 = 28;
+const SB_PLAY_PLAYER_LOADED: i32 = 44;
+const SB_PLAY_PONG: i32 = 45;
+const SB_PLAY_CONFIGURATION_ACKNOWLEDGED: i32 = 16;
+
+pub const TICK_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State { Login, Configuration, Play }
+
+struct PendingKeys { a_to_b: [u8; 16], b_to_a: [u8; 16] }
+
+/// Offline-mode UUID bytes: MD5("OfflinePlayer:" + name) with version 3 / variant 2.
+pub fn offline_uuid_bytes(name: &str) -> [u8; 16] {
+    let digest = Md5::digest(format!("OfflinePlayer:{name}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest);
+    bytes[6] = (bytes[6] & 0x0f) | 0x30;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes
+}
+
+pub struct GameClient {
+    conn: Connection,
+    state: State,
+    username: String,
+    pending_keys: Option<PendingKeys>,
+    pending_compression: i32,
+    iv_server_to_client: [u8; 16],
+    iv_client_to_server: [u8; 16],
+    joined: bool,
+    player_id: Option<i32>,
+    position: Option<[f64; 3]>,
+    world: World,
+    dimension: Option<String>,
+    chunks_received: u64,
+    last_tick: Instant,
+    verbose: bool,
+}
+
+impl GameClient {
+    /// Connect to a Minecraft server and complete login + configuration.
+    pub fn connect(addr: &str, username: &str, timeout: Duration) -> Result<Self> {
+        if username.is_empty() || username.chars().count() > 16 {
+            return Err(Error::Protocol("username must be 1..=16 characters".into()));
+        }
+        let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+        let mut stream: Option<TcpStream> = None;
+        let mut last_err: Option<std::io::Error> = None;
+        for a in &addrs {
+            match TcpStream::connect_timeout(a, timeout) {
+                Ok(s) => { stream = Some(s); break; }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let stream = match stream {
+            Some(s) => s,
+            None => return Err(match last_err { Some(e) => Error::Io(e), None => Error::Protocol(format!("cannot resolve {addr}")) }),
+        };
+        let mut c = Self {
+            conn: Connection::new(stream)?,
+            state: State::Login,
+            username: username.to_string(),
+            pending_keys: None,
+            pending_compression: -1,
+            iv_server_to_client: [0u8; 16],
+            iv_client_to_server: [0u8; 16],
+            joined: false,
+            player_id: None,
+            position: None,
+            world: World::default(),
+            dimension: None,
+            chunks_received: 0,
+            last_tick: Instant::now(),
+            verbose: false,
+        };
+        let (host, port) = split_host_port(addr);
+        c.send_handshake(&host, port)?;
+        c.send_login_hello()?;
+        let deadline = Instant::now() + timeout;
+        c.pump(deadline, &|c| c.joined, false)?;
+        Ok(c)
+    }
+
+    pub fn set_verbose(&mut self, verbose: bool) { self.verbose = verbose; }
+    pub fn is_play(&self) -> bool { self.state == State::Play }
+    pub fn player_id(&self) -> Option<i32> { self.player_id }
+    pub fn position(&self) -> Option<[f64; 3]> { self.position }
+    pub fn world(&self) -> &World { &self.world }
+    pub fn dimension(&self) -> Option<&str> { self.dimension.as_deref() }
+    pub fn chunks_received(&self) -> u64 { self.chunks_received }
+
+    fn log(&self, msg: &str) { if self.verbose { eprintln!("[xycl-game] {msg}"); } }
+
+    /// Handshake intention packet: protocol version, host, port, next state = LOGIN (2).
+    fn send_handshake(&mut self, host: &str, port: u16) -> Result<()> {
+        let mut w = Writer::new();
+        w.varint(crate::crypto::PROTOCOL_VERSION);
+        w.utf(host);
+        w.u16(port);
+        w.varint(2);
+        self.conn.send_packet(0, &w.into_vec())
+    }
+
+    fn send_login_hello(&mut self) -> Result<()> {
+        let mut w = Writer::new();
+        w.utf(&self.username);
+        w.uuid(&offline_uuid_bytes(&self.username));
+        self.conn.send_packet(SB_LOGIN_HELLO, &w.into_vec())
+    }
+
+    /// Pump network packets for up to `duration` (sending client ticks while in play).
+    pub fn run_for(&mut self, duration: Duration) -> Result<()> {
+        let deadline = Instant::now() + duration;
+        self.pump(deadline, &|_| false, true)
+    }
+
+    fn pump(&mut self, deadline: Instant, stop: &dyn Fn(&Self) -> bool, timeout_ok: bool) -> Result<()> {
+        loop {
+            if stop(self) { return Ok(()); }
+            if Instant::now() >= deadline {
+                if timeout_ok { return Ok(()); }
+                return Err(Error::Protocol("timed out waiting for game server".into()));
+            }
+            match self.conn.try_read_packet()? {
+                Some((id, body)) => self.handle_packet(id, &body)?,
+                None => {
+                    if self.state == State::Play && self.last_tick.elapsed() >= TICK_INTERVAL {
+                        self.conn.send_packet(SB_PLAY_CLIENT_TICK_END, &[])?;
+                        self.last_tick = Instant::now();
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_packet(&mut self, id: i32, body: &[u8]) -> Result<()> {
+        let mut r = Reader::new(body);
+        match self.state {
+            State::Login => self.handle_login(id, &mut r),
+            State::Configuration => self.handle_configuration(id, &mut r),
+            State::Play => self.handle_play(id, &mut r),
+        }
+    }
+
+    fn handle_login(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {
+        match id {
+            CB_LOGIN_DISCONNECT => { let reason = r.read_utf(32767)?; Err(Error::Disconnected(reason)) }
+            CB_LOGIN_KEY => {
+                let salt = r.read_i64()?;
+                let server_name = r.read_utf(20)?;
+                let server_spki = r.read_byte_array(384)?;
+                let should_authenticate = r.read_bool()?;
+                self.log(&format!("key packet salt={salt} server_name={server_name} auth={should_authenticate}"));
+                if should_authenticate {
+                    return Err(Error::Auth("server is online-mode; session authentication is not yet wired".into()));
+                }
+                let kx = KeyExchange::client(&self.username, &server_name, salt, &server_spki, should_authenticate)?;
+                let signature = kx.integrity_digest()?;
+                let (s2c, c2s) = iv_pair(&signature)?;
+                self.iv_server_to_client = s2c;
+                self.iv_client_to_server = c2s;
+                let mut w = Writer::new();
+                w.varint(kx.client_spki.len() as i32);
+                w.bytes(&kx.client_spki);
+                w.bytes(&signature);
+                self.conn.send_packet(SB_LOGIN_KEY, &w.into_vec())?;
+                self.pending_keys = Some(PendingKeys { a_to_b: kx.a_to_b, b_to_a: kx.b_to_a });
+                Ok(())
+            }
+            CB_LOGIN_FINISHED => {
+                let _uuid = r.read_uuid()?;
+                let _name = r.read_utf(16)?;
+                let prop_count = r.read_varint()?;
+                if prop_count < 0 || prop_count > 64 { return Err(Error::Protocol(format!("bad profile property count {prop_count}"))); }
+                for _ in 0..prop_count {
+                    let _k = r.read_utf(64)?; let _v = r.read_utf(32767)?;
+                    if r.read_bool()? { let _sig = r.read_utf(32767)?; }
+                }
+                let _session = r.read_uuid()?;
+                let options = r.read_u8()?;
+                self.log(&format!("login finished options={options}"));
+                self.apply_inbound_options(options)?;
+                self.conn.send_packet(SB_LOGIN_ACKNOWLEDGED, &[])?;
+                self.apply_outbound_options(options)?;
+                if options & 1 != 0 { self.pending_keys = None; }
+                self.state = State::Configuration;
+                self.send_configuration_start()
+            }
+            CB_LOGIN_SETUP_COMPRESSION => {
+                self.pending_compression = r.read_varint()?;
+                self.log(&format!("compression threshold={}", self.pending_compression));
+                Ok(())
+            }
+            CB_LOGIN_CUSTOM_QUERY => {
+                let tx = r.read_varint()?;
+                let mut w = Writer::new(); w.varint(tx); w.bool(false);
+                self.conn.send_packet(SB_LOGIN_CUSTOM_QUERY_ANSWER, &w.into_vec())
+            }
+            CB_LOGIN_COOKIE_REQUEST => {
+                let key = r.read_utf(32767)?;
+                let mut w = Writer::new(); w.utf(&key); w.bool(false);
+                self.conn.send_packet(SB_LOGIN_COOKIE_RESPONSE, &w.into_vec())
+            }
+            CB_LOGIN_APPLY_OPTIONS => {
+                let options = r.read_u8()?;
+                self.log(&format!("apply options={options}"));
+                self.apply_inbound_options(options)?;
+                self.conn.send_packet(SB_LOGIN_OPTIONS_APPLIED, &[])?;
+                self.apply_outbound_options(options)?;
+                if options & 1 != 0 { self.pending_keys = None; }
+                Ok(())
+            }
+            other => { self.log(&format!("ignoring login packet id {other} ({} bytes)", r.remaining())); Ok(()) }
+        }
+    }
+
+    fn apply_inbound_options(&mut self, options: u8) -> Result<()> {
+        if options & 1 != 0 {
+            let keys = self.pending_keys.as_ref().ok_or_else(|| Error::Protocol("encryption requested without key exchange".into()))?;
+            self.conn.enable_inbound_encryption(keys.a_to_b, self.iv_server_to_client);
+        }
+        if options & 2 != 0 {
+            if self.pending_compression < 0 { return Err(Error::Protocol("compression requested without threshold".into())); }
+            self.conn.enable_inbound_compression(self.pending_compression);
+        }
+        Ok(())
+    }
+
+    fn apply_outbound_options(&mut self, options: u8) -> Result<()> {
+        if options & 1 != 0 {
+            let keys = self.pending_keys.as_ref().ok_or_else(|| Error::Protocol("encryption requested without key exchange".into()))?;
+            self.conn.enable_outbound_encryption(keys.b_to_a, self.iv_client_to_server);
+        }
+        if options & 2 != 0 {
+            if self.pending_compression < 0 { return Err(Error::Protocol("compression requested without threshold".into())); }
+            self.conn.enable_outbound_compression(self.pending_compression);
+        }
+        Ok(())
+    }
+
+    fn send_configuration_start(&mut self) -> Result<()> {
+        // BrandPayload
+        let mut w = Writer::new(); w.utf("minecraft:brand"); w.utf("xycl");
+        self.conn.send_packet(SB_CFG_CUSTOM_PAYLOAD, &w.into_vec())?;
+        // ModListPayload (empty map)
+        let mut w = Writer::new(); w.utf("minecraft:mod_list"); w.varint(0);
+        self.conn.send_packet(SB_CFG_CUSTOM_PAYLOAD, &w.into_vec())?;
+        // ClientInformation: en_us, view distance 2, FULL chat, colors, model 0, RIGHT hand, no filtering, no listing, ALL particles
+        let mut w = Writer::new();
+        w.utf("en_us"); w.u8(2); w.varint(0); w.bool(true); w.u8(0); w.varint(1); w.bool(false); w.bool(false); w.varint(0);
+        self.conn.send_packet(SB_CFG_CLIENT_INFORMATION, &w.into_vec())
+    }
+
+    fn handle_configuration(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {
+        match id {
+            CB_CFG_COOKIE_REQUEST => {
+                let key = r.read_utf(32767)?;
+                let mut w = Writer::new(); w.utf(&key); w.bool(false);
+                self.conn.send_packet(SB_CFG_COOKIE_RESPONSE, &w.into_vec())
+            }
+            CB_CFG_DISCONNECT => { let reason = r.read_utf(32767)?; Err(Error::Disconnected(reason)) }
+            CB_CFG_FINISH_CONFIGURATION => {
+                self.conn.send_packet(SB_CFG_FINISH_CONFIGURATION, &[])?;
+                self.state = State::Play;
+                self.last_tick = Instant::now();
+                self.log("configuration finished, switching to play");
+                Ok(())
+            }
+            CB_CFG_KEEP_ALIVE => {
+                let id = r.read_i64()?;
+                let mut w = Writer::new(); w.i64(id);
+                self.conn.send_packet(SB_CFG_KEEP_ALIVE, &w.into_vec())
+            }
+            CB_CFG_PING => {
+                let id = r.read_i32()?;
+                let mut w = Writer::new(); w.i32(id);
+                self.conn.send_packet(SB_CFG_PONG, &w.into_vec())
+            }
+            CB_CFG_SELECT_KNOWN_PACKS => {
+                // We rely only on built-in 26.4 data; acknowledge with an empty selection.
+                self.conn.send_packet(SB_CFG_SELECT_KNOWN_PACKS, &[0])
+            }
+            CB_CFG_CODE_OF_CONDUCT => {
+                let _code = r.read_utf(65535)?;
+                self.conn.send_packet(SB_CFG_ACCEPT_CODE_OF_CONDUCT, &[])
+            }
+            other => { self.log(&format!("ignoring configuration packet id {other} ({} bytes)", r.remaining())); Ok(()) }
+        }
+    }
+
+    fn handle_play(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {
+        match id {
+            CB_PLAY_CHUNK_BATCH_FINISHED => {
+                let batch_size = r.read_varint()?;
+                let mut w = Writer::new(); w.f32(1.0);
+                self.conn.send_packet(SB_PLAY_CHUNK_BATCH_RECEIVED, &w.into_vec())?;
+                self.log(&format!("chunk batch finished size={batch_size}"));
+                Ok(())
+            }
+            CB_PLAY_CHUNK_BATCH_START => Ok(()),
+            CB_PLAY_DISCONNECT => { let reason = r.read_utf(32767)?; Err(Error::Disconnected(reason)) }
+            CB_PLAY_FORGET_LEVEL_CHUNK => {
+                let packed = r.read_i64()? as u64;
+                let x = packed as i32;
+                let z = (packed >> 32) as i32;
+                self.world.forget(x, z);
+                Ok(())
+            }
+            CB_PLAY_KEEP_ALIVE => {
+                let id = r.read_i64()?;
+                let mut w = Writer::new(); w.i64(id);
+                self.conn.send_packet(SB_PLAY_KEEP_ALIVE, &w.into_vec())
+            }
+            CB_PLAY_LEVEL_CHUNK_WITH_LIGHT => {
+                let x = r.read_i32()?;
+                let z = r.read_i32()?;
+                let mut chunk = read_chunk_data(r, x, z, self.world.section_count)?;
+                let light = read_light(r)?;
+                if r.remaining() != 0 {
+                    return Err(Error::Protocol(format!("chunk-with-light packet has {} trailing bytes", r.remaining())));
+                }
+                chunk.light = Some(light);
+                self.world.insert_chunk(chunk);
+                self.chunks_received += 1;
+                Ok(())
+            }
+            CB_PLAY_LIGHT_UPDATE => {
+                let x = r.read_varint()?;
+                let z = r.read_varint()?;
+                let light = read_light(r)?;
+                self.world.set_light(x, z, light);
+                Ok(())
+            }
+            CB_PLAY_PING => {
+                let id = r.read_i32()?;
+                let mut w = Writer::new(); w.i32(id);
+                self.conn.send_packet(SB_PLAY_PONG, &w.into_vec())
+            }
+            CB_PLAY_PLAYER_POSITION => {
+                let tp_id = r.read_varint()?;
+                let x = r.read_f64()?; let y = r.read_f64()?; let z = r.read_f64()?;
+                let _dx = r.read_f64()?; let _dy = r.read_f64()?; let _dz = r.read_f64()?;
+                let y_rot = r.read_f32()?; let x_rot = r.read_f32()?;
+                let _relatives = r.read_i32()?;
+                self.position = Some([x, y, z]);
+                let mut w = Writer::new();
+                w.varint(tp_id); w.f64(x); w.f64(y); w.f64(z); w.f32(y_rot); w.f32(x_rot);
+                self.log(&format!("teleport id={tp_id} pos=({x},{y},{z}) rot=({y_rot},{x_rot})"));
+                self.conn.send_packet(SB_PLAY_ACCEPT_TELEPORTATION, &w.into_vec())
+            }
+            CB_PLAY_SET_CHUNK_CACHE_CENTER => {
+                let x = r.read_varint()?;
+                let z = r.read_varint()?;
+                self.world.center = Some((x, z));
+                Ok(())
+            }
+            CB_PLAY_SET_CHUNK_CACHE_RADIUS => {
+                let radius = r.read_varint()?;
+                self.world.radius = Some(radius);
+                Ok(())
+            }
+            CB_PLAY_LOGIN => {
+                let player_id = r.read_i32()?;
+                let _hardcore = r.read_bool()?;
+                let level_count = r.read_varint()?;
+                if level_count < 0 || level_count > 1024 { return Err(Error::Protocol(format!("bad level count {level_count}"))); }
+                for _ in 0..level_count { let _level = r.read_utf(32767)?; }
+                let _max_players = r.read_varint()?;
+                let chunk_radius = r.read_varint()?;
+                let _simulation_distance = r.read_varint()?;
+                let _reduced_debug = r.read_bool()?;
+                let _show_death_screen = r.read_bool()?;
+                let _limited_crafting = r.read_bool()?;
+                let _dimension_type = r.read_varint()?;
+                let dimension = r.read_utf(32767)?;
+                let _game_type = r.read_varint()?;
+                if r.read_bool()? { let _previous_game_type = r.read_varint()?; }
+                let _is_flat = r.read_bool()?;
+                if r.read_bool()? { let _death_dimension = r.read_utf(32767)?; let _death_pos = r.read_i64()?; }
+                let _portal_cooldown = r.read_varint()?;
+                let _sea_level = r.read_varint()?;
+                let _online_mode = r.read_bool()?;
+                let _enforces_secure_chat = r.read_bool()?;
+                self.player_id = Some(player_id);
+                self.world.radius = Some(chunk_radius);
+                self.dimension = Some(dimension);
+                self.joined = true;
+                self.log(&format!("play login player_id={player_id} dimension={:?} trailing={} bytes", self.dimension, r.remaining()));
+                self.conn.send_packet(SB_PLAY_PLAYER_LOADED, &[])
+            }
+            CB_PLAY_START_CONFIGURATION => {
+                self.conn.send_packet(SB_PLAY_CONFIGURATION_ACKNOWLEDGED, &[])?;
+                self.state = State::Configuration;
+                self.log("server started reconfiguration");
+                Ok(())
+            }
+            other => { self.log(&format!("ignoring play packet id {other} ({} bytes)", r.remaining())); Ok(()) }
+        }
+    }
+}
+
+fn split_host_port(addr: &str) -> (String, u16) {
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once("]:") {
+            if let Ok(port) = tail.parse::<u16>() { return (host.to_string(), port); }
+        }
+    } else if let Some((host, port)) = addr.rsplit_once(':') {
+        if let Ok(port) = port.parse::<u16>() { return (host.to_string(), port); }
+    }
+    (addr.to_string(), 25565)
+}
+
+/// Convenience: connect and wait until the play-state Login packet arrives.
+pub fn connect(addr: &str, username: &str, timeout: Duration) -> Result<GameClient> {
+    GameClient::connect(addr, username, timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn offline_uuid_matches_known_value() {
+        let b = offline_uuid_bytes("Steve");
+        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(hex, "5627dd98e6be3c21b8a8e92344183641");
+    }
+}

@@ -1,0 +1,13 @@
+//! XYCL 原生 Minecraft 26.4 客户端引擎。
+//!
+//! 协议、加密与网络层全部依据 Minecraft 26.4 公开网络行为独立实现。
+
+pub mod client;
+pub mod crypto;
+pub mod error;
+pub mod framing;
+pub mod io;
+pub mod java;
+pub mod world;
+
+pub use client::{connect, offline_uuid_bytes, GameClient};

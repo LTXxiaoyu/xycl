@@ -1,0 +1,215 @@
+//! World storage and chunk/light packet decoding for Minecraft 26.4.
+use crate::error::{Error, Result};
+use crate::io::Reader;
+use std::collections::HashMap;
+
+pub const DEFAULT_SECTIONS: usize = 24;
+
+/// A paletted 4096-entry container (block states or biomes).
+pub struct PalettedContainer {
+    pub bits: u8,
+    pub palette: Vec<i32>,
+    pub data: Vec<u64>,
+}
+
+impl PalettedContainer {
+    pub fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let bits = r.read_u8()?;
+        let mut palette = Vec::new();
+        let mut data = Vec::new();
+        if bits == 0 {
+            palette.push(r.read_varint()?);
+        } else {
+            if bits <= 8 {
+                let size = r.read_varint()?;
+                if size < 0 || size > 256 {
+                    return Err(Error::Protocol(format!("bad palette size {size}")));
+                }
+                for _ in 0..size { palette.push(r.read_varint()?); }
+            }
+            let bits = bits as usize;
+            if bits == 0 || bits > 64 { return Err(Error::Protocol(format!("bad palette bits {bits}"))); }
+            let values_per_long = 64 / bits;
+            let longs = (4096 + values_per_long - 1) / values_per_long;
+            data.reserve(longs);
+            for _ in 0..longs { data.push(r.read_i64()? as u64); }
+        }
+        Ok(Self { bits, palette, data })
+    }
+
+    #[inline]
+    pub fn value(&self, index: usize) -> i32 {
+        if self.bits == 0 { return self.palette[0]; }
+        let bits = self.bits as usize;
+        let values_per_long = 64 / bits;
+        let shift = (index % values_per_long) * bits;
+        let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let raw = ((self.data[index / values_per_long] >> shift) & mask) as i32;
+        if self.bits <= 8 {
+            self.palette.get(raw as usize).copied().unwrap_or(-1)
+        } else {
+            raw
+        }
+    }
+}
+
+pub struct ChunkSection {
+    pub non_empty_blocks: u16,
+    pub fluid_count: u16,
+    pub states: PalettedContainer,
+    pub biomes: PalettedContainer,
+}
+
+impl ChunkSection {
+    pub fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let non_empty_blocks = r.read_u16()?;
+        let fluid_count = r.read_u16()?;
+        let states = PalettedContainer::read(r)?;
+        let biomes = PalettedContainer::read(r)?;
+        Ok(Self { non_empty_blocks, fluid_count, states, biomes })
+    }
+}
+
+pub struct BlockEntity {
+    pub packed_xz: u8,
+    pub y: i16,
+    pub kind: i32,
+}
+
+pub struct LightData {
+    pub sky_y_mask: Vec<u8>,
+    pub block_y_mask: Vec<u8>,
+    pub empty_sky_y_mask: Vec<u8>,
+    pub empty_block_y_mask: Vec<u8>,
+    pub sky_updates: Vec<Vec<u8>>,
+    pub block_updates: Vec<Vec<u8>>,
+}
+
+pub struct Chunk {
+    pub x: i32,
+    pub z: i32,
+    pub heightmaps: HashMap<i32, Vec<i64>>,
+    pub sections: Vec<ChunkSection>,
+    pub block_entities: Vec<BlockEntity>,
+    pub light: Option<LightData>,
+}
+
+pub struct World {
+    pub chunks: HashMap<(i32, i32), Chunk>,
+    pub center: Option<(i32, i32)>,
+    pub radius: Option<i32>,
+    pub section_count: usize,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self { chunks: HashMap::new(), center: None, radius: None, section_count: DEFAULT_SECTIONS }
+    }
+}
+
+impl World {
+    pub fn get(&self, x: i32, z: i32) -> Option<&Chunk> { self.chunks.get(&(x, z)) }
+    pub fn forget(&mut self, x: i32, z: i32) { self.chunks.remove(&(x, z)); }
+
+    pub fn insert_chunk(&mut self, mut chunk: Chunk) {
+        if chunk.light.is_none() {
+            if let Some(old) = self.chunks.remove(&(chunk.x, chunk.z)) {
+                chunk.light = old.light;
+            }
+        }
+        self.chunks.insert((chunk.x, chunk.z), chunk);
+    }
+
+    pub fn set_light(&mut self, x: i32, z: i32, light: LightData) {
+        if let Some(chunk) = self.chunks.get_mut(&(x, z)) { chunk.light = Some(light); }
+    }
+}
+
+pub fn read_light(r: &mut Reader<'_>) -> Result<LightData> {
+    let sky_y_mask = r.read_byte_array(0x200000)?;
+    let block_y_mask = r.read_byte_array(0x200000)?;
+    let empty_sky_y_mask = r.read_byte_array(0x200000)?;
+    let empty_block_y_mask = r.read_byte_array(0x200000)?;
+    let sky_updates = read_byte_list(r, 0x200000)?;
+    let block_updates = read_byte_list(r, 0x200000)?;
+    Ok(LightData { sky_y_mask, block_y_mask, empty_sky_y_mask, empty_block_y_mask, sky_updates, block_updates })
+}
+
+fn read_byte_list(r: &mut Reader<'_>, max: usize) -> Result<Vec<Vec<u8>>> {
+    let count = r.read_varint()?;
+    if count < 0 || count > 1_000_000 { return Err(Error::Protocol(format!("bad list size {count}"))); }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count { out.push(r.read_byte_array(max)?); }
+    Ok(out)
+}
+
+/// Decode `ClientboundLevelChunkPacketData` (after x/z of the outer packet).
+pub fn read_chunk_data(r: &mut Reader<'_>, x: i32, z: i32, section_count: usize) -> Result<Chunk> {
+    let heightmap_count = r.read_varint()?;
+    if heightmap_count < 0 || heightmap_count > 64 { return Err(Error::Protocol(format!("bad heightmap count {heightmap_count}"))); }
+    let mut heightmaps = HashMap::new();
+    for _ in 0..heightmap_count {
+        let kind = r.read_varint()?;
+        let len = r.read_varint()?;
+        if len < 0 || len > 1024 { return Err(Error::Protocol(format!("bad heightmap length {len}"))); }
+        let mut values = Vec::with_capacity(len as usize);
+        for _ in 0..len { values.push(r.read_i64()?); }
+        heightmaps.insert(kind, values);
+    }
+    let buffer = r.read_byte_array(0x200000)?;
+    let block_entity_count = r.read_varint()?;
+    if block_entity_count < 0 || block_entity_count > 100_000 { return Err(Error::Protocol(format!("bad block entity count {block_entity_count}"))); }
+    let mut block_entities = Vec::with_capacity(block_entity_count as usize);
+    for _ in 0..block_entity_count {
+        let packed_xz = r.read_u8()?;
+        let y = r.read_i16()?;
+        let kind = r.read_varint()?;
+        skip_nbt(r)?;
+        block_entities.push(BlockEntity { packed_xz, y, kind });
+    }
+    let mut br = Reader::new(&buffer);
+    let mut sections = Vec::with_capacity(section_count);
+    for _ in 0..section_count { sections.push(ChunkSection::read(&mut br)?); }
+    if br.remaining() != 0 {
+        return Err(Error::Protocol(format!("chunk buffer not fully consumed: {} bytes left (x={x} z={z})", br.remaining())));
+    }
+    Ok(Chunk { x, z, heightmaps, sections, block_entities, light: None })
+}
+
+/// Skip one NBT value in network format (tag id + payload); id 0 means absent.
+pub fn skip_nbt(r: &mut Reader<'_>) -> Result<()> {
+    let tag = r.read_u8()?;
+    if tag == 0 { return Ok(()); }
+    skip_nbt_payload(r, tag, 0)
+}
+
+fn skip_nbt_payload(r: &mut Reader<'_>, tag: u8, depth: u32) -> Result<()> {
+    if depth > 512 { return Err(Error::Protocol("nbt too deep".into())); }
+    match tag {
+        1 => { r.read_bytes(1)?; }
+        2 => { r.read_bytes(2)?; }
+        3 => { r.read_bytes(4)?; }
+        4 => { r.read_bytes(8)?; }
+        5 => { r.read_bytes(4)?; }
+        6 => { r.read_bytes(8)?; }
+        7 => { let n = r.read_i32()?; if n < 0 { return Err(Error::Protocol("negative nbt array".into())); } r.read_bytes(n as usize)?; }
+        8 => { let n = r.read_u16()? as usize; r.read_bytes(n)?; }
+        9 => {
+            let elem = r.read_u8()?;
+            let n = r.read_i32()?;
+            if n < 0 || n > 2_000_000 { return Err(Error::Protocol(format!("bad nbt list length {n}"))); }
+            for _ in 0..n { skip_nbt_payload(r, elem, depth + 1)?; }
+        }
+        10 => loop {
+            let t = r.read_u8()?;
+            if t == 0 { break; }
+            let name_len = r.read_u16()? as usize;
+            r.read_bytes(name_len)?;
+            skip_nbt_payload(r, t, depth + 1)?;
+        },
+        11 => { let n = r.read_i32()?; if n < 0 { return Err(Error::Protocol("negative nbt int array".into())); } r.read_bytes((n as usize).checked_mul(4).ok_or_else(|| Error::Protocol("nbt array overflow".into()))?)?; }
+        12 => { let n = r.read_i32()?; if n < 0 { return Err(Error::Protocol("negative nbt long array".into())); } r.read_bytes((n as usize).checked_mul(8).ok_or_else(|| Error::Protocol("nbt array overflow".into()))?)?; }
+        other => return Err(Error::Protocol(format!("unknown nbt tag {other}"))),
+    }
+    Ok(())
+}

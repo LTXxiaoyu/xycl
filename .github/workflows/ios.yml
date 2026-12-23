@@ -1,0 +1,32 @@
+name: ios-build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: Build iOS launcher
+        run: bash ios/build.sh
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: XYCL-iOS
+          path: |
+            dist-ios/*.ipa
+            dist-ios/manifest.json
+          if-no-files-found: error
