@@ -135,7 +135,7 @@ struct LaunchRequest {
     account_type: String,
 }
 
-fn build_entity_mesh(entities: &std::collections::HashMap<i32, xycl_game::Entity>, atlas: &Atlas) -> Vec<xycl_render::mesh::Vertex> {
+fn build_entity_mesh(entities: &std::collections::HashMap<i32, xycl_game::Entity>, atlas: &Atlas, world: &xycl_game::world::World) -> Vec<xycl_render::mesh::Vertex> {
     use xycl_render::mesh::Vertex;
     let [ux, uy, uw, uh] = atlas.uv_rect(atlas.cell("minecraft:block/white_wool"));
     let uv = [ux + uw * 0.5, uy + uh * 0.5];
@@ -145,6 +145,8 @@ fn build_entity_mesh(entities: &std::collections::HashMap<i32, xycl_game::Entity
         let h = (e.uuid[0] as u32) << 16 | (e.uuid[1] as u32) << 8 | e.uuid[2] as u32;
         let color = [0.35 + ((h >> 16) & 0xFF) as f32 / 255.0 * 0.6, 0.35 + ((h >> 8) & 0xFF) as f32 / 255.0 * 0.6, 0.35 + (h & 0xFF) as f32 / 255.0 * 0.6];
         let (x, y, z) = (e.pos[0] as f32, e.pos[1] as f32, e.pos[2] as f32);
+        let (sl, bl) = world.light_at(e.pos[0].floor() as i32, (e.pos[1] + 1.0).floor() as i32, e.pos[2].floor() as i32);
+        let light = [sl as f32 / 15.0, bl as f32 / 15.0];
         let (hw, h) = (0.3f32, 1.8f32);
         // 6 faces, 2 triangles each; cull_mode is None so winding does not matter.
         let faces: [[[f32; 3]; 4]; 6] = [
@@ -159,7 +161,7 @@ fn build_entity_mesh(entities: &std::collections::HashMap<i32, xycl_game::Entity
             let p = |i: usize| [x + f[i][0], y + f[i][1], z + f[i][2]];
             for idx in [[0usize, 1, 2], [0, 2, 3]] {
                 for i in idx {
-                    out.push(Vertex { pos: p(i), uv, color });
+                    out.push(Vertex { pos: p(i), uv, color, light });
                 }
             }
         }
@@ -410,7 +412,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             let _ = client.use_item();
             status_with(|s| s.uses = client.uses());
         }
-        let entity_verts = build_entity_mesh(client.entities(), &atlas);
+        let entity_verts = build_entity_mesh(client.entities(), &atlas, client.world());
         renderer.upload_entities(&gpu, &entity_verts);
         let pos = client.position().unwrap_or([0.0, 80.0, 0.0]);
         let camera = Camera {
@@ -431,7 +433,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         };
         let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("game-frame") });
-        renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera);
+        renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera, xycl_render::gpu::sky_darken_for_time(client.day_time()));
         gpu.queue.submit(Some(encoder.finish()));
         output.present();
         status_with(|s| s.frames += 1);
@@ -501,10 +503,12 @@ fn run_local_loop(
     let mut last_frame = Instant::now();
     let mut last_recenter = Instant::now();
     let mut chunks_total = chunks_total;
+    let mut day_time = 6000.0f64;
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
         let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
         last_frame = frame_start;
+        day_time += dt * 20.0;
         if last_recenter.elapsed() >= Duration::from_millis(500) {
             last_recenter = Instant::now();
             let center = ((player.position[0].floor() as i32) >> 4, (player.position[2].floor() as i32) >> 4);
@@ -614,7 +618,7 @@ fn run_local_loop(
         };
         let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("game-frame") });
-        renderer.render(gpu, &mut encoder, &view, depth_view, &camera);
+        renderer.render(gpu, &mut encoder, &view, depth_view, &camera, xycl_render::gpu::sky_darken_for_time(day_time as i64));
         gpu.queue.submit(Some(encoder.finish()));
         output.present();
         status_with(|s| s.frames += 1);

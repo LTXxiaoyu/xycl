@@ -36,6 +36,8 @@ pub fn height_at(x: i32, z: i32) -> i32 {
 pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
     let air = 0i32;
     let mut values = vec![vec![air; 4096]; DEFAULT_SECTIONS];
+    // Topmost non-air, non-leaf block per column: sky light reaches everything above it.
+    let mut opaque_top = vec![vec![-65i32; 16]; 16];
     for lz in 0..16 {
         for lx in 0..16 {
             let wx = cx * 16 + lx;
@@ -85,6 +87,43 @@ pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
         }
         put(&mut values, tx, top + 2, tz, ids.leaves as i32, true);
     }
+    // Simple column sky light: 15 above the opaque top, 0 below (decayed shadows are not simulated).
+    for lz in 0..16usize {
+        for lx in 0..16usize {
+            let mut y = 319i32;
+            while y >= -64 {
+                let sy = (y + 64) as usize;
+                let v = values[sy >> 4][((sy & 15) << 8) | (lz << 4) | lx];
+                if v != 0 && v != ids.leaves as i32 { break; }
+                y -= 1;
+            }
+            opaque_top[lz][lx] = y;
+        }
+    }
+    let mut sky_light = Vec::with_capacity(DEFAULT_SECTIONS);
+    let mut block_light = Vec::with_capacity(DEFAULT_SECTIONS);
+    for si in 0..DEFAULT_SECTIONS {
+        let base_y = -64 + (si as i32) * 16;
+        let max_top = opaque_top.iter().flatten().copied().max().unwrap_or(-65);
+        if base_y > max_top {
+            sky_light.push(None);
+        } else {
+            let mut data = vec![0u8; 2048];
+            for ly in 0..16usize {
+                let wy = base_y + ly as i32;
+                for lz in 0..16usize {
+                    for lx in 0..16usize {
+                        if wy > opaque_top[lz][lx] {
+                            let idx = (ly << 8) | (lz << 4) | lx;
+                            data[idx >> 1] |= 0x0F << ((idx & 1) * 4);
+                        }
+                    }
+                }
+            }
+            sky_light.push(Some(data));
+        }
+        block_light.push(None);
+    }
     let mut sections = Vec::with_capacity(DEFAULT_SECTIONS);
     for vals in &values {
         let non_empty = vals.iter().filter(|v| **v != 0).count() as u16;
@@ -95,7 +134,7 @@ pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
             biomes: PalettedContainer { bits: 0, palette: vec![0], data: Vec::new() },
         });
     }
-    Chunk { x: cx, z: cz, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None }
+    Chunk { x: cx, z: cz, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light, block_light }
 }
 
 /// Local (integrated) world holding generated chunks around spawn.

@@ -6,7 +6,7 @@ use crate::java::iv_pair;
 use crate::entities::Entities;
 use crate::nbt::read_component;
 use crate::player::{Player, PlayerInput};
-use crate::world::{read_chunk_data, read_light, World};
+use crate::world::{decode_light, read_chunk_data, read_light, World};
 use md5::{Digest, Md5};
 use std::collections::VecDeque;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -70,6 +70,7 @@ const CB_PLAY_SET_HEALTH: i32 = 107;
 const CB_PLAY_SET_HELD_SLOT: i32 = 108;
 const CB_PLAY_SYSTEM_CHAT: i32 = 125;
 const CB_PLAY_SET_CHUNK_CACHE_CENTER: i32 = 97;
+const CB_PLAY_SET_TIME: i32 = 116;
 const CB_PLAY_SET_CHUNK_CACHE_RADIUS: i32 = 98;
 const CB_PLAY_START_CONFIGURATION: i32 = 121;
 const CB_PLAY_SECTION_BLOCKS_UPDATE: i32 = 87;
@@ -169,6 +170,9 @@ pub struct GameClient {
     exp_level: i32,
     held_slot: i32,
     chat: VecDeque<String>,
+    game_time: i64,
+    /// Overworld clock total ticks (0 = sunrise, 6000 = noon, 18000 = midnight).
+    day_time: i64,
 }
 
 impl GameClient {
@@ -240,6 +244,8 @@ impl GameClient {
             exp_level: 0,
             held_slot: 0,
             chat: VecDeque::new(),
+            game_time: 0,
+            day_time: 6000,
         };
         let (host, port) = split_host_port(addr);
         c.send_handshake(&host, port)?;
@@ -278,6 +284,8 @@ impl GameClient {
     pub fn saturation(&self) -> f32 { self.saturation }
     pub fn experience(&self) -> (f32, i32) { (self.exp_progress, self.exp_level) }
     pub fn held_slot(&self) -> i32 { self.held_slot }
+    pub fn game_time(&self) -> i64 { self.game_time }
+    pub fn day_time(&self) -> i64 { self.day_time }
     pub fn chat(&self) -> &VecDeque<String> { &self.chat }
 
     /// Send a chat message (or a command when the text starts with '/') to the server.
@@ -819,6 +827,9 @@ impl GameClient {
                     return Err(Error::Protocol(format!("chunk-with-light packet has {} trailing bytes", r.remaining())));
                 }
                 chunk.light = Some(light);
+                let (sky, block) = decode_light(chunk.light.as_ref().unwrap(), chunk.sections.len());
+                chunk.sky_light = sky;
+                chunk.block_light = block;
                 self.world.insert_chunk(chunk);
                 self.chunks_received += 1;
                 Ok(())
@@ -941,6 +952,21 @@ impl GameClient {
             CB_PLAY_SET_CHUNK_CACHE_RADIUS => {
                 let radius = r.read_varint()?;
                 self.world.radius = Some(radius);
+                Ok(())
+            }
+            CB_PLAY_SET_TIME => {
+                self.game_time = r.read_i64()?;
+                let count = r.read_varint()?;
+                if count < 0 || count > 64 { return Err(Error::Protocol(format!("bad clock count {count}"))); }
+                for _ in 0..count {
+                    let clock_id = r.read_varint()?;
+                    let total_ticks = r.read_varlong()?;
+                    let _partial = r.read_f32()?;
+                    let _rate = r.read_f32()?;
+                    if clock_id == 0 {
+                        self.day_time = total_ticks;
+                    }
+                }
                 Ok(())
             }
             CB_PLAY_LOGIN => {

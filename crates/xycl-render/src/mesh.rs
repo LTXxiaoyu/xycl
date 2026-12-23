@@ -14,6 +14,7 @@ pub struct Vertex {
     pub pos: [f32; 3],
     pub uv: [f32; 2],
     pub color: [f32; 3],
+    pub light: [f32; 2],
 }
 
 #[derive(Default, Clone, Debug)]
@@ -48,6 +49,12 @@ fn tint_color(tint: i32) -> [f32; 3] {
         2 => [0.25, 0.46, 0.89],
         _ => [1.0, 1.0, 1.0],
     }
+}
+
+/// Normalized (sky, block) light at one block position, each 0..1.
+pub fn light_sample(world: &World, x: i32, y: i32, z: i32) -> [f32; 2] {
+    let (sky, block) = world.light_at(x, y, z);
+    [sky as f32 / 15.0, block as f32 / 15.0]
 }
 
 pub fn block_state_at(world: &World, x: i32, y: i32, z: i32) -> u32 {
@@ -120,8 +127,31 @@ pub fn build_chunk_mesh(
                         let rect = atlas.uv_rect(cell);
                         let sh = shade(q.normal);
                         let tint = tint_color(q.tint);
-                        let color = [tint[0] * sh, tint[1] * sh, tint[2] * sh];
-                        let mut vs = [Vertex { pos: [0.0; 3], uv: [0.0; 2], color: [0.0; 3] }; 4];
+                        // Smooth lighting: average the four blocks around each face corner.
+                        let mut corner_light = [[1.0f32, 0.0f32]; 4];
+                        if let Some(c) = q.cull {
+                            let (a1, a2) = if c[0] != 0 { (1usize, 2usize) } else if c[1] != 0 { (0usize, 2usize) } else { (0usize, 1usize) };
+                            let base = [wx + c[0], wy + c[1], wz + c[2]];
+                            for i in 0..4 {
+                                let p = q.positions[i];
+                                let s1 = if p[a1] > 0.5 { 1 } else { -1 };
+                                let s2 = if p[a2] > 0.5 { 1 } else { -1 };
+                                let mut sum = [0.0f32; 2];
+                                for (da, db) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)] {
+                                    let mut pp = base;
+                                    pp[a1] += s1 * da;
+                                    pp[a2] += s2 * db;
+                                    let l = light_sample(world, pp[0], pp[1], pp[2]);
+                                    sum[0] += l[0];
+                                    sum[1] += l[1];
+                                }
+                                corner_light[i] = [sum[0] * 0.25, sum[1] * 0.25];
+                            }
+                        } else {
+                            let b = light_sample(world, wx, wy, wz);
+                            corner_light = [b; 4];
+                        }
+                        let mut vs = [Vertex { pos: [0.0; 3], uv: [0.0; 2], color: [0.0; 3], light: [1.0, 0.0] }; 4];
                         for i in 0..4 {
                             let p = q.positions[i];
                             let u = q.uvs[i][0].clamp(0.0, 1.0);
@@ -131,7 +161,8 @@ pub fn build_chunk_mesh(
                             vs[i] = Vertex {
                                 pos: [wx as f32 + p[0], wy as f32 + p[1], wz as f32 + p[2]],
                                 uv: [au, av],
-                                color,
+                                color: [tint[0] * sh, tint[1] * sh, tint[2] * sh],
+                                light: corner_light[i],
                             };
                         }
                         let target = if geom.translucent { &mut mesh.translucent } else { &mut mesh.opaque };

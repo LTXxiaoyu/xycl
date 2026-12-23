@@ -5,7 +5,7 @@ use crate::mesh::Vertex;
 use std::sync::Arc;
 
 const SHADER: &str = r#"
-struct Camera { view_proj: mat4x4<f32> };
+struct Camera { view_proj: mat4x4<f32>, light: vec4<f32> };
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var atlas_tex: texture_2d<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
@@ -14,23 +14,29 @@ struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec3<f32>,
+    @location(3) light: vec2<f32>,
 };
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec3<f32>,
+    @location(2) light: vec2<f32>,
 };
 @vertex fn vs(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip = camera.view_proj * vec4<f32>(in.pos, 1.0);
     out.uv = in.uv;
     out.color = in.color;
+    out.light = in.light;
     return out;
 }
 @fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let c = textureSample(atlas_tex, atlas_sampler, in.uv);
     if (c.a < 0.1) { discard; }
-    return vec4<f32>(c.rgb * in.color, c.a);
+    let sky = in.light.x * camera.light.x;
+    let l = max(sky, in.light.y);
+    let b = 0.06 + 0.94 * pow(l, 1.2);
+    return vec4<f32>(c.rgb * in.color * b, c.a);
 }
 "#;
 
@@ -87,7 +93,7 @@ fn make_pipeline(
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x3],
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x3, 3 => Float32x2],
     };
     let targets = [Some(wgpu::ColorTargetState {
         format,
@@ -172,7 +178,7 @@ impl WorldRenderer {
         });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera"),
-            size: 64,
+            size: 80,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -181,7 +187,7 @@ impl WorldRenderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -277,16 +283,27 @@ impl WorldRenderer {
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         camera: &Camera,
+        sky_darken: f32,
     ) {
         let vp = camera.view_proj();
-        gpu.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&vp));
+        let mut uniform = [0.0f32; 20];
+        uniform[..16].copy_from_slice(&vp);
+        uniform[16] = sky_darken.clamp(0.0, 1.0);
+        gpu.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&uniform));
+        let t = ((sky_darken - 0.2) / 0.8).clamp(0.0, 1.0);
+        let clear = wgpu::Color {
+            r: (0.02 + (0.55 - 0.02) * t) as f64,
+            g: (0.03 + (0.72 - 0.03) * t) as f64,
+            b: (0.08 + (0.95 - 0.08) * t) as f64,
+            a: 1.0,
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.55, g: 0.72, b: 0.95, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(clear),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -326,6 +343,7 @@ pub fn render_offscreen_png(
     gpu: &Gpu,
     renderer: &WorldRenderer,
     camera: &Camera,
+    sky_darken: f32,
     width: u32,
     height: u32,
     path: &str,
@@ -362,7 +380,7 @@ pub fn render_offscreen_png(
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-    renderer.render(gpu, &mut encoder, &view, &depth_view, camera);
+    renderer.render(gpu, &mut encoder, &view, &depth_view, camera, sky_darken);
     encoder.copy_texture_to_buffer(
         wgpu::ImageCopyTexture {
             texture: &color,
@@ -407,3 +425,24 @@ pub fn render_offscreen_png(
 }
 
 pub type SharedGpu = Arc<Gpu>;
+
+#[cfg(test)]
+mod tests {
+    use super::sky_darken_for_time;
+    #[test]
+    fn daylight_curve_follows_day_time() {
+        assert!((sky_darken_for_time(6000) - 1.0).abs() < 1e-4);
+        assert!((sky_darken_for_time(18000) - 0.2).abs() < 1e-4);
+        assert!((sky_darken_for_time(0) - 0.6).abs() < 1e-4);
+        assert!((sky_darken_for_time(12000) - 0.6).abs() < 1e-4);
+        assert!((sky_darken_for_time(30000) - 1.0).abs() < 1e-4);
+    }
+}
+
+/// Daylight factor (0.2 = midnight, 1.0 = noon) for a Minecraft day time in ticks.
+pub fn sky_darken_for_time(day_time: i64) -> f32 {
+    let ticks = day_time.rem_euclid(24000) as f32;
+    let phase = ticks / 24000.0 * std::f32::consts::TAU;
+    let day = (0.5 + 0.5 * phase.sin()).clamp(0.0, 1.0);
+    0.2 + 0.8 * day
+}

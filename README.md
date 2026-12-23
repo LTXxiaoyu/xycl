@@ -6,7 +6,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
 - 不随仓库分发 Minecraft 游戏资源；运行时由设备从 Mojang 官方服务器下载并校验。
 - `crates/xycl-core`：与平台无关的启动器核心（版本清单、资源下载校验、账号、设置、日志、JS 桥命令）。
 - `crates/xycl-cli`：核心的命令行入口，用来在桌面环境验证。
-- `crates/xycl-game`：Minecraft 26.4（协议 778）网络协议客户端：登录、X25519 加密、压缩、配置阶段、区块/光照/调色板解析。
+ - `crates/xycl-game`：Minecraft 26.4（协议 778）网络协议客户端：登录、X25519 加密、压缩、配置阶段、区块/光照/调色板解析、日夜时间（`SetTime`）。
 - `crates/xycl-render`：区块网格构建、模型/图集烘焙与 wgpu 渲染（Windows 离屏验证 / iOS Metal 表面）。
 - `crates/xycl-engine`：游戏运行时（连接服务器、帧循环、触控视角、C ABI `xycl_game_*`）。
 - `ios/`：Objective-C + WKWebView 宿主，加载 `ui/xyweb` 界面，通过 C FFI 调用核心与引擎。
@@ -23,7 +23,10 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   单机模式：内置地形生成（丘陵/草方块/沙地/橡树，随玩家移动流式生成/回收区块）、玩家物理、挖掘/放置与本地网格重建（`xycl-game/src/local.rs`，
   未指定服务器时由引擎自动使用），桌面示例 `cargo run -p xycl-render --example local_world` 可离屏渲染验证；
   单机进度（玩家位置/视角与方块修改）保存到 `<gameDirectory>/saves/xycl_local.json`，下次启动自动恢复。
-- 进行中：攻击与实体渲染、单机光照、更多游戏包、iOS 真机验证。
+   光照：解码服务端区块天空光/方块光 nibble 数据（光照 section 比区块多 2 层，按位掩码顺序读取），
+  区块网格生成逐顶点平滑光照（`sky`/`block` 两路写入顶点属性），wgpu 着色器按天空/方块光计算亮度；
+  `SetTime` 驱动昼夜（单机时间自动推进），天空清屏色与天光随 `sky_darken_for_time` 变化。
+ - 进行中：实体贴图渲染与动画、更多游戏包（背包/容器/破坏动画/声音/粒子）、iOS 真机验证。
 
 ## 构建与测试
 

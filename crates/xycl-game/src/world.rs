@@ -169,6 +169,10 @@ pub struct Chunk {
     pub sections: Vec<ChunkSection>,
     pub block_entities: Vec<BlockEntity>,
     pub light: Option<LightData>,
+    /// Decoded sky-light nibbles per section (None = full 15 sky light everywhere).
+    pub sky_light: Vec<Option<Vec<u8>>>,
+    /// Decoded block-light nibbles per section (None = dark everywhere).
+    pub block_light: Vec<Option<Vec<u8>>>,
 }
 
 pub struct World {
@@ -192,13 +196,36 @@ impl World {
         if chunk.light.is_none() {
             if let Some(old) = self.chunks.remove(&(chunk.x, chunk.z)) {
                 chunk.light = old.light;
+                chunk.sky_light = old.sky_light;
+                chunk.block_light = old.block_light;
             }
         }
         self.chunks.insert((chunk.x, chunk.z), chunk);
     }
 
     pub fn set_light(&mut self, x: i32, z: i32, light: LightData) {
-        if let Some(chunk) = self.chunks.get_mut(&(x, z)) { chunk.light = Some(light); }
+        if let Some(chunk) = self.chunks.get_mut(&(x, z)) {
+            let (sky, block) = decode_light(&light, chunk.sections.len());
+            chunk.sky_light = sky;
+            chunk.block_light = block;
+            chunk.light = Some(light);
+        }
+    }
+
+    /// (sky light, block light) at world coordinates, each 0..=15. Missing chunks and
+    /// missing sections count as fully sky-lit.
+    pub fn light_at(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
+        let sy = y + 64;
+        if sy < 0 { return (15, 0); }
+        let si = (sy >> 4) as usize;
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        let Some(chunk) = self.chunks.get(&(cx, cz)) else { return (15, 0) };
+        if si >= chunk.sections.len() { return (15, 0); }
+        let idx = (((sy & 15) as usize) << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize);
+        let sky = match chunk.sky_light.get(si).and_then(|v| v.as_ref()) { None => 15, Some(data) => nibble(data, idx) };
+        let block = match chunk.block_light.get(si).and_then(|v| v.as_ref()) { None => 0, Some(data) => nibble(data, idx) };
+        (sky, block)
     }
 
     /// Global block-state id at world coordinates (MIN_Y = -64, 16-block sections).
@@ -240,6 +267,46 @@ impl World {
         if state != 0 && section.non_empty_blocks == 0 { section.non_empty_blocks = 1; }
         true
     }
+}
+
+fn nibble(data: &[u8], idx: usize) -> u8 {
+    let b = data.get(idx >> 1).copied().unwrap_or(0);
+    if idx & 1 == 0 { b & 0x0F } else { b >> 4 }
+}
+
+/// Turn one light-update packet into per-section nibble arrays.
+pub fn decode_light(light: &LightData, section_count: usize) -> (Vec<Option<Vec<u8>>>, Vec<Option<Vec<u8>>>) {
+    let bit = |mask: &[u8], y: usize| -> bool { mask.get(y / 8).map(|b| (b >> (y % 8)) & 1 == 1).unwrap_or(false) };
+    let mut sky = vec![None; section_count];
+    let mut block = vec![None; section_count];
+    let zero = vec![0u8; 2048];
+    let mut sky_iter = light.sky_updates.iter();
+    let mut block_iter = light.block_updates.iter();
+    // Light sections span minSection-1 ..= maxSection+1 (one padded section on each side),
+    // so list index `li` maps to world section `li - 1`.
+    for li in 0..(section_count + 2) {
+        let sky_data = if bit(&light.sky_y_mask, li) {
+            let mut data = sky_iter.next().cloned().unwrap_or_default();
+            data.resize(2048, 0);
+            Some(data)
+        } else if bit(&light.empty_sky_y_mask, li) {
+            Some(zero.clone())
+        } else {
+            None
+        };
+        let block_data = if bit(&light.block_y_mask, li) {
+            let mut data = block_iter.next().cloned().unwrap_or_default();
+            data.resize(2048, 0);
+            Some(data)
+        } else {
+            None
+        };
+        if li >= 1 && li - 1 < section_count {
+            sky[li - 1] = sky_data;
+            block[li - 1] = block_data;
+        }
+    }
+    (sky, block)
 }
 
 pub fn read_light(r: &mut Reader<'_>) -> Result<LightData> {
@@ -290,7 +357,8 @@ pub fn read_chunk_data(r: &mut Reader<'_>, x: i32, z: i32, section_count: usize)
     if br.remaining() != 0 {
         return Err(Error::Protocol(format!("chunk buffer not fully consumed: {} bytes left (x={x} z={z})", br.remaining())));
     }
-    Ok(Chunk { x, z, heightmaps, sections, block_entities, light: None })
+    let count = sections.len();
+    Ok(Chunk { x, z, heightmaps, sections, block_entities, light: None, sky_light: vec![None; count], block_light: vec![None; count] })
 }
 
 /// Skip one NBT value in network format (tag id + payload); id 0 means absent.
@@ -329,4 +397,51 @@ fn skip_nbt_payload(r: &mut Reader<'_>, tag: u8, depth: u32) -> Result<()> {
         other => return Err(Error::Protocol(format!("unknown nbt tag {other}"))),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_sections_are_offset_by_one() {
+        let mut data = vec![0u8; 2048];
+        data[0] = 0x7A;
+        let light = LightData {
+            sky_y_mask: vec![0b10], // list index 1 -> world section 0
+            block_y_mask: vec![],
+            empty_sky_y_mask: vec![],
+            empty_block_y_mask: vec![],
+            sky_updates: vec![data],
+            block_updates: vec![],
+        };
+        let (sky, block) = decode_light(&light, 2);
+        assert_eq!(nibble(sky[0].as_ref().unwrap(), 0), 0xA);
+        assert_eq!(nibble(sky[0].as_ref().unwrap(), 1), 0x7);
+        assert!(sky[1].is_none());
+        assert!(block[0].is_none());
+    }
+
+    #[test]
+    fn light_at_uses_decoded_sections() {
+        let mut data = vec![0u8; 2048];
+        data[0] = 0x45; // chunk-local block (0, 0, 0) = y -64
+        let light = LightData {
+            sky_y_mask: vec![0b10],
+            block_y_mask: vec![0b10],
+            empty_sky_y_mask: vec![],
+            empty_block_y_mask: vec![],
+            sky_updates: vec![data.clone()],
+            block_updates: vec![data],
+        };
+        let mut world = World::default();
+        let mut chunk = Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections: Vec::new(), block_entities: Vec::new(), light: None, sky_light: vec![None; 1], block_light: vec![None; 1] };
+        chunk.sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
+        world.insert_chunk(chunk);
+        world.set_light(0, 0, light);
+        assert_eq!(world.light_at(0, -64, 0), (5, 5));
+        assert_eq!(world.light_at(1, -64, 0), (4, 4));
+        assert_eq!(world.light_at(2, -64, 0), (0, 0));
+        assert_eq!(world.light_at(0, 100, 0), (15, 0));
+    }
 }

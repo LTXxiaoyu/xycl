@@ -36,6 +36,17 @@ impl<'a> Reader<'a> {
             shift += 7;
         }
     }
+    pub fn read_varlong(&mut self) -> Result<i64> {
+        let mut result: u64 = 0;
+        let mut shift = 0u32;
+        loop {
+            if shift >= 70 { return Err(Error::Protocol("varlong too long".into())); }
+            let b = self.read_u8()?;
+            result |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 { return Ok(result as i64); }
+            shift += 7;
+        }
+    }
     pub fn read_byte_array(&mut self, max: usize) -> Result<Vec<u8>> {
         let len = self.read_varint()?;
         if len < 0 || len as usize > max { return Err(Error::Protocol(format!("byte array too big: {len} > {max}"))); }

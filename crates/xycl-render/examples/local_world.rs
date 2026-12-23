@@ -59,6 +59,6 @@ fn main() {
         fov_y_deg: 70.0,
         aspect: 1280.0 / 720.0,
     };
-    render_offscreen_png(&gpu, &renderer, &camera, 1280, 720, &out).expect("render");
+    render_offscreen_png(&gpu, &renderer, &camera, xycl_render::gpu::sky_darken_for_time(6000), 1280, 720, &out).expect("render");
     println!("wrote {out}");
 }
