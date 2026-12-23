@@ -32,6 +32,9 @@ pub struct Entity {
     pub swing_offhand: bool,
     /// For item entities (SynchedEntityData index 8): (item registry id, count).
     pub item: Option<(u32, i32)>,
+    /// Equipment from ClientboundSetEquipment, indexed by EquipmentSlot ordinal:
+    /// 0 mainhand, 1 offhand, 2 feet, 3 legs, 4 chest, 5 head. (item registry id, count)
+    pub equipment: [Option<(u32, i32)>; 6],
 }
 
 #[derive(Default)]
@@ -99,7 +102,7 @@ impl Entities {
             id, uuid, kind, pos: [x, y, z], goal_pos: [x, y, z], velocity,
             yaw, goal_yaw: yaw, pitch, goal_pitch: pitch, head_yaw, goal_head_yaw: head_yaw,
             on_ground: false, hurt_ticks: 0, death_ticks: 0,
-            shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None,
+            shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6],
         });
         Ok(())
     }
@@ -265,6 +268,24 @@ impl Entities {
                 8 => { r.read_bool()?; }
                 _ => break,
             }
+        }
+        Ok(())
+    }
+
+
+    /// ClientboundSetEquipment (play id 105): VarInt entity id, then byte
+    /// (EquipmentSlot ordinal, high bit set to continue) followed by an ItemStack.
+    pub fn set_equipment(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let id = r.read_varint()?;
+        loop {
+            let slot = r.read_u8()?;
+            let stack = crate::items::read_item_stack(r)?;
+            if slot & 0x7F <= 5 {
+                if let Some(e) = self.map.get_mut(&id) {
+                    e.equipment[(slot & 0x7F) as usize] = if stack.is_empty() { None } else { Some((stack.item_id as u32, stack.count)) };
+                }
+            }
+            if slot & 0x80 == 0 { break; }
         }
         Ok(())
     }
@@ -462,5 +483,17 @@ mod tests {
         // empty stack clears the tracked item
         ents.set_entity_data(&mut Reader::new(&[1u8, 8, 7, 0, 255])).unwrap();
         assert_eq!(ents.map.get(&1).unwrap().item, None);
+    }
+    #[test]
+    fn set_equipment_reads_slots_and_continues() {
+        let mut ents = Entities::default();
+        let pkt = add_packet();
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        // entity 1: feet slot (2 | 0x80) iron boots id 6 count 1; head slot (5) empty (count 0)
+        ents.set_equipment(&mut Reader::new(&[1u8, 2 | 0x80, 1, 6, 0, 0, 5, 0])).unwrap();
+        let e = ents.map.get(&1).unwrap();
+        assert_eq!(e.equipment[2], Some((6, 1)));
+        assert_eq!(e.equipment[5], None);
+        assert_eq!(e.equipment[0], None);
     }
 }

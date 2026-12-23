@@ -44,9 +44,24 @@ fn main() {
             pos: [x, gy, z], goal_pos: [x, gy, z], velocity: [0.0; 3],
             yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0,
             on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false,
-            item: Some((id, 1)),
+            item: Some((id, 1)), equipment: [None; 6],
         });
     }
+    // A player holding a sword in the main hand and a shield in the offhand.
+    let player_kind = builtin::entity_type_id("minecraft:player").expect("player id") as i32;
+    let px = 0.5f64;
+    let pz = 3.0f64;
+    let py = height_at(0, 3) as f64 + 1.0;
+    let mut equipment = [None; 6];
+    equipment[0] = Some((builtin::item_id("minecraft:diamond_sword").expect("sword") as u32, 1));
+    equipment[1] = Some((builtin::item_id("minecraft:shield").expect("shield") as u32, 1));
+    entities.insert(99, Entity {
+        id: 99, uuid: [99; 16], kind: player_kind,
+        pos: [px, py, pz], goal_pos: [px, py, pz], velocity: [0.0; 3],
+        yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0,
+        on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false,
+        item: None, equipment,
+    });
     let gpu = Gpu::new().expect("gpu");
     let mut renderer = WorldRenderer::new(&gpu, &atlas, wgpu::TextureFormat::Rgba8UnormSrgb);
     for (key, m) in &meshes { renderer.upload_chunk(&gpu, *key, m); }

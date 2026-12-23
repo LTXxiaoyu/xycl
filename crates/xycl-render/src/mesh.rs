@@ -261,32 +261,54 @@ pub fn build_item_sprite_mesh(
         right[0] * forward[1] - right[1] * forward[0],
     ];
     let mut out = Vec::new();
-    for e in entities.values() {
-        if kinds(e.kind).as_deref() != Some("minecraft:item") { continue; }
-        let Some((item_id, count)) = e.item else { continue };
-        if count <= 0 { continue; }
-        let Some(name) = xycl_game::builtin::item_name(item_id) else { continue };
-        let Some([cx, cy_cell]) = icons.cells.get(name).copied() else { continue };
+    let mut add_quad = |out: &mut Vec<Vertex>, center: [f64; 3], h: f64, uv: [[f32; 2]; 4]| {
+        let corner = |sr: f64, su: f64| -> [f32; 3] {
+            [
+                (center[0] + right[0] as f64 * sr + up[0] as f64 * su) as f32,
+                (center[1] + right[1] as f64 * sr + up[1] as f64 * su) as f32,
+                (center[2] + right[2] as f64 * sr + up[2] as f64 * su) as f32,
+            ]
+        };
+        let v = [corner(-h, -h), corner(h, -h), corner(h, h), corner(-h, h)];
+        for i in [0usize, 1, 2, 0, 2, 3] {
+            out.push(Vertex { pos: v[i], uv: uv[i], color: [1.0, 1.0, 1.0], light: [1.0, 1.0] });
+        }
+    };
+    let mut cell_uv = |item_id: u32| -> Option<[[f32; 2]; 4]> {
+        let name = xycl_game::builtin::item_name(item_id)?;
+        let [cx, cy_cell] = *icons.cells.get(name)?;
         let u0 = cx as f32 * icons.cell as f32 / icons.width.max(1) as f32;
         let v0 = cy_cell as f32 * icons.cell as f32 / icons.height.max(1) as f32;
         let u1 = (cx + 1) as f32 * icons.cell as f32 / icons.width.max(1) as f32;
         let v1 = (cy_cell + 1) as f32 * icons.cell as f32 / icons.height.max(1) as f32;
-        let h = 0.14f64;
-        let bob = ((time * 2.5) + e.id as f32 * 0.7).sin() as f64 * 0.05;
-        let cx_p = e.pos[0];
-        let cy_p = e.pos[1] + 0.18 + bob;
-        let cz_p = e.pos[2];
-        let corner = |sr: f64, su: f64| -> [f32; 3] {
-            [
-                (cx_p + right[0] as f64 * sr + up[0] as f64 * su) as f32,
-                (cy_p + right[1] as f64 * sr + up[1] as f64 * su) as f32,
-                (cz_p + right[2] as f64 * sr + up[2] as f64 * su) as f32,
-            ]
-        };
-        let v = [corner(-h, -h), corner(h, -h), corner(h, h), corner(-h, h)];
-        let uvs = [[u0, v1], [u1, v1], [u1, v0], [u0, v0]];
-        for i in [0usize, 1, 2, 0, 2, 3] {
-            out.push(Vertex { pos: v[i], uv: uvs[i], color: [1.0, 1.0, 1.0], light: [1.0, 1.0] });
+        Some([[u0, v1], [u1, v1], [u1, v0], [u0, v0]])
+    };
+    for e in entities.values() {
+        let kind = kinds(e.kind);
+        if kind.as_deref() == Some("minecraft:item") {
+            let Some((item_id, count)) = e.item else { continue };
+            if count <= 0 { continue; }
+            let Some(uv) = cell_uv(item_id) else { continue };
+            let bob = ((time * 2.5) + e.id as f32 * 0.7).sin() as f64 * 0.05;
+            add_quad(&mut out, [e.pos[0], e.pos[1] + 0.18 + bob, e.pos[2]], 0.14, uv);
+            continue;
+        }
+        // Held items on humanoid mobs: small billboards near each hand, rotated by body yaw.
+        let humanoid = matches!(kind.as_deref(),
+            Some("minecraft:player" | "minecraft:zombie" | "minecraft:zombie_villager" | "minecraft:husk" | "minecraft:drowned"
+            | "minecraft:skeleton" | "minecraft:stray" | "minecraft:wither_skeleton" | "minecraft:bogged"));
+        if !humanoid { continue; }
+        let body_yaw = e.yaw.to_radians();
+        let (bs, bc) = body_yaw.sin_cos();
+        for (slot, local_x) in [(0usize, 0.42f64), (1usize, -0.42f64)] {
+            let Some((item_id, count)) = e.equipment[slot] else { continue };
+            if count <= 0 { continue; }
+            let Some(uv) = cell_uv(item_id) else { continue };
+            let local_z = 0.30f64;
+            let rx = local_x * bc as f64 - local_z * bs as f64;
+            let rz = local_x * bs as f64 + local_z * bc as f64;
+            let center = [e.pos[0] + rx, e.pos[1] + 1.22, e.pos[2] + rz];
+            add_quad(&mut out, center, 0.11, uv);
         }
     }
     out

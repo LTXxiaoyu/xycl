@@ -62,6 +62,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
 - 实体手臂摆动：解析 CB Animate（play id 3，main/offhand）写入 `Entity::swing_ticks`，人形/骷髅模型主手或副手在 6 tick 内前摆 1.1 rad（`entity.rs` 的 `Part::arm`），`examples/entity_test` 展示受击+摆动僵尸。
 - 第一人称手持物品精灵：非方块物品（剑/工具/食物等）用物品图标图集按 NDC 四边形画在右下角（`mesh.rs::build_hand_item_mesh` + `gpu.rs` 无 uniform 的 hand-item 管线 + `WorldRenderer::set_icon_atlas`/`upload_hand_item`）；引擎在快捷栏物品不是方块模型时上传精灵，否则显示手持方块（`examples/local_world` 展示钻石剑）。
 - 掉落物品实体：`Entity` 解析 `ClientboundSetEntityData` 中 index 8 / serializer 7 的 ItemStack 写入 `Entity::item`；`mesh.rs::build_item_sprite_mesh` 用物品图标图集生成世界空间 billboard（轻微上下浮动），`gpu.rs` 新增 `ITEM_WORLD_SHADER` 与 `WorldRenderer::upload_item_sprites`（联机循环每帧上传）；`examples/item_sprite_test` 离屏渲染 6 种掉落物验证。
+- 实体装备：解析 `ClientboundSetEquipment`（play id 105，slot 字节高位置 1 表示继续，随后一个 ItemStack）写入 `Entity::equipment`（0 主手/1 副手/2 靴/3 腿/4 胸/5 头）；人形生物主手/副手物品用物品图标精灵画在手部附近（依实体 yaw 旋转），`examples/equipment_test` 在离线服验证（骷髅弓 `equipment[0]=Some((1031,1))`）。
 - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），
   `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛），
