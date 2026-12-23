@@ -72,8 +72,8 @@ static void xycl_event_callback(void *user_data, const char *event_json);
     self.webView.UIDelegate = self;
     self.webView.navigationDelegate = self;
     self.webView.scrollView.bounces = NO;
-    self.webView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-    if (@available(iOS 16.0, *)) {
+    self.webView.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    if (@available(iOS 16.4, *)) {
         self.webView.inspectable = NO;
     }
     [self.view addSubview:self.webView];

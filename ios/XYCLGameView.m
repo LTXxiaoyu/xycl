@@ -617,6 +617,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     }
 }
 
+@end
+
 @implementation XYCLHUDView
 
 @synthesize health = _health;
