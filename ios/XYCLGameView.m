@@ -6,6 +6,7 @@ extern void xycl_game_stop(void);
 extern void xycl_game_touch(float dx, float dy, int fingers);
 extern void xycl_game_move(float forward, float strafe, uint32_t flags);
 extern void xycl_game_action(uint32_t action);
+extern void xycl_game_chat(const char *text);
 extern void xycl_game_free_string(char *ptr);
 
 static const CGFloat kJoystickSize = 132.0;
@@ -35,6 +36,7 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, strong) UIView *jumpButton;
 @property (nonatomic, strong) UIView *mineButton;
 @property (nonatomic, strong) UIView *useButton;
+@property (nonatomic, strong) UIView *chatButton;
 @property (nonatomic, strong) XYCLHUDView *hud;
 @property (nonatomic, assign) float moveForward;
 @property (nonatomic, assign) float moveStrafe;
@@ -114,6 +116,8 @@ static const CGFloat kJoyRadius = 46.0;
     [self addSubview:self.mineButton];
     self.useButton = [self makeRoundButton:@"放" size:kActionSize];
     [self addSubview:self.useButton];
+    self.chatButton = [self makeRoundButton:@"聊" size:kActionSize];
+    [self addSubview:self.chatButton];
 }
 
 - (UIView *)makeRoundButton:(NSString *)text size:(CGFloat)size {
@@ -152,6 +156,8 @@ static const CGFloat kJoyRadius = 46.0;
     [self bringSubviewToFront:self.jumpButton];
     [self bringSubviewToFront:self.mineButton];
     [self bringSubviewToFront:self.useButton];
+    self.chatButton.center = CGPointMake(size.width - margin - kActionSize / 2.0, safe.top + 24.0 + kActionSize / 2.0);
+    [self bringSubviewToFront:self.chatButton];
 }
 
 - (NSString *)start {
@@ -194,6 +200,28 @@ static const CGFloat kJoyRadius = 46.0;
 - (void)pushMove {
     uint32_t flags = self.jumping ? 1u : 0u;
     xycl_game_move(self.moveForward, self.moveStrafe, flags);
+}
+
+- (void)promptChat {
+    UIResponder *responder = self.nextResponder;
+    while (responder && ![responder isKindOfClass:[UIViewController class]]) {
+        responder = responder.nextResponder;
+    }
+    UIViewController *controller = (UIViewController *)responder;
+    if (!controller || controller.presentedViewController) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"聊天 / 命令" message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.returnKeyType = UIReturnKeySend;
+        field.placeholder = @"消息，或 /help 这样的命令";
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"发送" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *text = alert.textFields.firstObject.text;
+        if (text.length > 0) xycl_game_chat(text.UTF8String);
+    }]];
+    [controller presentViewController:alert animated:YES completion:nil];
 }
 
 - (BOOL)inJoystickZone:(CGPoint)p {
@@ -248,6 +276,8 @@ static const CGFloat kJoyRadius = 46.0;
             xycl_game_action(1);
         } else if ([self inButton:self.useButton point:p]) {
             xycl_game_action(2);
+        } else if ([self inButton:self.chatButton point:p]) {
+            [self promptChat];
         } else if (!self.lookTouch) {
             self.lookTouch = touch;
             self.lastLook = p;

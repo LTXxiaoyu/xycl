@@ -57,6 +57,9 @@ static MOVE_INPUT: Mutex<(f32, f32, u32)> = Mutex::new((0.0, 0.0, 0));
 /// 交互输入：(按住挖掘, 待处理的一次使用/放置)。
 static ACTION_INPUT: Mutex<(bool, bool)> = Mutex::new((false, false));
 
+/// 待发送的聊天/命令文本（UI 线程写入，游戏线程发送）。
+static CHAT_QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 fn cstring(text: String) -> *mut c_char {
     CString::new(text)
         .unwrap_or_else(|_| CString::new("{}").unwrap())
@@ -246,6 +249,13 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         if let Err(e) = client.run_for(Duration::from_millis(12)) {
             return Err(format!("连接中断: {e}"));
         }
+        if let Ok(mut queue) = CHAT_QUEUE.lock() {
+            for text in queue.drain(..) {
+                if let Err(e) = client.send_chat(&text) {
+                    return Err(format!("发送聊天失败: {e}"));
+                }
+            }
+        }
         let count = client.chunks_received();
         if count != last_chunk_count {
             last_chunk_count = count;
@@ -373,6 +383,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         ACTIVE.store(false, Ordering::SeqCst);
         return cstring(serde_json::json!({"ok":false,"error":"尚未指定服务器：26.4 单机世界尚未接入，请先在联机页填写服务器地址"}).to_string());
     }
+    if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
         s.uses = 0; s.destroyed = 0; s.health = 20.0; s.food = 20; s.held_slot = 0;
@@ -438,6 +449,23 @@ pub extern "C" fn xycl_game_action(action: u32) {
             1 => a.0 = true,
             2 => a.1 = true,
             _ => {}
+        }
+    }
+}
+
+/// 发送聊天消息（以 '/' 开头时发送命令）。
+#[no_mangle]
+pub extern "C" fn xycl_game_chat(text: *const c_char) {
+    if text.is_null() {
+        return;
+    }
+    let message = unsafe { CStr::from_ptr(text) }.to_string_lossy().trim().to_string();
+    if message.is_empty() || message.chars().count() > 256 {
+        return;
+    }
+    if let Ok(mut queue) = CHAT_QUEUE.lock() {
+        if queue.len() < 16 {
+            queue.push(message);
         }
     }
 }

@@ -55,6 +55,7 @@ const CB_PLAY_LEVEL_CHUNK_WITH_LIGHT: i32 = 47;
 const CB_PLAY_LIGHT_UPDATE: i32 = 50;
 const CB_PLAY_LOGIN: i32 = 51;
 const CB_PLAY_PING: i32 = 63;
+const CB_PLAY_PLAYER_CHAT: i32 = 67;
 const CB_PLAY_PLAYER_POSITION: i32 = 74;
 const CB_PLAY_SET_EXPERIENCE: i32 = 106;
 const CB_PLAY_SET_HEALTH: i32 = 107;
@@ -65,6 +66,8 @@ const CB_PLAY_SET_CHUNK_CACHE_RADIUS: i32 = 98;
 const CB_PLAY_START_CONFIGURATION: i32 = 121;
 const CB_PLAY_SECTION_BLOCKS_UPDATE: i32 = 87;
 const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
+const SB_PLAY_CHAT_COMMAND: i32 = 7;
+const SB_PLAY_CHAT: i32 = 9;
 const SB_PLAY_CHUNK_BATCH_RECEIVED: i32 = 11;
 const SB_PLAY_CLIENT_TICK_END: i32 = 13;
 const SB_PLAY_PLAYER_ACTION: i32 = 41;
@@ -262,6 +265,40 @@ impl GameClient {
     pub fn experience(&self) -> (f32, i32) { (self.exp_progress, self.exp_level) }
     pub fn held_slot(&self) -> i32 { self.held_slot }
     pub fn chat(&self) -> &VecDeque<String> { &self.chat }
+
+    /// Send a chat message (or a command when the text starts with '/') to the server.
+    pub fn send_chat(&mut self, message: &str) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("chat can only be sent in play state".into()));
+        }
+        let text = message.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        if let Some(command) = text.strip_prefix('/') {
+            let mut w = Writer::new();
+            w.utf(command);
+            self.log(&format!("send command /{command}"));
+            return self.conn.send_packet(SB_PLAY_CHAT_COMMAND, &w.into_vec());
+        }
+        if text.chars().count() > 256 {
+            return Err(Error::Protocol("chat message is longer than 256 characters".into()));
+        }
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut w = Writer::new();
+        w.utf(text);
+        w.i64(millis);      // timestamp (epoch millis)
+        w.i64(0);           // salt
+        w.bool(false);      // no message signature (unsigned chat)
+        w.varint(0);        // last-seen offset
+        w.bytes(&[0, 0, 0]); // 20-bit acknowledged bitset, all clear
+        w.u8(1);            // checksum of an empty last-seen list
+        self.log(&format!("send chat: {text}"));
+        self.conn.send_packet(SB_PLAY_CHAT, &w.into_vec())
+    }
 
     /// Hold-to-mine flag: while true the client keeps breaking the block under
     /// the crosshair; releasing aborts the break.
@@ -781,6 +818,41 @@ impl GameClient {
                 w.varint(tp_id); w.f64(npos[0]); w.f64(npos[1]); w.f64(npos[2]); w.f32(self.player.yaw); w.f32(self.player.pitch);
                 self.log(&format!("teleport id={tp_id} pos=({},{},{}) rot=({},{}) rel={relatives}", npos[0], npos[1], npos[2], self.player.yaw, self.player.pitch));
                 self.conn.send_packet(SB_PLAY_ACCEPT_TELEPORTATION, &w.into_vec())
+            }
+            CB_PLAY_PLAYER_CHAT => {
+                let _global_index = r.read_varint()?;
+                let _sender = r.read_uuid()?;
+                let _index = r.read_varint()?;
+                if r.read_bool()? {
+                    let _signature = r.read_bytes(256)?;
+                }
+                let content = r.read_utf(256)?;
+                let _timestamp = r.read_i64()?;
+                let _salt = r.read_i64()?;
+                let last_seen = r.read_varint()?;
+                if last_seen < 0 || last_seen > 20 {
+                    return Err(Error::Protocol(format!("bad last-seen count {last_seen}")));
+                }
+                for _ in 0..last_seen {
+                    let packed_id = r.read_varint()?;
+                    if packed_id == 0 {
+                        let _signature = r.read_bytes(256)?;
+                    }
+                }
+                let unsigned_content = if r.read_bool()? { Some(read_component(r)?) } else { None };
+                let filter_type = r.read_varint()?;
+                if filter_type == 2 {
+                    let _mask = r.read_byte_array(1 << 20)?;
+                }
+                let _chat_type = r.read_varint()?;
+                let name = read_component(r)?;
+                let _target_name = if r.read_bool()? { Some(read_component(r)?) } else { None };
+                let body = unsigned_content.unwrap_or(content);
+                let text = if name.is_empty() { body } else { format!("{name}: {body}") };
+                self.log(&format!("player chat: {text}"));
+                self.chat.push_back(text);
+                while self.chat.len() > 50 { self.chat.pop_front(); }
+                Ok(())
             }
             CB_PLAY_SET_HEALTH => {
                 self.health = r.read_f32()?;
