@@ -176,6 +176,40 @@ pub fn build_chunk_mesh(
 }
 
 /// Convenience: mesh every chunk currently in the world.
+/// Crack overlay cubes for blocks currently being mined (stage 0..9).
+pub fn build_crack_mesh(blocks: &[([i32; 3], u8)], atlas: &Atlas) -> Vec<Vertex> {
+    let eps = 0.002f32;
+    let mut out = Vec::with_capacity(blocks.len() * 36);
+    let uvs = [[0.0f32, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+    for &(pos, stage) in blocks {
+        let tex = format!("minecraft:block/destroy_stage_{}", stage.min(9));
+        let rect = atlas.uv_rect(atlas.cell(&tex));
+        let x = pos[0] as f32;
+        let y = pos[1] as f32;
+        let z = pos[2] as f32;
+        let lo = [x - eps, y - eps, z - eps];
+        let hi = [x + 1.0 + eps, y + 1.0 + eps, z + 1.0 + eps];
+        let faces: [[[f32; 3]; 4]; 6] = [
+            [[lo[0], hi[1], lo[2]], [lo[0], hi[1], hi[2]], [hi[0], hi[1], hi[2]], [hi[0], hi[1], lo[2]]],
+            [[lo[0], lo[1], hi[2]], [lo[0], lo[1], lo[2]], [hi[0], lo[1], lo[2]], [hi[0], lo[1], hi[2]]],
+            [[hi[0], lo[1], lo[2]], [lo[0], lo[1], lo[2]], [lo[0], hi[1], lo[2]], [hi[0], hi[1], lo[2]]],
+            [[lo[0], lo[1], hi[2]], [hi[0], lo[1], hi[2]], [hi[0], hi[1], hi[2]], [lo[0], hi[1], hi[2]]],
+            [[lo[0], lo[1], lo[2]], [lo[0], lo[1], hi[2]], [lo[0], hi[1], hi[2]], [lo[0], hi[1], lo[2]]],
+            [[hi[0], lo[1], hi[2]], [hi[0], lo[1], lo[2]], [hi[0], hi[1], lo[2]], [hi[0], hi[1], hi[2]]],
+        ];
+        for face in faces {
+            let mut vs = [Vertex { pos: [0.0; 3], uv: [0.0; 2], color: [1.0; 3], light: [1.0, 1.0] }; 4];
+            for i in 0..4 {
+                let au = (rect[0] + 0.5 + uvs[i][0] * (rect[2] - 1.0)) / ATLAS_SIZE as f32;
+                let av = (rect[1] + 0.5 + uvs[i][1] * (rect[3] - 1.0)) / ATLAS_SIZE as f32;
+                vs[i] = Vertex { pos: face[i], uv: [au, av], color: [1.0, 1.0, 1.0], light: [1.0, 1.0] };
+            }
+            out.extend_from_slice(&[vs[0], vs[1], vs[2], vs[0], vs[2], vs[3]]);
+        }
+    }
+    out
+}
+
 pub fn build_world_mesh(
     world: &World,
     models: &mut BlockModels,

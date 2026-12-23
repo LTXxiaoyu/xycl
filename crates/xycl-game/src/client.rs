@@ -55,6 +55,7 @@ const CB_PLAY_TELEPORT_ENTITY: i32 = 129;
 const CB_PLAY_CHUNK_BATCH_FINISHED: i32 = 12;
 const CB_PLAY_CHUNK_BATCH_START: i32 = 13;
 const CB_PLAY_BLOCK_CHANGED_ACK: i32 = 5;
+const CB_PLAY_BLOCK_DESTRUCTION: i32 = 6;
 const CB_PLAY_BLOCK_UPDATE: i32 = 9;
 const CB_PLAY_DISCONNECT: i32 = 33;
 const CB_PLAY_FORGET_LEVEL_CHUNK: i32 = 39;
@@ -173,6 +174,8 @@ pub struct GameClient {
     game_time: i64,
     /// Overworld clock total ticks (0 = sunrise, 6000 = noon, 18000 = midnight).
     day_time: i64,
+    /// Block destruction animations reported by the server: entity id -> (pos, progress stage 0..9).
+    block_destroying: std::collections::HashMap<i32, ([i32; 3], u8)>,
 }
 
 impl GameClient {
@@ -246,6 +249,7 @@ impl GameClient {
             chat: VecDeque::new(),
             game_time: 0,
             day_time: 6000,
+            block_destroying: std::collections::HashMap::new(),
         };
         let (host, port) = split_host_port(addr);
         c.send_handshake(&host, port)?;
@@ -279,6 +283,21 @@ impl GameClient {
     pub fn blocks_destroyed(&self) -> u64 { self.blocks_destroyed }
     pub fn acked_sequence(&self) -> i32 { self.acked_sequence }
     pub fn mining_target(&self) -> Option<[i32; 3]> { self.mining.map(|m| m.pos) }
+
+    /// Current mining progress as (block pos, crack stage 0..9).
+    pub fn mining_progress(&self) -> Option<([i32; 3], u8)> {
+        self.mining.map(|m| {
+            let p = (m.started.elapsed().as_secs_f32() / 0.65).min(0.999);
+            (m.pos, (p * 10.0) as u8)
+        })
+    }
+
+    /// Crack overlays to draw: server-reported block destruction plus our own mining.
+    pub fn active_cracks(&self) -> Vec<([i32; 3], u8)> {
+        let mut out: Vec<([i32; 3], u8)> = self.block_destroying.values().copied().collect();
+        if let Some(hit) = self.mining_progress() { out.push(hit); }
+        out
+    }
     pub fn health(&self) -> f32 { self.health }
     pub fn food(&self) -> i32 { self.food }
     pub fn saturation(&self) -> f32 { self.saturation }
@@ -756,6 +775,17 @@ impl GameClient {
         match id {
             CB_PLAY_BLOCK_CHANGED_ACK => {
                 self.acked_sequence = r.read_varint()?;
+                Ok(())
+            }
+            CB_PLAY_BLOCK_DESTRUCTION => {
+                let id = r.read_varint()?;
+                let packed = r.read_i64()?;
+                let progress = r.read_u8()?;
+                if progress >= 10 {
+                    self.block_destroying.remove(&id);
+                } else {
+                    self.block_destroying.insert(id, (unpack_block_pos(packed), progress));
+                }
                 Ok(())
             }
             CB_PLAY_BLOCK_UPDATE => {

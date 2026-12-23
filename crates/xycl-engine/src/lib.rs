@@ -308,6 +308,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_block_updates = 0u64;
     let mut last_change = Instant::now();
     let mut mining_was = false;
+    let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
     let mut opaque = Vec::new();
     let mut translucent = Vec::new();
     let aspect = config.width as f32 / config.height.max(1) as f32;
@@ -414,6 +415,12 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         }
         let entity_verts = build_entity_mesh(client.entities(), &atlas, client.world());
         renderer.upload_entities(&gpu, &entity_verts);
+        let cracks = client.active_cracks();
+        if cracks != last_cracks {
+            let overlay = xycl_render::mesh::build_crack_mesh(&cracks, &atlas);
+            renderer.upload_overlay(&gpu, &overlay);
+            last_cracks = cracks;
+        }
         let pos = client.position().unwrap_or([0.0, 80.0, 0.0]);
         let camera = Camera {
             eye: [pos[0] as f32, pos[1] as f32 + 1.62, pos[2] as f32],
@@ -504,6 +511,7 @@ fn run_local_loop(
     let mut last_recenter = Instant::now();
     let mut chunks_total = chunks_total;
     let mut day_time = 6000.0f64;
+    let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
         let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
@@ -600,6 +608,18 @@ fn run_local_loop(
             mining_timer = 0.0;
         }
         status_with(|s| { s.blocks = 1; s.uses = uses; s.destroyed = destroyed; });
+        let mut cracks: Vec<([i32; 3], u8)> = Vec::new();
+        if mine && mining_timer > 0.0 {
+            if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {
+                let stage = ((mining_timer / 0.25 * 10.0) as u8).min(9);
+                cracks.push(([hx, hy, hz], stage));
+            }
+        }
+        if cracks != last_cracks {
+            let overlay = xycl_render::mesh::build_crack_mesh(&cracks, atlas);
+            renderer.upload_overlay(gpu, &overlay);
+            last_cracks = cracks;
+        }
         let camera = Camera {
             eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32],
             yaw_deg: yaw,

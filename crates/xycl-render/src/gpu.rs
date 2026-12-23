@@ -78,6 +78,7 @@ pub struct WorldRenderer {
     opaque: Option<(wgpu::Buffer, u32)>,
     translucent: Option<(wgpu::Buffer, u32)>,
     entities: Option<(wgpu::Buffer, u32)>,
+    overlay: Option<(wgpu::Buffer, u32)>,
 }
 
 fn make_pipeline(
@@ -237,6 +238,7 @@ impl WorldRenderer {
             opaque: None,
             entities: None,
             translucent: None,
+            overlay: None,
         }
     }
 
@@ -274,6 +276,11 @@ impl WorldRenderer {
     pub fn upload_mesh(&mut self, gpu: &Gpu, opaque: &[Vertex], translucent: &[Vertex]) {
         self.opaque = Self::upload(&gpu.device, &gpu.queue, opaque, "opaque");
         self.translucent = Self::upload(&gpu.device, &gpu.queue, translucent, "translucent");
+    }
+
+    /// Replace the overlay vertex list (block crack animations) drawn last with alpha blending.
+    pub fn upload_overlay(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
+        self.overlay = Self::upload(&gpu.device, &gpu.queue, vertices, "overlay");
     }
 
     pub fn render(
@@ -327,6 +334,11 @@ impl WorldRenderer {
             pass.draw(0..*count, 0..1);
         }
         if let Some((buf, count)) = &self.translucent {
+            pass.set_pipeline(&self.translucent_pipeline);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+        if let Some((buf, count)) = &self.overlay {
             pass.set_pipeline(&self.translucent_pipeline);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..*count, 0..1);
