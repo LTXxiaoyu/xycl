@@ -1,8 +1,11 @@
 //! Local single-player world generation and block interaction (no network).
 use crate::world::{Chunk, ChunkSection, PalettedContainer, World, DEFAULT_SECTIONS};
+use crate::worldgen::Biome;
 use std::collections::HashMap;
 
-/// Global state ids chosen by the host for the handful of blocks used by terrain.
+pub use crate::worldgen::{biome_at, height_at, SEA_LEVEL};
+
+/// Global state ids chosen by the host for the blocks used by terrain.
 #[derive(Debug, Clone, Copy)]
 pub struct TerrainIds {
     pub stone: u32,
@@ -12,10 +15,9 @@ pub struct TerrainIds {
     pub log: u32,
     pub leaves: u32,
     pub water: u32,
+    pub snow: u32,
+    pub gravel: u32,
 }
-
-/// Sea level used by the single-player terrain generator.
-pub const SEA_LEVEL: i32 = 66;
 
 fn hash(a: i64, b: i64) -> u64 {
     let mut x = (a as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ (b as u64).wrapping_mul(0xC2B2AE3D27D4EB4F);
@@ -26,17 +28,72 @@ fn hash(a: i64, b: i64) -> u64 {
     x ^ (x >> 33)
 }
 
-/// Deterministic rolling-hill height (top solid block y) at world x,z.
-pub fn height_at(x: i32, z: i32) -> i32 {
-    let wx = x as f32;
-    let wz = z as f32;
-    let a = (wx * 0.045).sin() * 4.0 + (wz * 0.05).cos() * 4.0;
-    let b = ((wx * 0.13 + wz * 0.07).sin() + (wz * 0.11 - wx * 0.06).cos()) * 2.0;
-    let c = (wx * 0.31 + wz * 0.27).sin() * 0.8;
-    (68.0 + a + b + c).round().clamp(64.0, 96.0) as i32
+/// (top, sub-surface) block state ids for a biome and column height.
+fn surface_blocks(biome: Biome, h: i32, ids: &TerrainIds) -> (i32, i32) {
+    match biome {
+        Biome::Ocean => {
+            let floor = if hash(h as i64, 11) % 5 == 0 { ids.gravel } else { ids.sand };
+            (floor as i32, ids.sand as i32)
+        }
+        Biome::Beach | Biome::Desert => (ids.sand as i32, ids.sand as i32),
+        Biome::SnowyPlains => (ids.snow as i32, ids.dirt as i32),
+        Biome::Mountains => {
+            if h >= 112 { (ids.snow as i32, ids.stone as i32) }
+            else if h >= 100 { (ids.stone as i32, ids.stone as i32) }
+            else { (ids.grass as i32, ids.dirt as i32) }
+        }
+        Biome::Taiga | Biome::Forest | Biome::Plains => (ids.grass as i32, ids.dirt as i32),
+    }
 }
 
-/// Generate one terrain chunk with hills, grass/dirt/stone layers and occasional oak trees.
+fn put_block(vals: &mut [Vec<i32>], x: i32, y: i32, z: i32, state: i32, only_air: bool) {
+    if !(-64..320).contains(&y) || !(0..16).contains(&x) || !(0..16).contains(&z) { return; }
+    let sy = (y + 64) as usize;
+    let idx = ((sy & 15) << 8) | ((z as usize) << 4) | x as usize;
+    let slot = &mut vals[sy >> 4][idx];
+    if only_air && *slot != 0 { return; }
+    *slot = state;
+}
+
+/// Place one tree whose trunk base sits on top of the block at (wy, tx, tz).
+fn place_tree(vals: &mut [Vec<i32>], ids: &TerrainIds, tx: i32, tz: i32, wy: i32, cold: bool, rnd: u64) {
+    let log = ids.log as i32;
+    let leaves = ids.leaves as i32;
+    let trunk = if cold { 6 + ((rnd >> 20) % 3) as i32 } else { 4 + ((rnd >> 20) % 3) as i32 };
+    for i in 1..=trunk { put_block(vals, tx, wy + i, tz, log, false); }
+    let top = wy + trunk;
+    if cold {
+        put_block(vals, tx, top + 1, tz, leaves, true);
+        let mut y = top;
+        let mut radius = 3i32;
+        let mut layer = 0;
+        while y > wy + 2 && radius >= 1 {
+            let r = if layer % 2 == 0 { radius } else { radius - 1 };
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() + dz.abs() > r + 1 { continue; }
+                    put_block(vals, tx + dx, y, tz + dz, leaves, true);
+                }
+            }
+            y -= 2;
+            radius -= 1;
+            layer += 1;
+        }
+    } else {
+        for (dy, radius) in [(-1i32, 2i32), (0, 2), (1, 1)] {
+            for dz in -radius..=radius {
+                for dx in -radius..=radius {
+                    if radius == 2 && dx.abs() == 2 && dz.abs() == 2 { continue; }
+                    if dy == -1 && dx == 0 && dz == 0 { continue; }
+                    put_block(vals, tx + dx, top + dy, tz + dz, leaves, true);
+                }
+            }
+        }
+        put_block(vals, tx, top + 2, tz, leaves, true);
+    }
+}
+
+/// Generate one terrain chunk with noise-based terrain, biomes, water and trees.
 pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
     let air = 0i32;
     let mut values = vec![vec![air; 4096]; DEFAULT_SECTIONS];
@@ -47,22 +104,25 @@ pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
             let wx = cx * 16 + lx;
             let wz = cz * 16 + lz;
             let h = height_at(wx, wz);
+            let biome = biome_at(wx, wz);
+            let (top, sub) = surface_blocks(biome, h, ids);
             for y in -64..=h {
                 let state = if y == -64 {
-                    ids.stone
+                    ids.stone as i32
                 } else if y == h {
-                    if h <= 66 { ids.sand } else { ids.grass }
-                } else if y >= h - 2 {
-                    ids.dirt
+                    top
+                } else if y >= h - 3 {
+                    sub
                 } else {
-                    ids.stone
+                    ids.stone as i32
                 };
                 let sy = (y + 64) as usize;
                 let si = sy >> 4;
                 let ly = sy & 15;
-                values[si][(ly << 8) | ((lz as usize) << 4) | lx as usize] = state as i32;
+                values[si][(ly << 8) | ((lz as usize) << 4) | lx as usize] = state;
             }
             for y in (h + 1)..=SEA_LEVEL {
+                if y < -64 { continue; }
                 let sy = (y + 64) as usize;
                 let si = sy >> 4;
                 let ly = sy & 15;
@@ -70,32 +130,31 @@ pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
             }
         }
     }
-    let hv = hash(cx as i64, cz as i64);
-    if hv % 7 == 0 && height_at(cx * 16 + 4 + ((hv >> 8) % 8) as i32, cz * 16 + 4 + ((hv >> 16) % 8) as i32) > SEA_LEVEL {
-        let tx = 4 + ((hv >> 8) % 8) as i32;
-        let tz = 4 + ((hv >> 16) % 8) as i32;
-        let wy = height_at(cx * 16 + tx, cz * 16 + tz);
-        let trunk = 4 + ((hv >> 24) % 3) as i32;
-        let put = |vals: &mut Vec<Vec<i32>>, x: i32, y: i32, z: i32, state: i32, only_air: bool| {
-            if y < -64 || y >= 320 || x < 0 || x > 15 || z < 0 || z > 15 { return; }
-            let sy = (y + 64) as usize;
-            let idx = ((sy & 15) << 8) | ((z as usize) << 4) | x as usize;
-            let slot = &mut vals[sy >> 4][idx];
-            if only_air && *slot != 0 { return; }
-            *slot = state;
-        };
-        for i in 1..=trunk { put(&mut values, tx, wy + i, tz, ids.log as i32, false); }
-        let top = wy + trunk;
-        for (dy, radius) in [(-1i32, 2i32), (0, 2), (1, 1)] {
-            for dz in -radius..=radius {
-                for dx in -radius..=radius {
-                    if radius == 2 && dx.abs() == 2 && dz.abs() == 2 { continue; }
-                    if dy == -1 && dx == 0 && dz == 0 { continue; }
-                    put(&mut values, tx + dx, top + dy, tz + dz, ids.leaves as i32, true);
-                }
+    // Trees: one deterministic candidate per 4x4 cell, density depending on biome.
+    for gz in 0..4 {
+        for gx in 0..4 {
+            let base_x = cx * 16 + gx * 4;
+            let base_z = cz * 16 + gz * 4;
+            let jitter = hash(base_x as i64 * 31 + 7, base_z as i64 * 17 + 3);
+            let tx = base_x + (jitter % 4) as i32;
+            let tz = base_z + ((jitter >> 8) % 4) as i32;
+            let biome = biome_at(tx, tz);
+            let h = height_at(tx, tz);
+            if h <= SEA_LEVEL + 1 || h > 100 { continue; }
+            let chance = match biome {
+                Biome::Forest => 0.55,
+                Biome::Taiga => 0.50,
+                Biome::Plains => 0.10,
+                Biome::SnowyPlains => 0.06,
+                Biome::Mountains => 0.10,
+                Biome::Desert | Biome::Beach | Biome::Ocean => 0.0,
+            };
+            let roll = (hash(tx as i64 + 0x1234, tz as i64 - 0x5678) & 0xFFFF) as f32 / 65535.0;
+            if roll < chance {
+                let cold = biome.is_cold() || biome == Biome::Mountains;
+                place_tree(&mut values, ids, tx - cx * 16, tz - cz * 16, h, cold, jitter);
             }
         }
-        put(&mut values, tx, top + 2, tz, ids.leaves as i32, true);
     }
     // Simple column sky light: 15 above the opaque top, 0 below (decayed shadows are not simulated).
     for lz in 0..16usize {
@@ -244,7 +303,7 @@ pub fn raycast(world: &World, origin: [f64; 3], dir: [f64; 3], max_dist: f64) ->
 mod tests {
     use super::*;
 
-    fn test_ids() -> TerrainIds { TerrainIds { stone: 1, dirt: 2, grass: 3, sand: 4, log: 5, leaves: 6, water: 7 } }
+    fn test_ids() -> TerrainIds { TerrainIds { stone: 1, dirt: 2, grass: 3, sand: 4, log: 5, leaves: 6, water: 7, snow: 8, gravel: 9 } }
 
     #[test]
     fn generated_chunk_has_surface_layers() {

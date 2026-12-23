@@ -13,7 +13,7 @@ fn main() {
     let assets = Assets::open(Path::new(&jar)).expect("assets");
     let atlas = Atlas::build(&assets);
     let mut models = BlockModels::new(assets);
-    let ids = TerrainIds { stone: 1, dirt: 10, grass: 9, sand: 121, log: 140, leaves: 270, water: 89 };
+    let ids = TerrainIds { stone: 1, dirt: 10, grass: 9, sand: 121, log: 140, leaves: 270, water: 89, snow: 8, gravel: 11 };
     let mut local = LocalWorld::new(ids, 1);
     let mut cache = HashMap::new();
     let coords: Vec<(i32, i32)> = local.world.chunks.keys().copied().collect();

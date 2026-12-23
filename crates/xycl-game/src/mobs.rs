@@ -97,7 +97,7 @@ mod tests {
     #[test]
     fn mobs_spawn_on_land_and_wander_within_bounds() {
         let ids = crate::local::TerrainIds {
-            stone: 1, dirt: 10, grass: 9, sand: 121, log: 140, leaves: 270, water: 89,
+            stone: 1, dirt: 10, grass: 9, sand: 121, log: 140, leaves: 270, water: 89, snow: 8, gravel: 10,
         };
         let local = LocalWorld::new(ids, 2);
         let spawn = local.spawn_point();

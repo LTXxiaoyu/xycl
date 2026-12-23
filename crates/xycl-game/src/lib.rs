@@ -18,6 +18,7 @@ pub mod player;
 pub mod registry;
 pub mod sounds;
 pub mod world;
+pub mod worldgen;
 pub mod entities;
 
 pub use client::{connect, offline_uuid_bytes, BossBar, GameClient, OpenContainer, RayHit};

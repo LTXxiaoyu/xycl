@@ -840,6 +840,8 @@ fn run_local_loop(
         log: table.find_state("minecraft:oak_log", &[("axis", "y")]).ok_or_else(|| "missing oak_log".to_string())?,
         leaves: table.find_state("minecraft:oak_leaves", &[("persistent", "false"), ("distance", "1"), ("waterlogged", "false")]).ok_or_else(|| "missing oak_leaves".to_string())?,
         water: pick("minecraft:water")?,
+        snow: pick("minecraft:snow_block")?,
+        gravel: pick("minecraft:gravel")?,
     };
     let mut inventory = LocalInventory::new(&[
         ("minecraft:dirt".to_string(), ids.dirt),
