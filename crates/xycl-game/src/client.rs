@@ -4,8 +4,10 @@ use crate::framing::Connection;
 use crate::io::{Reader, Writer};
 use crate::java::iv_pair;
 use crate::entities::Entities;
+use crate::items::{read_item_stack, ItemStack};
 use crate::nbt::read_component;
 use crate::player::{Player, PlayerInput};
+use crate::registry::Registries;
 use crate::world::{decode_light, read_chunk_data, read_light, World};
 use md5::{Digest, Md5};
 use std::collections::VecDeque;
@@ -33,6 +35,7 @@ const CB_CFG_DISCONNECT: i32 = 2;
 const CB_CFG_FINISH_CONFIGURATION: i32 = 3;
 const CB_CFG_KEEP_ALIVE: i32 = 4;
 const CB_CFG_PING: i32 = 5;
+const CB_CFG_REGISTRY_DATA: i32 = 7;
 const CB_CFG_SELECT_KNOWN_PACKS: i32 = 15;
 const CB_CFG_CODE_OF_CONDUCT: i32 = 20;
 const SB_CFG_CLIENT_INFORMATION: i32 = 0;
@@ -73,6 +76,10 @@ const CB_PLAY_PLAYER_ABILITIES: i32 = 66;
 const CB_PLAY_PLAYER_COMBAT_KILL: i32 = 70;
 const CB_PLAY_RESPAWN: i32 = 85;
 const CB_PLAY_GAME_EVENT: i32 = 40;
+const CB_PLAY_CONTAINER_SET_CONTENT: i32 = 19;
+const CB_PLAY_CONTAINER_SET_SLOT: i32 = 21;
+const CB_PLAY_SET_CURSOR_ITEM: i32 = 99;
+const CB_PLAY_SET_PLAYER_INVENTORY: i32 = 111;
 const CB_PLAY_SYSTEM_CHAT: i32 = 125;
 const CB_PLAY_SET_CHUNK_CACHE_CENTER: i32 = 97;
 const CB_PLAY_SET_TIME: i32 = 116;
@@ -204,6 +211,11 @@ pub struct GameClient {
     is_raining: bool,
     rain_level: f32,
     thunder_level: f32,
+    registries: Registries,
+    /// Player inventory by normalized slot: 0..8 hotbar, 9..35 main, 36..39 armor,
+    /// 40 offhand. Only non-empty stacks are stored.
+    inventory: std::collections::HashMap<i32, ItemStack>,
+    cursor_item: ItemStack,
 }
 
 impl GameClient {
@@ -284,6 +296,9 @@ impl GameClient {
             is_raining: false,
             rain_level: 0.0,
             thunder_level: 0.0,
+            registries: Registries::default(),
+            inventory: std::collections::HashMap::new(),
+            cursor_item: ItemStack::default(),
         };
         let (host, port) = split_host_port(addr);
         c.send_handshake(&host, port)?;
@@ -351,6 +366,19 @@ impl GameClient {
     pub fn is_raining(&self) -> bool { self.is_raining }
     pub fn rain_level(&self) -> f32 { self.rain_level }
     pub fn thunder_level(&self) -> f32 { self.thunder_level }
+    /// Registries synchronized by the server during configuration.
+    pub fn registries(&self) -> &Registries { &self.registries }
+    pub fn item_name(&self, id: u32) -> Option<&str> { self.registries.item_name(id) }
+    pub fn entity_type_name(&self, id: u32) -> Option<&str> { self.registries.entity_type_name(id) }
+    /// Non-empty stack in a normalized inventory slot (0..8 hotbar, 9..35 main,
+    /// 36..39 armor, 40 offhand).
+    pub fn inventory_item(&self, slot: i32) -> Option<&ItemStack> { self.inventory.get(&slot) }
+    pub fn cursor_item(&self) -> &ItemStack { &self.cursor_item }
+    /// Non-empty hotbar stacks as (hotbar index 0..8, stack).
+    pub fn hotbar(&self) -> Vec<(i32, ItemStack)> {
+        (0..9).filter_map(|s| self.inventory.get(&s).map(|st| (s, st.clone()))).collect()
+    }
+    pub fn held_item(&self) -> Option<&ItemStack> { self.inventory.get(&self.held_slot) }
 
     /// Ask the server to respawn the player (ClientCommand PERFORM_RESPAWN).
     pub fn respawn(&mut self) -> Result<()> {
@@ -816,6 +844,11 @@ impl GameClient {
                 let mut w = Writer::new(); w.i32(id);
                 self.conn.send_packet(SB_CFG_PONG, &w.into_vec())
             }
+            CB_CFG_REGISTRY_DATA => {
+                let key = self.registries.read_packet(r)?.to_string();
+                self.log(&format!("registry {key} entries={}", self.registries.len(&key)));
+                Ok(())
+            }
             CB_CFG_SELECT_KNOWN_PACKS => {
                 // We rely only on built-in 26.4 data; acknowledge with an empty selection.
                 self.conn.send_packet(SB_CFG_SELECT_KNOWN_PACKS, &[0])
@@ -1066,6 +1099,70 @@ impl GameClient {
             }
             CB_PLAY_ADD_ENTITY => self.entities.add(r),
             CB_PLAY_REMOVE_ENTITIES => self.entities.remove_all(r),
+            CB_PLAY_SET_PLAYER_INVENTORY => {
+                let slot = r.read_varint()?;
+                match read_item_stack(r) {
+                    Ok(stack) => {
+                        if stack.is_empty() { self.inventory.remove(&slot); } else { self.inventory.insert(slot, stack); }
+                        Ok(())
+                    }
+                    Err(e) if e.to_string().contains("unsupported item component") => {
+                        self.log(&format!("skipping inventory item: {e}"));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            CB_PLAY_CONTAINER_SET_SLOT => {
+                let container = r.read_varint()?;
+                let _state = r.read_varint()?;
+                let slot = r.read_i16()? as i32;
+                if container != 0 { return Ok(()); }
+                let Some(inv_slot) = container_slot_to_inventory(slot) else { return Ok(()); };
+                match read_item_stack(r) {
+                    Ok(stack) => {
+                        if stack.is_empty() { self.inventory.remove(&inv_slot); } else { self.inventory.insert(inv_slot, stack); }
+                        Ok(())
+                    }
+                    Err(e) if e.to_string().contains("unsupported item component") => {
+                        self.log(&format!("skipping inventory item: {e}"));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            CB_PLAY_CONTAINER_SET_CONTENT => {
+                let container = r.read_varint()?;
+                let _state = r.read_varint()?;
+                if container != 0 { return Ok(()); }
+                let count = r.read_varint()?;
+                if count < 0 || count > 256 { return Err(Error::Protocol(format!("bad container size {count}"))); }
+                let mut fresh = std::collections::HashMap::new();
+                for i in 0..count {
+                    match read_item_stack(r) {
+                        Ok(stack) => {
+                            if !stack.is_empty() {
+                                if let Some(inv_slot) = container_slot_to_inventory(i) { fresh.insert(inv_slot, stack); }
+                            }
+                        }
+                        Err(e) if e.to_string().contains("unsupported item component") => {
+                            self.log(&format!("skipping inventory content: {e}"));
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                self.inventory = fresh;
+                Ok(())
+            }
+            CB_PLAY_SET_CURSOR_ITEM => match read_item_stack(r) {
+                Ok(stack) => { self.cursor_item = stack; Ok(()) }
+                Err(e) if e.to_string().contains("unsupported item component") => {
+                    self.log(&format!("skipping cursor item: {e}"));
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
             CB_PLAY_MOVE_ENTITY_POS => self.entities.move_pos(r, false),
             CB_PLAY_MOVE_ENTITY_POS_ROT => self.entities.move_pos(r, true),
             CB_PLAY_MOVE_ENTITY_ROT => self.entities.move_rot(r),
@@ -1165,6 +1262,20 @@ fn read_spawn_info(r: &mut Reader<'_>) -> Result<(String, i32)> {
     Ok((dimension, game_type))
 }
 
+/// Maps a slot index inside container 0 (the player inventory menu) to the
+/// normalized inventory slot layout: 0..8 hotbar, 9..35 main, 36..39 armor,
+/// 40 offhand. Crafting-grid and result slots return None.
+fn container_slot_to_inventory(slot: i32) -> Option<i32> {
+    match slot {
+        0..=4 => None,
+        5..=8 => Some(39 - (slot - 5)),
+        9..=35 => Some(slot),
+        36..=44 => Some(slot - 36),
+        45 => Some(40),
+        _ => None,
+    }
+}
+
 fn split_host_port(addr: &str) -> (String, u16) {
     if let Some(rest) = addr.strip_prefix('[') {
         if let Some((host, tail)) = rest.split_once("]:") {
@@ -1212,6 +1323,19 @@ pub fn connect(addr: &str, username: &str, timeout: Duration) -> Result<GameClie
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_slots_map_to_normalized_inventory() {
+        assert_eq!(container_slot_to_inventory(0), None);
+        assert_eq!(container_slot_to_inventory(5), Some(39));
+        assert_eq!(container_slot_to_inventory(8), Some(36));
+        assert_eq!(container_slot_to_inventory(9), Some(9));
+        assert_eq!(container_slot_to_inventory(35), Some(35));
+        assert_eq!(container_slot_to_inventory(36), Some(0));
+        assert_eq!(container_slot_to_inventory(44), Some(8));
+        assert_eq!(container_slot_to_inventory(45), Some(40));
+        assert_eq!(container_slot_to_inventory(46), None);
+    }
     #[test]
     fn offline_uuid_matches_known_value() {
         let b = offline_uuid_bytes("Steve");

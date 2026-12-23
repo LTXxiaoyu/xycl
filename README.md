@@ -31,7 +31,8 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   方块选择框：渲染器新增线框管线（`upload_outline`），联机/单机按准心射线命中方块绘制 12 条边线框。
   死亡与重生：解析 `ClientboundPlayerAbilitiesPacket` / `ClientboundPlayerCombatKillPacket` / `ClientboundGameEventPacket` / `ClientboundRespawnPacket`，
   死亡时引擎自动发送 `ClientCommand` 重生请求（1.5 秒后）并重置世界与实体数据，iOS HUD 绘制死亡覆盖层（`examples/death_test` 在本机离线服验证）。
- - 进行中：实体贴图渲染与动画、背包/容器与物品组件、声音与粒子、iOS 真机验证。
+  物品与背包：解析 `SetPlayerInventory` / `ContainerSetSlot` / `ContainerSetContent` / `SetCursorItem` 等包，`ItemStack` 解码（`items.rs`）覆盖计数、物品注册表 id 与常见数据组件（`custom_name`/`item_name`/`lore`/`enchantments`/`attribute_modifiers`/`custom_model_data`/`tooltip_display`/`use_remainder`/`dyed_color`/`charged_projectiles`/`bundle_contents`/`potion_contents`/`written_book_content`/`container`/`block_state` 等），内置 `builtin.rs` 物品/实体类型名表；容器槽位映射到 0..45 背包槽并可读取 9 格快捷栏（`examples/inventory_test` + RCON 在离线服实测）。
+- 进行中：实体贴图渲染与动画、容器界面与物品图标、声音与粒子、iOS 真机验证。
 
 ## 构建与测试
 

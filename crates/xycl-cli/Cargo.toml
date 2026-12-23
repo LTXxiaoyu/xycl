@@ -8,6 +8,9 @@ license.workspace = true
 name = "xycl"
 path = "src/main.rs"
 
+[features]
+tls = ["xycl-core/tls"]
+
 [dependencies]
 xycl-core = { path = "../xycl-core" }
 serde_json = "1"

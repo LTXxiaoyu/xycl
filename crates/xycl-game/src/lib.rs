@@ -3,14 +3,17 @@
 //! 协议、加密与网络层全部依据 Minecraft 26.4 公开网络行为独立实现。
 
 pub mod client;
+pub mod builtin;
 pub mod crypto;
 pub mod error;
 pub mod framing;
 pub mod io;
+pub mod items;
 pub mod java;
 pub mod local;
 pub mod nbt;
 pub mod player;
+pub mod registry;
 pub mod world;
 pub mod entities;
 
@@ -18,3 +21,4 @@ pub use client::{connect, offline_uuid_bytes, GameClient, RayHit};
 pub use entities::Entity;
 pub use nbt::{component_text, read_component};
 pub use player::{Player, PlayerInput, EYE_HEIGHT};
+pub use registry::Registries;
