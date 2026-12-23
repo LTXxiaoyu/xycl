@@ -30,6 +30,8 @@ struct Status {
     chat: Vec<String>,
     dead: bool,
     death_message: String,
+    /// Hotbar slots 0..8: (slot, item id, display name, count) for non-empty slots.
+    hotbar: Vec<(i32, String, String, i32)>,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -49,6 +51,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     chat: Vec::new(),
     dead: false,
     death_message: String::new(),
+    hotbar: Vec::new(),
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -223,6 +226,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let assets = Assets::open(&jar_path)?;
     let atlas = Atlas::build(&assets);
     let entity_atlas = xycl_render::entity::EntityAtlas::build(&assets);
+    let icon_atlas = xycl_render::icons::IconAtlas::build(&assets);
+    let _ = icon_atlas.write_all(&game_dir);
     let mut models = BlockModels::new(assets);
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
@@ -346,6 +351,13 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             status_with(|s| {
                 s.health = health; s.food = food; s.held_slot = held_slot;
                 s.exp_progress = exp_progress; s.exp_level = exp_level;
+                let hotbar: Vec<(i32, String, String, i32)> = client.hotbar().into_iter().map(|(slot, stack)| (
+                    slot,
+                    stack.item_id_name().unwrap_or("minecraft:air").to_string(),
+                    stack.display_name().unwrap_or("item").to_string(),
+                    stack.count,
+                )).collect();
+                if hotbar != s.hotbar { s.hotbar = hotbar; }
                 if s.chat.len() != client.chat().len() {
                     s.chat = client.chat().iter().rev().take(6).rev().cloned().collect();
                 }
@@ -735,6 +747,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.uses = 0; s.destroyed = 0; s.health = 20.0; s.food = 20; s.held_slot = 0;
         s.exp_level = 0; s.exp_progress = 0.0; s.chat.clear();
         s.dead = false; s.death_message.clear();
+        s.hotbar.clear();
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -767,6 +780,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
                   s.health, s.food, s.held_slot, s.exp_level, s.exp_progress, s.chat.clone(), s.dead, s.death_message.clone()),
         Err(_) => (Some("status unavailable".into()), false, 0, 0, 0, 0, 0, 0, 20.0, 20, 0, 0, 0.0, Vec::new(), false, String::new()),
     };
+    let hotbar: Vec<serde_json::Value> = STATUS.lock().map(|s| s.hotbar.iter().map(|(slot, id, name, count)| serde_json::json!({"slot": slot, "id": id, "name": name, "count": count})).collect()).unwrap_or_default();
     cstring(serde_json::json!({
         "running": ACTIVE.load(Ordering::SeqCst),
         "error": error,
@@ -780,6 +794,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "health": health,
         "food": food,
         "heldSlot": held_slot,
+        "hotbar": hotbar,
         "expLevel": exp_level,
         "expProgress": exp_progress,
         "chat": chat,

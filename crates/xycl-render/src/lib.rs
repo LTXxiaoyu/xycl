@@ -7,3 +7,4 @@ pub mod mesh;
 pub mod math;
 pub mod gpu;
 pub mod entity;
+pub mod icons;

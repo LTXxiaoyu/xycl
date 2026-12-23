@@ -25,6 +25,10 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, copy) NSArray<NSString *> *chatLines;
 @property (nonatomic, assign) BOOL dead;
 @property (nonatomic, copy) NSString *deathMessage;
+@property (nonatomic, copy) NSArray<NSDictionary *> *hotbar;
+@property (nonatomic, strong) UIImage *iconAtlas;
+@property (nonatomic, copy) NSDictionary *iconIndex;
+@property (nonatomic, assign) CGFloat iconCell;
 @end
 
 @interface XYCLGameView ()
@@ -44,6 +48,10 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, assign) float moveForward;
 @property (nonatomic, assign) float moveStrafe;
 @property (nonatomic, assign) BOOL jumping;
+@property (nonatomic, copy) NSString *gameDirectory;
+@property (nonatomic, strong) UIImage *iconAtlas;
+@property (nonatomic, copy) NSDictionary *iconIndex;
+@property (nonatomic, assign) CGFloat iconCell;
 @end
 
 @implementation XYCLGameView
@@ -59,6 +67,13 @@ static const CGFloat kJoyRadius = 46.0;
         self.backgroundColor = UIColor.black;
         self.opaque = YES;
         _requestPath = [requestPath copy];
+        NSData *reqData = requestPath ? [NSData dataWithContentsOfFile:requestPath] : nil;
+        if (reqData) {
+            id req = [NSJSONSerialization JSONObjectWithData:reqData options:0 error:nil];
+            if ([req isKindOfClass:[NSDictionary class]] && [req[@"gameDirectory"] isKindOfClass:[NSString class]]) {
+                _gameDirectory = [(NSString *)req[@"gameDirectory"] copy];
+            }
+        }
         CAMetalLayer *layer = (CAMetalLayer *)self.layer;
         CGFloat scale = UIScreen.mainScreen.scale;
         layer.contentsScale = scale;
@@ -90,6 +105,33 @@ static const CGFloat kJoyRadius = 46.0;
     if ([v isKindOfClass:[NSNumber class]]) self.hud.dead = [v boolValue];
     v = status[@"deathMessage"];
     if ([v isKindOfClass:[NSString class]]) self.hud.deathMessage = v;
+    v = status[@"hotbar"];
+    if ([v isKindOfClass:[NSArray class]]) {
+        self.hud.hotbar = v;
+        if (!self.iconAtlas) [self loadItemIcons];
+        [self syncHudIcons];
+    }
+}
+
+- (void)loadItemIcons {
+    if (self.iconAtlas || self.gameDirectory.length == 0) return;
+    NSString *dir = self.gameDirectory;
+    NSData *jsonData = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"xycl_item_icons.json"]];
+    UIImage *png = [UIImage imageWithContentsOfFile:[dir stringByAppendingPathComponent:@"xycl_item_icons.png"]];
+    if (!jsonData || !png) return;
+    id meta = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
+    if (![meta isKindOfClass:[NSDictionary class]] || ![meta[@"items"] isKindOfClass:[NSDictionary class]]) return;
+    self.iconAtlas = png;
+    self.iconIndex = [(NSDictionary *)meta[@"items"] copy];
+    id cell = meta[@"cell"];
+    self.iconCell = [cell isKindOfClass:[NSNumber class]] ? [cell doubleValue] : 32.0;
+}
+
+- (void)syncHudIcons {
+    self.hud.iconAtlas = self.iconAtlas;
+    self.hud.iconIndex = self.iconIndex;
+    self.hud.iconCell = self.iconCell;
+    [self.hud setNeedsDisplay];
 }
 
 - (void)buildControls {
@@ -365,6 +407,10 @@ static const CGFloat kJoyRadius = 46.0;
 @synthesize chatLines = _chatLines;
 @synthesize dead = _dead;
 @synthesize deathMessage = _deathMessage;
+@synthesize hotbar = _hotbar;
+@synthesize iconAtlas = _iconAtlas;
+@synthesize iconIndex = _iconIndex;
+@synthesize iconCell = _iconCell;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -381,6 +427,8 @@ static const CGFloat kJoyRadius = 46.0;
         _chatLines = @[];
         _dead = NO;
         _deathMessage = @"";
+        _hotbar = @[];
+        _iconCell = 32.0;
     }
     return self;
 }
@@ -393,6 +441,9 @@ static const CGFloat kJoyRadius = 46.0;
 - (void)setChatLines:(NSArray<NSString *> *)chatLines { _chatLines = [chatLines copy] ?: @[]; [self setNeedsDisplay]; }
 - (void)setDead:(BOOL)dead { if (_dead != dead) { _dead = dead; [self setNeedsDisplay]; } }
 - (void)setDeathMessage:(NSString *)deathMessage { _deathMessage = [deathMessage copy] ?: @""; [self setNeedsDisplay]; }
+- (void)setHotbar:(NSArray<NSDictionary *> *)hotbar { _hotbar = [hotbar copy] ?: @[]; [self setNeedsDisplay]; }
+- (void)setIconAtlas:(UIImage *)iconAtlas { if (_iconAtlas != iconAtlas) { _iconAtlas = iconAtlas; [self setNeedsDisplay]; } }
+- (void)setIconIndex:(NSDictionary *)iconIndex { if (_iconIndex != iconIndex) { _iconIndex = [iconIndex copy]; [self setNeedsDisplay]; } }
 
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -430,6 +481,37 @@ static const CGFloat kJoyRadius = 46.0;
         [[UIColor colorWithWhite:1.0 alpha:(i == held ? 0.95 : 0.35)] setStroke];
         p.lineWidth = (i == held ? 2.5 : 1.0);
         [p stroke];
+        NSDictionary *entry = nil;
+        for (NSDictionary *e in self.hotbar) {
+            if ([e isKindOfClass:[NSDictionary class]] && [e[@"slot"] integerValue] == i) { entry = e; break; }
+        }
+        if (entry) {
+            NSString *itemId = [entry[@"id"] isKindOfClass:[NSString class]] ? entry[@"id"] : nil;
+            if (itemId && self.iconAtlas) {
+                NSArray *pos = self.iconIndex[itemId];
+                if ([pos isKindOfClass:[NSArray class]] && pos.count == 2) {
+                    CGFloat cell = self.iconCell > 0 ? self.iconCell : 32.0;
+                    CGRect crop = CGRectMake([pos[0] doubleValue], [pos[1] doubleValue], cell, cell);
+                    CGImageRef sub = CGImageCreateWithImageInRect(self.iconAtlas.CGImage, crop);
+                    if (sub) {
+                        UIImage *icon = [UIImage imageWithCGImage:sub scale:2.0 orientation:UIImageOrientationUp];
+                        CGImageRelease(sub);
+                        CGFloat inset = MAX(2.0, slot * 0.09);
+                        [icon drawInRect:CGRectInset(r, inset, inset)];
+                    }
+                }
+            }
+            NSInteger count = [entry[@"count"] integerValue];
+            if (count > 1) {
+                NSString *cs = [NSString stringWithFormat:@"%ld", (long)count];
+                NSDictionary *countAttrs = @{
+                    NSFontAttributeName: [UIFont boldSystemFontOfSize:MAX(9.0, slot * 0.32)],
+                    NSForegroundColorAttributeName: [UIColor whiteColor]
+                };
+                CGSize sz = [cs sizeWithAttributes:countAttrs];
+                [cs drawInRect:CGRectMake(CGRectGetMaxX(r) - sz.width - 3.0, CGRectGetMaxY(r) - sz.height - 1.0, sz.width, sz.height) withAttributes:countAttrs];
+            }
+        }
     }
 
     // 经验条
