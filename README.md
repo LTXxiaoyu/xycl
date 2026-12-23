@@ -55,6 +55,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
     - Boss 血条：解析 26.4 `BossEvent` 的 ADD/REMOVE/UPDATE 操作，状态 JSON 的 `bossBars` 由 iOS HUD 顶部居中绘制（`examples/boss_test` 在离线服实测，需先 `bossbar set <id> players <name>`）。
     - 天气：解析 26.4 `GameEvent` 的雨/雷等级事件（服务端只持续下发 `RAIN_LEVEL_CHANGE` / `THUNDER_LEVEL_CHANGE`，无 START/STOP_RAINING，客户端按雨量阈值判定下雨），引擎按雨量/雷量压暗天空色，状态 JSON 顶层 `weather: {raining, rain, thunder}`（`examples/weather_test` 在离线服实测下雨、停雨）。
 - iOS 游戏界面左上角有“退”按钮，点击停止引擎并返回启动器页面。
+ - 引擎线程用 `catch_unwind` 包裹，panic 会转成状态 JSON 的 `error` 由宿主展示而不终止宿主进程（release 配置取消 `panic = "abort"`）。
 - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），
   `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛），

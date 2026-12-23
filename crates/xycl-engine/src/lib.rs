@@ -1134,8 +1134,11 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
     let spawned = std::thread::Builder::new().name("xycl-game".into()).spawn(move || {
-        if let Err(e) = run_game(layer, width, height, request) {
-            set_error(e);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_game(layer, width, height, request)));
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => set_error(e),
+            Err(payload) => set_error(format!("引擎线程崩溃: {}", panic_message(&payload))),
         }
         RUNNING.store(false, Ordering::SeqCst);
         ACTIVE.store(false, Ordering::SeqCst);
@@ -1152,6 +1155,16 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
 #[no_mangle]
 pub extern "C" fn xycl_game_stop() {
     RUNNING.store(false, Ordering::SeqCst);
+}
+
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
 }
 
 /// 查询会话状态：{"running":bool,"error":string|null,"connected":bool,"chunks":n,"meshed":n,"frames":n}。
