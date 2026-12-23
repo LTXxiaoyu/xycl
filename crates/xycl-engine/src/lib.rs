@@ -30,6 +30,9 @@ struct Status {
     exp_level: i32,
     exp_progress: f32,
     chat: Vec<String>,
+    title: String,
+    subtitle: String,
+    action_bar: String,
     dead: bool,
     death_message: String,
     /// Hotbar slots 0..8: (slot, item id, display name, count) for non-empty slots.
@@ -67,6 +70,9 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     exp_level: 0,
     exp_progress: 0.0,
     chat: Vec::new(),
+    title: String::new(),
+    subtitle: String::new(),
+    action_bar: String::new(),
     dead: false,
     death_message: String::new(),
     hotbar: Vec::new(),
@@ -600,6 +606,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             let held_slot = client.held_slot();
             let (exp_progress, exp_level) = client.experience();
             let (screen, cursor) = screen_snapshot(&client);
+            let (title_text, subtitle_text) = client.title();
+            let (title_text, subtitle_text, action_bar) = (title_text.to_string(), subtitle_text.to_string(), client.action_bar().to_string());
             status_with(|s| {
                 s.health = health; s.food = food; s.held_slot = held_slot;
                 s.exp_progress = exp_progress; s.exp_level = exp_level;
@@ -615,6 +623,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.chat.len() != client.chat().len() {
                     s.chat = client.chat().iter().rev().take(6).rev().cloned().collect();
                 }
+                if s.title != title_text { s.title = title_text; }
+                if s.subtitle != subtitle_text { s.subtitle = subtitle_text; }
+                if s.action_bar != action_bar { s.action_bar = action_bar; }
             });
         }
         pending_dirty.extend(client.drain_dirty_chunks());
@@ -1094,6 +1105,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
         s.uses = 0; s.destroyed = 0; s.health = 20.0; s.food = 20; s.held_slot = 0;
         s.exp_level = 0; s.exp_progress = 0.0; s.chat.clear();
+        s.title.clear(); s.subtitle.clear(); s.action_bar.clear();
         s.dead = false; s.death_message.clear();
         s.hotbar.clear();
         s.screen = None; s.cursor = None;
@@ -1140,6 +1152,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let sounds: Vec<serde_json::Value> = STATUS.lock().map(|mut s| s.sounds.drain(..).map(|pb| serde_json::json!({
         "path": pb.path, "volume": pb.volume, "pitch": pb.pitch, "x": pb.pos[0], "y": pb.pos[1], "z": pb.pos[2]
     })).collect()).unwrap_or_default();
+    let (title, subtitle, action_bar) = STATUS.lock().map(|s| (s.title.clone(), s.subtitle.clone(), s.action_bar.clone())).unwrap_or_default();
     cstring(serde_json::json!({
         "running": ACTIVE.load(Ordering::SeqCst),
         "error": error,
@@ -1160,6 +1173,9 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "expLevel": exp_level,
         "expProgress": exp_progress,
         "chat": chat,
+        "title": title,
+        "subtitle": subtitle,
+        "actionBar": action_bar,
         "dead": dead,
         "deathMessage": death_message,
     })

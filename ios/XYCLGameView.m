@@ -28,6 +28,9 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, copy) NSArray<NSString *> *chatLines;
 @property (nonatomic, assign) BOOL dead;
 @property (nonatomic, copy) NSString *deathMessage;
+@property (nonatomic, copy) NSString *titleText;
+@property (nonatomic, copy) NSString *subtitleText;
+@property (nonatomic, copy) NSString *actionBarText;
 @property (nonatomic, copy) NSArray<NSDictionary *> *hotbar;
 @property (nonatomic, strong) UIImage *iconAtlas;
 @property (nonatomic, copy) NSDictionary *iconIndex;
@@ -238,6 +241,12 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     if ([v isKindOfClass:[NSNumber class]]) self.hud.dead = [v boolValue];
     v = status[@"deathMessage"];
     if ([v isKindOfClass:[NSString class]]) self.hud.deathMessage = v;
+    v = status[@"title"];
+    if ([v isKindOfClass:[NSString class]]) self.hud.titleText = v;
+    v = status[@"subtitle"];
+    if ([v isKindOfClass:[NSString class]]) self.hud.subtitleText = v;
+    v = status[@"actionBar"];
+    if ([v isKindOfClass:[NSString class]]) self.hud.actionBarText = v;
     v = status[@"hotbar"];
     if ([v isKindOfClass:[NSArray class]]) {
         self.hud.hotbar = v;
@@ -638,6 +647,9 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 @synthesize chatLines = _chatLines;
 @synthesize dead = _dead;
 @synthesize deathMessage = _deathMessage;
+@synthesize titleText = _titleText;
+@synthesize subtitleText = _subtitleText;
+@synthesize actionBarText = _actionBarText;
 @synthesize hotbar = _hotbar;
 @synthesize iconAtlas = _iconAtlas;
 @synthesize iconIndex = _iconIndex;
@@ -662,6 +674,9 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         _chatLines = @[];
         _dead = NO;
         _deathMessage = @"";
+        _titleText = @"";
+        _subtitleText = @"";
+        _actionBarText = @"";
         _hotbar = @[];
         _iconCell = 32.0;
         _menuScreen = nil;
@@ -691,6 +706,9 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 - (void)setChatLines:(NSArray<NSString *> *)chatLines { _chatLines = [chatLines copy] ?: @[]; [self setNeedsDisplay]; }
 - (void)setDead:(BOOL)dead { if (_dead != dead) { _dead = dead; [self setNeedsDisplay]; } }
 - (void)setDeathMessage:(NSString *)deathMessage { _deathMessage = [deathMessage copy] ?: @""; [self setNeedsDisplay]; }
+- (void)setTitleText:(NSString *)titleText { _titleText = [titleText copy] ?: @""; [self setNeedsDisplay]; }
+- (void)setSubtitleText:(NSString *)subtitleText { _subtitleText = [subtitleText copy] ?: @""; [self setNeedsDisplay]; }
+- (void)setActionBarText:(NSString *)actionBarText { _actionBarText = [actionBarText copy] ?: @""; [self setNeedsDisplay]; }
 - (void)setHotbar:(NSArray<NSDictionary *> *)hotbar { _hotbar = [hotbar copy] ?: @[]; [self setNeedsDisplay]; }
 - (void)setIconAtlas:(UIImage *)iconAtlas { if (_iconAtlas != iconAtlas) { _iconAtlas = iconAtlas; [self setNeedsDisplay]; } }
 - (void)setIconIndex:(NSDictionary *)iconIndex { if (_iconIndex != iconIndex) { _iconIndex = [iconIndex copy]; [self setNeedsDisplay]; } }
@@ -717,6 +735,22 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     CGContextMoveToPoint(ctx, cx, cy - 9.0);
     CGContextAddLineToPoint(ctx, cx, cy + 9.0);
     CGContextStrokePath(ctx);
+
+    // 标题 / 副标题
+    if (self.titleText.length > 0 || self.subtitleText.length > 0) {
+        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+        ps.alignment = NSTextAlignmentCenter;
+        if (self.titleText.length > 0) {
+            UIFont *f = [UIFont boldSystemFontOfSize:MAX(20.0, MIN(44.0, w * 0.045))];
+            NSDictionary *attrs = @{ NSFontAttributeName: f, NSForegroundColorAttributeName: [UIColor whiteColor], NSParagraphStyleAttributeName: ps };
+            [self.titleText drawInRect:CGRectMake(w * 0.1, safe.top + h * 0.14, w * 0.8, 60.0) withAttributes:attrs];
+        }
+        if (self.subtitleText.length > 0) {
+            UIFont *f = [UIFont systemFontOfSize:MAX(14.0, MIN(26.0, w * 0.028))];
+            NSDictionary *attrs = @{ NSFontAttributeName: f, NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85], NSParagraphStyleAttributeName: ps };
+            [self.subtitleText drawInRect:CGRectMake(w * 0.1, safe.top + h * 0.14 + MAX(34.0, MIN(60.0, w * 0.06)), w * 0.8, 40.0) withAttributes:attrs];
+        }
+    }
 
     // 快捷栏
     CGFloat slot = MIN(42.0, h * 0.075);
@@ -766,6 +800,18 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
                 [cs drawInRect:CGRectMake(CGRectGetMaxX(r) - sz.width - 3.0, CGRectGetMaxY(r) - sz.height - 1.0, sz.width, sz.height) withAttributes:countAttrs];
             }
         }
+    }
+
+    // 动作栏文字（物品名称、命令反馈等）
+    if (self.actionBarText.length > 0) {
+        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+        ps.alignment = NSTextAlignmentCenter;
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [UIFont systemFontOfSize:MAX(13.0, MIN(20.0, h * 0.032))],
+            NSForegroundColorAttributeName: [UIColor whiteColor],
+            NSParagraphStyleAttributeName: ps
+        };
+        [self.actionBarText drawInRect:CGRectMake(w * 0.1, barY - MAX(52.0, h * 0.075), w * 0.8, 30.0) withAttributes:attrs];
     }
 
     // 经验条
