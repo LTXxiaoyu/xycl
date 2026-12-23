@@ -37,6 +37,9 @@ struct Status {
     boss_bars: Vec<(String, f32, i32)>,
     dead: bool,
     death_message: String,
+    raining: bool,
+    rain_level: f32,
+    thunder_level: f32,
     /// Hotbar slots 0..8: (slot, item id, display name, count) for non-empty slots.
     hotbar: Vec<(i32, String, String, i32)>,
     /// Currently open screen (server container, or the player inventory with container id 0).
@@ -78,6 +81,9 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     boss_bars: Vec::new(),
     dead: false,
     death_message: String::new(),
+    raining: false,
+    rain_level: 0.0,
+    thunder_level: 0.0,
     hotbar: Vec::new(),
     screen: None,
     cursor: None,
@@ -612,6 +618,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             let (title_text, subtitle_text) = client.title();
             let (title_text, subtitle_text, action_bar) = (title_text.to_string(), subtitle_text.to_string(), client.action_bar().to_string());
             let boss_bars: Vec<(String, f32, i32)> = client.boss_bars().iter().map(|b| (b.name.clone(), b.progress, b.color)).collect();
+            let raining = client.is_raining();
+            let rain_level = client.rain_level();
+            let thunder_level = client.thunder_level();
             status_with(|s| {
                 s.health = health; s.food = food; s.held_slot = held_slot;
                 s.exp_progress = exp_progress; s.exp_level = exp_level;
@@ -631,6 +640,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.subtitle != subtitle_text { s.subtitle = subtitle_text; }
                 if s.action_bar != action_bar { s.action_bar = action_bar; }
                 if s.boss_bars != boss_bars { s.boss_bars = boss_bars; }
+                if s.raining != raining { s.raining = raining; }
+                if s.rain_level != rain_level { s.rain_level = rain_level; }
+                if s.thunder_level != thunder_level { s.thunder_level = thunder_level; }
             });
         }
         pending_dirty.extend(client.drain_dirty_chunks());
@@ -759,7 +771,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             last_sky_bucket = sky_bucket;
             renderer.upload_sky(&gpu, &xycl_render::mesh::build_sky_mesh(sky_bucket));
         }
-        renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera, xycl_render::gpu::sky_darken_for_time(day));
+        let weather_dim = (1.0 - 0.25 * client.rain_level() - 0.1 * client.thunder_level()).clamp(0.3, 1.0);
+        renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera, (xycl_render::gpu::sky_darken_for_time(day) * weather_dim).max(0.12));
         gpu.queue.submit(Some(encoder.finish()));
         output.present();
         status_with(|s| s.frames += 1);
@@ -1113,6 +1126,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.title.clear(); s.subtitle.clear(); s.action_bar.clear();
         s.boss_bars.clear();
         s.dead = false; s.death_message.clear();
+        s.raining = false; s.rain_level = 0.0; s.thunder_level = 0.0;
         s.hotbar.clear();
         s.screen = None; s.cursor = None;
         s.sounds.clear();
@@ -1160,6 +1174,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     })).collect()).unwrap_or_default();
     let (title, subtitle, action_bar) = STATUS.lock().map(|s| (s.title.clone(), s.subtitle.clone(), s.action_bar.clone())).unwrap_or_default();
     let boss_bars: Vec<serde_json::Value> = STATUS.lock().map(|s| s.boss_bars.iter().map(|(name, progress, color)| serde_json::json!({"name": name, "progress": progress, "color": color})).collect()).unwrap_or_default();
+    let (raining, rain_level, thunder_level) = STATUS.lock().map(|s| (s.raining, s.rain_level, s.thunder_level)).unwrap_or((false, 0.0, 0.0));
     cstring(serde_json::json!({
         "running": ACTIVE.load(Ordering::SeqCst),
         "error": error,
@@ -1186,6 +1201,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "bossBars": boss_bars,
         "dead": dead,
         "deathMessage": death_message,
+        "weather": { "raining": raining, "rain": rain_level, "thunder": thunder_level },
     })
     .to_string())
 }

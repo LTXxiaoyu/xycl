@@ -439,7 +439,9 @@ impl GameClient {
     pub fn is_dead(&self) -> bool { self.death_message.is_some() }
     pub fn abilities(&self) -> Abilities { self.abilities }
     pub fn game_mode(&self) -> i32 { self.game_mode }
-    pub fn is_raining(&self) -> bool { self.is_raining }
+    /// Client-level rain state: the 26.4 server only streams RAIN_LEVEL_CHANGE, so treat a
+    /// non-trivial rain level as raining (vanilla ClientLevel uses a 0.2 threshold).
+    pub fn is_raining(&self) -> bool { self.is_raining || self.rain_level > 0.2 }
     pub fn rain_level(&self) -> f32 { self.rain_level }
     pub fn thunder_level(&self) -> f32 { self.thunder_level }
     /// Registries synchronized by the server during configuration.
@@ -1303,6 +1305,7 @@ impl GameClient {
             CB_PLAY_GAME_EVENT => {
                 let event = r.read_u8()?;
                 let param = r.read_f32()?;
+                self.log(&format!("game event {event} param={param}"));
                 match event {
                     1 => self.is_raining = true,
                     2 => { self.is_raining = false; self.rain_level = 0.0; self.thunder_level = 0.0; }
