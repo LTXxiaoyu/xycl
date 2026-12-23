@@ -1,37 +1,26 @@
-//! Textured humanoid entity models: a small 64x64-cell skin atlas and box models.
+//! Textured entity models: a 64x64-cell skin atlas, small box models per mob kind and
+//! per-vertex mesh building with walk/head animation.
 use crate::assets::Assets;
 use crate::atlas::decode_png;
 use crate::mesh::Vertex;
+use std::collections::HashMap;
+use std::f32::consts::PI;
 use xycl_game::world::World;
 use xycl_game::Entity;
-use std::collections::HashMap;
 
 pub const CELL: u32 = 64;
 const COLS: u32 = 16;
 const ROWS: u32 = 16;
 
-/// Entity kinds with a standard 64x64 humanoid skin layout.
-pub fn supported_texture(kind: &str) -> Option<&'static str> {
-    match kind {
-        "minecraft:player" => Some("entity/player/wide/steve"),
-        "minecraft:zombie" => Some("entity/zombie/zombie"),
-        "minecraft:zombie_villager" => Some("entity/zombie_villager/zombie_villager"),
-        "minecraft:husk" => Some("entity/zombie/husk"),
-        "minecraft:drowned" => Some("entity/zombie/drowned"),
-        "minecraft:skeleton" => Some("entity/skeleton/skeleton"),
-        "minecraft:stray" => Some("entity/skeleton/stray"),
-        "minecraft:wither_skeleton" => Some("entity/skeleton/wither_skeleton"),
-        "minecraft:bogged" => Some("entity/skeleton/bogged"),
-        _ => None,
-    }
-}
+#[derive(Clone, Copy)]
+struct Cell { cx: u32, cy: u32, tw: u32, th: u32 }
 
-/// Atlas of 64x64 entity skins built from the client jar; one cell per kind.
+/// Atlas of 64x64 entity skin cells built from the client jar.
 pub struct EntityAtlas {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
-    cells: HashMap<String, (u32, u32)>,
+    cells: HashMap<String, Cell>,
 }
 
 fn fit_skin(width: u32, height: u32, data: &[u8]) -> Vec<u8> {
@@ -56,113 +45,309 @@ impl EntityAtlas {
         let width = COLS * CELL;
         let height = ROWS * CELL;
         let mut pixels = vec![0u8; (width * height * 4) as usize];
-        let mut cells = HashMap::new();
+        let mut cells: HashMap<String, Cell> = HashMap::new();
         let mut next_cell = 0u32;
-        let place = |key: &str, cells: &mut HashMap<String, (u32, u32)>, next: &mut u32| {
-            let (cx, cy) = ((*next % COLS) * CELL, (*next / COLS) * CELL);
-            *next += 1;
-            cells.insert(key.to_string(), (cx, cy));
-            (cx, cy)
-        };
-        let kinds = [
-            "minecraft:player", "minecraft:zombie", "minecraft:zombie_villager", "minecraft:husk",
-            "minecraft:drowned", "minecraft:skeleton", "minecraft:stray", "minecraft:wither_skeleton",
-            "minecraft:bogged",
-        ];
-        for kind in kinds {
-            if let Some(path) = supported_texture(kind) {
-                if let Some(bytes) = assets.read(&format!("assets/minecraft/textures/{path}.png")) {
-                    if let Some((w, h, rgba)) = decode_png(&bytes) {
-                        let (cx, cy) = place(kind, &mut cells, &mut next_cell);
-                        let skin = fit_skin(w, h, &rgba);
-                        for y in 0..CELL {
-                            let dst = (((cy + y) * width + cx) * 4) as usize;
-                            let src_row = (y * CELL * 4) as usize;
-                            pixels[dst..dst + (CELL * 4) as usize].copy_from_slice(&skin[src_row..src_row + (CELL * 4) as usize]);
-                        }
-                    }
-                }
+        for kind in MODEL_KINDS {
+            let Some(def) = model_for(kind) else { continue };
+            let Some(bytes) = assets.read(&format!("assets/minecraft/textures/{}.png", def.texture)) else { continue };
+            let Some((w, h, rgba)) = decode_png(&bytes) else { continue };
+            if next_cell >= COLS * ROWS { break; }
+            let cx = (next_cell % COLS) * CELL;
+            let cy = (next_cell / COLS) * CELL;
+            next_cell += 1;
+            let skin = fit_skin(w, h, &rgba);
+            for y in 0..CELL {
+                let dst = (((cy + y) * width + cx) * 4) as usize;
+                let src_row = (y * CELL * 4) as usize;
+                pixels[dst..dst + (CELL * 4) as usize].copy_from_slice(&skin[src_row..src_row + (CELL * 4) as usize]);
             }
+            cells.insert(kind.to_string(), Cell { cx, cy, tw: w, th: h });
         }
         // Solid white cell for tinted fallback boxes.
-        let (wx, wy) = place("white", &mut cells, &mut next_cell);
+        let (wx, wy) = ((next_cell % COLS) * CELL, (next_cell / COLS) * CELL);
         for y in 0..CELL {
             for x in 0..CELL {
                 let i = (((wy + y) * width + wx + x) * 4) as usize;
                 pixels[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
             }
         }
+        cells.insert("white".to_string(), Cell { cx: wx, cy: wy, tw: CELL, th: CELL });
         Self { width, height, pixels, cells }
     }
 
     pub fn has(&self, key: &str) -> bool { self.cells.contains_key(key) }
 
-    /// Convert skin pixel coordinates (0..64) of a kind into atlas UVs.
+    /// Convert skin pixel coordinates (in the source texture's texels) to atlas UVs.
     pub fn skin_uv(&self, key: &str, u: f32, v: f32) -> [f32; 2] {
-        let (cx, cy) = self.cells.get(key).copied().unwrap_or((0, 0));
+        let Some(c) = self.cells.get(key) else { return [0.0, 0.0]; };
         [
-            (cx as f32 + u.clamp(0.0, CELL as f32)) / self.width as f32,
-            (cy as f32 + v.clamp(0.0, CELL as f32)) / self.height as f32,
+            (c.cx as f32 + u * CELL as f32 / c.tw as f32) / self.width as f32,
+            (c.cy as f32 + v * CELL as f32 / c.th as f32) / self.height as f32,
         ]
     }
 }
 
-struct BoxDef {
-    x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32,
-    ou: f32, ov: f32,
+#[derive(Clone, Copy)]
+enum Anim {
+    None,
+    Head,
+    Limb { phase: f32 },
+    Spider { side: f32, phase: f32 },
 }
 
-fn humanoid_boxes() -> Vec<BoxDef> {
+#[derive(Clone)]
+struct PartBox {
+    u: f32, v: f32,
+    ox: f32, oy: f32, oz: f32,
+    w: f32, h: f32, d: f32,
+    mirror: bool,
+}
+
+fn bx(u: f32, v: f32, ox: f32, oy: f32, oz: f32, w: f32, h: f32, d: f32) -> PartBox {
+    PartBox { u, v, ox, oy, oz, w, h, d, mirror: false }
+}
+fn bxm(u: f32, v: f32, ox: f32, oy: f32, oz: f32, w: f32, h: f32, d: f32) -> PartBox {
+    PartBox { u, v, ox, oy, oz, w, h, d, mirror: true }
+}
+
+struct Part {
+    pivot: [f32; 3],
+    rot: [f32; 3],
+    boxes: Vec<PartBox>,
+    anim: Anim,
+}
+
+fn part(pivot: [f32; 3], boxes: Vec<PartBox>, anim: Anim) -> Part {
+    Part { pivot, rot: [0.0; 3], boxes, anim }
+}
+fn part_rot(pivot: [f32; 3], rot: [f32; 3], boxes: Vec<PartBox>, anim: Anim) -> Part {
+    Part { pivot, rot, boxes, anim }
+}
+
+pub struct ModelDef {
+    pub texture: &'static str,
+    pub parts: Vec<Part>,
+}
+
+/// Kinds with a model; also the list preloaded into the entity atlas.
+const MODEL_KINDS: &[&str] = &[
+    "minecraft:player", "minecraft:zombie", "minecraft:zombie_villager", "minecraft:husk",
+    "minecraft:drowned", "minecraft:skeleton", "minecraft:stray", "minecraft:wither_skeleton",
+    "minecraft:bogged", "minecraft:creeper", "minecraft:pig", "minecraft:cow",
+    "minecraft:mooshroom", "minecraft:sheep", "minecraft:chicken", "minecraft:spider",
+    "minecraft:cave_spider",
+];
+
+fn humanoid_parts() -> Vec<Part> {
     vec![
-        // head 8x8x8 at y 24..32
-        BoxDef { x0: -4.0, y0: 24.0, z0: -4.0, x1: 4.0, y1: 32.0, z1: 4.0, ou: 0.0, ov: 0.0 },
-        // body 8x12x4 at y 12..24
-        BoxDef { x0: -4.0, y0: 12.0, z0: -2.0, x1: 4.0, y1: 24.0, z1: 2.0, ou: 16.0, ov: 16.0 },
-        // right arm 4x12x4 at x -8..-4
-        BoxDef { x0: -8.0, y0: 12.0, z0: -2.0, x1: -4.0, y1: 24.0, z1: 2.0, ou: 40.0, ov: 16.0 },
-        // left arm 4x12x4 at x 4..8
-        BoxDef { x0: 4.0, y0: 12.0, z0: -2.0, x1: 8.0, y1: 24.0, z1: 2.0, ou: 32.0, ov: 48.0 },
-        // right leg 4x12x4 at x -4..0
-        BoxDef { x0: -4.0, y0: 0.0, z0: -2.0, x1: 0.0, y1: 12.0, z1: 2.0, ou: 0.0, ov: 16.0 },
-        // left leg 4x12x4 at x 0..4
-        BoxDef { x0: 0.0, y0: 0.0, z0: -2.0, x1: 4.0, y1: 12.0, z1: 2.0, ou: 16.0, ov: 48.0 },
+        part([0.0, 24.0, 0.0], vec![bx(0.0, 0.0, -4.0, 0.0, -4.0, 8.0, 8.0, 8.0)], Anim::Head),
+        part([0.0, 24.0, 0.0], vec![bx(16.0, 16.0, -4.0, -12.0, -2.0, 8.0, 12.0, 4.0)], Anim::None),
+        part([-6.0, 22.0, 0.0], vec![bx(40.0, 16.0, -2.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }),
+        part([6.0, 22.0, 0.0], vec![bx(32.0, 48.0, -2.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }),
+        part([-2.0, 12.0, 0.0], vec![bx(0.0, 16.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }),
+        part([2.0, 12.0, 0.0], vec![bx(16.0, 48.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }),
     ]
 }
 
-fn push_quad(out: &mut Vec<Vertex>, pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4], key: &str, atlas: &EntityAtlas,
-             xf: &dyn Fn([f32; 3]) -> [f32; 3], color: [f32; 3], light: [f32; 2]) {
-    let to_uv = |uv: [f32; 2]| atlas.skin_uv(key, uv[0], uv[1]);
+fn skeleton_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 24.0, 0.0], vec![bx(0.0, 0.0, -4.0, 0.0, -4.0, 8.0, 8.0, 8.0)], Anim::Head),
+        part([0.0, 24.0, 0.0], vec![bx(16.0, 16.0, -4.0, -12.0, -2.0, 8.0, 12.0, 4.0)], Anim::None),
+        part([-5.0, 22.0, 0.0], vec![bx(40.0, 16.0, -1.0, -10.0, -1.0, 2.0, 12.0, 2.0)], Anim::Limb { phase: PI }),
+        part([5.0, 22.0, 0.0], vec![bxm(40.0, 16.0, -1.0, -10.0, -1.0, 2.0, 12.0, 2.0)], Anim::Limb { phase: 0.0 }),
+        part([-2.0, 12.0, 0.0], vec![bx(0.0, 16.0, -1.0, -12.0, -1.0, 2.0, 12.0, 2.0)], Anim::Limb { phase: 0.0 }),
+        part([2.0, 12.0, 0.0], vec![bxm(0.0, 16.0, -1.0, -12.0, -1.0, 2.0, 12.0, 2.0)], Anim::Limb { phase: PI }),
+    ]
+}
+
+fn creeper_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 18.0, 0.0], vec![bx(0.0, 0.0, -4.0, 0.0, -4.0, 8.0, 8.0, 8.0)], Anim::Head),
+        part([0.0, 18.0, 0.0], vec![bx(16.0, 16.0, -4.0, -12.0, -2.0, 8.0, 12.0, 4.0)], Anim::None),
+        part([-2.0, 6.0, -4.0], vec![bx(0.0, 16.0, -2.0, -6.0, -2.0, 4.0, 6.0, 4.0)], Anim::Limb { phase: 0.0 }),
+        part([2.0, 6.0, -4.0], vec![bx(0.0, 16.0, -2.0, -6.0, -2.0, 4.0, 6.0, 4.0)], Anim::Limb { phase: PI }),
+        part([-2.0, 6.0, 4.0], vec![bx(0.0, 16.0, -2.0, -6.0, -2.0, 4.0, 6.0, 4.0)], Anim::Limb { phase: PI }),
+        part([2.0, 6.0, 4.0], vec![bx(0.0, 16.0, -2.0, -6.0, -2.0, 4.0, 6.0, 4.0)], Anim::Limb { phase: 0.0 }),
+    ]
+}
+
+fn pig_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 12.0, 6.0], vec![bx(0.0, 0.0, -4.0, -4.0, 0.0, 8.0, 8.0, 8.0), bx(16.0, 16.0, -2.0, -3.0, 8.0, 4.0, 3.0, 1.0)], Anim::Head),
+        part_rot([0.0, 13.0, -2.0], [PI / 2.0, 0.0, 0.0], vec![bx(28.0, 8.0, -5.0, -6.0, -1.0, 10.0, 16.0, 8.0)], Anim::None),
+        part([-3.0, 6.0, -7.0], vec![bx(0.0, 16.0, -2.0, -6.0, -2.0, 4.0, 6.0, 4.0)], Anim::Limb { phase: 0.0 }),
+        part([3.0, 6.0, -7.0], vec![bxm(0.0, 16.0, -2.0, -6.0, -2.0, 4.0, 6.0, 4.0)], Anim::Limb { phase: PI }),
+        part([-3.0, 6.0, 5.0], vec![bx(0.0, 16.0, -2.0, -6.0, -2.0, 4.0, 6.0, 4.0)], Anim::Limb { phase: PI }),
+        part([3.0, 6.0, 5.0], vec![bxm(0.0, 16.0, -2.0, -6.0, -2.0, 4.0, 6.0, 4.0)], Anim::Limb { phase: 0.0 }),
+    ]
+}
+
+fn cow_parts() -> Vec<Part> {
+    let leg = |mirror: bool| {
+        if mirror { bxm(0.0, 16.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0) } else { bx(0.0, 16.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0) }
+    };
+    vec![
+        part([0.0, 20.0, 8.0], vec![
+            bx(0.0, 0.0, -4.0, -4.0, 0.0, 8.0, 8.0, 6.0),
+            bx(1.0, 33.0, -3.0, -4.0, 6.0, 6.0, 3.0, 1.0),
+            bx(22.0, 0.0, -5.0, 2.0, 4.0, 1.0, 3.0, 1.0),
+            bx(22.0, 0.0, 4.0, 2.0, 4.0, 1.0, 3.0, 1.0),
+        ], Anim::Head),
+        part_rot([0.0, 19.0, -2.0], [PI / 2.0, 0.0, 0.0], vec![
+            bx(18.0, 4.0, -6.0, -8.0, -3.0, 12.0, 18.0, 10.0),
+            bx(52.0, 0.0, -2.0, -8.0, 7.0, 4.0, 6.0, 1.0),
+        ], Anim::None),
+        part([-4.0, 12.0, -7.0], vec![leg(false)], Anim::Limb { phase: 0.0 }),
+        part([4.0, 12.0, -7.0], vec![leg(true)], Anim::Limb { phase: PI }),
+        part([-4.0, 12.0, 5.0], vec![leg(false)], Anim::Limb { phase: PI }),
+        part([4.0, 12.0, 5.0], vec![leg(true)], Anim::Limb { phase: 0.0 }),
+    ]
+}
+
+fn sheep_parts() -> Vec<Part> {
+    let leg = |mirror: bool| {
+        if mirror { bxm(0.0, 16.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0) } else { bx(0.0, 16.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0) }
+    };
+    vec![
+        part([0.0, 18.0, 8.0], vec![bx(0.0, 0.0, -3.0, -2.0, -2.0, 6.0, 6.0, 8.0)], Anim::Head),
+        part_rot([0.0, 19.0, -2.0], [PI / 2.0, 0.0, 0.0], vec![bx(28.0, 8.0, -4.0, -6.0, 1.0, 8.0, 16.0, 6.0)], Anim::None),
+        part([-3.0, 12.0, -7.0], vec![leg(true)], Anim::Limb { phase: 0.0 }),
+        part([3.0, 12.0, -7.0], vec![leg(false)], Anim::Limb { phase: PI }),
+        part([-3.0, 12.0, 5.0], vec![leg(true)], Anim::Limb { phase: PI }),
+        part([3.0, 12.0, 5.0], vec![leg(false)], Anim::Limb { phase: 0.0 }),
+    ]
+}
+
+fn chicken_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 9.0, 4.0], vec![
+            bx(0.0, 0.0, -2.0, 0.0, -1.0, 4.0, 6.0, 3.0),
+            bx(14.0, 0.0, -2.0, 2.0, 2.0, 4.0, 2.0, 2.0),
+            bx(14.0, 4.0, -1.0, 0.0, 1.0, 2.0, 2.0, 2.0),
+        ], Anim::Head),
+        part_rot([0.0, 8.0, 0.0], [PI / 2.0, 0.0, 0.0], vec![bx(0.0, 9.0, -3.0, -3.0, -3.0, 6.0, 8.0, 6.0)], Anim::None),
+        part([-2.0, 5.0, -1.0], vec![bx(26.0, 0.0, -1.0, -5.0, 0.0, 3.0, 5.0, 3.0)], Anim::Limb { phase: 0.0 }),
+        part([1.0, 5.0, -1.0], vec![bx(26.0, 0.0, -1.0, -5.0, 0.0, 3.0, 5.0, 3.0)], Anim::Limb { phase: PI }),
+        part([-4.0, 11.0, 0.0], vec![bx(24.0, 13.0, 0.0, -4.0, -3.0, 1.0, 4.0, 6.0)], Anim::None),
+        part([4.0, 11.0, 0.0], vec![bx(24.0, 13.0, -1.0, -4.0, -3.0, 1.0, 4.0, 6.0)], Anim::None),
+    ]
+}
+
+fn spider_parts() -> Vec<Part> {
+    let right = |side: f32, phase: f32, y: f32| -> Part {
+        let _ = y;
+        part_rot([-4.0, 9.0, 0.0], [0.0, 0.0, 0.0], vec![bx(18.0, 0.0, -15.0, -1.0, -1.0, 16.0, 2.0, 2.0)], Anim::Spider { side, phase })
+    };
+    let left = |side: f32, phase: f32| -> Part {
+        part_rot([4.0, 9.0, 0.0], [0.0, 0.0, 0.0], vec![bxm(18.0, 0.0, -1.0, -1.0, -1.0, 16.0, 2.0, 2.0)], Anim::Spider { side, phase })
+    };
+    let mut legs = Vec::new();
+    // (z, mc yRot, mc zRot) pairs for hind, middle hind, middle front, front.
+    let right_legs = [(-2.0f32, 0.7853982f32, -0.7853982f32), (-1.0, 0.3926991, -0.58119464), (0.0, -0.3926991, -0.58119464), (1.0, -0.7853982, -0.7853982)];
+    let left_legs = [(-2.0f32, -0.7853982f32, 0.7853982f32), (-1.0, -0.3926991, 0.58119464), (0.0, 0.3926991, 0.58119464), (1.0, 0.7853982, 0.7853982)];
+    for (i, (z, yr, zr)) in right_legs.iter().enumerate() {
+        let mut p = right(1.0, i as f32 * PI / 2.0, 0.0);
+        p.pivot = [-4.0, 9.0, *z];
+        p.rot = [0.0, *yr, -*zr];
+        legs.push(p);
+    }
+    for (i, (z, yr, zr)) in left_legs.iter().enumerate() {
+        let mut p = left(-1.0, i as f32 * PI / 2.0);
+        p.pivot = [4.0, 9.0, *z];
+        p.rot = [0.0, *yr, -*zr];
+        legs.push(p);
+    }
+    let mut parts = vec![
+        part([0.0, 9.0, 3.0], vec![bx(32.0, 4.0, -4.0, -4.0, 0.0, 8.0, 8.0, 8.0)], Anim::Head),
+        part([0.0, 9.0, 0.0], vec![bx(0.0, 0.0, -3.0, -3.0, -3.0, 6.0, 6.0, 6.0)], Anim::None),
+        part([0.0, 9.0, -9.0], vec![bx(0.0, 12.0, -5.0, -4.0, -6.0, 10.0, 8.0, 12.0)], Anim::None),
+    ];
+    parts.extend(legs);
+    parts
+}
+
+/// Model definition for an entity kind, or None if it uses the fallback box.
+pub fn model_for(kind: &str) -> Option<ModelDef> {
+    let (texture, parts): (&'static str, Vec<Part>) = match kind {
+        "minecraft:player" => ("entity/player/wide/steve", humanoid_parts()),
+        "minecraft:zombie" => ("entity/zombie/zombie", humanoid_parts()),
+        "minecraft:zombie_villager" => ("entity/zombie_villager/zombie_villager", humanoid_parts()),
+        "minecraft:husk" => ("entity/zombie/husk", humanoid_parts()),
+        "minecraft:drowned" => ("entity/zombie/drowned", humanoid_parts()),
+        "minecraft:skeleton" => ("entity/skeleton/skeleton", skeleton_parts()),
+        "minecraft:stray" => ("entity/skeleton/stray", skeleton_parts()),
+        "minecraft:wither_skeleton" => ("entity/skeleton/wither_skeleton", skeleton_parts()),
+        "minecraft:bogged" => ("entity/skeleton/bogged", skeleton_parts()),
+        "minecraft:creeper" => ("entity/creeper/creeper", creeper_parts()),
+        "minecraft:pig" => ("entity/pig/pig_temperate", pig_parts()),
+        "minecraft:cow" => ("entity/cow/cow_temperate", cow_parts()),
+        "minecraft:mooshroom" => ("entity/cow/mooshroom_red", cow_parts()),
+        "minecraft:sheep" => ("entity/sheep/sheep", sheep_parts()),
+        "minecraft:chicken" => ("entity/chicken/chicken_temperate", chicken_parts()),
+        "minecraft:spider" => ("entity/spider/spider", spider_parts()),
+        "minecraft:cave_spider" => ("entity/spider/cave_spider", spider_parts()),
+        _ => return None,
+    };
+    Some(ModelDef { texture, parts })
+}
+
+/// Entity kinds with a model (kept for callers that only need the texture list).
+pub fn supported_texture(kind: &str) -> Option<&'static str> { model_for(kind).map(|d| d.texture) }
+
+fn push_face_quad(out: &mut Vec<Vertex>, pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4], key: &str, atlas: &EntityAtlas,
+                  color: [f32; 3], light: [f32; 2], xf: &dyn Fn([f32; 3]) -> [f32; 3]) {
     for idx in [[0usize, 1, 2], [0, 2, 3]] {
         for &i in &idx {
-            out.push(Vertex { pos: xf(pts[i]), uv: to_uv(uvs[i]), color, light });
+            out.push(Vertex { pos: xf(pts[i]), uv: atlas.skin_uv(key, uvs[i][0], uvs[i][1]), color, light });
         }
     }
 }
 
-fn push_box(out: &mut Vec<Vertex>, b: &BoxDef, key: &str, atlas: &EntityAtlas,
-            xf: &dyn Fn([f32; 3]) -> [f32; 3], color: [f32; 3], light: [f32; 2]) {
-    let w = b.x1 - b.x0;
-    let h = b.y1 - b.y0;
-    let d = b.z1 - b.z0;
-    let (x0, x1, y0, y1, z0, z1) = (b.x0, b.x1, b.y0, b.y1, b.z0, b.z1);
+fn push_box(out: &mut Vec<Vertex>, b: &PartBox, key: &str, atlas: &EntityAtlas,
+            color: [f32; 3], light: [f32; 2], xf: &dyn Fn([f32; 3]) -> [f32; 3]) {
+    let (x0, y0, z0) = (b.ox, b.oy, b.oz);
+    let (x1, y1, z1) = (b.ox + b.w, b.oy + b.h, b.oz + b.d);
+    let (w, h, d) = (b.w, b.h, b.d);
+    let (ou, ov) = (b.u, b.v);
+    let mir = |u: f32| if b.mirror { 2.0 * (ou + d + w) - u } else { u };
     // front (+Z)
-    let u = b.ou + d; let v = b.ov + d;
-    push_quad(out, [[x0, y1, z1], [x1, y1, z1], [x1, y0, z1], [x0, y0, z1]], [[u, v], [u + w, v], [u + w, v + h], [u, v + h]], key, atlas, xf, color, light);
+    let (u, v) = (mir(ou + d), ov + d);
+    push_face_quad(out, [[x0, y1, z1], [x1, y1, z1], [x1, y0, z1], [x0, y0, z1]],
+        [[u, v], [mir(ou + d + w), v], [mir(ou + d + w), v + h], [u, v + h]], key, atlas, color, light, xf);
     // back (-Z)
-    let u = b.ou + d + w + d; let v = b.ov + d;
-    push_quad(out, [[x1, y1, z0], [x0, y1, z0], [x0, y0, z0], [x1, y0, z0]], [[u, v], [u + w, v], [u + w, v + h], [u, v + h]], key, atlas, xf, color, light);
+    let (u, v) = (mir(ou + d + w + d), ov + d);
+    push_face_quad(out, [[x1, y1, z0], [x0, y1, z0], [x0, y0, z0], [x1, y0, z0]],
+        [[u, v], [mir(ou + d + w + d + w), v], [mir(ou + d + w + d + w), v + h], [u, v + h]], key, atlas, color, light, xf);
     // right (-X)
-    let u = b.ou; let v = b.ov + d;
-    push_quad(out, [[x0, y1, z0], [x0, y1, z1], [x0, y0, z1], [x0, y0, z0]], [[u, v], [u + d, v], [u + d, v + h], [u, v + h]], key, atlas, xf, color, light);
+    let (u, v) = (mir(ou), ov + d);
+    push_face_quad(out, [[x0, y1, z0], [x0, y1, z1], [x0, y0, z1], [x0, y0, z0]],
+        [[u, v], [mir(ou + d), v], [mir(ou + d), v + h], [u, v + h]], key, atlas, color, light, xf);
     // left (+X)
-    let u = b.ou + d + w; let v = b.ov + d;
-    push_quad(out, [[x1, y1, z1], [x1, y1, z0], [x1, y0, z0], [x1, y0, z1]], [[u, v], [u + d, v], [u + d, v + h], [u, v + h]], key, atlas, xf, color, light);
+    let (u, v) = (mir(ou + d + w), ov + d);
+    push_face_quad(out, [[x1, y1, z1], [x1, y1, z0], [x1, y0, z0], [x1, y0, z1]],
+        [[u, v], [mir(ou + d + w + d), v], [mir(ou + d + w + d), v + h], [u, v + h]], key, atlas, color, light, xf);
     // top (+Y)
-    let u = b.ou + d; let v = b.ov;
-    push_quad(out, [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]], [[u, v], [u, v + d], [u + w, v + d], [u + w, v]], key, atlas, xf, color, light);
+    let (u, v) = (mir(ou + d), ov);
+    push_face_quad(out, [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
+        [[u, v], [mir(ou + d), v + d], [mir(ou + d + w), v + d], [mir(ou + d + w), v]], key, atlas, color, light, xf);
     // bottom (-Y)
-    let u = b.ou + d + w; let v = b.ov;
-    push_quad(out, [[x0, y0, z0], [x0, y0, z1], [x1, y0, z1], [x1, y0, z0]], [[u, v], [u, v + d], [u + w, v + d], [u + w, v]], key, atlas, xf, color, light);
+    let (u, v) = (mir(ou + d + w), ov);
+    push_face_quad(out, [[x0, y0, z0], [x0, y0, z1], [x1, y0, z1], [x1, y0, z0]],
+        [[u, v], [mir(ou + d + w), v + d], [mir(ou + d + w + w), v + d], [mir(ou + d + w + w), v]], key, atlas, color, light, xf);
+}
+
+fn rotate_local(p: [f32; 3], rot: [f32; 3]) -> [f32; 3] {
+    let (mut x, mut y, mut z) = (p[0], p[1], p[2]);
+    // X
+    let (s, c) = rot[0].sin_cos();
+    let (ny, nz) = (y * c - z * s, y * s + z * c); y = ny; z = nz;
+    // Y
+    let (s, c) = rot[1].sin_cos();
+    let (nx, nz) = (x * c - z * s, x * s + z * c); x = nx; z = nz;
+    // Z
+    let (s, c) = rot[2].sin_cos();
+    let (nx, ny) = (x * c - y * s, x * s + y * c); x = nx; y = ny;
+    [x, y, z]
 }
 
 fn world_light(world: &World, pos: [f64; 3]) -> [f32; 2] {
@@ -170,23 +355,9 @@ fn world_light(world: &World, pos: [f64; 3]) -> [f32; 2] {
     [sl as f32 / 15.0, bl as f32 / 15.0]
 }
 
-fn rot_x_at(p: [f32; 3], pivot: [f32; 3], angle: f32) -> [f32; 3] {
-    if angle == 0.0 { return p; }
-    let (s, c) = (angle.sin(), angle.cos());
-    let (dy, dz) = (p[1] - pivot[1], p[2] - pivot[2]);
-    [p[0], pivot[1] + dy * c - dz * s, pivot[2] + dy * s + dz * c]
-}
-
-fn rot_y_at(p: [f32; 3], pivot: [f32; 3], angle: f32) -> [f32; 3] {
-    if angle == 0.0 { return p; }
-    let (s, c) = (angle.sin(), angle.cos());
-    let (dx, dz) = (p[0] - pivot[0], p[2] - pivot[2]);
-    [pivot[0] + dx * c - dz * s, p[1], pivot[2] + dx * s + dz * c]
-}
-
-/// Build vertex data for all tracked entities. Supported humanoid kinds use textured skins,
-/// everything else keeps the previous uuid-coloured 0.6x1.8 box. `time` (seconds) drives the
-/// walk cycle; horizontal velocity scales the swing amplitude.
+/// Build vertex data for all tracked entities. Kinds in `model_for` use textured box models
+/// (walk cycle driven by horizontal speed, head turn/pitch applied); others use a
+/// uuid-coloured 0.6x1.8 box.
 pub fn build_entity_mesh(
     entities: &HashMap<i32, Entity>,
     kind_name: &dyn Fn(i32) -> Option<String>,
@@ -197,7 +368,7 @@ pub fn build_entity_mesh(
     let mut out = Vec::with_capacity(entities.len() * 216);
     for e in entities.values() {
         let kind = kind_name(e.kind);
-        let key = kind.as_deref().filter(|k| atlas.has(k) && supported_texture(k).is_some());
+        let key = kind.as_deref().filter(|k| atlas.has(k) && model_for(k).is_some());
         let light = world_light(world, e.pos);
         let (x, y, z) = (e.pos[0] as f32, e.pos[1] as f32, e.pos[2] as f32);
         let yaw = e.yaw.to_radians();
@@ -205,58 +376,58 @@ pub fn build_entity_mesh(
         if let Some(key) = key {
             let speed = ((e.velocity[0] * e.velocity[0] + e.velocity[2] * e.velocity[2]) as f32).sqrt();
             let amp = (speed * 1.4).min(0.8);
-            let swing = (time * 7.0 * speed.max(0.15)).sin() * amp;
-            let boxes = humanoid_boxes();
-            for (bi, b) in boxes.iter().enumerate() {
-                let (pivot, ax, ay) = match bi {
-                    0 => ([0.0f32, 24.0, 0.0], e.pitch.to_radians(), (e.head_yaw - e.yaw).to_radians()),
-                    2 => ([-6.0, 22.0, 0.0], -swing, 0.0),
-                    3 => ([6.0, 22.0, 0.0], swing, 0.0),
-                    4 => ([-2.0, 12.0, 0.0], swing, 0.0),
-                    5 => ([2.0, 12.0, 0.0], -swing, 0.0),
-                    _ => ([0.0, 0.0, 0.0], 0.0, 0.0),
-                };
-                let rot = |p: [f32; 3]| -> [f32; 3] {
-                    let mut q = rot_x_at(p, pivot, ax);
-                    q = rot_y_at(q, pivot, ay);
-                    let px = q[0] / 16.0;
-                    let py = q[1] / 16.0;
-                    let pz = q[2] / 16.0;
+            let walk = time * 7.0 * speed.max(0.15);
+            let def = model_for(key).unwrap();
+            for p in &def.parts {
+                let mut rot = p.rot;
+                match p.anim {
+                    Anim::None => {}
+                    Anim::Head => {
+                        rot[0] += e.pitch.to_radians();
+                        rot[1] += (e.head_yaw - e.yaw).to_radians();
+                    }
+                    Anim::Limb { phase } => { rot[0] += (walk + phase).cos() * amp; }
+                    Anim::Spider { side, phase } => {
+                        rot[1] += side * (walk * 2.0 + phase).cos() * 0.25 * amp;
+                        rot[2] += side * (walk * 2.0 + phase).sin().abs() * 0.35 * amp;
+                    }
+                }
+                let pivot = p.pivot;
+                let xf = |q: [f32; 3]| -> [f32; 3] {
+                    let r = rotate_local(q, rot);
+                    let px = (r[0] + pivot[0]) / 16.0;
+                    let py = (r[1] + pivot[1]) / 16.0;
+                    let pz = (r[2] + pivot[2]) / 16.0;
                     [x + px * c - pz * s, y + py, z + px * s + pz * c]
                 };
-                push_box(&mut out, b, key, atlas, &rot, [1.0, 1.0, 1.0], light);
+                for b in &p.boxes {
+                    push_box(&mut out, b, key, atlas, [1.0, 1.0, 1.0], light, &xf);
+                }
             }
         } else {
             let h = (e.uuid[0] as u32) << 16 | (e.uuid[1] as u32) << 8 | e.uuid[2] as u32;
             let color = [0.35 + ((h >> 16) & 0xFF) as f32 / 255.0 * 0.6, 0.35 + ((h >> 8) & 0xFF) as f32 / 255.0 * 0.6, 0.35 + (h & 0xFF) as f32 / 255.0 * 0.6];
-            let b = BoxDef { x0: -4.8, y0: 0.0, z0: -4.8, x1: 4.8, y1: 28.8, z1: 4.8, ou: 0.0, ov: 0.0 };
-            let rot = |p: [f32; 3]| -> [f32; 3] { [x + p[0] / 16.0, y + p[1] / 16.0, z + p[2] / 16.0] };
-            // white cell: a 16x16 uv block centered in the cell (all white)
-            push_box_white(&mut out, &b, atlas, &rot, color, light);
-        }
-    }
-    out
-}
-
-fn push_box_white(out: &mut Vec<Vertex>, b: &BoxDef, atlas: &EntityAtlas,
-                  xf: &dyn Fn([f32; 3]) -> [f32; 3], color: [f32; 3], light: [f32; 2]) {
-    let uv = atlas.skin_uv("white", 32.0, 32.0);
-    let (x0, x1, y0, y1, z0, z1) = (b.x0, b.x1, b.y0, b.y1, b.z0, b.z1);
-    let faces: [[[f32; 3]; 4]; 6] = [
-        [[x0, y0, z0], [x0, y0, z1], [x1, y0, z1], [x1, y0, z0]],
-        [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]],
-        [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]],
-        [[x0, y0, z1], [x0, y1, z1], [x1, y1, z1], [x1, y0, z1]],
-        [[x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1]],
-        [[x1, y0, z0], [x1, y0, z1], [x1, y1, z1], [x1, y1, z0]],
-    ];
-    for f in faces.iter() {
-        for idx in [[0usize, 1, 2], [0, 2, 3]] {
-            for &i in &idx {
-                out.push(Vertex { pos: xf(f[i]), uv, color, light });
+            let uv = atlas.skin_uv("white", 32.0, 32.0);
+            let (hw, ph) = (4.8f32, 28.8f32);
+            let xf = |q: [f32; 3]| -> [f32; 3] { [x + q[0] / 16.0, y + q[1] / 16.0, z + q[2] / 16.0] };
+            let faces: [[[f32; 3]; 4]; 6] = [
+                [[-hw, 0.0, -hw], [-hw, 0.0, hw], [hw, 0.0, hw], [hw, 0.0, -hw]],
+                [[-hw, ph, -hw], [hw, ph, -hw], [hw, ph, hw], [-hw, ph, hw]],
+                [[-hw, 0.0, -hw], [hw, 0.0, -hw], [hw, ph, -hw], [-hw, ph, -hw]],
+                [[-hw, 0.0, hw], [-hw, ph, hw], [hw, ph, hw], [hw, 0.0, hw]],
+                [[-hw, 0.0, -hw], [-hw, ph, -hw], [-hw, ph, hw], [-hw, 0.0, hw]],
+                [[hw, 0.0, -hw], [hw, 0.0, hw], [hw, ph, hw], [hw, ph, -hw]],
+            ];
+            for f in faces.iter() {
+                for idx in [[0usize, 1, 2], [0, 2, 3]] {
+                    for &i in &idx {
+                        out.push(Vertex { pos: xf(f[i]), uv, color, light });
+                    }
+                }
             }
         }
     }
+    out
 }
 
 #[cfg(test)]
@@ -264,18 +435,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn humanoid_skin_atlas_layout() {
-        // Head top region (8..16, 0..8) and face (8..16, 8..16) exist within the 64x64 skin.
-        let kind = "minecraft:zombie";
-        assert!(supported_texture(kind).is_some());
-        assert!(supported_texture("minecraft:pig").is_none());
+    fn models_cover_common_mobs() {
+        for kind in ["minecraft:player", "minecraft:zombie", "minecraft:skeleton", "minecraft:creeper", "minecraft:pig", "minecraft:cow", "minecraft:sheep", "minecraft:chicken", "minecraft:spider"] {
+            let def = model_for(kind).unwrap_or_else(|| panic!("missing model for {kind}"));
+            assert!(!def.parts.is_empty());
+        }
+        assert!(model_for("minecraft:ghast").is_none());
+    }
+
+    #[test]
+    fn skin_uv_scales_by_source_texture_size() {
         let atlas = EntityAtlas {
             width: 64, height: 64, pixels: vec![0; 64 * 64 * 4],
-            cells: [("minecraft:zombie".to_string(), (0, 0)), ("white".to_string(), (0, 0))].into_iter().collect(),
+            cells: [
+                ("minecraft:creeper".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 32 }),
+                ("white".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 }),
+            ].into_iter().collect(),
         };
-        let a = atlas.skin_uv(kind, 8.0, 0.0);
-        let b = atlas.skin_uv(kind, 16.0, 8.0);
-        assert!((a[0] - 8.0 / 64.0).abs() < 1e-6 && (a[1] - 0.0).abs() < 1e-6);
-        assert!((b[0] - 16.0 / 64.0).abs() < 1e-6 && (b[1] - 8.0 / 64.0).abs() < 1e-6);
+        let a = atlas.skin_uv("minecraft:creeper", 8.0, 8.0);
+        assert!((a[0] - 8.0 / 64.0).abs() < 1e-6);
+        assert!((a[1] - 16.0 / 64.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn build_entity_mesh_produces_faces() {
+        let mut entities = HashMap::new();
+        entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, pitch: 0.0, head_yaw: 0.0, on_ground: true });
+        let world = World::default();
+        let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("minecraft:zombie".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+        let verts = build_entity_mesh(&entities, &|_| Some("minecraft:zombie".to_string()), &atlas, &world, 0.0);
+        let boxes: usize = humanoid_parts().iter().map(|p| p.boxes.len()).sum();
+        assert_eq!(verts.len(), boxes * 36);
     }
 }
