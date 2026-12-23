@@ -14,7 +14,8 @@ fn main() {
     let addr = args.get(2).cloned().unwrap_or_else(|| "127.0.0.1:25565".into());
     let out = args.get(3).cloned().unwrap_or_else(|| "D:\\启动器工作区\\xycl\\tmp_render.png".into());
     let day_override: Option<i64> = args.get(4).and_then(|s| s.parse().ok());
-    let mut client = GameClient::connect(&addr, "Steve", Duration::from_secs(20)).expect("connect");
+    let name = format!("R{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 1_000_000).unwrap_or(0));
+    let mut client = GameClient::connect(&addr, &name, Duration::from_secs(20)).expect("connect");
     client.set_verbose(false);
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(12) {
@@ -79,6 +80,7 @@ fn main() {
     println!("gpu: {}", gpu.adapter_info);
     let mut renderer = WorldRenderer::new(&gpu, &atlas, wgpu::TextureFormat::Rgba8UnormSrgb);
     renderer.upload_mesh(&gpu, &opaque, &translucent);
+    renderer.set_fog(40.0, 200.0);
 
     let center = client.world().center.unwrap_or((pos[0].floor() as i32 >> 4, pos[2].floor() as i32 >> 4));
     println!("center={:?} eye_pos={:?} min_y={}", center, pos, MIN_Y);

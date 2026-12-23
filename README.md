@@ -63,6 +63,8 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
 - 第一人称手持物品精灵：非方块物品（剑/工具/食物等）用物品图标图集按 NDC 四边形画在右下角（`mesh.rs::build_hand_item_mesh` + `gpu.rs` 无 uniform 的 hand-item 管线 + `WorldRenderer::set_icon_atlas`/`upload_hand_item`）；引擎在快捷栏物品不是方块模型时上传精灵，否则显示手持方块（`examples/local_world` 展示钻石剑）。
 - 掉落物品实体：`Entity` 解析 `ClientboundSetEntityData` 中 index 8 / serializer 7 的 ItemStack 写入 `Entity::item`；`mesh.rs::build_item_sprite_mesh` 用物品图标图集生成世界空间 billboard（轻微上下浮动），`gpu.rs` 新增 `ITEM_WORLD_SHADER` 与 `WorldRenderer::upload_item_sprites`（联机循环每帧上传）；`examples/item_sprite_test` 离屏渲染 6 种掉落物验证。
 - 实体装备：解析 `ClientboundSetEquipment`（play id 105，slot 字节高位置 1 表示继续，随后一个 ItemStack）写入 `Entity::equipment`（0 主手/1 副手/2 靴/3 腿/4 胸/5 头）；人形生物主手/副手物品用物品图标精灵画在手部附近（依实体 yaw 旋转），`examples/equipment_test` 在离线服验证（骷髅弓 `equipment[0]=Some((1031,1))`）。
+ - 距离雾：世界着色器把片元按到相机的距离（顶点输出世界坐标，uniform 中 eye/fog/fog_color）混合到与天空一致的雾色，清屏色与雾色共用 `sky_color_for_darken`（午夜深蓝到白天天蓝）；`WorldRenderer::set_fog(start, end)` 由引擎按服务器视距（chunk radius × 16，0.75 起雾）或单机流式半径设置，手持物品管线用 1000/1001 的雾范围避免受影响（`examples/render_world` 用 40/200 验证远景融入天空）。
+ - 重生后的移动抑制：`GameClient` 收到 `Respawn` 后设 `respawn_pending`，在服务端随后的 `PlayerPosition` 到达前不再发送旧坐标的移动包，避免死亡重生后服务端报 moved too quickly 与位置回弹。
 - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），
   `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛），

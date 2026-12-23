@@ -5,7 +5,7 @@ use crate::mesh::{ChunkMesh, Vertex, MIN_Y};
 use std::sync::Arc;
 
 const SHADER: &str = r#"
-struct Camera { view_proj: mat4x4<f32>, light: vec4<f32> };
+struct Camera { view_proj: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32>, fog: vec4<f32>, fog_color: vec4<f32> };
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var atlas_tex: texture_2d<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
@@ -21,6 +21,7 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec3<f32>,
     @location(2) light: vec2<f32>,
+    @location(3) world: vec3<f32>,
 };
 @vertex fn vs(in: VsIn) -> VsOut {
     var out: VsOut;
@@ -28,6 +29,7 @@ struct VsOut {
     out.uv = in.uv;
     out.color = in.color;
     out.light = in.light;
+    out.world = in.pos;
     return out;
 }
 @fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
@@ -36,7 +38,10 @@ struct VsOut {
     let sky = in.light.x * camera.light.x;
     let l = max(sky, in.light.y);
     let b = 0.06 + 0.94 * pow(l, 1.2);
-    return vec4<f32>(c.rgb * in.color * b, c.a);
+    let lit = c.rgb * in.color * b;
+    let dist = distance(in.world, camera.eye.xyz);
+    let fog = clamp((dist - camera.fog.x) / max(camera.fog.y - camera.fog.x, 0.001), 0.0, 1.0);
+    return vec4<f32>(mix(lit, camera.fog_color.rgb, fog * fog), c.a);
 }
 "#;
 
@@ -178,6 +183,9 @@ pub struct WorldRenderer {
     icon_bind_group: Option<wgpu::BindGroup>,
     hand_item: Option<(wgpu::Buffer, u32)>,
     item_sprites: Option<(wgpu::Buffer, u32)>,
+    /// Distance fog range in world blocks (start fully clear, end fully fogged).
+    fog_start: f32,
+    fog_end: f32,
 }
 
 struct ChunkBuffers {
@@ -452,7 +460,7 @@ impl WorldRenderer {
         });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera"),
-            size: 96,
+            size: 128,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -510,7 +518,7 @@ impl WorldRenderer {
         let item_world_pipeline = make_item_world_pipeline(device, &pipeline_layout, format);
         let hand_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("hand-camera"),
-            size: 96,
+            size: 128,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -550,6 +558,8 @@ impl WorldRenderer {
             icon_bind_group: None,
             hand_item: None,
             item_sprites: None,
+            fog_start: 100.0,
+            fog_end: 180.0,
         }
     }
 
@@ -796,6 +806,12 @@ impl WorldRenderer {
         Self::upload_dynamic(&gpu.device, &gpu.queue, &mut self.item_sprites, vertices, "item-sprites");
     }
 
+    /// Set the world fog range in blocks (vanilla fades the far plane into the sky color).
+    pub fn set_fog(&mut self, start: f32, end: f32) {
+        self.fog_start = start;
+        self.fog_end = end;
+    }
+
     pub fn render(
         &self,
         gpu: &Gpu,
@@ -806,20 +822,20 @@ impl WorldRenderer {
         sky_darken: f32,
     ) {
         let vp = camera.view_proj();
-        let mut uniform = [0.0f32; 24];
+        let mut uniform = [0.0f32; 32];
         uniform[..16].copy_from_slice(&vp);
         uniform[16] = sky_darken.clamp(0.0, 1.0);
         uniform[20] = camera.eye[0];
         uniform[21] = camera.eye[1];
         uniform[22] = camera.eye[2];
+        uniform[24] = self.fog_start.max(0.0);
+        uniform[25] = self.fog_end.max(self.fog_start + 1.0);
+        let fog_rgb = sky_color_for_darken(sky_darken);
+        uniform[28] = fog_rgb[0];
+        uniform[29] = fog_rgb[1];
+        uniform[30] = fog_rgb[2];
         gpu.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&uniform));
-        let t = ((sky_darken - 0.2) / 0.8).clamp(0.0, 1.0);
-        let clear = wgpu::Color {
-            r: (0.02 + (0.55 - 0.02) * t) as f64,
-            g: (0.03 + (0.72 - 0.03) * t) as f64,
-            b: (0.08 + (0.95 - 0.08) * t) as f64,
-            a: 1.0,
-        };
+        let clear = wgpu::Color { r: fog_rgb[0] as f64, g: fog_rgb[1] as f64, b: fog_rgb[2] as f64, a: 1.0 };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -912,9 +928,11 @@ impl WorldRenderer {
         }
         if let Some((buf, count)) = &self.hand {
             let proj = crate::math::perspective_rh(70f32.to_radians(), camera.aspect.max(0.01), 0.05, 10.0);
-            let mut hu = [0.0f32; 24];
+            let mut hu = [0.0f32; 32];
             hu[..16].copy_from_slice(&proj);
             hu[16] = 1.0;
+            hu[24] = 1000.0;
+            hu[25] = 1001.0;
             gpu.queue.write_buffer(&self.hand_uniform_buffer, 0, bytemuck::cast_slice(&hu));
             pass.set_pipeline(&self.hand_pipeline);
             pass.set_bind_group(0, &self.hand_bind_group, &[]);
@@ -1024,7 +1042,7 @@ pub type SharedGpu = Arc<Gpu>;
 
 #[cfg(test)]
 mod tests {
-    use super::sky_darken_for_time;
+    use super::{sky_color_for_darken, sky_darken_for_time};
     #[test]
     fn daylight_curve_follows_day_time() {
         assert!((sky_darken_for_time(6000) - 1.0).abs() < 1e-4);
@@ -1032,6 +1050,13 @@ mod tests {
         assert!((sky_darken_for_time(0) - 0.6).abs() < 1e-4);
         assert!((sky_darken_for_time(12000) - 0.6).abs() < 1e-4);
         assert!((sky_darken_for_time(30000) - 1.0).abs() < 1e-4);
+    }
+    #[test]
+    fn fog_color_fades_between_night_and_day() {
+        let night = sky_color_for_darken(0.2);
+        let day = sky_color_for_darken(1.0);
+        assert!((night[0] - 0.02).abs() < 1e-4 && (night[2] - 0.08).abs() < 1e-4);
+        assert!((day[0] - 0.55).abs() < 1e-4 && (day[2] - 0.95).abs() < 1e-4);
     }
 }
 
@@ -1041,4 +1066,14 @@ pub fn sky_darken_for_time(day_time: i64) -> f32 {
     let phase = ticks / 24000.0 * std::f32::consts::TAU;
     let day = (0.5 + 0.5 * phase.sin()).clamp(0.0, 1.0);
     0.2 + 0.8 * day
+}
+
+/// Horizon / fog color for a daylight factor: midnight navy to daytime sky blue.
+pub fn sky_color_for_darken(sky_darken: f32) -> [f32; 3] {
+    let t = ((sky_darken - 0.2) / 0.8).clamp(0.0, 1.0);
+    [
+        0.02 + (0.55 - 0.02) * t,
+        0.03 + (0.72 - 0.03) * t,
+        0.08 + (0.95 - 0.08) * t,
+    ]
 }

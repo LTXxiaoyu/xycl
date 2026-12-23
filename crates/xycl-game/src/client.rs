@@ -224,6 +224,8 @@ pub struct GameClient {
     input: PlayerInput,
     last_input: PlayerInput,
     last_sent: Option<([f64; 3], f32, f32, bool, bool)>,
+    /// After a respawn the server will teleport us; ignore stale movement until its position packet arrives.
+    respawn_pending: bool,
     join_server: Option<Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>>,
     solid_states: Vec<bool>,
     sequence: i32,
@@ -323,6 +325,7 @@ impl GameClient {
             input: PlayerInput::default(),
             last_input: PlayerInput::default(),
             last_sent: None,
+            respawn_pending: false,
             join_server,
             solid_states: Vec::new(),
             sequence: 0,
@@ -779,6 +782,9 @@ impl GameClient {
     }
 
     fn tick_player(&mut self) -> Result<()> {
+        if self.respawn_pending {
+            return Ok(());
+        }
         let world = &self.world;
         let table = &self.solid_states;
         let solid = |x: i32, y: i32, z: i32| -> bool {
@@ -1212,6 +1218,7 @@ impl GameClient {
                 self.player.pitch = (if relatives & 16 != 0 { self.player.pitch + x_rot } else { x_rot }).clamp(-90.0, 90.0);
                 self.position = Some(npos);
                 self.last_sent = None;
+                self.respawn_pending = false;
                 let mut w = Writer::new();
                 w.varint(tp_id); w.f64(npos[0]); w.f64(npos[1]); w.f64(npos[2]); w.f32(self.player.yaw); w.f32(self.player.pitch);
                 self.log(&format!("teleport id={tp_id} pos=({},{},{}) rot=({},{}) rel={relatives}", npos[0], npos[1], npos[2], self.player.yaw, self.player.pitch));
@@ -1305,6 +1312,7 @@ impl GameClient {
                 self.mining = None;
                 self.last_hit = None;
                 self.last_sent = None;
+                self.respawn_pending = true;
                 Ok(())
             }
             CB_PLAY_GAME_EVENT => {
