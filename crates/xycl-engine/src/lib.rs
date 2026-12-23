@@ -63,6 +63,7 @@ fn status_with<F: FnOnce(&mut Status)>(f: F) {
     }
 }
 
+#[cfg_attr(not(any(target_os = "ios", target_os = "macos")), allow(dead_code))]
 struct Layer(*mut c_void);
 unsafe impl Send for Layer {}
 
@@ -74,19 +75,33 @@ unsafe fn create_metal_surface(instance: &wgpu::Instance, layer: Layer) -> Resul
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-unsafe fn create_metal_surface(_instance: &wgpu::Instance, _layer: Layer) -> Result<wgpu::Surface, String> {
+unsafe fn create_metal_surface(_instance: &wgpu::Instance, _layer: Layer) -> Result<wgpu::Surface<'_>, String> {
     Err("Metal 表面仅支持 Apple 平台".into())
 }
 
-fn parse_request(request_path: &str) -> Result<(String, String, String, String), String> {
+#[cfg_attr(not(feature = "online"), allow(dead_code))]
+struct LaunchRequest {
+    username: String,
+    server: String,
+    version: String,
+    game_dir: String,
+    access_token: Option<String>,
+    uuid: Option<String>,
+    account_type: String,
+}
+
+fn parse_request(request_path: &str) -> Result<LaunchRequest, String> {
     let text = std::fs::read_to_string(request_path).map_err(|e| format!("读取启动请求失败: {e}"))?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("启动请求损坏: {e}"))?;
-    let username = value
-        .get("account")
-        .and_then(|a| a.get("name"))
-        .and_then(|n| n.as_str())
-        .unwrap_or("")
-        .to_string();
+    let account = value.get("account");
+    let field = |key: &str| -> Option<String> {
+        account
+            .and_then(|a| a.get(key))
+            .and_then(|n| n.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    };
+    let username = field("name").unwrap_or_default();
     if username.is_empty() {
         return Err("启动请求缺少账户名称".into());
     }
@@ -108,10 +123,48 @@ fn parse_request(request_path: &str) -> Result<(String, String, String, String),
     if game_dir.is_empty() {
         return Err("启动请求缺少游戏目录".into());
     }
-    Ok((username, server, version, game_dir))
+    let account_type = field("type").unwrap_or_default();
+    let access_token = field("accessToken");
+    let uuid = field("uuid");
+    Ok(LaunchRequest { username, server, version, game_dir, access_token, uuid, account_type })
 }
 
-fn run_game(layer: Layer, width: u32, height: u32, username: String, server: String, version: String, game_dir: String) -> Result<(), String> {
+#[cfg(feature = "online")]
+fn join_callback(request: &LaunchRequest) -> Option<Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>> {
+    if request.account_type != "microsoft" {
+        return None;
+    }
+    let token = request.access_token.clone()?;
+    let uuid = request.uuid.clone()?.replace('-', "");
+    if uuid.is_empty() {
+        return None;
+    }
+    Some(Box::new(move |server_id: &str| {
+        let body = serde_json::json!({
+            "accessToken": token,
+            "selectedProfile": uuid,
+            "serverId": server_id,
+        });
+        match ureq::post("https://sessionserver.mojang.com/session/minecraft/join").send_json(body) {
+            Ok(resp) if resp.status() == 204 || resp.status() == 200 => Ok(()),
+            Ok(resp) => Err(format!("joinServer 返回 HTTP {}", resp.status())),
+            Err(ureq::Error::Status(code, resp)) => {
+                let detail = resp.into_string().unwrap_or_default();
+                Err(format!("joinServer 失败 HTTP {code}: {}", detail.trim()))
+            }
+            Err(e) => Err(format!("joinServer 请求失败: {e}")),
+        }
+    }))
+}
+
+#[cfg(not(feature = "online"))]
+fn join_callback(_request: &LaunchRequest) -> Option<Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>> {
+    None
+}
+
+fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Result<(), String> {
+    let LaunchRequest { username, server, version, game_dir, .. } = &request;
+    let (username, server, version, game_dir) = (username.clone(), server.clone(), version.clone(), game_dir.clone());
     let jar_path = std::path::Path::new(&game_dir).join("versions").join(&version).join(format!("{version}.jar"));
     if !jar_path.is_file() {
         return Err(format!("缺少客户端资源: {}", jar_path.display()));
@@ -160,7 +213,8 @@ fn run_game(layer: Layer, width: u32, height: u32, username: String, server: Str
     let _ = format!("{}", gpu.adapter_info);
 
     let solid_states = models.collision_table();
-    let mut client = GameClient::connect(&server, &username, Duration::from_secs(15))
+    let join = join_callback(&request);
+    let mut client = GameClient::connect_with_join(&server, &username, Duration::from_secs(15), join)
         .map_err(|e| format!("连接服务器 {server} 失败: {e}"))?;
     client.set_solid_states(solid_states);
     status_with(|s| s.connected = true);
@@ -283,14 +337,14 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         return cstring(serde_json::json!({"ok":false,"error":"游戏已在运行"}).to_string());
     }
     let request_path = unsafe { CStr::from_ptr(request_path) }.to_string_lossy().to_string();
-    let (username, server, version, game_dir) = match parse_request(&request_path) {
+    let request = match parse_request(&request_path) {
         Ok(v) => v,
         Err(e) => {
             ACTIVE.store(false, Ordering::SeqCst);
             return cstring(serde_json::json!({"ok":false,"error":e}).to_string());
         }
     };
-    if server.is_empty() {
+    if request.server.is_empty() {
         ACTIVE.store(false, Ordering::SeqCst);
         return cstring(serde_json::json!({"ok":false,"error":"尚未指定服务器：26.4 单机世界尚未接入，请先在联机页填写服务器地址"}).to_string());
     }
@@ -298,7 +352,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
     let spawned = std::thread::Builder::new().name("xycl-game".into()).spawn(move || {
-        if let Err(e) = run_game(layer, width, height, username, server, version, game_dir) {
+        if let Err(e) = run_game(layer, width, height, request) {
             set_error(e);
         }
         RUNNING.store(false, Ordering::SeqCst);

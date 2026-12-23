@@ -133,6 +133,7 @@ pub struct GameClient {
     input: PlayerInput,
     last_input: PlayerInput,
     last_sent: Option<([f64; 3], f32, f32, bool, bool)>,
+    join_server: Option<Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>>,
     solid_states: Vec<bool>,
     sequence: i32,
     acked_sequence: i32,
@@ -147,6 +148,18 @@ pub struct GameClient {
 impl GameClient {
     /// Connect to a Minecraft server and complete login + configuration.
     pub fn connect(addr: &str, username: &str, timeout: Duration) -> Result<Self> {
+        Self::connect_with_join(addr, username, timeout, None)
+    }
+
+    /// Like [`GameClient::connect`], with an optional callback that receives the
+    /// 40-char joinServer digest for online-mode servers and must authenticate
+    /// the session (POST /session/minecraft/join) before returning `Ok(())`.
+    pub fn connect_with_join(
+        addr: &str,
+        username: &str,
+        timeout: Duration,
+        join_server: Option<Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>>,
+    ) -> Result<Self> {
         if username.is_empty() || username.chars().count() > 16 {
             return Err(Error::Protocol("username must be 1..=16 characters".into()));
         }
@@ -183,6 +196,7 @@ impl GameClient {
             input: PlayerInput::default(),
             last_input: PlayerInput::default(),
             last_sent: None,
+            join_server,
             solid_states: Vec::new(),
             sequence: 0,
             acked_sequence: 0,
@@ -482,10 +496,14 @@ impl GameClient {
                 let server_spki = r.read_byte_array(384)?;
                 let should_authenticate = r.read_bool()?;
                 self.log(&format!("key packet salt={salt} server_name={server_name} auth={should_authenticate}"));
-                if should_authenticate {
-                    return Err(Error::Auth("server is online-mode; session authentication is not yet wired".into()));
-                }
                 let kx = KeyExchange::client(&self.username, &server_name, salt, &server_spki, should_authenticate)?;
+                if should_authenticate {
+                    let digest = kx.join_server_digest()?;
+                    match &self.join_server {
+                        Some(callback) => callback(&digest).map_err(Error::Auth)?,
+                        None => return Err(Error::Auth("server is online-mode, but this session has no Microsoft account token for joinServer".into())),
+                    }
+                }
                 let signature = kx.integrity_digest()?;
                 let (s2c, c2s) = iv_pair(&signature)?;
                 self.iv_server_to_client = s2c;

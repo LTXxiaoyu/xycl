@@ -2061,6 +2061,7 @@ version = "0.1.0"
 dependencies = [
  "pollster",
  "serde_json",
+ "ureq",
  "wgpu",
  "xycl-game",
  "xycl-render",

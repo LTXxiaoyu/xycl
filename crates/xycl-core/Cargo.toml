@@ -12,9 +12,9 @@ crate-type = ["rlib", "staticlib"]
 [features]
 default = []
 # rustls (ring) for production builds (macOS/iOS CI and other hosts with a C compiler)
-tls = ["ureq/tls"]
+tls = ["ureq/tls", "xycl-engine/online"]
 # Platform TLS: Security.framework on Apple platforms, Schannel on Windows
-tls-native = ["ureq/native-tls"]
+tls-native = ["ureq/native-tls", "xycl-engine/online"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -5,11 +5,13 @@ extern char *xycl_game_start(void *layer, uint32_t width, uint32_t height, const
 extern void xycl_game_stop(void);
 extern void xycl_game_touch(float dx, float dy, int fingers);
 extern void xycl_game_move(float forward, float strafe, uint32_t flags);
+extern void xycl_game_action(uint32_t action);
 extern void xycl_game_free_string(char *ptr);
 
 static const CGFloat kJoystickSize = 132.0;
 static const CGFloat kKnobSize = 56.0;
 static const CGFloat kJumpSize = 76.0;
+static const CGFloat kActionSize = 68.0;
 static const CGFloat kJoyRadius = 46.0;
 
 @interface XYCLGameView ()
@@ -17,10 +19,13 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, strong) UITouch *lookTouch;
 @property (nonatomic, strong) UITouch *moveTouch;
 @property (nonatomic, strong) UITouch *jumpTouch;
+@property (nonatomic, strong) UITouch *mineTouch;
 @property (nonatomic, assign) CGPoint lastLook;
 @property (nonatomic, strong) UIView *joyBase;
 @property (nonatomic, strong) UIView *joyKnob;
 @property (nonatomic, strong) UIView *jumpButton;
+@property (nonatomic, strong) UIView *mineButton;
+@property (nonatomic, strong) UIView *useButton;
 @property (nonatomic, assign) float moveForward;
 @property (nonatomic, assign) float moveStrafe;
 @property (nonatomic, assign) BOOL jumping;
@@ -76,6 +81,27 @@ static const CGFloat kJoyRadius = 46.0;
     label.textAlignment = NSTextAlignmentCenter;
     label.userInteractionEnabled = NO;
     [self.jumpButton addSubview:label];
+    self.mineButton = [self makeRoundButton:@"挖" size:kActionSize];
+    [self addSubview:self.mineButton];
+    self.useButton = [self makeRoundButton:@"放" size:kActionSize];
+    [self addSubview:self.useButton];
+}
+
+- (UIView *)makeRoundButton:(NSString *)text size:(CGFloat)size {
+    UIView *button = [[UIView alloc] initWithFrame:CGRectMake(0, 0, size, size)];
+    button.userInteractionEnabled = NO;
+    button.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    button.layer.cornerRadius = size / 2.0;
+    button.layer.borderWidth = 1.5;
+    button.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+    UILabel *label = [[UILabel alloc] initWithFrame:button.bounds];
+    label.text = text;
+    label.textColor = [UIColor colorWithWhite:1.0 alpha:0.8];
+    label.font = [UIFont systemFontOfSize:22 weight:UIFontWeightSemibold];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.userInteractionEnabled = NO;
+    [button addSubview:label];
+    return button;
 }
 
 - (void)layoutSubviews {
@@ -90,15 +116,20 @@ static const CGFloat kJoyRadius = 46.0;
     self.joyBase.center = CGPointMake(margin + kJoystickSize / 2.0, size.height - margin - kJoystickSize / 2.0);
     self.joyKnob.center = self.joyBase.center;
     self.jumpButton.center = CGPointMake(size.width - margin - kJumpSize / 2.0, size.height - margin - kJumpSize / 2.0);
+    self.mineButton.center = CGPointMake(self.jumpButton.center.x - kJumpSize / 2.0 - 14.0 - kActionSize / 2.0, self.jumpButton.center.y);
+    self.useButton.center = CGPointMake(self.jumpButton.center.x, self.jumpButton.center.y - kJumpSize / 2.0 - 14.0 - kActionSize / 2.0);
     [self bringSubviewToFront:self.joyBase];
     [self bringSubviewToFront:self.joyKnob];
     [self bringSubviewToFront:self.jumpButton];
+    [self bringSubviewToFront:self.mineButton];
+    [self bringSubviewToFront:self.useButton];
 }
 
 - (NSString *)start {
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
+    self.mineTouch = nil;
     [self pushMove];
     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
     CGSize size = layer.drawableSize;
@@ -125,6 +156,8 @@ static const CGFloat kJoyRadius = 46.0;
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
+    self.mineTouch = nil;
+    xycl_game_action(0);
     [self pushMove];
     xycl_game_stop();
 }
@@ -142,6 +175,13 @@ static const CGFloat kJoyRadius = 46.0;
     CGFloat dx = p.x - self.jumpButton.center.x;
     CGFloat dy = p.y - self.jumpButton.center.y;
     CGFloat r = kJumpSize * 0.75;
+    return dx * dx + dy * dy <= r * r;
+}
+
+- (BOOL)inButton:(UIView *)button point:(CGPoint)p {
+    CGFloat dx = p.x - button.center.x;
+    CGFloat dy = p.y - button.center.y;
+    CGFloat r = button.bounds.size.width * 0.75;
     return dx * dx + dy * dy <= r * r;
 }
 
@@ -174,6 +214,11 @@ static const CGFloat kJoyRadius = 46.0;
             self.jumpTouch = touch;
             self.jumping = YES;
             [self pushMove];
+        } else if (!self.mineTouch && [self inButton:self.mineButton point:p]) {
+            self.mineTouch = touch;
+            xycl_game_action(1);
+        } else if ([self inButton:self.useButton point:p]) {
+            xycl_game_action(2);
         } else if (!self.lookTouch) {
             self.lookTouch = touch;
             self.lastLook = p;
@@ -215,6 +260,9 @@ static const CGFloat kJoyRadius = 46.0;
             self.jumpTouch = nil;
             self.jumping = NO;
             [self pushMove];
+        } else if (touch == self.mineTouch) {
+            self.mineTouch = nil;
+            xycl_game_action(0);
         } else if (touch == self.lookTouch) {
             self.lookTouch = nil;
         }
