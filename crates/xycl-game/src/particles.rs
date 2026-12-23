@@ -12,6 +12,8 @@ pub struct Particle {
     pub size: f32,
     pub age: f32,
     pub lifetime: f32,
+    /// Atlas texture path (e.g. `particle/flame`) when a real sprite exists.
+    pub texture: Option<&'static str>,
 }
 
 const MAX_PARTICLES: usize = 2048;
@@ -106,9 +108,10 @@ impl ParticleSystem {
         let count = r.read_varint()?;
         let randomization = r.read_varint()?;
         let (color, size, lifetime) = payload;
+        let texture = particle_texture(short);
         let mut spawned = 0usize;
         if count == 0 {
-            self.spawn(x, y, z, x_speed * x_dist, y_speed * y_dist, z_speed * z_dist, color, size, lifetime);
+            self.spawn(x, y, z, x_speed * x_dist, y_speed * y_dist, z_speed * z_dist, color, size, lifetime, texture);
             spawned = 1;
         } else {
             let n = (count.max(0) as usize).min(MAX_PER_PACKET);
@@ -137,7 +140,7 @@ impl ParticleSystem {
                         self.gaussian() * z_speed,
                     ),
                 };
-                self.spawn(px, py, pz, vx, vy, vz, color, size, lifetime);
+                self.spawn(px, py, pz, vx, vy, vz, color, size, lifetime, texture);
                 spawned += 1;
             }
         }
@@ -150,7 +153,8 @@ impl ParticleSystem {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn(&mut self, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, color: [f32; 3], size: f32, lifetime: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(&mut self, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, color: [f32; 3], size: f32, lifetime: f32, texture: Option<&'static str>) {
         let jitter = 0.85 + self.uniform() * 0.3;
         let life_jitter = 0.8 + self.uniform() as f32 * 0.4;
         self.particles.push(Particle {
@@ -160,6 +164,7 @@ impl ParticleSystem {
             size,
             age: 0.0,
             lifetime: lifetime * life_jitter,
+            texture,
         });
     }
 }
@@ -258,6 +263,59 @@ fn rgb(color: i32) -> [f32; 3] {
     [r, g, b]
 }
 
+/// Atlas sprite path (below `minecraft:`) for a payload-free particle, when the 26.4
+/// client jar ships a matching texture under `textures/particle/`.
+pub fn particle_texture(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "flame" | "small_flame" => "particle/flame",
+        "soul_fire_flame" => "particle/soul_fire_flame",
+        "smoke" | "campfire_cosy_smoke" | "campfire_signal_smoke" => "particle/generic_0",
+        "large_smoke" | "sneeze" => "particle/big_smoke_0",
+        "cloud" => "particle/generic_1",
+        "poof" => "particle/generic_2",
+        "ash" | "white_smoke" | "white_ash" => "particle/generic_3",
+        "crit" => "particle/critical_hit",
+        "enchanted_hit" => "particle/enchanted_hit",
+        "effect" | "instant_effect" | "entity_effect" => "particle/effect_0",
+        "explosion" | "explosion_emitter" => "particle/explosion_0",
+        "happy_villager" => "particle/generic_4",
+        "angry_villager" | "witch" => "particle/angry",
+        "heart" => "particle/heart",
+        "bubble" => "particle/bubble",
+        "bubble_pop" => "particle/bubble_pop_0",
+        "splash" | "fishing" => "particle/splash_0",
+        "dripping_water" => "particle/drip_hang",
+        "falling_water" => "particle/drip_fall",
+        "dripping_lava" | "falling_lava" | "landing_lava" | "lava" => "particle/lava",
+        "portal" | "reverse_portal" => "particle/generic_5",
+        "dripping_honey" | "falling_honey" | "landing_honey" | "falling_nectar" => "particle/drip_fall",
+        "enchant" => "particle/glint",
+        "nautilus" => "particle/nautilus",
+        "note" => "particle/note",
+        "spell" => "particle/spell_0",
+        "cherry_leaves" => "particle/cherry_0",
+        "pale_oak_leaves" => "particle/pale_oak_0",
+        "red_poplar_leaves" => "particle/red_poplar_1",
+        "orange_poplar_leaves" => "particle/orange_poplar_1",
+        "yellow_poplar_leaves" => "particle/yellow_poplar_1",
+        "sculk_soul" => "particle/sculk_soul_0",
+        "sculk_charge_pop" => "particle/sculk_charge_pop_0",
+        "sculk_charge" => "particle/sculk_charge_0",
+        "sonic_boom" => "particle/sonic_boom_0",
+        "sweep_attack" => "particle/sweep_0",
+        "glow" | "end_rod" | "glow_squid_ink" | "electric_spark" => "particle/glow",
+        "freezing" => "particle/freezing_0",
+        "infested" => "particle/infested",
+        "spore_blossom_air" | "falling_spore_blossom" => "particle/generic_6",
+        "gust" => "particle/gust_0",
+        "small_gust" => "particle/small_gust_0",
+        "geyser" | "geyser_plume" => "particle/geyser_plume_01",
+        "geyser_base" | "geyser_poof" => "particle/geyser_poof_01",
+        "dragon_breath" => "particle/effect_0",
+        "spore" => "particle/generic_7",
+        _ => return None,
+    })
+}
 /// Approximate colors for the common payload-free 26.4 particle types.
 pub fn default_particle(name: &str) -> ([f32; 3], f32) {
     match name {
@@ -361,5 +419,19 @@ mod tests {
         assert!((p.vel[0] - 1.0).abs() < 1e-9);
         assert!((p.vel[1] - 2.0).abs() < 1e-9);
         assert!((p.vel[2] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flame_particles_carry_sprite_and_dust_does_not() {
+        assert_eq!(particle_texture("flame"), Some("particle/flame"));
+        assert_eq!(particle_texture("dust"), None);
+        let id = builtin::PARTICLE_TYPE_NAMES.iter().position(|n| *n == "minecraft:flame").unwrap() as i32;
+        let body = particle_packet(id, &[]);
+        let mut bytes = body.as_slice();
+        let mut reader = Reader::new(&mut bytes);
+        let mut sys = ParticleSystem::new();
+        sys.handle_particle_packet(&mut reader).unwrap();
+        assert!(!sys.particles().is_empty());
+        assert!(sys.particles().iter().all(|p| p.texture == Some("particle/flame")));
     }
 }

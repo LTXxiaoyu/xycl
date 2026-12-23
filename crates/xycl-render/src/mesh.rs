@@ -197,12 +197,30 @@ pub fn build_particle_mesh(particles: &[xycl_game::Particle], atlas: &Atlas, yaw
         right[0] * forward[1] - right[1] * forward[0],
     ];
     let rect = atlas.uv_rect(atlas.cell("minecraft:block/white_wool"));
-    let uv = [(rect[0] + 0.5 + 8.0) / ATLAS_SIZE as f32, (rect[1] + 0.5 + 8.0) / ATLAS_SIZE as f32];
+    let white_uv = [(rect[0] + 0.5 + 8.0) / ATLAS_SIZE as f32, (rect[1] + 0.5 + 8.0) / ATLAS_SIZE as f32];
+    let mut sprite_cache: HashMap<&'static str, Option<[f32; 4]>> = HashMap::new();
     let mut out = Vec::with_capacity(particles.len() * 6);
     for p in particles {
         let h = (p.size * 0.5) as f64;
         let fade = (1.0 - (p.age / p.lifetime.max(0.01)).clamp(0.0, 1.0)).powf(0.5) as f32;
         let color = [p.color[0] * fade, p.color[1] * fade, p.color[2] * fade];
+        // Sprite uv rect: [u0, v0, u1, v1] over the atlas cell, 128px = 4px inset.
+        let sprite: Option<[f32; 4]> = match p.texture {
+            Some(tex) => *sprite_cache.entry(tex).or_insert_with(|| {
+                let key = format!("minecraft:{tex}");
+                let missing = atlas.cell("minecraft:missingno");
+                let cell = atlas.cell(&key);
+                if cell == missing {
+                    None
+                } else {
+                    let r = atlas.uv_rect(cell);
+                    let (x0, y0) = (r[0] + 4.0, r[1] + 4.0);
+                    let (x1, y1) = (r[0] + r[2] - 4.0, r[1] + r[3] - 4.0);
+                    Some([x0 / ATLAS_SIZE as f32, y0 / ATLAS_SIZE as f32, x1 / ATLAS_SIZE as f32, y1 / ATLAS_SIZE as f32])
+                }
+            }),
+            None => None,
+        };
         let corner = |sr: f64, su: f64| -> [f32; 3] {
             [
                 (p.pos[0] + right[0] as f64 * sr + up[0] as f64 * su) as f32,
@@ -211,8 +229,12 @@ pub fn build_particle_mesh(particles: &[xycl_game::Particle], atlas: &Atlas, yaw
             ]
         };
         let v = [corner(-h, -h), corner(h, -h), corner(h, h), corner(-h, h)];
+        let uvs = match sprite {
+            Some([u0, v0, u1, v1]) => [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+            None => [white_uv; 4],
+        };
         for i in [0usize, 1, 2, 0, 2, 3] {
-            out.push(Vertex { pos: v[i], uv, color, light: [1.0, 1.0] });
+            out.push(Vertex { pos: v[i], uv: uvs[i], color, light: [1.0, 1.0] });
         }
     }
     out
