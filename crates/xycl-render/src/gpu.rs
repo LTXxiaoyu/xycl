@@ -90,6 +90,9 @@ pub struct WorldRenderer {
     translucent_pipeline: wgpu::RenderPipeline,
     outline_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    entity_bind_group: Option<wgpu::BindGroup>,
     uniform_buffer: wgpu::Buffer,
     opaque: Option<(wgpu::Buffer, u32)>,
     translucent: Option<(wgpu::Buffer, u32)>,
@@ -308,6 +311,9 @@ impl WorldRenderer {
             translucent_pipeline,
             outline_pipeline,
             bind_group,
+            bind_group_layout,
+            sampler,
+            entity_bind_group: None,
             uniform_buffer,
             opaque: None,
             entities: None,
@@ -346,6 +352,47 @@ impl WorldRenderer {
         });
         gpu.queue.write_buffer(&buf, 0, bytemuck::cast_slice(vertices));
         self.entities = Some((buf, vertices.len() as u32));
+    }
+
+    /// Upload the 64x64-cell entity skin atlas; entity vertices then sample this texture.
+    pub fn set_entity_atlas(&mut self, gpu: &Gpu, atlas: &crate::entity::EntityAtlas) {
+        let device = &gpu.device;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("entity-atlas"),
+            size: wgpu::Extent3d { width: atlas.width, height: atlas.height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu.queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &atlas.pixels,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(atlas.width * 4),
+                rows_per_image: Some(atlas.height),
+            },
+            wgpu::Extent3d { width: atlas.width, height: atlas.height, depth_or_array_layers: 1 },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("entity-atlas"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        self.entity_bind_group = Some(bind_group);
     }
 
     pub fn upload_mesh(&mut self, gpu: &Gpu, opaque: &[Vertex], translucent: &[Vertex]) {
@@ -410,8 +457,14 @@ impl WorldRenderer {
         }
         if let Some((buf, count)) = &self.entities {
             pass.set_pipeline(&self.opaque_pipeline);
+            if let Some(bg) = &self.entity_bind_group {
+                pass.set_bind_group(0, bg, &[]);
+            }
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..*count, 0..1);
+            if self.entity_bind_group.is_some() {
+                pass.set_bind_group(0, &self.bind_group, &[]);
+            }
         }
         if let Some((buf, count)) = &self.translucent {
             pass.set_pipeline(&self.translucent_pipeline);

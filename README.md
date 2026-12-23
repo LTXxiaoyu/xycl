@@ -33,6 +33,11 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   死亡时引擎自动发送 `ClientCommand` 重生请求（1.5 秒后）并重置世界与实体数据，iOS HUD 绘制死亡覆盖层（`examples/death_test` 在本机离线服验证）。
   物品与背包：解析 `SetPlayerInventory` / `ContainerSetSlot` / `ContainerSetContent` / `SetCursorItem` 等包，`ItemStack` 解码（`items.rs`）覆盖计数、物品注册表 id 与常见数据组件（`custom_name`/`item_name`/`lore`/`enchantments`/`attribute_modifiers`/`custom_model_data`/`tooltip_display`/`use_remainder`/`dyed_color`/`charged_projectiles`/`bundle_contents`/`potion_contents`/`written_book_content`/`container`/`block_state` 等），内置 `builtin.rs` 物品/实体类型名表；容器槽位映射到 0..45 背包槽并可读取 9 格快捷栏（`examples/inventory_test` + RCON 在离线服实测）。
 - 进行中：实体贴图渲染与动画、容器界面与物品图标、声音与粒子、iOS 真机验证。
+  实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格的实体皮肤图集（`EntityAtlas`），
+  支持的 64x64 人形模型（玩家/僵尸/尸壳/溺尸/骷髅/流浪者/凋灵骷髅/沼骸/僵尸村民）按 6 盒 UV 布局贴图绘制，
+  其余实体保留 uuid 色调盒；渲染器新增实体图集绑定（`set_entity_atlas`），引擎每帧上传实体网格
+  （`cargo run -p xycl-render --example entity_test` 离屏验证）。
+ - 进行中：实体动画/更多实体模型、容器界面与物品图标、声音与粒子、iOS 真机验证。
 
 ## 构建与测试
 
