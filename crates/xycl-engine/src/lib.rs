@@ -305,6 +305,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut meshed_blocks = u64::MAX;
     let mut last_block_updates = 0u64;
     let mut last_change = Instant::now();
+    let mut mining_was = false;
     let mut opaque = Vec::new();
     let mut translucent = Vec::new();
     let aspect = config.width as f32 / config.height.max(1) as f32;
@@ -388,13 +389,26 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 sprint: m.2 & 4 != 0,
             });
         }
-        if let Ok(mut a) = ACTION_INPUT.lock() {
-            client.set_mining(a.0);
-            if a.1 {
-                a.1 = false;
-                let _ = client.use_item();
+        let (want_mine, want_place) = match ACTION_INPUT.lock() {
+            Ok(mut a) => { let p = a.1; a.1 = false; (a.0, p) }
+            Err(_) => (false, false),
+        };
+        if want_mine && !mining_was {
+            // Pressing dig with an entity under the crosshair attacks it instead of mining.
+            if let Some(entity_id) = client.entity_target(3.5) {
+                let _ = client.attack_entity(entity_id);
                 status_with(|s| s.uses = client.uses());
+                client.set_mining(false);
+            } else {
+                client.set_mining(true);
             }
+        } else if !want_mine {
+            client.set_mining(false);
+        }
+        mining_was = want_mine;
+        if want_place {
+            let _ = client.use_item();
+            status_with(|s| s.uses = client.uses());
         }
         let entity_verts = build_entity_mesh(client.entities(), &atlas);
         renderer.upload_entities(&gpu, &entity_verts);

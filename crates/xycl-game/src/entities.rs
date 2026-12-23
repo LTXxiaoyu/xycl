@@ -118,6 +118,39 @@ impl Entities {
         Ok(())
     }
 
+    /// ClientboundTeleportEntityPacket: absolute/relative position, velocity and rotation.
+    /// Relative mask bits: X=0, Y=1, Z=2, Y_ROT=3, X_ROT=4, DELTA_X=5, DELTA_Y=6, DELTA_Z=7, ROTATE_DELTA=8.
+    pub fn teleport(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let id = r.read_varint()?;
+        let x = r.read_f64()?;
+        let y = r.read_f64()?;
+        let z = r.read_f64()?;
+        let dx = r.read_f64()?;
+        let dy = r.read_f64()?;
+        let dz = r.read_f64()?;
+        let y_rot = r.read_f32()?;
+        let x_rot = r.read_f32()?;
+        let mask = r.read_i32()? as u32;
+        let on_ground = r.read_bool()?;
+        if let Some(e) = self.map.get_mut(&id) {
+            let rel = |bit: u32| mask & (1 << bit) != 0;
+            e.pos = [
+                if rel(0) { e.pos[0] + x } else { x },
+                if rel(1) { e.pos[1] + y } else { y },
+                if rel(2) { e.pos[2] + z } else { z },
+            ];
+            e.velocity = [
+                if rel(5) { e.velocity[0] + dx } else { dx },
+                if rel(6) { e.velocity[1] + dy } else { dy },
+                if rel(7) { e.velocity[2] + dz } else { dz },
+            ];
+            e.yaw = if rel(3) { e.yaw + y_rot } else { y_rot };
+            e.pitch = if rel(4) { e.pitch + x_rot } else { x_rot };
+            e.on_ground = on_ground;
+        }
+        Ok(())
+    }
+
     pub fn head_rot(&mut self, r: &mut Reader<'_>) -> Result<()> {
         let id = r.read_varint()?;
         let head_yaw = angle(r.read_u8()?);
@@ -165,6 +198,38 @@ mod tests {
         // remove id 1
         ents.remove_all(&mut Reader::new(&[1u8, 1u8])).unwrap();
         assert!(ents.map.is_empty());
+    }
+
+    #[test]
+    fn teleport_absolute_and_relative() {
+        let mut ents = Entities::default();
+        let pkt = add_packet();
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        // absolute teleport to (10, 11, 12), velocity (0, -1, 0), yaw 45, pitch 0, onGround=true
+        let mut p = vec![1u8];
+        for v in [10.0f64, 11.0, 12.0, 0.0, -1.0, 0.0] { p.extend_from_slice(&v.to_be_bytes()); }
+        p.extend_from_slice(&45.0f32.to_be_bytes());
+        p.extend_from_slice(&0.0f32.to_be_bytes());
+        p.extend_from_slice(&0i32.to_be_bytes());
+        p.push(1);
+        ents.teleport(&mut Reader::new(&p)).unwrap();
+        let e = ents.map.get(&1).unwrap();
+        assert_eq!(e.pos, [10.0, 11.0, 12.0]);
+        assert_eq!(e.velocity, [0.0, -1.0, 0.0]);
+        assert!((e.yaw - 45.0).abs() < 1e-6);
+        assert!(e.on_ground);
+        // relative X only: mask bit0 = 1, y/yaw absolute
+        let mut q = vec![1u8];
+        for v in [2.0f64, 0.0, 0.0, 0.0, 0.0, 0.0] { q.extend_from_slice(&v.to_be_bytes()); }
+        q.extend_from_slice(&(-90.0f64 as f32).to_be_bytes());
+        q.extend_from_slice(&0.0f32.to_be_bytes());
+        q.extend_from_slice(&1i32.to_be_bytes());
+        q.push(0);
+        ents.teleport(&mut Reader::new(&q)).unwrap();
+        let e = ents.map.get(&1).unwrap();
+        assert_eq!(e.pos, [12.0, 0.0, 0.0]);
+        assert!((e.yaw + 90.0).abs() < 1e-6);
+        assert!(!e.on_ground);
     }
 
     #[test]

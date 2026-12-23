@@ -51,6 +51,7 @@ const CB_PLAY_MOVE_ENTITY_POS: i32 = 55;
 const CB_PLAY_MOVE_ENTITY_POS_ROT: i32 = 56;
 const CB_PLAY_MOVE_ENTITY_ROT: i32 = 58;
 const CB_PLAY_ROTATE_HEAD: i32 = 86;
+const CB_PLAY_TELEPORT_ENTITY: i32 = 129;
 const CB_PLAY_CHUNK_BATCH_FINISHED: i32 = 12;
 const CB_PLAY_CHUNK_BATCH_START: i32 = 13;
 const CB_PLAY_BLOCK_CHANGED_ACK: i32 = 5;
@@ -73,6 +74,7 @@ const CB_PLAY_SET_CHUNK_CACHE_RADIUS: i32 = 98;
 const CB_PLAY_START_CONFIGURATION: i32 = 121;
 const CB_PLAY_SECTION_BLOCKS_UPDATE: i32 = 87;
 const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
+const SB_PLAY_ATTACK: i32 = 1;
 const SB_PLAY_CHAT_COMMAND: i32 = 7;
 const SB_PLAY_CHAT: i32 = 9;
 const SB_PLAY_CHUNK_BATCH_RECEIVED: i32 = 11;
@@ -310,6 +312,36 @@ impl GameClient {
         w.u8(1);            // checksum of an empty last-seen list
         self.log(&format!("send chat: {text}"));
         self.conn.send_packet(SB_PLAY_CHAT, &w.into_vec())
+    }
+
+    /// Nearest tracked entity hit by the crosshair ray within `reach` blocks.
+    pub fn entity_target(&self, reach: f64) -> Option<i32> {
+        let pos = self.player.position;
+        let origin = [pos[0], pos[1] + crate::player::EYE_HEIGHT, pos[2]];
+        let yaw = (self.player.yaw as f64).to_radians();
+        let pitch = (self.player.pitch as f64).to_radians();
+        let dir = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+        let mut best: Option<(f64, i32)> = None;
+        for e in self.entities.map.values() {
+            let min = [e.pos[0] - 0.3, e.pos[1], e.pos[2] - 0.3];
+            let max = [e.pos[0] + 0.3, e.pos[1] + 1.8, e.pos[2] + 0.3];
+            if let Some(t) = ray_aabb(origin, dir, min, max) {
+                if t <= reach && best.map_or(true, |(bt, _)| t < bt) {
+                    best = Some((t, e.id));
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Left click on an entity: ServerboundAttackPacket (VarInt id) plus a swing.
+    pub fn attack_entity(&mut self, id: i32) -> Result<()> {
+        let mut w = Writer::new();
+        w.varint(id);
+        self.conn.send_packet(SB_PLAY_ATTACK, &w.into_vec())?;
+        self.conn.send_packet(SB_PLAY_PUNCH, &[])?;
+        self.uses += 1;
+        Ok(())
     }
 
     /// Hold-to-mine flag: while true the client keeps breaking the block under
@@ -883,6 +915,7 @@ impl GameClient {
             CB_PLAY_MOVE_ENTITY_POS_ROT => self.entities.move_pos(r, true),
             CB_PLAY_MOVE_ENTITY_ROT => self.entities.move_rot(r),
             CB_PLAY_ROTATE_HEAD => self.entities.head_rot(r),
+            CB_PLAY_TELEPORT_ENTITY => self.entities.teleport(r),
             CB_PLAY_SET_EXPERIENCE => {
                 self.exp_progress = r.read_f32()?;
                 self.exp_level = r.read_varint()?;
@@ -1003,5 +1036,39 @@ mod tests {
         let b = offline_uuid_bytes("Steve");
         let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
         assert_eq!(hex, "5627dd98e6be3c21b8a8e92344183641");
+    }
+}
+
+/// Slab ray/AABB intersection; returns the entry distance (>= 0) if hit.
+fn ray_aabb(origin: [f64; 3], dir: [f64; 3], min: [f64; 3], max: [f64; 3]) -> Option<f64> {
+    let mut tmin = 0.0f64;
+    let mut tmax = f64::INFINITY;
+    for a in 0..3 {
+        if dir[a].abs() < 1e-12 {
+            if origin[a] < min[a] || origin[a] > max[a] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir[a];
+            let mut t1 = (min[a] - origin[a]) * inv;
+            let mut t2 = (max[a] - origin[a]) * inv;
+            if t1 > t2 { std::mem::swap(&mut t1, &mut t2); }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax { return None; }
+        }
+    }
+    Some(tmin)
+}
+
+#[cfg(test)]
+mod ray_tests {
+    use super::ray_aabb;
+
+    #[test]
+    fn ray_hits_box_ahead() {
+        let t = ray_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [-0.5, 0.0, 4.0], [0.5, 2.0, 5.0]).unwrap();
+        assert!((t - 4.0).abs() < 1e-9);
+        assert!(ray_aabb([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [-0.5, 0.0, 4.0], [0.5, 2.0, 5.0]).is_none());
     }
 }
