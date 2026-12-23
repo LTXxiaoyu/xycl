@@ -176,6 +176,27 @@ pub fn build_chunk_mesh(
 }
 
 /// Crack overlay cubes for blocks currently being mined (stage 0..9).
+/// Wireframe outline (12 edges) around one block, slightly expanded to avoid z-fighting.
+pub fn build_block_outline(pos: [i32; 3]) -> Vec<Vertex> {
+    let eps = 0.004f32;
+    let x = pos[0] as f32 - eps;
+    let y = pos[1] as f32 - eps;
+    let z = pos[2] as f32 - eps;
+    let s = 1.0 + 2.0 * eps;
+    let c = [
+        [x, y, z], [x + s, y, z], [x + s, y, z + s], [x, y, z + s],
+        [x, y + s, z], [x + s, y + s, z], [x + s, y + s, z + s], [x, y + s, z + s],
+    ];
+    let edges = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)];
+    let mut out = Vec::with_capacity(24);
+    for (a, b) in edges {
+        for p in [c[a], c[b]] {
+            out.push(Vertex { pos: p, uv: [0.0, 0.0], color: [1.0, 1.0, 1.0], light: [1.0, 1.0] });
+        }
+    }
+    out
+}
+
 pub fn build_crack_mesh(blocks: &[([i32; 3], u8)], atlas: &Atlas) -> Vec<Vertex> {
     let eps = 0.002f32;
     let mut out = Vec::with_capacity(blocks.len() * 36);

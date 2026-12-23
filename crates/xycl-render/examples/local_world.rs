@@ -52,6 +52,13 @@ fn main() {
     let mut renderer = WorldRenderer::new(&gpu, &atlas, wgpu::TextureFormat::Rgba8UnormSrgb);
     renderer.upload_mesh(&gpu, &opaque, &translucent);
     let eye = player.eye_position();
+    let yr = 25.0f64.to_radians();
+    let pr = 40.0f64.to_radians();
+    let dir = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+    if let Some((hx, hy, hz, _)) = xycl_game::local::raycast(&local.world, eye, dir, 6.0) {
+        println!("outline target=({hx},{hy},{hz})");
+        renderer.upload_outline(&gpu, &xycl_render::mesh::build_block_outline([hx, hy, hz]));
+    }
     let camera = Camera {
         eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32],
         yaw_deg: 25.0,

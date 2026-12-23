@@ -309,6 +309,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_change = Instant::now();
     let mut mining_was = false;
     let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
+    let mut last_outline: Option<[i32; 3]> = None;
     let mut opaque = Vec::new();
     let mut translucent = Vec::new();
     let aspect = config.width as f32 / config.height.max(1) as f32;
@@ -430,6 +431,12 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             renderer.upload_overlay(&gpu, &overlay);
             last_cracks = cracks;
         }
+        let outline = if client.is_play() { client.raycast(4.5).map(|h| h.pos) } else { None };
+        if outline != last_outline {
+            last_outline = outline;
+            let verts = outline.map(xycl_render::mesh::build_block_outline).unwrap_or_default();
+            renderer.upload_outline(&gpu, &verts);
+        }
         let pos = client.position().unwrap_or([0.0, 80.0, 0.0]);
         let camera = Camera {
             eye: [pos[0] as f32, pos[1] as f32 + 1.62, pos[2] as f32],
@@ -523,6 +530,7 @@ fn run_local_loop(
     let mut chunks_total = chunks_total;
     let mut day_time = 6000.0f64;
     let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
+    let mut last_outline: Option<[i32; 3]> = None;
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
         let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
@@ -639,6 +647,12 @@ fn run_local_loop(
             let overlay = xycl_render::mesh::build_crack_mesh(&cracks, atlas);
             renderer.upload_overlay(gpu, &overlay);
             last_cracks = cracks;
+        }
+        let outline = raycast(&world, eye, dir, 5.0).map(|(x, y, z, _)| [x, y, z]);
+        if outline != last_outline {
+            last_outline = outline;
+            let verts = outline.map(xycl_render::mesh::build_block_outline).unwrap_or_default();
+            renderer.upload_outline(gpu, &verts);
         }
         let camera = Camera {
             eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32],

@@ -40,6 +40,21 @@ struct VsOut {
 }
 "#;
 
+const OUTLINE_SHADER: &str = r#"
+struct Camera { view_proj: mat4x4<f32>, light: vec4<f32> };
+@group(0) @binding(0) var<uniform> camera: Camera;
+struct VsIn { @location(0) pos: vec3<f32> };
+struct VsOut { @builtin(position) clip: vec4<f32> };
+@vertex fn vs(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip = camera.view_proj * vec4<f32>(in.pos, 1.0);
+    return out;
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.04, 0.04, 0.04, 1.0);
+}
+"#;
+
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -73,12 +88,14 @@ impl Gpu {
 pub struct WorldRenderer {
     opaque_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
+    outline_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
     opaque: Option<(wgpu::Buffer, u32)>,
     translucent: Option<(wgpu::Buffer, u32)>,
     entities: Option<(wgpu::Buffer, u32)>,
     overlay: Option<(wgpu::Buffer, u32)>,
+    outline: Option<(wgpu::Buffer, u32)>,
 }
 
 fn make_pipeline(
@@ -129,6 +146,61 @@ fn make_pipeline(
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: !blend,
             depth_compare: wgpu::CompareFunction::Less,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    })
+}
+
+fn make_outline_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("outline"),
+        source: wgpu::ShaderSource::Wgsl(OUTLINE_SHADER.into()),
+    });
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+    };
+    let targets = [Some(wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+        write_mask: wgpu::ColorWrites::ALL,
+    })];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("world-outline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vs",
+            compilation_options: Default::default(),
+            buffers: &[vertex_layout],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: "fs",
+            compilation_options: Default::default(),
+            targets: &targets,
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::LineList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::LessEqual,
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -230,15 +302,18 @@ impl WorldRenderer {
         });
         let opaque_pipeline = make_pipeline(device, &pipeline_layout, format, false);
         let translucent_pipeline = make_pipeline(device, &pipeline_layout, format, true);
+        let outline_pipeline = make_outline_pipeline(device, &pipeline_layout, format);
         Self {
             opaque_pipeline,
             translucent_pipeline,
+            outline_pipeline,
             bind_group,
             uniform_buffer,
             opaque: None,
             entities: None,
             translucent: None,
             overlay: None,
+            outline: None,
         }
     }
 
@@ -281,6 +356,11 @@ impl WorldRenderer {
     /// Replace the overlay vertex list (block crack animations) drawn last with alpha blending.
     pub fn upload_overlay(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
         self.overlay = Self::upload(&gpu.device, &gpu.queue, vertices, "overlay");
+    }
+
+    /// Replace the block-selection wireframe (12 lines, drawn after everything else).
+    pub fn upload_outline(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
+        self.outline = Self::upload(&gpu.device, &gpu.queue, vertices, "outline");
     }
 
     pub fn render(
@@ -340,6 +420,11 @@ impl WorldRenderer {
         }
         if let Some((buf, count)) = &self.overlay {
             pass.set_pipeline(&self.translucent_pipeline);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+        if let Some((buf, count)) = &self.outline {
+            pass.set_pipeline(&self.outline_pipeline);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..*count, 0..1);
         }
