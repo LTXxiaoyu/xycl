@@ -127,3 +127,51 @@ impl Entities {
         Ok(())
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add_packet() -> Vec<u8> {
+        let mut b = vec![1u8]; // entity id varint
+        b.extend_from_slice(&[7u8; 16]); // uuid
+        b.push(10); // kind
+        b.extend_from_slice(&1.0f64.to_be_bytes());
+        b.extend_from_slice(&2.0f64.to_be_bytes());
+        b.extend_from_slice(&3.0f64.to_be_bytes());
+        b.push(0); // zero LpVec3
+        b.push(64); // pitch 90
+        b.push(64); // yaw 90
+        b.push(0xC0); // head yaw -90
+        b.push(0); // data
+        b
+    }
+
+    #[test]
+    fn add_and_move_entity() {
+        let mut ents = Entities::default();
+        let pkt = add_packet();
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        let e = ents.map.get(&1).unwrap();
+        assert_eq!(e.pos, [1.0, 2.0, 3.0]);
+        assert_eq!(e.kind, 10);
+        assert!((e.yaw - 90.0).abs() < 1e-3);
+        assert!((e.head_yaw + 90.0).abs() < 1e-3);
+        // id=1, properties=1 (on ground, linear delta of 4096 units = 1 block)
+        let mv = [1u8, 1u8, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        ents.move_pos(&mut Reader::new(&mv), false).unwrap();
+        let e = ents.map.get(&1).unwrap();
+        assert!((e.pos[0] - 2.0).abs() < 1e-6);
+        assert!(e.on_ground);
+        // remove id 1
+        ents.remove_all(&mut Reader::new(&[1u8, 1u8])).unwrap();
+        assert!(ents.map.is_empty());
+    }
+
+    #[test]
+    fn lp_vec3_zero_and_linear() {
+        assert_eq!(lp_vec3(&mut Reader::new(&[0u8])).unwrap(), [0.0, 0.0, 0.0]);
+        // lowest=1 (scale 1), middle=0, highest=0 -> x component of buffer >> 3 is 0 -> -1
+        assert_eq!(lp_vec3(&mut Reader::new(&[1u8, 0, 0, 0, 0, 0])).unwrap()[0], -1.0);
+    }
+}
+
