@@ -11,6 +11,7 @@ use xycl_render::math::Camera;
 use xycl_render::models::BlockModels;
 
 pub mod sound;
+pub mod skins;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -671,6 +672,11 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut pack_paths: Vec<std::path::PathBuf> = Vec::new();
     let aspect = config.width as f32 / config.height.max(1) as f32;
     let mut last_frame = Instant::now();
+    // Player skins announced by the tab list are fetched on helper threads and added to the atlas.
+    let mut skin_tried: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
+    let mut skin_inflight = 0usize;
+    let (skin_tx, skin_rx) = std::sync::mpsc::channel::<([u8; 16], Result<(u32, u32, Vec<u8>), String>)>();
+    let mut last_skin_scan = Instant::now() - Duration::from_secs(2);
 
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
@@ -692,6 +698,53 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             }
         }
         client.smooth_entities(frame_dt);
+        while let Ok((uuid, result)) = skin_rx.try_recv() {
+            skin_inflight = skin_inflight.saturating_sub(1);
+            match result {
+                Ok((w, h, rgba)) => {
+                    if entity_atlas.add_player_skin(uuid, w, h, &rgba) {
+                        renderer.set_entity_atlas(&gpu, &entity_atlas);
+                        log_line(&format!("player skin loaded ({}x{})", w, h));
+                    }
+                }
+                Err(err) => log_line(&format!("player skin failed: {err}")),
+            }
+        }
+        if last_skin_scan.elapsed() >= Duration::from_millis(500) && skin_inflight < 4 {
+            last_skin_scan = Instant::now();
+            let candidates: Vec<([u8; 16], String)> = client
+                .tab_list()
+                .players
+                .iter()
+                .filter(|(uuid, entry)| !skin_tried.contains(*uuid) && entry.skin.is_some())
+                .filter_map(|(uuid, entry)| skins::skin_url_from_property(entry.skin.as_deref()?).map(|url| (*uuid, url)))
+                .take(4 - skin_inflight)
+                .collect();
+            for (uuid, url) in candidates {
+                skin_tried.insert(uuid);
+                #[cfg(feature = "online")]
+                {
+                    skin_inflight += 1;
+                    let tx = skin_tx.clone();
+                    std::thread::spawn(move || {
+                        let result = skins::fetch_bytes(&url).and_then(|png| {
+                            xycl_render::atlas::decode_png(&png).ok_or_else(|| "skin png could not be decoded".to_string())
+                        });
+                        let _ = tx.send((uuid, result));
+                    });
+                }
+                #[cfg(not(feature = "online"))]
+                {
+                    log_line(&format!("skipping skin {url}: build has no networking"));
+                }
+            }
+            // Also mark entries without a usable URL as tried so they are not scanned forever.
+            for (uuid, entry) in client.tab_list().players.iter() {
+                if entry.skin.is_some() && skins::skin_url_from_property(entry.skin.as_deref().unwrap_or("")).is_none() {
+                    skin_tried.insert(*uuid);
+                }
+            }
+        }
         // 死亡后显示死亡信息，1.5 秒后自动发送重生请求并等待服务器 Respawn 包。
         if let Some(message) = client.death_message().map(str::to_string) {
             if !respawn_sent {

@@ -22,6 +22,8 @@ pub struct EntityAtlas {
     pub pixels: Vec<u8>,
     cells: HashMap<String, Cell>,
     next_cell: u32,
+    /// Player uuid -> atlas cell key holding that player's downloaded skin.
+    player_skins: HashMap<[u8; 16], String>,
 }
 
 fn fit_skin(width: u32, height: u32, data: &[u8]) -> Vec<u8> {
@@ -173,7 +175,7 @@ impl EntityAtlas {
             }
             cells.insert(key.to_string(), Cell { cx, cy, tw: w, th: h });
         }
-        Self { width, height, pixels, cells, next_cell }
+        Self { width, height, pixels, cells, next_cell, player_skins: HashMap::new() }
     }
 
     pub fn has(&self, key: &str) -> bool { self.cells.contains_key(key) }
@@ -228,6 +230,65 @@ impl EntityAtlas {
         true
     }
 
+    /// Convert a downloaded player skin to the modern 64x64 layout. Legacy 64x32 skins have
+    /// their left limbs mirrored from the right ones exactly like the vanilla skin loader.
+    fn modern_skin(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+        if rgba.len() < (width * height * 4) as usize || width == 0 || height == 0 { return None; }
+        let mut out = vec![0u8; 64 * 64 * 4];
+        if width == 64 && height == 64 {
+            out.copy_from_slice(&rgba[..64 * 64 * 4]);
+            return Some(out);
+        }
+        if width == 64 && height == 32 {
+            out[..64 * 32 * 4].copy_from_slice(&rgba[..64 * 32 * 4]);
+            let copy = |out: &mut Vec<u8>, sx: usize, sy: usize, w: usize, h: usize, dx: i32, dy: i32| {
+                for yy in 0..h {
+                    for xx in 0..w {
+                        let s = ((sy + yy) * 64 + (sx + (w - 1 - xx))) * 4;
+                        let tx = (sx as i32 + dx + xx as i32) as usize;
+                        let ty = (sy as i32 + dy + yy as i32) as usize;
+                        let d = (ty * 64 + tx) * 4;
+                        out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+                    }
+                }
+            };
+            for (sx, sy, w, h, dx, dy) in [
+                (4, 16, 4, 4, 16, 32), (8, 16, 4, 4, 16, 32),
+                (0, 20, 8, 8, 24, 32), (4, 20, 4, 12, 16, 32),
+                (8, 20, 4, 4, 8, 32), (12, 20, 4, 12, 4, 32),
+                (44, 16, 4, 4, -8, 32), (48, 16, 4, 4, -8, 32),
+                (40, 20, 8, 8, 0, 32), (44, 20, 4, 12, -8, 32),
+                (48, 20, 4, 4, -4, 32), (52, 20, 4, 12, -12, 32),
+            ] {
+                copy(&mut out, sx, sy, w, h, dx, dy);
+            }
+            return Some(out);
+        }
+        None
+    }
+
+    /// Copy a downloaded skin PNG into a free atlas cell and remember it for this player uuid.
+    pub fn add_player_skin(&mut self, uuid: [u8; 16], width: u32, height: u32, rgba: &[u8]) -> bool {
+        if self.player_skins.contains_key(&uuid) || self.next_cell >= COLS * ROWS { return false; }
+        let Some(img) = Self::modern_skin(width, height, rgba) else { return false; };
+        let idx = self.next_cell;
+        self.next_cell += 1;
+        let cx = (idx % COLS) * CELL;
+        let cy = (idx / COLS) * CELL;
+        for y in 0..CELL as usize {
+            let dst = (((cy as usize + y) * self.width as usize + cx as usize) * 4) as usize;
+            let src_row = y * 64 * 4;
+            self.pixels[dst..dst + 64 * 4].copy_from_slice(&img[src_row..src_row + 64 * 4]);
+        }
+        let key = format!("player_skin:{}", uuid.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        self.cells.insert(key.clone(), Cell { cx, cy, tw: 64, th: 64 });
+        self.player_skins.insert(uuid, key);
+        true
+    }
+
+    pub fn player_skin_key(&self, uuid: [u8; 16]) -> Option<&str> {
+        self.player_skins.get(&uuid).map(|s| s.as_str())
+    }
     /// Convert skin pixel coordinates (in the source texture's texels) to atlas UVs.
     pub fn skin_uv(&self, key: &str, u: f32, v: f32) -> [f32; 2] {
         let Some(c) = self.cells.get(key) else { return [0.0, 0.0]; };
@@ -2164,6 +2225,11 @@ pub fn build_entity_mesh(
             let amp = (speed * 1.4).min(0.8);
             let walk = time * 7.0 * speed.max(0.15);
             let def = model_for(key).unwrap();
+            let uv_key = if kind.as_deref() == Some("minecraft:player") {
+                atlas.player_skin_key(e.uuid).unwrap_or(key)
+            } else {
+                key
+            };
             for p in &def.parts {
                 let mut rot = p.rot;
                 match p.anim {
@@ -2197,7 +2263,7 @@ pub fn build_entity_mesh(
                     [x + tx, y + ty, z + dz]
                 };
                 for b in &p.boxes {
-                    push_box(&mut out, b, key, atlas, base_color, light, &xf);
+                    push_box(&mut out, b, uv_key, atlas, base_color, light, &xf);
                 }
             }
         } else {
@@ -2262,7 +2328,7 @@ mod tests {
         world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
         assert!(world.set_block_state(0, 0, 0, chest));
         assert_eq!(world.block_state(0, 0, 0), chest);
-        let atlas = EntityAtlas { next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("chest:normal".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+        let atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("chest:normal".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         assert!(build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0).is_empty());
         world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:chest".into()))]));
         let closed = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
@@ -2292,7 +2358,7 @@ mod tests {
         for (i, key) in ["conduit:base", "conduit:cage", "conduit:wind", "conduit:eye_open", "conduit:eye_closed"].iter().enumerate() {
             cells.insert(key.to_string(), Cell { cx: i as u32 * 64, cy: 0, tw: 32, th: 16 });
         }
-        let atlas = EntityAtlas { next_cell: 0, width: 320, height: 64, pixels: vec![0; 320 * 64 * 4], cells };
+        let atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 320, height: 64, pixels: vec![0; 320 * 64 * 4], cells };
         let inactive = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
         assert_eq!(inactive.len(), 36);
         for dx in -2..=2 { for dy in -2..=2 {
@@ -2321,7 +2387,7 @@ mod tests {
         for x in [0, 1] {
             world.set_block_entity(x, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:chest".into()))]));
         }
-        let atlas = EntityAtlas { next_cell: 0, width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
+        let atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
             ("chest:normal_left".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 }),
             ("chest:normal_right".to_string(), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
         ].into_iter().collect() };
@@ -2347,7 +2413,7 @@ mod tests {
         world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
         assert!(world.set_block_state(0, 0, 0, up));
         world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:red_shulker_box".into()))]));
-        let atlas = EntityAtlas { next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("shulker:red".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+        let atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("shulker:red".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         let closed = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
         let opened = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.8);
         assert_eq!(closed.len(), 2 * 36);
@@ -2381,7 +2447,7 @@ mod tests {
         world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
         assert!(world.set_block_state(0, 0, 0, ground));
         world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:skeleton_skull".into()))]));
-        let atlas = EntityAtlas { next_cell: 0, width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
+        let atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
             ("skull:skeleton".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 }),
             ("skull:zombie".to_string(), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
         ].into_iter().collect() };
@@ -2412,7 +2478,7 @@ mod tests {
             sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
         }
         world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
-        let atlas = EntityAtlas { next_cell: 0, width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
+        let atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
             ("skull:dragon".to_string(), Cell { cx: 0, cy: 0, tw: 256, th: 256 }),
             ("skull:piglin".to_string(), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
         ].into_iter().collect() };
@@ -2452,7 +2518,7 @@ mod tests {
             ("pot:angler_pottery_pattern".to_string(), Cell { cx: 64, cy: 64, tw: 16, th: 16 }),
         ].into_iter().collect::<HashMap<_, _>>();
         cells.insert("pot:heart_pottery_pattern".to_string(), Cell { cx: 0, cy: 64, tw: 16, th: 16 });
-        let atlas = EntityAtlas { next_cell: 0, width: 128, height: 128, pixels: vec![0; 128 * 128 * 4], cells };
+        let atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 128, height: 128, pixels: vec![0; 128 * 128 * 4], cells };
         let verts = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
         // 2 neck boxes (72) + top/bottom planes (12) + 4 side planes (24).
         assert_eq!(verts.len(), 108);
@@ -2462,8 +2528,37 @@ mod tests {
     }
 
     #[test]
+    fn player_skin_cells_convert_legacy_and_override_humanoid_texture() {
+        let mut rgba = vec![0u8; 64 * 32 * 4];
+        for px in rgba.chunks_mut(4) { px[3] = 255; }
+        let idx = (20 * 64 + 0) * 4;
+        rgba[idx..idx + 4].copy_from_slice(&[255, 0, 0, 255]);
+        let mut atlas = EntityAtlas {
+            player_skins: HashMap::new(),
+            next_cell: 1,
+            width: 128, height: 64, pixels: vec![0; 128 * 64 * 4],
+            cells: [
+                ("minecraft:player".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 }),
+                ("white".to_string(), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
+            ].into_iter().collect(),
+        };
+        let uuid = [7u8; 16];
+        assert!(atlas.add_player_skin(uuid, 64, 32, &rgba));
+        assert!(!atlas.add_player_skin(uuid, 64, 32, &rgba));
+        let key = atlas.player_skin_key(uuid).unwrap().to_string();
+        // Legacy right-leg pixel (0,20) is mirrored into the left leg region (cell column 64 + 31, row 52).
+        assert_eq!(&atlas.pixels[(52 * 128 + 95) * 4..][..4], &[255, 0, 0, 255]);
+        assert_ne!(atlas.skin_uv(&key, 8.0, 8.0), atlas.skin_uv("minecraft:player", 8.0, 8.0));
+        let mut entities = HashMap::new();
+        entities.insert(1, Entity { id: 1, uuid, kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
+        let verts = build_entity_mesh(&entities, &|_| Some("minecraft:player".to_string()), &atlas, &World::default(), 0.0);
+        assert!(!verts.is_empty());
+        assert!(verts.iter().all(|v| v.uv[0] >= 64.0 / 128.0 && v.uv[0] <= 128.0 / 128.0), "all player vertices sample the skin cell");
+    }
+    #[test]
     fn skin_uv_scales_by_source_texture_size() {
         let atlas = EntityAtlas {
+                player_skins: HashMap::new(),
                 next_cell: 0,
             width: 64, height: 64, pixels: vec![0; 64 * 64 * 4],
             cells: [
@@ -2481,7 +2576,7 @@ mod tests {
         let mut entities = HashMap::new();
         entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
         let world = World::default();
-        let atlas = EntityAtlas { next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("minecraft:zombie".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+        let atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("minecraft:zombie".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         let verts = build_entity_mesh(&entities, &|_| Some("minecraft:zombie".to_string()), &atlas, &world, 0.0);
         let boxes: usize = humanoid_parts().iter().map(|p| p.boxes.len()).sum();
         assert_eq!(verts.len(), boxes * 36);
@@ -2493,7 +2588,7 @@ mod tests {
             let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
             let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
             assert_eq!(count, boxes, "{kind} box count");
-            let atlas = EntityAtlas { next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [(kind.to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+            let atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [(kind.to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
             let mut entities = HashMap::new();
             entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
             let verts = build_entity_mesh(&entities, &|_| Some(kind.to_string()), &atlas, &World::default(), 0.0);
@@ -2509,7 +2604,7 @@ mod tests {
         let mut pattern = vec![0u8; 64 * 64 * 4];
         for i in 0..64 { pattern[(i * 64 + 5) * 4..(i * 64 + 5) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]); }
         let banner = BannerAtlas { base: base.clone(), patterns: [("border".to_string(), pattern)].into_iter().collect() };
-        let mut atlas = EntityAtlas { next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [(String::from("banner:base"), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+        let mut atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [(String::from("banner:base"), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         assert!(atlas.ensure_banner("banner:0:border-14", &banner, 0, &[("border".to_string(), 14)]));
         assert!(!atlas.ensure_banner("banner:0:border-14", &banner, 0, &[("border".to_string(), 14)]));
         let px = |o: &EntityAtlas, x: usize, y: usize| -> [u8; 4] {
@@ -2551,7 +2646,7 @@ mod tests {
         let mut white = vec![0u8; 64 * 64 * 4];
         for i in 0..64 * 64 { white[i * 4 + 3] = 255; }
         banner.patterns.insert("skull".to_string(), white);
-        let mut atlas = EntityAtlas { next_cell: 1, width: 256, height: 64, pixels, cells: [
+        let mut atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 1, width: 256, height: 64, pixels, cells: [
             (String::from("banner:base"), Cell { cx: 0, cy: 0, tw: 64, th: 64 }),
             (String::from("banner:1"), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
         ].into_iter().collect() };

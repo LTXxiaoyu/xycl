@@ -23,6 +23,8 @@ pub struct PlayerListEntry {
     pub latency: i32,
     pub list_order: i32,
     pub show_hat: bool,
+    /// Base64 "textures" property value from the ADD_PLAYER update (skin URL JSON).
+    pub skin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -46,9 +48,10 @@ impl TabList {
                 entry.name = r.read_utf(16)?;
                 let properties = r.read_varint()?.clamp(0, 256);
                 for _ in 0..properties {
-                    let _name = r.read_utf(64)?;
-                    let _value = r.read_utf(32767)?;
+                    let name = r.read_utf(64)?;
+                    let value = r.read_utf(32767)?;
                     if r.read_bool()? { let _signature = r.read_utf(4096)?; }
+                    if name == "textures" { entry.skin = Some(value); }
                 }
             }
             if actions & ACTION_INITIALIZE_CHAT != 0 {
@@ -138,6 +141,7 @@ mod tests {
         assert_eq!(listed[0].name, "Alex");
         assert_eq!(listed[1].latency, 41);
         assert_eq!(tab.players[&uuid(1)].list_order, 0);
+        assert_eq!(tab.players[&uuid(1)].skin.as_deref(), Some("abc"));
 
         // Display name update and list order re-sort.
         let mut w = Writer::new();
