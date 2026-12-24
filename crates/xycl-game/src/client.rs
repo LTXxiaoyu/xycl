@@ -115,6 +115,7 @@ const CB_PLAY_SET_DISPLAY_OBJECTIVE: i32 = 101;
 const CB_PLAY_SET_SCORE: i32 = 113;
 const CB_PLAY_RESET_SCORE: i32 = 81;
 const CB_PLAY_TAB_LIST: i32 = 126;
+const CB_PLAY_BLOCK_ENTITY_DATA: i32 = 7;
 const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
 const SB_PLAY_ATTACK: i32 = 1;
 const SB_PLAY_SET_CARRIED_ITEM: i32 = 54;
@@ -1145,6 +1146,14 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                         }
                     }
                 }
+                Ok(())
+            }
+            CB_PLAY_BLOCK_ENTITY_DATA => {
+                let packed = r.read_i64()?;
+                let kind = r.read_varint()?;
+                let nbt = crate::nbt::read_nbt(r)?;
+                let pos = unpack_block_pos(packed);
+                self.world.set_block_entity(pos[0], pos[1], pos[2], kind, nbt);
                 Ok(())
             }
             CB_PLAY_SECTION_BLOCKS_UPDATE => {

@@ -789,13 +789,18 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             }
             status_with(|s| s.uses = client.uses());
         }
-        let entity_verts = xycl_render::entity::build_entity_mesh(
+        let mut entity_verts = xycl_render::entity::build_entity_mesh(
             client.entities(),
             &|kind| client.entity_type_name(kind as u32).map(String::from).or_else(|| xycl_game::builtin::entity_type_name(kind as u32).map(String::from)),
             &entity_atlas,
             client.world(),
             anim_start.elapsed().as_secs_f32(),
         );
+        entity_verts.extend(xycl_render::entity::build_block_entity_mesh(
+            client.world(),
+            &entity_atlas,
+            xycl_render::blockstate::BlockStateTable::load(),
+        ));
         renderer.upload_entities(&gpu, &entity_verts);
         let item_verts = xycl_render::mesh::build_item_sprite_mesh(
             client.entities(),
@@ -1217,6 +1222,12 @@ fn run_local_loop(
                 &world,
                 anim_start.elapsed().as_secs_f32(),
             );
+            let mut entity_verts = entity_verts;
+            entity_verts.extend(xycl_render::entity::build_block_entity_mesh(
+                &world,
+                entity_atlas,
+                xycl_render::blockstate::BlockStateTable::load(),
+            ));
             renderer.upload_entities(gpu, &entity_verts);
         }
         let eye = player.eye_position();

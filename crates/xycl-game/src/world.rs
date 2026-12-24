@@ -81,8 +81,9 @@ impl PalettedContainer {
             let old = self.palette[0];
             self.bits = 4;
             self.palette = vec![old, value];
-            let mut values = vec![old; 4096];
-            values[index] = value;
+            // 4-bit storage holds palette indices, not raw state ids: 0 = old, 1 = new.
+            let mut values = vec![0i32; 4096];
+            values[index] = 1;
             self.data = encode_values(&values, 4);
             return;
         }
@@ -151,6 +152,7 @@ pub struct BlockEntity {
     pub packed_xz: u8,
     pub y: i16,
     pub kind: i32,
+    pub nbt: crate::nbt::Nbt,
 }
 
 pub struct LightData {
@@ -202,6 +204,41 @@ impl World {
     }
 
     pub fn take_dirty(&mut self) -> Vec<(i32, i32)> { self.dirty.drain().collect() }
+
+    /// Iterate all block entities with their world coordinates.
+    pub fn iter_block_entities(&self) -> impl Iterator<Item = (i32, i32, i32, &BlockEntity)> {
+        self.chunks.iter().flat_map(|(&(cx, cz), chunk)| {
+            chunk.block_entities.iter().map(move |be| (
+                cx * 16 + (be.packed_xz >> 4) as i32,
+                be.y as i32,
+                cz * 16 + (be.packed_xz & 15) as i32,
+                be,
+            ))
+        })
+    }
+
+    /// Create or replace the block entity at a position (creates it in an existing chunk).
+    pub fn set_block_entity(&mut self, x: i32, y: i32, z: i32, kind: i32, nbt: crate::nbt::Nbt) -> bool {
+        let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
+        let Some(chunk) = self.chunks.get_mut(&(cx, cz)) else { return false; };
+        let yy = y as i16;
+        let packed_xz = (((x & 15) << 4) | (z & 15)) as u8;
+        if let Some(be) = chunk.block_entities.iter_mut().find(|b| b.y == yy && b.packed_xz == packed_xz) {
+            be.kind = kind;
+            be.nbt = nbt;
+        } else {
+            chunk.block_entities.push(BlockEntity { packed_xz, y: yy, kind, nbt });
+        }
+        true
+    }
+
+    pub fn block_entity_at(&self, x: i32, y: i32, z: i32) -> Option<&BlockEntity> {
+        let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
+        let chunk = self.chunks.get(&(cx, cz))?;
+        let packed_xz = (((x & 15) << 4) | (z & 15)) as u8;
+        let yy = y as i16;
+        chunk.block_entities.iter().find(|b| b.y == yy && b.packed_xz == packed_xz)
+    }
 
     pub fn insert_chunk(&mut self, mut chunk: Chunk) {
         let (cx, cz) = (chunk.x, chunk.z);
@@ -291,6 +328,13 @@ impl World {
             if lx == 0 { self.dirty.insert((cx - 1, cz)); } else if lx == 15 { self.dirty.insert((cx + 1, cz)); }
             if lz == 0 { self.dirty.insert((cx, cz - 1)); } else if lz == 15 { self.dirty.insert((cx, cz + 1)); }
         }
+        if changed && state == 0 {
+            let packed_xz = (((x & 15) << 4) | (z & 15)) as u8;
+            let yy = y as i16;
+            if let Some(chunk) = self.chunks.get_mut(&(cx, cz)) {
+                chunk.block_entities.retain(|b| !(b.y == yy && b.packed_xz == packed_xz));
+            }
+        }
         changed
     }
 }
@@ -374,8 +418,8 @@ pub fn read_chunk_data(r: &mut Reader<'_>, x: i32, z: i32, section_count: usize)
         let packed_xz = r.read_u8()?;
         let y = r.read_i16()?;
         let kind = r.read_varint()?;
-        skip_nbt(r)?;
-        block_entities.push(BlockEntity { packed_xz, y, kind });
+        let nbt = crate::nbt::read_nbt(r)?;
+        block_entities.push(BlockEntity { packed_xz, y, kind, nbt });
     }
     let mut br = Reader::new(&buffer);
     let mut sections = Vec::with_capacity(section_count);
@@ -428,6 +472,42 @@ fn skip_nbt_payload(r: &mut Reader<'_>, tag: u8, depth: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paletted_container_widening_keeps_state_ids() {
+        let mut c = PalettedContainer::from_values(&[0i32; 4096]);
+        c.set(0, 5544);
+        assert_eq!(c.value(0), 5544);
+        assert_eq!(c.value(1), 0);
+        let mut values = vec![0i32; 4096];
+        values[7] = 9;
+        let mut c = PalettedContainer::from_values(&values);
+        c.set(7, 4321);
+        c.set(8, 4321);
+        assert_eq!(c.value(7), 4321);
+        assert_eq!(c.value(8), 4321);
+        assert_eq!(c.value(0), 0);
+    }
+
+    #[test]
+    fn block_entities_store_nbt_and_clear_with_air() {
+        let mut world = World::default();
+        let mut sections = Vec::new();
+        for _ in 0..5 {
+            sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
+        }
+        world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
+        let nbt = crate::nbt::Nbt::Compound(vec![("id".into(), crate::nbt::Nbt::String("minecraft:chest".into()))]);
+        world.set_block_entity(1, 0, 2, 0, nbt.clone());
+        assert!(world.set_block_entity(1, 0, 2, 0, nbt.clone()));
+        assert_eq!(world.iter_block_entities().count(), 1);
+        assert_eq!(world.block_entity_at(1, 0, 2).map(|b| &b.nbt), Some(&nbt));
+        assert_eq!(world.block_entity_at(1, 0, 2).map(|b| (b.packed_xz, b.y)), Some(((1 << 4) | 2, 0)));
+        world.set_block_state(1, 0, 2, 1);
+        assert!(world.block_entity_at(1, 0, 2).is_some());
+        world.set_block_state(1, 0, 2, 0);
+        assert!(world.block_entity_at(1, 0, 2).is_none());
+    }
 
     #[test]
     fn light_sections_are_offset_by_one() {

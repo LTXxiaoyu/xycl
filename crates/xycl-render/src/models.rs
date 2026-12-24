@@ -593,11 +593,9 @@ impl BlockModels {
             let model_id = normalize_model_id(&variant.model);
             let resolved = self.resolve_model(&model_id, 0);
             let fallback = missing_cube_elements();
-            let elements: &[Element] = if resolved.missing || resolved.elements.is_empty() {
-                &fallback
-            } else {
-                &resolved.elements
-            };
+            // Missing models fall back to a missingno cube; existing models with no elements
+            // (block entities like chests, fluids rendered procedurally) intentionally draw nothing.
+            let elements: &[Element] = if resolved.missing { &fallback } else { &resolved.elements };
             for element in elements.iter() {
                 for face in &element.faces {
                     let texture = resolve_final(&face.texture, &resolved.textures, 0);

@@ -72,6 +72,31 @@ impl EntityAtlas {
             }
         }
         cells.insert("white".to_string(), Cell { cx: wx, cy: wy, tw: CELL, th: CELL });
+        // Block entity textures (64x64 box layouts).
+        for (key, file) in [
+            ("chest:normal", "entity/chest/normal.png"),
+            ("chest:trapped", "entity/chest/trapped.png"),
+            ("chest:ender", "entity/chest/ender.png"),
+            ("chest:christmas", "entity/chest/christmas.png"),
+            ("chest:copper", "entity/chest/copper.png"),
+            ("chest:copper_exposed", "entity/chest/copper_exposed.png"),
+            ("chest:copper_weathered", "entity/chest/copper_weathered.png"),
+            ("chest:copper_oxidized", "entity/chest/copper_oxidized.png"),
+        ] {
+            let Some(bytes) = assets.read(&format!("assets/minecraft/textures/{file}")) else { continue };
+            let Some((w, h, rgba)) = decode_png(&bytes) else { continue };
+            if next_cell >= COLS * ROWS { break; }
+            let cx = (next_cell % COLS) * CELL;
+            let cy = (next_cell / COLS) * CELL;
+            next_cell += 1;
+            let skin = fit_skin(w, h, &rgba);
+            for y in 0..CELL {
+                let dst = (((cy + y) * width + cx) * 4) as usize;
+                let src_row = (y * CELL * 4) as usize;
+                pixels[dst..dst + (CELL * 4) as usize].copy_from_slice(&skin[src_row..src_row + (CELL * 4) as usize]);
+            }
+            cells.insert(key.to_string(), Cell { cx, cy, tw: w, th: h });
+        }
         Self { width, height, pixels, cells }
     }
 
@@ -299,6 +324,52 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
 /// Entity kinds with a model (kept for callers that only need the texture list).
 pub fn supported_texture(kind: &str) -> Option<&'static str> { model_for(kind).map(|d| d.texture) }
 
+fn chest_texture(block: &str) -> Option<&'static str> {
+    match block {
+        "minecraft:chest" => Some("chest:normal"),
+        "minecraft:trapped_chest" => Some("chest:trapped"),
+        "minecraft:ender_chest" => Some("chest:ender"),
+        "minecraft:copper_chest" | "minecraft:waxed_copper_chest" => Some("chest:copper"),
+        "minecraft:exposed_copper_chest" | "minecraft:waxed_exposed_copper_chest" => Some("chest:copper_exposed"),
+        "minecraft:weathered_copper_chest" | "minecraft:waxed_weathered_copper_chest" => Some("chest:copper_weathered"),
+        "minecraft:oxidized_copper_chest" | "minecraft:waxed_oxidized_copper_chest" => Some("chest:copper_oxidized"),
+        _ => None,
+    }
+}
+
+/// Build vertex data for block entities that need custom models (chests).
+pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate::blockstate::BlockStateTable) -> Vec<Vertex> {
+    let mut out = Vec::new();
+    for (x, y, z, _be) in world.iter_block_entities() {
+        let state = world.block_state(x, y, z);
+        let Some(block) = table.block_name(state) else { continue };
+        let Some(key) = chest_texture(block) else { continue };
+        if !atlas.has(key) { continue; }
+        let props = crate::blockstate::parse_props(table.variant_key(state));
+        let facing = props.get("facing").copied().unwrap_or("north");
+        let yaw = match facing {
+            "north" => PI,
+            "east" => -PI / 2.0,
+            "west" => PI / 2.0,
+            _ => 0.0,
+        };
+        let (c, s) = (yaw.cos(), yaw.sin());
+        let light = world_light(world, [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5]);
+        let xf = |q: [f32; 3]| -> [f32; 3] {
+            let (px, py, pz) = (q[0] / 16.0, q[1] / 16.0, q[2] / 16.0);
+            [x as f32 + 0.5 + px * c - pz * s, y as f32 + py, z as f32 + 0.5 + px * s + pz * c]
+        };
+        let color = [1.0, 1.0, 1.0];
+        let body = PartBox { u: 0.0, v: 19.0, ox: -7.0, oy: 0.0, oz: -7.0, w: 14.0, h: 10.0, d: 14.0, mirror: false };
+        let lid = PartBox { u: 0.0, v: 0.0, ox: -7.0, oy: 10.0, oz: -7.0, w: 14.0, h: 5.0, d: 14.0, mirror: false };
+        let lock = PartBox { u: 0.0, v: 0.0, ox: -1.0, oy: 8.0, oz: 7.0, w: 2.0, h: 4.0, d: 1.0, mirror: false };
+        push_box(&mut out, &body, key, atlas, color, light, &xf);
+        push_box(&mut out, &lid, key, atlas, color, light, &xf);
+        push_box(&mut out, &lock, key, atlas, color, light, &xf);
+    }
+    out
+}
+
 fn push_face_quad(out: &mut Vec<Vertex>, pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4], key: &str, atlas: &EntityAtlas,
                   color: [f32; 3], light: [f32; 2], xf: &dyn Fn([f32; 3]) -> [f32; 3]) {
     for idx in [[0usize, 1, 2], [0, 2, 3]] {
@@ -481,6 +552,26 @@ mod tests {
             assert!(!def.parts.is_empty());
         }
         assert!(model_for("minecraft:ghast").is_none());
+    }
+
+    #[test]
+    fn chest_block_entity_mesh_uses_chest_texture() {
+        use xycl_game::world::{Chunk, ChunkSection, PalettedContainer};
+        let table = crate::blockstate::BlockStateTable::load();
+        let chest = table.find_state("minecraft:chest", &[("facing", "north"), ("type", "single"), ("waterlogged", "false")]).expect("chest state");
+        let mut world = World::default();
+        let mut sections = Vec::new();
+        for _ in 0..5 {
+            sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
+        }
+        world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
+        assert!(world.set_block_state(0, 0, 0, chest));
+        assert_eq!(world.block_state(0, 0, 0), chest);
+        let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("chest:normal".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+        assert!(build_block_entity_mesh(&world, &atlas, table).is_empty());
+        world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:chest".into()))]));
+        let verts = build_block_entity_mesh(&world, &atlas, table);
+        assert_eq!(verts.len(), 3 * 36);
     }
 
     #[test]
