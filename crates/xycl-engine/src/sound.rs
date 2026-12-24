@@ -1,18 +1,33 @@
 //! Server sound events: resolve sounds.json definitions from the asset index, decode Vorbis
 //! from the official asset objects with lewton and cache WAV files for the iOS audio host.
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use xycl_game::SoundEvent;
 
+fn fnv1a64_hex(data: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("pack{h:016x}")
+}
+
 /// Index over `assets/indexes/<id>.json` that can read asset objects by resource path.
+/// Resource packs layered on top keep their own `assets/...` entries in memory and take priority.
 pub struct AssetObjects {
     index: HashMap<String, String>,
     objects_dir: PathBuf,
+    packs: Vec<HashMap<String, Vec<u8>>>,
 }
 
 impl AssetObjects {
     pub fn open(game_dir: &Path, version: &str) -> Option<Self> {
+        Self::open_with_packs(game_dir, version, &[])
+    }
+
+    pub fn open_with_packs(game_dir: &Path, version: &str, packs: &[PathBuf]) -> Option<Self> {
         let dir = game_dir.join("assets");
         let index_id = asset_index_id(game_dir, version)?;
         let raw = std::fs::read_to_string(dir.join("indexes").join(format!("{index_id}.json"))).ok()?;
@@ -26,18 +41,52 @@ impl AssetObjects {
                 }
             }
         }
-        if index.is_empty() { return None; }
-        Some(Self { index, objects_dir: dir.join("objects") })
+        let mut pack_maps = Vec::new();
+        for pack in packs {
+            let Ok(file) = std::fs::File::open(pack) else { continue };
+            let Ok(mut zip) = zip::ZipArchive::new(file) else { continue };
+            let mut map = HashMap::new();
+            for i in 0..zip.len() {
+                let Ok(mut entry) = zip.by_index(i) else { continue };
+                let Some(rel) = entry.name().strip_prefix("assets/") else { continue };
+                let rel = rel.to_string();
+                if entry.is_dir() || entry.size() > 64 * 1024 * 1024 { continue; }
+                let mut data = Vec::with_capacity(entry.size() as usize);
+                if entry.read_to_end(&mut data).is_ok() {
+                    map.insert(rel, data);
+                }
+            }
+            pack_maps.push(map);
+        }
+        if index.is_empty() && pack_maps.iter().all(|m| m.is_empty()) { return None; }
+        Some(Self { index, objects_dir: dir.join("objects"), packs: pack_maps })
     }
 
+    fn pack_entry(&self, name: &str) -> Option<&Vec<u8>> {
+        for map in self.packs.iter().rev() {
+            if let Some(data) = map.get(name) { return Some(data); }
+        }
+        None
+    }
+
+    fn read_object(&self, name: &str) -> Option<Vec<u8>> {
+        let hash = self.index.get(name)?;
+        let path = self.objects_dir.join(&hash[0..2]).join(hash);
+        std::fs::read(path).ok()
+    }
+
+    /// Read a resource (sound objects included), preferring overlayed resource packs.
     pub fn read(&self, name: &str) -> Option<(String, Vec<u8>)> {
+        if let Some(data) = self.pack_entry(name) {
+            return Some((fnv1a64_hex(data), data.clone()));
+        }
         let hash = self.index.get(name)?;
         let path = self.objects_dir.join(&hash[0..2]).join(hash);
         let bytes = std::fs::read(path).ok()?;
         Some((hash.clone(), bytes))
     }
 
-    pub fn has(&self, name: &str) -> bool { self.index.contains_key(name) }
+    pub fn has(&self, name: &str) -> bool { self.index.contains_key(name) || self.pack_entry(name).is_some() }
 }
 
 fn asset_index_id(game_dir: &Path, version: &str) -> Option<String> {
@@ -90,39 +139,59 @@ pub struct SoundRegistry {
     rng: u64,
 }
 
+fn parse_sounds(events: &mut HashMap<String, Vec<Entry>>, value: &serde_json::Value) {
+    let Some(map) = value.as_object() else { return };
+    for (key, def) in map {
+        let mut list = Vec::new();
+        if let Some(sounds) = def.get("sounds").and_then(|s| s.as_array()) {
+            for s in sounds {
+                match s {
+                    serde_json::Value::String(name) => list.push(Entry {
+                        name: name.clone(), volume: 1.0, pitch: 1.0, weight: 1.0, attenuation: 16.0, event: false,
+                    }),
+                    serde_json::Value::Object(o) => {
+                        let Some(name) = o.get("name").and_then(|n| n.as_str()) else { continue };
+                        let kind = o.get("type").and_then(|t| t.as_str()).unwrap_or("file");
+                        let num = |k: &str, d: f32| o.get(k).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
+                        list.push(Entry {
+                            name: name.to_string(),
+                            volume: num("volume", 1.0),
+                            pitch: num("pitch", 1.0),
+                            weight: num("weight", 1.0).max(0.0001),
+                            attenuation: num("attenuation_distance", 16.0).max(1.0),
+                            event: kind == "event",
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !list.is_empty() { events.insert(key.clone(), list); }
+    }
+}
+
 impl SoundRegistry {
     /// Load `minecraft/sounds.json` from the asset objects; returns `None` when assets are missing.
     pub fn open(game_dir: &Path, version: &str) -> Option<Self> {
-        let objects = AssetObjects::open(game_dir, version)?;
-        let (_, bytes) = objects.read("minecraft/sounds.json")?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        Self::open_with_packs(game_dir, version, &[])
+    }
+
+    /// Load sounds, layering each resource pack's `assets/minecraft/sounds.json` over the base one.
+    pub fn open_with_packs(game_dir: &Path, version: &str, packs: &[PathBuf]) -> Option<Self> {
+        let objects = AssetObjects::open_with_packs(game_dir, version, packs)?;
         let mut events = HashMap::new();
-        for (key, def) in value.as_object()? {
-            let mut list = Vec::new();
-            if let Some(sounds) = def.get("sounds").and_then(|s| s.as_array()) {
-                for s in sounds {
-                    match s {
-                        serde_json::Value::String(name) => list.push(Entry {
-                            name: name.clone(), volume: 1.0, pitch: 1.0, weight: 1.0, attenuation: 16.0, event: false,
-                        }),
-                        serde_json::Value::Object(o) => {
-                            let Some(name) = o.get("name").and_then(|n| n.as_str()) else { continue };
-                            let kind = o.get("type").and_then(|t| t.as_str()).unwrap_or("file");
-                            let num = |k: &str, d: f32| o.get(k).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
-                            list.push(Entry {
-                                name: name.to_string(),
-                                volume: num("volume", 1.0),
-                                pitch: num("pitch", 1.0),
-                                weight: num("weight", 1.0).max(0.0001),
-                                attenuation: num("attenuation_distance", 16.0).max(1.0),
-                                event: kind == "event",
-                            });
-                        }
-                        _ => {}
-                    }
+        if let Some(bytes) = objects.read_object("minecraft/sounds.json") {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                parse_sounds(&mut events, &value);
+            }
+        }
+        // Packs are layered last-over-first: a pack's event definition replaces the previous one.
+        for pack in objects.packs.iter() {
+            if let Some(bytes) = pack.get("minecraft/sounds.json") {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                    parse_sounds(&mut events, &value);
                 }
             }
-            if !list.is_empty() { events.insert(key.clone(), list); }
         }
         if events.is_empty() { return None; }
         let cache_dir = game_dir.join("sounds_cache");
@@ -250,6 +319,34 @@ pub fn wav_bytes(rate: u32, channels: u16, pcm: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::wav_bytes;
+
+    #[test]
+    fn resource_pack_sounds_json_and_objects_are_layered() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("xycl_sound_pack_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("versions").join("26.4")).unwrap();
+        std::fs::create_dir_all(dir.join("assets").join("indexes")).unwrap();
+        std::fs::write(dir.join("versions").join("26.4").join("26.4.json"), r#"{"assetIndex":{"id":"17"}}"#).unwrap();
+        std::fs::write(dir.join("assets").join("indexes").join("17.json"), r#"{"objects":{}}"#).unwrap();
+        let pack_path = dir.join("pack.zip");
+        {
+            let file = std::fs::File::create(&pack_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("assets/minecraft/sounds.json", opts).unwrap();
+            zip.write_all(br#"{"xycl.custom":{"sounds":[{"name":"minecraft:custom/pack_sound"}]}}"#).unwrap();
+            zip.start_file("assets/minecraft/sounds/custom/pack_sound.ogg", opts).unwrap();
+            zip.write_all(b"OggS-fake").unwrap();
+            zip.finish().unwrap();
+        }
+        let registry = super::SoundRegistry::open_with_packs(&dir, "26.4", &[pack_path]).expect("registry");
+        assert!(registry.events.contains_key("xycl.custom"));
+        let (hash, data) = registry.objects.read("minecraft/sounds/custom/pack_sound.ogg").expect("pack object");
+        assert!(hash.starts_with("pack"), "pack objects use content hashes");
+        assert_eq!(data, b"OggS-fake");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn wav_header_is_well_formed() {

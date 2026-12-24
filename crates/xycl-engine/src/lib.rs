@@ -522,10 +522,12 @@ fn apply_server_packs(
     banner_atlas: &mut xycl_render::entity::BannerAtlas,
     models: &mut BlockModels,
     world: &mut xycl_game::world::World,
+    version: &str,
+    sound_registry: &mut Option<sound::SoundRegistry>,
 ) -> Result<usize, String> {
     #[cfg(not(feature = "online"))]
     {
-        let _ = (game_dir, jar_path, packs, pack_paths, gpu, renderer, atlas, entity_atlas, icon_atlas, banner_atlas, models, world);
+        let _ = (game_dir, jar_path, packs, pack_paths, gpu, renderer, atlas, entity_atlas, icon_atlas, banner_atlas, models, world, version, sound_registry);
         return Err("this build has no TLS backend to download server resource packs".into());
     }
     #[cfg(feature = "online")]
@@ -566,6 +568,7 @@ fn apply_server_packs(
             world.mark_chunk_dirty(cx, cz);
         }
         log_line(&format!("resource pack: rebuilt block models and flagged {} chunks for remesh", world.chunks.len()));
+        *sound_registry = sound::SoundRegistry::open_with_packs(std::path::Path::new(game_dir), version, pack_paths);
         Ok(added)
     }
 }
@@ -679,7 +682,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         }
         let pushed_packs = client.take_resource_packs();
         if !pushed_packs.is_empty() {
-            match apply_server_packs(&game_dir, &jar_path, &pushed_packs, &mut pack_paths, &gpu, &mut renderer, &mut atlas, &mut entity_atlas, &mut icon_atlas, &mut banner_atlas, &mut models, client.world_mut()) {
+            match apply_server_packs(&game_dir, &jar_path, &pushed_packs, &mut pack_paths, &gpu, &mut renderer, &mut atlas, &mut entity_atlas, &mut icon_atlas, &mut banner_atlas, &mut models, client.world_mut(), &version, &mut sound_registry) {
                 Ok(n) if n > 0 => {
                     log_line(&format!("server resource packs applied: {n}"));
                     last_hand_state = None;

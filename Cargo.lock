@@ -2100,6 +2100,7 @@ dependencies = [
  "wgpu",
  "xycl-game",
  "xycl-render",
+ "zip",
 ]
 
 [[package]]
