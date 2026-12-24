@@ -290,6 +290,7 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:endermite", "minecraft:silverfish", "minecraft:bat", "minecraft:vex",
     "minecraft:piglin", "minecraft:pillager", "minecraft:vindicator", "minecraft:evoker", "minecraft:illusioner",
     "minecraft:shulker", "minecraft:allay", "minecraft:axolotl", "minecraft:goat", "minecraft:panda", "minecraft:polar_bear",
+    "minecraft:camel", "minecraft:armor_stand", "minecraft:strider", "minecraft:warden", "minecraft:breeze", "minecraft:ravager",
     "minecraft:blaze", "minecraft:zombified_piglin", "minecraft:piglin_brute", "minecraft:witch",
     "minecraft:guardian", "minecraft:elder_guardian",
 ];
@@ -505,6 +506,102 @@ fn ghast_parts() -> Vec<Part> {
         ], Anim::None));
     }
     parts
+}
+
+fn camel_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 20.0, -9.5], vec![bx(0.0, 25.0, -7.5, 0.0, -3.5, 15.0, 12.0, 27.0)], Anim::None),
+        part([0.0, 32.0, 0.5], vec![bx(74.0, 0.0, -4.5, 0.0, -5.5, 9.0, 5.0, 11.0)], Anim::None),
+        part([0.0, 29.0, -13.0], vec![bx(122.0, 0.0, -1.5, -14.0, 0.0, 3.0, 14.0, 0.0)], Anim::None),
+        part([0.0, 23.0, 10.0], vec![
+            bx(60.0, 24.0, -3.5, -1.0, -4.0, 7.0, 8.0, 19.0),
+            bx(21.0, 0.0, -3.5, 7.0, 8.0, 7.0, 14.0, 7.0),
+            bx(50.0, 0.0, -2.5, 16.0, 15.0, 5.0, 5.0, 6.0),
+        ], Anim::Head),
+        part([2.5, 44.0, 19.5], vec![bx(45.0, 0.0, -0.5, -1.5, -1.0, 3.0, 1.0, 2.0)], Anim::Head),
+        part([-2.5, 44.0, 19.5], vec![bx(67.0, 0.0, -2.5, -1.5, -1.0, 3.0, 1.0, 2.0)], Anim::Head),
+        part([4.9, 23.0, -9.5], vec![bx(58.0, 16.0, -2.5, -23.0, -2.5, 5.0, 21.0, 5.0)], Anim::Limb { phase: 0.0 }),
+        part([-4.9, 23.0, -9.5], vec![bx(94.0, 16.0, -2.5, -23.0, -2.5, 5.0, 21.0, 5.0)], Anim::Limb { phase: PI }),
+        part([4.9, 23.0, 10.5], vec![bx(0.0, 0.0, -2.5, -23.0, -2.5, 5.0, 21.0, 5.0)], Anim::Limb { phase: PI }),
+        part([-4.9, 23.0, 10.5], vec![bx(0.0, 26.0, -2.5, -23.0, -2.5, 5.0, 21.0, 5.0)], Anim::Limb { phase: 0.0 }),
+    ]
+}
+
+fn armor_stand_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 23.0, 0.0], vec![bx(0.0, 0.0, -1.0, 0.0, -1.0, 2.0, 7.0, 2.0)], Anim::Head),
+        part([0.0, 24.0, 0.0], vec![bx(0.0, 26.0, -6.0, -3.0, -1.5, 12.0, 3.0, 3.0)], Anim::None),
+        part([-5.0, 22.0, 0.0], vec![bx(24.0, 0.0, -2.0, -10.0, -1.0, 2.0, 12.0, 2.0)], Anim::None),
+        part([5.0, 22.0, 0.0], vec![bxm(32.0, 16.0, 0.0, -10.0, -1.0, 2.0, 12.0, 2.0)], Anim::None),
+        part([-1.9, 12.0, 0.0], vec![bx(8.0, 0.0, -1.0, -11.0, -1.0, 2.0, 11.0, 2.0)], Anim::None),
+        part([1.9, 12.0, 0.0], vec![bxm(40.0, 16.0, -1.0, -11.0, -1.0, 2.0, 11.0, 2.0)], Anim::None),
+        part([0.0, 24.0, 0.0], vec![bx(16.0, 0.0, -3.0, -10.0, -1.0, 2.0, 7.0, 2.0)], Anim::None),
+        part([0.0, 24.0, 0.0], vec![bx(48.0, 16.0, 1.0, -10.0, -1.0, 2.0, 7.0, 2.0)], Anim::None),
+        part([0.0, 24.0, 0.0], vec![bx(0.0, 48.0, -4.0, -12.0, -1.0, 8.0, 2.0, 2.0)], Anim::None),
+        part([0.0, 12.0, 0.0], vec![bx(0.0, 32.0, -6.0, -12.0, -6.0, 12.0, 1.0, 12.0)], Anim::None),
+    ]
+}
+
+fn strider_parts() -> Vec<Part> {
+    vec![
+        part([-4.0, 16.0, 0.0], vec![bx(0.0, 32.0, -2.0, -16.0, -2.0, 4.0, 16.0, 4.0)], Anim::Limb { phase: PI }),
+        part([4.0, 16.0, 0.0], vec![bx(0.0, 55.0, -2.0, -16.0, -2.0, 4.0, 16.0, 4.0)], Anim::Limb { phase: 0.0 }),
+        part([0.0, 23.0, 0.0], vec![bx(0.0, 0.0, -8.0, -8.0, -8.0, 16.0, 14.0, 16.0)], Anim::None),
+        part_rot([-8.0, 19.0, 8.0], [0.0, 0.0, 1.2217305], vec![bxm(16.0, 65.0, -12.0, 0.0, -16.0, 12.0, 0.0, 16.0)], Anim::None),
+        part_rot([-8.0, 24.0, 8.0], [0.0, 0.0, 1.134464], vec![bxm(16.0, 49.0, -12.0, 0.0, -16.0, 12.0, 0.0, 16.0)], Anim::None),
+        part_rot([-8.0, 28.0, 8.0], [0.0, 0.0, 0.87266463], vec![bxm(16.0, 33.0, -12.0, 0.0, -16.0, 12.0, 0.0, 16.0)], Anim::None),
+        part_rot([8.0, 29.0, 8.0], [0.0, 0.0, -0.87266463], vec![bx(16.0, 33.0, 0.0, 0.0, -16.0, 12.0, 0.0, 16.0)], Anim::None),
+        part_rot([8.0, 25.0, 8.0], [0.0, 0.0, -1.134464], vec![bx(16.0, 49.0, 0.0, 0.0, -16.0, 12.0, 0.0, 16.0)], Anim::None),
+        part_rot([8.0, 20.0, 8.0], [0.0, 0.0, -1.2217305], vec![bx(16.0, 65.0, 0.0, 0.0, -16.0, 12.0, 0.0, 16.0)], Anim::None),
+    ]
+}
+
+fn warden_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 21.0, 0.0], vec![bx(0.0, 0.0, -9.0, -8.0, -7.0, 18.0, 21.0, 11.0)], Anim::None),
+        part([-7.0, 23.0, 4.0], vec![bx(90.0, 11.0, -2.0, -10.0, 0.1, 9.0, 21.0, 0.0)], Anim::None),
+        part([7.0, 23.0, 4.0], vec![bx(90.0, 11.0, -7.0, -10.0, 0.1, 9.0, 21.0, 0.0)], Anim::None),
+        part([0.0, 34.0, 0.0], vec![bx(0.0, 32.0, -8.0, 0.0, -5.0, 16.0, 16.0, 10.0)], Anim::Head),
+        part([-8.0, 46.0, 0.0], vec![bx(52.0, 32.0, -16.0, -3.0, 0.0, 16.0, 16.0, 0.0)], Anim::Head),
+        part([8.0, 46.0, 0.0], vec![bx(58.0, 0.0, 0.0, -3.0, 0.0, 16.0, 16.0, 0.0)], Anim::Head),
+        part([-13.0, 34.0, -1.0], vec![bx(44.0, 50.0, -4.0, -28.0, -4.0, 8.0, 28.0, 8.0)], Anim::None),
+        part([13.0, 34.0, -1.0], vec![bx(0.0, 58.0, -4.0, -28.0, -4.0, 8.0, 28.0, 8.0)], Anim::None),
+        part([-5.9, 13.0, 0.0], vec![bx(76.0, 48.0, -3.1, -13.0, -3.0, 6.0, 13.0, 6.0)], Anim::Limb { phase: PI }),
+        part([5.9, 13.0, 0.0], vec![bx(76.0, 76.0, -2.9, -13.0, -3.0, 6.0, 13.0, 6.0)], Anim::Limb { phase: 0.0 }),
+    ]
+}
+
+fn breeze_parts() -> Vec<Part> {
+    vec![
+        part_rot([2.5981, 19.0, -1.5], [-2.7489, -1.0472, -3.1416], vec![bx(0.0, 17.0, -1.0, -8.0, 1.0, 2.0, 8.0, 2.0)], Anim::None),
+        part_rot([-2.5981, 19.0, -1.5], [-2.7489, 1.0472, -3.1416], vec![bx(0.0, 17.0, -1.0, -8.0, 1.0, 2.0, 8.0, 2.0)], Anim::None),
+        part_rot([0.0, 19.0, 3.0], [0.3927, 0.0, 0.0], vec![bx(0.0, 17.0, -1.0, -8.0, 1.0, 2.0, 8.0, 2.0)], Anim::None),
+        part([0.0, 20.0, 0.0], vec![
+            bx(4.0, 24.0, -5.0, 2.0, -0.2, 10.0, 3.0, 4.0),
+            bx(0.0, 0.0, -4.0, 0.0, -4.0, 8.0, 8.0, 8.0),
+        ], Anim::Head),
+    ]
+}
+
+fn ravager_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 31.0, -5.5], vec![bx(68.0, 73.0, -5.0, -9.0, 0.0, 10.0, 10.0, 18.0)], Anim::Head),
+        part([0.0, 15.0, 11.5], vec![
+            bx(0.0, 0.0, -8.0, 0.0, -2.0, 16.0, 20.0, 16.0),
+            bx(0.0, 0.0, -2.0, -2.0, 14.0, 4.0, 8.0, 4.0),
+        ], Anim::Head),
+        part_rot([-10.0, 29.0, 19.5], [1.0995574, 0.0, 0.0], vec![bx(74.0, 55.0, 0.0, 0.0, -2.0, 2.0, 14.0, 4.0)], Anim::Head),
+        part_rot([8.0, 29.0, 19.5], [1.0995574, 0.0, 0.0], vec![bxm(74.0, 55.0, 0.0, 0.0, -2.0, 2.0, 14.0, 4.0)], Anim::Head),
+        part([0.0, 17.0, 9.5], vec![bx(0.0, 36.0, -8.0, -3.0, 0.0, 16.0, 3.0, 16.0)], Anim::Head),
+        part_rot([0.0, 23.0, -2.0], [1.5707964, 0.0, 0.0], vec![
+            bx(0.0, 55.0, -7.0, -6.0, -13.0, 14.0, 16.0, 20.0),
+            bx(0.0, 91.0, -6.0, -19.0, -11.0, 12.0, 13.0, 18.0),
+        ], Anim::None),
+        part([-8.0, 37.0, -18.0], vec![bx(96.0, 0.0, -4.0, -37.0, -4.0, 8.0, 37.0, 8.0)], Anim::Limb { phase: PI }),
+        part([8.0, 37.0, -18.0], vec![bxm(96.0, 0.0, -4.0, -37.0, -4.0, 8.0, 37.0, 8.0)], Anim::Limb { phase: 0.0 }),
+        part([-8.0, 37.0, 5.0], vec![bx(64.0, 0.0, -4.0, -37.0, -4.0, 8.0, 37.0, 8.0)], Anim::Limb { phase: 0.0 }),
+        part([8.0, 37.0, 5.0], vec![bxm(64.0, 0.0, -4.0, -37.0, -4.0, 8.0, 37.0, 8.0)], Anim::Limb { phase: PI }),
+    ]
 }
 
 fn shulker_entity_parts() -> Vec<Part> {
@@ -885,6 +982,12 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:goat" => ("entity/goat/goat", goat_parts()),
         "minecraft:panda" => ("entity/panda/panda", panda_parts()),
         "minecraft:polar_bear" => ("entity/bear/polarbear", polar_bear_parts()),
+        "minecraft:camel" => ("entity/camel/camel", camel_parts()),
+        "minecraft:armor_stand" => ("entity/armorstand/armorstand", armor_stand_parts()),
+        "minecraft:strider" => ("entity/strider/strider", strider_parts()),
+        "minecraft:warden" => ("entity/warden/warden", warden_parts()),
+        "minecraft:breeze" => ("entity/breeze/breeze", breeze_parts()),
+        "minecraft:ravager" => ("entity/illager/ravager", ravager_parts()),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
@@ -1765,7 +1868,7 @@ mod tests {
 
     #[test]
     fn enderman_bee_wolf_and_fox_models_build() {
-        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11), ("minecraft:shulker", 3), ("minecraft:allay", 7), ("minecraft:axolotl", 11), ("minecraft:goat", 12), ("minecraft:panda", 9), ("minecraft:polar_bear", 10)] {
+        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11), ("minecraft:shulker", 3), ("minecraft:allay", 7), ("minecraft:axolotl", 11), ("minecraft:goat", 12), ("minecraft:panda", 9), ("minecraft:polar_bear", 10), ("minecraft:camel", 12), ("minecraft:armor_stand", 10), ("minecraft:strider", 9), ("minecraft:warden", 10), ("minecraft:breeze", 5), ("minecraft:ravager", 12)] {
             let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
             let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
             assert_eq!(count, boxes, "{kind} box count");
