@@ -1153,8 +1153,19 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if layer.is_null() || request_path.is_null() {
         return cstring(serde_json::json!({"ok":false,"error":"invalid arguments"}).to_string());
     }
+    if ACTIVE.load(Ordering::SeqCst) {
+        if RUNNING.load(Ordering::SeqCst) {
+            return cstring(serde_json::json!({"ok":false,"error":"游戏已在运行"}).to_string());
+        }
+        // A previous session was just stopped: wait briefly for its thread to exit so
+        // relaunching right after leaving the game does not fail spuriously.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while ACTIVE.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     if ACTIVE.swap(true, Ordering::SeqCst) {
-        return cstring(serde_json::json!({"ok":false,"error":"游戏已在运行"}).to_string());
+        return cstring(serde_json::json!({"ok":false,"error":"游戏正在退出，请稍后再试"}).to_string());
     }
     let request_path = unsafe { CStr::from_ptr(request_path) }.to_string_lossy().to_string();
     let request = match parse_request(&request_path) {
