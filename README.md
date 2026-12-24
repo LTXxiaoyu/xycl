@@ -30,7 +30,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   背包内容随玩家位置/方块修改一起保存到单机存档并在下次启动恢复。
   单机生物：出生点附近生成 14 只被动生物（猪/牛/羊/鸡，`xycl-game/src/mobs.rs` 的 `LocalMobs`），
   随机转向在地形上漫步、遇水/陡坡/区块边界折返，按实体模型与行走动画渲染（`mobs.rs` 单测验证范围与落点）。
-  单机洞穴：用两路 3D 值噪声的零交叉雕刻蜿蜒隧道（`xycl-game/src/local.rs::is_cave`），只替换表层以下 6 格以外的石头、保留地表/水/树不变，洞穴空气带 4 级天光便于辨识（`local.rs` 单测 `generated_chunks_contain_caves_below_the_surface`，`examples/local_world` 额外输出洞内视角 `tmp_cave.png`）。 单机矿脉：`OreIds` 配置煤/铁/铜/金/青金石/钻石/红石矿，按区块 hash 生成填充式矿簇，只替换表层 5 格以下的石头，`LocalWorld::new_with_ores`/`ensure_around_ores` 与引擎单机循环接入（`local.rs` 单测 `ore_veins_replace_stone_below_the_surface`）。
+  单机洞穴：用两路 3D 值噪声的零交叉雕刻蜿蜒隧道（`xycl-game/src/local.rs::is_cave`），只替换表层以下 6 格以外的石头、保留地表/水/树不变，洞穴空气带 4 级天光便于辨识（`local.rs` 单测 `generated_chunks_contain_caves_below_the_surface`，`examples/local_world` 额外输出洞内视角 `tmp_cave.png`）。 单机矿脉：`OreIds` 配置煤/铁/铜/金/青金石/钻石/红石矿，按区块 hash 生成填充式矿簇，只替换表层 5 格以下的石头，`LocalWorld::new_with_ores`/`ensure_around_ores` 与引擎单机循环接入（`local.rs` 单测 `ore_veins_replace_stone_below_the_surface`）。 挖掘掉落映射：石头/草方块/各类矿石分别掉落圆石/泥土/对应矿物（煤、粗铁、粗铜、粗金、青金石、钻石、红石），树叶掉树苗，其余方块掉自身（引擎单测 `local_block_drops_map_vanilla_items`）。
   单机碎屑粒子：破坏/放置方块时在目标方块处爆出 `particle/poof` 粒子（`ParticleSystem::spawn_burst`，重力、阻力与淡出沿用联机粒子模拟和 `build_particle_mesh` 叠加绘制，单测 `spawn_burst_emits_particles_that_tick_away`）。
   单机攻击生物：按住挖掘键时先用相机射线（`local_entity_target` 的 AABB 命中测试，触及距离 4 格）判定准星内最近的本地生物，命中后移除该生物并播放对应生物死亡音效（如 `entity.pig.death`）、爆出粒子、把掉落物加入背包（猪→猪排、牛→牛肉、羊→白色羊毛、鸡→鸡肉）。
   单机夜怪与玩家生命：夜晚（世界时间 13000..23000）在玩家 8..16 格内生成 4 只僵尸（`LocalMobs::spawn_hostile`），`tick_with_target` 让敌对生物以 1.9 格/秒追向玩家、每 1 秒近身（<1.5 格）攻击一次（每次 3 点伤害，遇障碍侧滑绕行），白天自动消失；玩家生命值写入状态 `health`，归零后 `dead/deathMessage` 置位、禁用输入 1.5 秒并在出生点满血重生，受伤播放 `entity.player.hurt` 音效。

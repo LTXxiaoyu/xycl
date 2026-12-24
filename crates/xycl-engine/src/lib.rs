@@ -1032,6 +1032,24 @@ fn stream_java_world(
 /// 单机模式：本地生成地形、玩家物理与挖掘/放置，不依赖服务器。
 #[allow(clippy::too_many_arguments)]
 /// Map a block name to the vanilla `block.<kind>` sound event family used for break/place/step sounds.
+/// Item dropped when a block is broken in single-player (None means drop the block item itself).
+fn local_block_drop(block: &str) -> Option<&'static str> {
+    let short = block.strip_prefix("minecraft:").unwrap_or(block);
+    match short {
+        "stone" => Some("minecraft:cobblestone"),
+        "grass_block" => Some("minecraft:dirt"),
+        "coal_ore" | "deepslate_coal_ore" => Some("minecraft:coal"),
+        "iron_ore" | "deepslate_iron_ore" => Some("minecraft:raw_iron"),
+        "copper_ore" | "deepslate_copper_ore" => Some("minecraft:raw_copper"),
+        "gold_ore" | "deepslate_gold_ore" => Some("minecraft:raw_gold"),
+        "lapis_ore" | "deepslate_lapis_ore" => Some("minecraft:lapis_lazuli"),
+        "diamond_ore" | "deepslate_diamond_ore" => Some("minecraft:diamond"),
+        "redstone_ore" | "deepslate_redstone_ore" => Some("minecraft:redstone"),
+        "oak_leaves" => Some("minecraft:oak_sapling"),
+        _ => None,
+    }
+}
+
 fn block_sound_kind(block: &str) -> &'static str {
     let n = block.rsplit(':').next().unwrap_or(block);
     if n.contains("grass") || n.contains("leaves") || n.contains("moss") || n.contains("fern") || n.contains("vine")
@@ -1498,8 +1516,17 @@ fn run_local_loop(
                         local_particles.spawn_burst([hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.62, 0.62, 0.62], 14, 1.8, Some("particle/poof"));
                         destroyed += 1;
                         if let Some(name) = table.block_name(broken) {
-                            if xycl_game::builtin::item_id(name).is_some() {
-                                inventory.add(name, broken, 1);
+                            let drop_name = local_block_drop(name).unwrap_or(name);
+                            let item = if xycl_game::builtin::item_id(drop_name).is_some() {
+                                Some(drop_name)
+                            } else if xycl_game::builtin::item_id(name).is_some() {
+                                Some(name)
+                            } else {
+                                None
+                            };
+                            if let Some(item) = item {
+                                let drop_state = if item == name { broken } else { table.find_state(item, &[]).unwrap_or(0) };
+                                inventory.add(item, drop_state, 1);
                             }
                             let event = format!("minecraft:block.{}.break", block_sound_kind(name));
                             let listener = [player.eye_position()[0], player.eye_position()[1], player.eye_position()[2]];
@@ -1865,6 +1892,16 @@ pub extern "C" fn xycl_game_free_string(ptr: *mut c_char) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_block_drops_map_vanilla_items() {
+        use super::local_block_drop;
+        assert_eq!(local_block_drop("minecraft:stone"), Some("minecraft:cobblestone"));
+        assert_eq!(local_block_drop("minecraft:grass_block"), Some("minecraft:dirt"));
+        assert_eq!(local_block_drop("minecraft:iron_ore"), Some("minecraft:raw_iron"));
+        assert_eq!(local_block_drop("minecraft:deepslate_diamond_ore"), Some("minecraft:diamond"));
+        assert_eq!(local_block_drop("minecraft:oak_log"), None);
+    }
+
     use super::*;
 
     #[test]
