@@ -32,6 +32,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   随机转向在地形上漫步、遇水/陡坡/区块边界折返，按实体模型与行走动画渲染（`mobs.rs` 单测验证范围与落点）。
   单机洞穴：用两路 3D 值噪声的零交叉雕刻蜿蜒隧道（`xycl-game/src/local.rs::is_cave`），只替换表层以下 6 格以外的石头、保留地表/水/树不变，洞穴空气带 4 级天光便于辨识（`local.rs` 单测 `generated_chunks_contain_caves_below_the_surface`，`examples/local_world` 额外输出洞内视角 `tmp_cave.png`）。
   单机碎屑粒子：破坏/放置方块时在目标方块处爆出 `particle/poof` 粒子（`ParticleSystem::spawn_burst`，重力、阻力与淡出沿用联机粒子模拟和 `build_particle_mesh` 叠加绘制，单测 `spawn_burst_emits_particles_that_tick_away`）。
+  单机攻击生物：按住挖掘键时先用相机射线（`local_entity_target` 的 AABB 命中测试，触及距离 4 格）判定准星内最近的本地生物，命中后移除该生物并播放对应生物死亡音效（如 `entity.pig.death`）、爆出粒子、把掉落物加入背包（猪→猪排、牛→牛肉、羊→白色羊毛、鸡→鸡肉）。
   联机“放置/使用”按钮优先对射线命中的方块面发送 `UseItemOn`（正确放置方块与使用物品），未命中时才发送 `UseItem`。
    光照：解码服务端区块天空光/方块光 nibble 数据（光照 section 比区块多 2 层，按位掩码顺序读取），
   区块网格生成逐顶点平滑光照（`sky`/`block` 两路写入顶点属性），wgpu 着色器按天空/方块光计算亮度；

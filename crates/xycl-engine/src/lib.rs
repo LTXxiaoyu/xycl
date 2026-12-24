@@ -1094,6 +1094,39 @@ fn play_local_sound(
     }
 }
 
+/// Nearest local mob hit by a camera ray (feet position plus a 0.7 x 1.8 box).
+fn local_entity_target(
+    entities: &std::collections::HashMap<i32, xycl_game::Entity>,
+    eye: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+) -> Option<i32> {
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if len < 1e-9 { return None; }
+    let d = [dir[0] / len, dir[1] / len, dir[2] / len];
+    let mut best: Option<(f64, i32)> = None;
+    for (id, entity) in entities {
+        let half = 0.35;
+        let min = [entity.pos[0] - half, entity.pos[1], entity.pos[2] - half];
+        let max = [entity.pos[0] + half, entity.pos[1] + 1.8, entity.pos[2] + half];
+        let (mut tmin, mut tmax) = (0.0f64, reach);
+        let mut hit = true;
+        for axis in 0..3 {
+            if d[axis].abs() < 1e-9 {
+                if eye[axis] < min[axis] || eye[axis] > max[axis] { hit = false; break; }
+            } else {
+                let t1 = (min[axis] - eye[axis]) / d[axis];
+                let t2 = (max[axis] - eye[axis]) / d[axis];
+                let (lo, hi) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
+                tmin = tmin.max(lo);
+                tmax = tmax.min(hi);
+                if tmin > tmax { hit = false; break; }
+            }
+        }
+        if hit && best.map(|(t, _)| tmin < t).unwrap_or(true) { best = Some((tmin, *id)); }
+    }
+    best.map(|(_, id)| id)
+}
 fn run_local_loop(
     game_dir: &str,
     world_name: Option<&str>,
@@ -1383,6 +1416,33 @@ fn run_local_loop(
             }
         }
         if mine {
+            // Attack the nearest local mob in the crosshair before mining blocks.
+            let attacked = if let Some(id) = local_entity_target(&local_mobs.entities, eye, dir, 4.0) {
+                if let Some(entity) = local_mobs.entities.remove(&id) {
+                    let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                    let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                    let (drop, event) = match short {
+                        "cow" => ("minecraft:beef", "minecraft:entity.cow.death"),
+                        "sheep" => ("minecraft:white_wool", "minecraft:entity.sheep.death"),
+                        "chicken" => ("minecraft:chicken", "minecraft:entity.chicken.death"),
+                        _ => ("minecraft:porkchop", "minecraft:entity.pig.death"),
+                    };
+                    if let Some(state) = table.find_state(drop, &[]) {
+                        inventory.add(drop, state, 1);
+                    }
+                    let listener = [eye[0], eye[1], eye[2]];
+                    play_local_sound(&mut sound_registry, event, [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
+                    local_particles.spawn_burst([entity.pos[0], entity.pos[1] + 0.9, entity.pos[2]], [0.86, 0.8, 0.72], 16, 1.6, Some("particle/poof"));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if attacked {
+                mining_timer = 0.0;
+            } else {
             mining_timer += dt;
             if mining_timer >= 0.25 {
                 mining_timer = 0.0;
@@ -1402,6 +1462,7 @@ fn run_local_loop(
                         }
                     }
                 }
+            }
             }
         } else {
             mining_timer = 0.0;
@@ -1757,6 +1818,21 @@ mod tests {
         record_edit(&mut edits, 1, 70, -3, 0);
         record_edit(&mut edits, 2, 70, -3, 10);
         assert_eq!(edits, vec![[1, 70, -3, 0], [2, 70, -3, 10]]);
+    }
+
+    #[test]
+    fn local_entity_target_hits_box_in_front() {
+        let mut entities = std::collections::HashMap::new();
+        entities.insert(7, xycl_game::Entity {
+            id: 7, uuid: [7; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5],
+            velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0,
+            head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0,
+            shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6],
+        });
+        let eye = [0.5, 65.0, 4.5];
+        assert_eq!(local_entity_target(&entities, eye, [0.0, 0.0, -1.0], 5.0), Some(7));
+        assert_eq!(local_entity_target(&entities, eye, [0.0, 0.0, -1.0], 2.0), None);
+        assert_eq!(local_entity_target(&entities, eye, [0.0, 0.0, 1.0], 5.0), None);
     }
 
     #[test]
