@@ -293,6 +293,7 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:camel", "minecraft:armor_stand", "minecraft:strider", "minecraft:warden", "minecraft:breeze", "minecraft:ravager",
     "minecraft:blaze", "minecraft:zombified_piglin", "minecraft:piglin_brute", "minecraft:witch",
     "minecraft:guardian", "minecraft:elder_guardian",
+    "minecraft:rabbit", "minecraft:dolphin", "minecraft:hoglin", "minecraft:zoglin", "minecraft:phantom",
 ];
 
 /// Blaze: floating head with twelve orbiting rods (static creation angles).
@@ -506,6 +507,104 @@ fn ghast_parts() -> Vec<Part> {
         ], Anim::None));
     }
     parts
+}
+
+/// Rabbit: body, tail, head, ears, front legs and haunches chained through vanilla part offsets.
+fn rabbit_parts() -> Vec<Part> {
+    let body = root_pose([0.0, 23.0, 4.0], [-0.3927, 0.0, 0.0]);
+    let tail = child_pose(body, [0.0, -4.9916, 0.0125], [0.0, 0.0, 0.0]);
+    let head = child_pose(body, [0.0, -5.2929, -8.1213], [0.3927, 0.0, 0.0]);
+    let left_ear = child_pose(head, [1.5, -3.7071, -0.8787], [0.0, 0.0, 0.0]);
+    let right_ear = child_pose(head, [-1.5, -3.7071, -0.8787], [0.0, 0.0, 0.0]);
+    let front_legs = child_pose(body, [0.0, -1.5349, -6.3108], [0.0, 0.0, 0.0]);
+    let right_front = child_pose(front_legs, [-2.0, 1.9239, 0.3827], [0.3927, 0.0, 0.0]);
+    let left_front = child_pose(front_legs, [2.0, 1.9239, 0.4827], [0.3927, 0.0, 0.0]);
+    let back_legs = root_pose([0.0, 23.0, 4.0], [0.0, 0.0, 0.0]);
+    let right_hind = child_pose(back_legs, [-3.0, 0.5, 0.0], [0.0, 0.0, 0.0]);
+    let right_haunch = child_pose(right_hind, [0.0, -0.5, 0.0], [0.0, 0.3927, 0.0]);
+    let left_hind = child_pose(back_legs, [3.0, 0.5, 0.0], [0.0, 0.0, 0.0]);
+    let left_haunch = child_pose(left_hind, [0.0, -0.5, 0.0], [0.0, -0.3927, 0.0]);
+    vec![
+        posed_part(body, vec![vbox(0.0, 0.0, -4.0, -6.0, -9.0, 8.0, 6.0, 10.0)], Anim::None),
+        posed_part(tail, vec![vbox(20.0, 16.0, -2.0, -3.0084, -1.0125, 4.0, 4.0, 4.0)], Anim::None),
+        posed_part(head, vec![vbox(0.0, 16.0, -2.5, -3.0, -4.0, 5.0, 5.0, 5.0)], Anim::Head),
+        posed_part(left_ear, vec![vbox(32.0, 0.0, -1.0, -4.2929, -0.1213, 2.0, 5.0, 1.0)], Anim::None),
+        posed_part(right_ear, vec![vbox(26.0, 0.0, -1.0, -4.2929, -0.1213, 2.0, 5.0, 1.0)], Anim::None),
+        posed_part(right_front, vec![vbox(36.0, 18.0, -0.9, -1.0, -0.9, 2.0, 4.0, 2.0)], Anim::None),
+        posed_part(left_front, vec![vbox(44.0, 18.0, -1.0, -1.0, -1.0, 2.0, 4.0, 2.0)], Anim::None),
+        posed_part(right_haunch, vec![vbox(20.0, 24.0, -1.0, 0.0, -5.0, 2.0, 1.0, 6.0)], Anim::None),
+        posed_part(left_haunch, vec![vbox(36.0, 24.0, -1.0, 0.0, -5.0, 2.0, 1.0, 6.0)], Anim::None),
+    ]
+}
+
+fn dolphin_parts() -> Vec<Part> {
+    let body = root_pose([0.0, 22.0, -5.0], [0.0, 0.0, 0.0]);
+    let back_fin = child_pose(body, [0.0, 0.0, 0.0], [1.0471976, 0.0, 0.0]);
+    let left_fin = child_pose(body, [2.0, -2.0, 4.0], [1.0471976, 0.0, 2.0943952]);
+    let right_fin = child_pose(body, [-2.0, -2.0, 4.0], [1.0471976, 0.0, -2.0943952]);
+    let tail = child_pose(body, [0.0, -2.5, 11.0], [-0.10471976, 0.0, 0.0]);
+    let tail_fin = child_pose(tail, [0.0, 0.0, 9.0], [0.0, 0.0, 0.0]);
+    let head = child_pose(body, [0.0, -4.0, -3.0], [0.0, 0.0, 0.0]);
+    let nose = child_pose(head, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+    vec![
+        posed_part(body, vec![vbox(22.0, 0.0, -4.0, -7.0, 0.0, 8.0, 7.0, 13.0)], Anim::None),
+        posed_part(back_fin, vec![vbox(51.0, 0.0, -0.5, 0.0, 8.0, 1.0, 4.0, 5.0)], Anim::None),
+        posed_part(left_fin, vec![vboxm(48.0, 20.0, -0.5, -4.0, 0.0, 1.0, 4.0, 7.0)], Anim::None),
+        posed_part(right_fin, vec![vbox(48.0, 20.0, -0.5, -4.0, 0.0, 1.0, 4.0, 7.0)], Anim::None),
+        posed_part(tail, vec![vbox(0.0, 19.0, -2.0, -2.5, 0.0, 4.0, 5.0, 11.0)], Anim::None),
+        posed_part(tail_fin, vec![vbox(19.0, 20.0, -5.0, -0.5, 0.0, 10.0, 1.0, 6.0)], Anim::None),
+        posed_part(head, vec![vbox(0.0, 0.0, -4.0, -3.0, -3.0, 8.0, 7.0, 6.0)], Anim::None),
+        posed_part(nose, vec![vbox(0.0, 13.0, -1.0, 2.0, -7.0, 2.0, 2.0, 4.0)], Anim::None),
+    ]
+}
+
+fn hoglin_parts() -> Vec<Part> {
+    let body = root_pose([0.0, 7.0, 0.0], [0.0, 0.0, 0.0]);
+    let mane = child_pose(body, [0.0, -14.0, -7.0], [0.0, 0.0, 0.0]);
+    let head = root_pose([0.0, 2.0, -12.0], [0.87266463, 0.0, 0.0]);
+    let right_ear = child_pose(head, [-6.0, -2.0, -3.0], [0.0, 0.0, -0.6981317]);
+    let left_ear = child_pose(head, [6.0, -2.0, -3.0], [0.0, 0.0, 0.6981317]);
+    let right_horn = child_pose(head, [-7.0, 2.0, -12.0], [0.0, 0.0, 0.0]);
+    let left_horn = child_pose(head, [7.0, 2.0, -12.0], [0.0, 0.0, 0.0]);
+    let rfl = root_pose([-4.0, 10.0, -8.5], [0.0, 0.0, 0.0]);
+    let lfl = root_pose([4.0, 10.0, -8.5], [0.0, 0.0, 0.0]);
+    let rhl = root_pose([-5.0, 13.0, 10.0], [0.0, 0.0, 0.0]);
+    let lhl = root_pose([5.0, 13.0, 10.0], [0.0, 0.0, 0.0]);
+    vec![
+        posed_part(body, vec![vbox(1.0, 1.0, -8.0, -7.0, -13.0, 16.0, 14.0, 26.0)], Anim::None),
+        // mane: zero-width plane inflated by 0.001
+        posed_part(mane, vec![vbox(90.0, 33.0, -0.001, -0.001, -9.001, 0.002, 10.002, 19.002)], Anim::None),
+        posed_part(head, vec![vbox(61.0, 1.0, -7.0, -3.0, -19.0, 14.0, 6.0, 19.0)], Anim::Head),
+        posed_part(right_ear, vec![vbox(1.0, 1.0, -6.0, -1.0, -2.0, 6.0, 1.0, 4.0)], Anim::None),
+        posed_part(left_ear, vec![vbox(1.0, 6.0, 0.0, -1.0, -2.0, 6.0, 1.0, 4.0)], Anim::None),
+        posed_part(right_horn, vec![vbox(10.0, 13.0, -1.0, -11.0, -1.0, 2.0, 11.0, 2.0)], Anim::None),
+        posed_part(left_horn, vec![vbox(1.0, 13.0, -1.0, -11.0, -1.0, 2.0, 11.0, 2.0)], Anim::None),
+        posed_part(rfl, vec![vbox(66.0, 42.0, -3.0, 0.0, -3.0, 6.0, 14.0, 6.0)], Anim::Limb { phase: 0.0 }),
+        posed_part(lfl, vec![vbox(41.0, 42.0, -3.0, 0.0, -3.0, 6.0, 14.0, 6.0)], Anim::Limb { phase: PI }),
+        posed_part(rhl, vec![vbox(21.0, 45.0, -2.5, 0.0, -2.5, 5.0, 11.0, 5.0)], Anim::Limb { phase: PI }),
+        posed_part(lhl, vec![vbox(0.0, 45.0, -2.5, 0.0, -2.5, 5.0, 11.0, 5.0)], Anim::Limb { phase: 0.0 }),
+    ]
+}
+
+fn phantom_parts() -> Vec<Part> {
+    let body = root_pose([0.0, 0.0, 0.0], [-0.1, 0.0, 0.0]);
+    let tail_base = child_pose(body, [0.0, -2.0, 1.0], [0.0, 0.0, 0.0]);
+    let tail_tip = child_pose(tail_base, [0.0, 0.5, 6.0], [0.0, 0.0, 0.0]);
+    let lwb = child_pose(body, [2.0, -2.0, -8.0], [0.0, 0.0, 0.1]);
+    let lwt = child_pose(lwb, [6.0, 0.0, 0.0], [0.0, 0.0, 0.1]);
+    let rwb = child_pose(body, [-3.0, -2.0, -8.0], [0.0, 0.0, -0.1]);
+    let rwt = child_pose(rwb, [-6.0, 0.0, 0.0], [0.0, 0.0, -0.1]);
+    let head = child_pose(body, [0.0, 1.0, -7.0], [0.2, 0.0, 0.0]);
+    vec![
+        posed_part(body, vec![vbox(0.0, 8.0, -3.0, -2.0, -8.0, 5.0, 3.0, 9.0)], Anim::None),
+        posed_part(tail_base, vec![vbox(3.0, 20.0, -2.0, 0.0, 0.0, 3.0, 2.0, 6.0)], Anim::None),
+        posed_part(tail_tip, vec![vbox(4.0, 29.0, -1.0, 0.0, 0.0, 1.0, 1.0, 6.0)], Anim::None),
+        posed_part(lwb, vec![vbox(23.0, 12.0, 0.0, 0.0, 0.0, 6.0, 2.0, 9.0)], Anim::None),
+        posed_part(lwt, vec![vbox(16.0, 24.0, 0.0, 0.0, 0.0, 13.0, 1.0, 9.0)], Anim::None),
+        posed_part(rwb, vec![vboxm(23.0, 12.0, -6.0, 0.0, 0.0, 6.0, 2.0, 9.0)], Anim::None),
+        posed_part(rwt, vec![vboxm(16.0, 24.0, -13.0, 0.0, 0.0, 13.0, 1.0, 9.0)], Anim::None),
+        posed_part(head, vec![vbox(0.0, 0.0, -4.0, -2.0, -5.0, 7.0, 3.0, 5.0)], Anim::Head),
+    ]
 }
 
 fn camel_parts() -> Vec<Part> {
@@ -988,6 +1087,11 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:warden" => ("entity/warden/warden", warden_parts()),
         "minecraft:breeze" => ("entity/breeze/breeze", breeze_parts()),
         "minecraft:ravager" => ("entity/illager/ravager", ravager_parts()),
+        "minecraft:rabbit" => ("entity/rabbit/rabbit_white", rabbit_parts()),
+        "minecraft:dolphin" => ("entity/dolphin/dolphin", dolphin_parts()),
+        "minecraft:hoglin" => ("entity/hoglin/hoglin", hoglin_parts()),
+        "minecraft:zoglin" => ("entity/hoglin/zoglin", hoglin_parts()),
+        "minecraft:phantom" => ("entity/phantom/phantom", phantom_parts()),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
@@ -1513,6 +1617,71 @@ fn rotate_local(p: [f32; 3], rot: [f32; 3]) -> [f32; 3] {
     [x, y, z]
 }
 
+type Mat3 = [[f32; 3]; 3];
+
+fn mat_mul(a: Mat3, b: Mat3) -> Mat3 {
+    let mut m = [[0.0f32; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            m[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+    m
+}
+
+fn mat_vec(m: Mat3, v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Rotation matrix matching `rotate_local` (X, then Y, then Z in model space).
+fn rot_matrix(rot: [f32; 3]) -> Mat3 {
+    let (sx, cx) = rot[0].sin_cos();
+    let (sy, cy) = rot[1].sin_cos();
+    let (sz, cz) = rot[2].sin_cos();
+    [
+        [cz * cy, -cz * sy * sx - sz * cx, -cz * sy * cx + sz * sx],
+        [sz * cy, -sz * sy * sx + cz * cx, -sz * sy * cx - cz * sx],
+        [sy, cy * sx, cy * cx],
+    ]
+}
+
+fn euler_from_matrix(m: Mat3) -> [f32; 3] {
+    let b = m[2][0].clamp(-1.0, 1.0).asin();
+    let a = (-m[2][1]).atan2(m[2][2]);
+    let c = m[1][0].atan2(m[0][0]);
+    [a, b, c]
+}
+
+/// Root pose from vanilla y-down model coordinates: pivot (van_x, 24 - van_y, -van_z).
+fn root_pose(pivot_van: [f32; 3], rot_van: [f32; 3]) -> ([f32; 3], Mat3) {
+    ([pivot_van[0], 24.0 - pivot_van[1], -pivot_van[2]], rot_matrix([rot_van[0], rot_van[1], -rot_van[2]]))
+}
+
+/// Child pose: rotate the vanilla offset by the parent's rotation and compose rotations.
+fn child_pose(parent: ([f32; 3], Mat3), offset_van: [f32; 3], rot_van: [f32; 3]) -> ([f32; 3], Mat3) {
+    let off = [offset_van[0], -offset_van[1], -offset_van[2]];
+    let d = mat_vec(parent.1, off);
+    let pivot = [parent.0[0] + d[0], parent.0[1] + d[1], parent.0[2] + d[2]];
+    let rot = mat_mul(parent.1, rot_matrix([rot_van[0], rot_van[1], -rot_van[2]]));
+    (pivot, rot)
+}
+
+/// Vanilla `addBox(bx, by, bz, w, h, d)` relative to a part pivot, in vanilla y-down coordinates.
+fn vbox(u: f32, v: f32, bx_: f32, by: f32, bz: f32, w: f32, h: f32, d: f32) -> PartBox {
+    bx(u, v, bx_, -(by + h), -(bz + d), w, h, d)
+}
+fn vboxm(u: f32, v: f32, bx_: f32, by: f32, bz: f32, w: f32, h: f32, d: f32) -> PartBox {
+    PartBox { mirror: true, ..vbox(u, v, bx_, by, bz, w, h, d) }
+}
+
+fn posed_part(pose: ([f32; 3], Mat3), boxes: Vec<PartBox>, anim: Anim) -> Part {
+    part_rot(pose.0, euler_from_matrix(pose.1), boxes, anim)
+}
+
 /// Rotation in JOML's right-handed convention (X, then Y, then Z applied as Rx*Ry*Rz).
 fn rotate_joml(mut p: [f32; 3], angles: [f32; 3]) -> [f32; 3] {
     let (s, c) = angles[2].sin_cos();
@@ -1868,7 +2037,7 @@ mod tests {
 
     #[test]
     fn enderman_bee_wolf_and_fox_models_build() {
-        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11), ("minecraft:shulker", 3), ("minecraft:allay", 7), ("minecraft:axolotl", 11), ("minecraft:goat", 12), ("minecraft:panda", 9), ("minecraft:polar_bear", 10), ("minecraft:camel", 12), ("minecraft:armor_stand", 10), ("minecraft:strider", 9), ("minecraft:warden", 10), ("minecraft:breeze", 5), ("minecraft:ravager", 12)] {
+        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11), ("minecraft:shulker", 3), ("minecraft:allay", 7), ("minecraft:axolotl", 11), ("minecraft:goat", 12), ("minecraft:panda", 9), ("minecraft:polar_bear", 10), ("minecraft:camel", 12), ("minecraft:armor_stand", 10), ("minecraft:strider", 9), ("minecraft:warden", 10), ("minecraft:breeze", 5), ("minecraft:ravager", 12), ("minecraft:rabbit", 9), ("minecraft:dolphin", 8), ("minecraft:hoglin", 11), ("minecraft:zoglin", 11), ("minecraft:phantom", 8)] {
             let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
             let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
             assert_eq!(count, boxes, "{kind} box count");
