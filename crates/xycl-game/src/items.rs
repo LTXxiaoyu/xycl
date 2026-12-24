@@ -186,6 +186,18 @@ fn read_component_value(r: &mut Reader<'_>, type_id: i32, stack: &mut ItemStack,
             }
             let _resolved = r.read_bool()?;
         }
+        // banner_patterns: BannerPatternLayers (list of (Holder<BannerPattern>, DyeColor))
+        75 => {
+            for _ in 0..read_count(r)? {
+                let holder = r.read_varint()?;
+                if holder == 0 {
+                    // Inline holder: BannerPattern.DIRECT_STREAM_CODEC = Identifier + translation key.
+                    let _asset = r.read_utf(32767)?;
+                    let _translation = r.read_utf(32767)?;
+                }
+                let _color = r.read_varint()?;
+            }
+        }
         // block_state: map<String, String>
         79 => {
             for _ in 0..read_count(r)? { let _ = r.read_utf(32767)?; let _ = r.read_utf(32767)?; }
@@ -293,6 +305,21 @@ mod tests {
         let mut r = Reader::new(&bytes);
         let err = read_item_stack(&mut r).unwrap_err().to_string();
         assert!(err.contains("unsupported item component 80"), "{err}");
+    }
+
+    #[test]
+    fn banner_patterns_component_decodes() {
+        let mut w = Writer::new();
+        w.varint(1); w.varint(1); w.varint(1); w.varint(0);
+        // banner_patterns (75): two layers, first a registry holder (id 6 -> varint 7), second inline (varint 0 + id + key)
+        w.varint(75); w.varint(2);
+        w.varint(7); w.varint(14);
+        w.varint(0); w.utf("creeper"); w.utf("block.minecraft.banner.creeper"); w.varint(15);
+        let bytes = w.into_vec();
+        let mut r = Reader::new(&bytes);
+        let s = read_item_stack(&mut r).unwrap();
+        assert_eq!(s.item_id, 1);
+        assert_eq!(r.remaining(), 0);
     }
 
     #[test]

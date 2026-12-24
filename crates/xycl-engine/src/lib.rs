@@ -1,4 +1,5 @@
 //! 原生 26.4 客户端运行时：连接服务器、维护世界、上传网格并在 iOS CAMetalLayer 上渲染。
+#![recursion_limit = "256"]
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -59,6 +60,18 @@ struct Status {
     effects: Vec<(String, i32, i32)>,
     /// Item cooldown groups: (group id, remaining ticks).
     cooldowns: Vec<(String, i32)>,
+    /// Sign editor requested by the server: (position, front side).
+    sign_editor: Option<([i32; 3], bool)>,
+    /// Interaction hand of an opened book editor.
+    open_book: Option<i32>,
+    difficulty: i32,
+    difficulty_locked: bool,
+    in_combat: bool,
+    simulation_distance: i32,
+    title_times: [i32; 3],
+    camera_entity: Option<i32>,
+    server_motd: String,
+    spawn_position: Option<([i32; 3], f32, f32)>,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -105,6 +118,16 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     sidebar: None,
     effects: Vec::new(),
     cooldowns: Vec::new(),
+    sign_editor: None,
+    open_book: None,
+    difficulty: 2,
+    difficulty_locked: false,
+    in_combat: false,
+    simulation_distance: 10,
+    title_times: [20, 60, 20],
+    camera_entity: None,
+    server_motd: String::new(),
+    spawn_position: None,
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -305,6 +328,10 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
 
 /// 待发送的聊天/命令文本（UI 线程写入，游戏线程发送）。
 static CHAT_QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Pending edited sign lines submitted from the host UI, sent on the next loop tick.
+static SIGN_QUEUE: Mutex<Option<[String; 4]>> = Mutex::new(None);
+/// Set when the host cancelled the sign editor; clears the pending editor without sending.
+static SIGN_CANCEL: AtomicBool = AtomicBool::new(false);
 
 /// 待应用的快捷栏选择（UI 线程写入，游戏线程处理）。
 static SLOT_QUEUE: Mutex<Option<i32>> = Mutex::new(None);
@@ -794,6 +821,18 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 return Err(format!("关闭容器失败: {e}"));
             }
         }
+        if SIGN_CANCEL.swap(false, Ordering::SeqCst) {
+            client.clear_sign_editor();
+        }
+        if let Ok(mut queue) = SIGN_QUEUE.lock() {
+            if let Some(lines) = queue.take() {
+                if let Some((pos, front)) = client.sign_editor() {
+                    if let Err(e) = client.sign_update(pos, lines, front) {
+                        return Err(format!("发送告示牌文本失败: {e}"));
+                    }
+                }
+            }
+        }
         let count = client.chunks_received();
         // Queue server sound events for playback by the host (WAV paths are cached per asset hash).
         for stop in client.take_stop_sounds() {
@@ -879,6 +918,24 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.effects != effects { s.effects = effects; }
                 let cooldowns = client.cooldowns().to_vec();
                 if s.cooldowns != cooldowns { s.cooldowns = cooldowns; }
+                let sign_editor = client.sign_editor();
+                if s.sign_editor != sign_editor { s.sign_editor = sign_editor; }
+                let open_book = client.open_book();
+                if s.open_book != open_book { s.open_book = open_book; }
+                let (difficulty, locked) = client.difficulty();
+                if s.difficulty != difficulty { s.difficulty = difficulty; }
+                if s.difficulty_locked != locked { s.difficulty_locked = locked; }
+                let in_combat = client.in_combat();
+                if s.in_combat != in_combat { s.in_combat = in_combat; }
+                let simulation_distance = client.simulation_distance();
+                if s.simulation_distance != simulation_distance { s.simulation_distance = simulation_distance; }
+                let title_times = client.title_times();
+                if s.title_times != title_times { s.title_times = title_times; }
+                let camera_entity = client.camera_entity();
+                if s.camera_entity != camera_entity { s.camera_entity = camera_entity; }
+                let spawn_position = client.spawn_position();
+                if s.spawn_position != spawn_position { s.spawn_position = spawn_position; }
+                if s.server_motd != client.server_motd() { s.server_motd = client.server_motd().to_string(); }
             });
         }
         pending_dirty.extend(client.drain_dirty_chunks());
@@ -1937,6 +1994,9 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (effects, cooldowns) = STATUS.lock().map(|s| (s.effects.clone(), s.cooldowns.clone())).unwrap_or_default();
     let effects_json: Vec<serde_json::Value> = effects.iter().map(|(name, amplifier, duration)| serde_json::json!({"name": name, "amplifier": amplifier, "duration": duration})).collect();
     let cooldowns_json: Vec<serde_json::Value> = cooldowns.iter().map(|(group, ticks)| serde_json::json!({"group": group, "ticks": ticks})).collect();
+    let (sign_editor, open_book, difficulty, difficulty_locked, in_combat, simulation_distance, title_times, camera_entity, server_motd, spawn_position) = STATUS.lock().map(|s| (s.sign_editor, s.open_book, s.difficulty, s.difficulty_locked, s.in_combat, s.simulation_distance, s.title_times, s.camera_entity, s.server_motd.clone(), s.spawn_position)).unwrap_or((None, None, 2, false, false, 10, [20, 60, 20], None, String::new(), None));
+    let sign_editor_json: Option<serde_json::Value> = sign_editor.map(|(pos, front)| serde_json::json!({"x": pos[0], "y": pos[1], "z": pos[2], "front": front}));
+    let spawn_position_json: Option<serde_json::Value> = spawn_position.map(|(pos, yaw, pitch)| serde_json::json!({"x": pos[0], "y": pos[1], "z": pos[2], "yaw": yaw, "pitch": pitch}));
     let (tab_header, tab_footer, tab_players, sidebar) = STATUS.lock().map(|s| (s.tab_header.clone(), s.tab_footer.clone(), s.tab_players.clone(), s.sidebar.clone())).unwrap_or_default();
     let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency)| serde_json::json!({"name": name, "latency": latency})).collect();
     let sidebar_json: Option<serde_json::Value> = sidebar.map(|(title, rows)| {
@@ -1976,6 +2036,16 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "sidebar": sidebar_json,
         "effects": effects_json,
         "cooldowns": cooldowns_json,
+        "signEditor": sign_editor_json,
+        "openBook": open_book,
+        "difficulty": difficulty,
+        "difficultyLocked": difficulty_locked,
+        "inCombat": in_combat,
+        "simulationDistance": simulation_distance,
+        "titleTimes": title_times,
+        "cameraEntity": camera_entity,
+        "serverMotd": server_motd,
+        "spawnPosition": spawn_position_json,
     })
     .to_string())
 }
@@ -2008,6 +2078,24 @@ pub extern "C" fn xycl_game_chat(text: *const c_char) {
             queue.push(message);
         }
     }
+}
+
+/// 提交告示牌编辑文本（4 行，空字符串表示留空）；仅当服务端正在请求编辑告示牌时生效。
+#[no_mangle]
+pub extern "C" fn xycl_game_sign_update(l0: *const c_char, l1: *const c_char, l2: *const c_char, l3: *const c_char) {
+    let read = |p: *const c_char| -> String {
+        if p.is_null() { return String::new(); }
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().chars().take(384).collect()
+    };
+    if let Ok(mut queue) = SIGN_QUEUE.lock() {
+        *queue = Some([read(l0), read(l1), read(l2), read(l3)]);
+    }
+}
+
+/// 取消当前告示牌编辑（不发送内容）。
+#[no_mangle]
+pub extern "C" fn xycl_game_sign_cancel() {
+    SIGN_CANCEL.store(true, Ordering::SeqCst);
 }
 
 /// 选择快捷栏格子（0..=8）。

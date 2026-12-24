@@ -11,6 +11,8 @@ extern void xycl_game_chat(const char *text);
 extern void xycl_game_select_slot(int32_t slot);
 extern void xycl_game_click(int32_t slot, int32_t button, int32_t mode);
 extern void xycl_game_close_screen(void);
+extern void xycl_game_sign_update(const char *l0, const char *l1, const char *l2, const char *l3);
+extern void xycl_game_sign_cancel(void);
 extern void xycl_game_free_string(char *ptr);
 
 static const CGFloat kJoystickSize = 132.0;
@@ -197,6 +199,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 @property (nonatomic, copy) NSDictionary *containerScreen;
 @property (nonatomic, assign) NSInteger containerMode;
 @property (nonatomic, assign) BOOL showInventory;
+@property (nonatomic, assign) BOOL signPrompting;
 @property (nonatomic, strong) UIView *bagButton;
 @property (nonatomic, strong) UIView *exitButton;
 @property (nonatomic, strong) UIView *tabButton;
@@ -303,6 +306,40 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     if ([v isKindOfClass:[NSString class]]) self.hud.tabFooter = v;
     v = status[@"tabPlayers"];
     if ([v isKindOfClass:[NSArray class]]) self.hud.tabPlayers = v;
+    v = status[@"signEditor"];
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        if (!self.signPrompting) {
+            self.signPrompting = YES;
+            [self promptSignEditor];
+        }
+    } else if (v == nil || v == (id)[NSNull null]) {
+        self.signPrompting = NO;
+    }
+}
+
+- (void)promptSignEditor {
+    UIResponder *responder = self.nextResponder;
+    while (responder && ![responder isKindOfClass:[UIViewController class]]) responder = responder.nextResponder;
+    UIViewController *controller = (UIViewController *)responder;
+    if (!controller || controller.presentedViewController) { self.signPrompting = NO; return; }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"编辑告示牌" message:@"每行最多 15 个字" preferredStyle:UIAlertControllerStyleAlert];
+    for (int i = 0; i < 4; i++) {
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            field.autocorrectionType = UITextAutocorrectionTypeNo;
+            field.placeholder = [NSString stringWithFormat:@"第 %d 行", i + 1];
+        }];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        xycl_game_sign_cancel();
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"完成" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        for (UITextField *field in alert.textFields) [lines addObject:field.text ?: @""];
+        while (lines.count < 4) [lines addObject:@""];
+        xycl_game_sign_update(lines[0].UTF8String, lines[1].UTF8String, lines[2].UTF8String, lines[3].UTF8String);
+    }]];
+    [controller presentViewController:alert animated:YES completion:nil];
 }
 
 /// Plays sound events queued by the engine (pre-decoded WAV files, one AVAudioPlayer each).

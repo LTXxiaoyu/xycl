@@ -56,6 +56,26 @@ const CB_PLAY_ADD_ENTITY: i32 = 1;
 const CB_PLAY_EXPLODE: i32 = 37;
 const CB_PLAY_LEVEL_EVENT: i32 = 48;
 const CB_PLAY_COOLDOWN: i32 = 23;
+const CB_PLAY_CHANGE_DIFFICULTY: i32 = 11;
+const CB_PLAY_DELETE_CHAT: i32 = 32;
+const CB_PLAY_DISGUISED_CHAT: i32 = 34;
+const CB_PLAY_ADD_TRANSIENT_BLOCK: i32 = 38;
+const CB_PLAY_MOVE_VEHICLE: i32 = 59;
+const CB_PLAY_OPEN_BOOK: i32 = 60;
+const CB_PLAY_OPEN_SIGN_EDITOR: i32 = 62;
+const CB_PLAY_PONG_RESPONSE: i32 = 64;
+const CB_PLAY_PLAYER_COMBAT_END: i32 = 68;
+const CB_PLAY_PLAYER_COMBAT_ENTER: i32 = 69;
+const CB_PLAY_PLAYER_LOOK_AT: i32 = 73;
+const CB_PLAY_SERVER_DATA: i32 = 89;
+const CB_PLAY_SET_CAMERA: i32 = 96;
+const CB_PLAY_SET_DEFAULT_SPAWN_POSITION: i32 = 100;
+const CB_PLAY_SET_ENTITY_LINK: i32 = 103;
+const CB_PLAY_SET_PASSENGERS: i32 = 110;
+const CB_PLAY_SET_SIMULATION_DISTANCE: i32 = 114;
+const CB_PLAY_SET_TITLES_ANIMATION: i32 = 118;
+const CB_PLAY_SWING_ANIMATION: i32 = 124;
+const CB_PLAY_PROJECTILE_POWER: i32 = 139;
 const CB_PLAY_HURT_ANIMATION: i32 = 44;
 const CB_PLAY_PLAYER_ROTATION: i32 = 75;
 const CB_PLAY_REMOVE_MOB_EFFECT: i32 = 80;
@@ -149,6 +169,7 @@ const SB_PLAY_PLAYER_INPUT: i32 = 43;
 const SB_PLAY_PLAYER_LOADED: i32 = 44;
 const SB_PLAY_PONG: i32 = 45;
 const SB_PLAY_CONFIGURATION_ACKNOWLEDGED: i32 = 16;
+const SB_PLAY_SIGN_UPDATE: i32 = 62;
 
 pub const TICK_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -309,6 +330,27 @@ pub struct GameClient {
     open_container: Option<OpenContainer>,
     tab: crate::tablist::TabList,
     scoreboard: crate::scoreboard::Scoreboard,
+    /// Open sign editor from the server: (block position, front side).
+    sign_editor: Option<([i32; 3], bool)>,
+    /// Interaction hand of an opened book editor (0 main, 1 offhand).
+    open_book: Option<i32>,
+    /// Server difficulty (0 peaceful .. 3 hard) and whether it is locked.
+    difficulty: i32,
+    difficulty_locked: bool,
+    /// Whether the server currently reports the player as in combat.
+    in_combat: bool,
+    /// Simulation distance sent by the server.
+    simulation_distance: i32,
+    /// Title animation timings: (fade in, stay, fade out) in ticks.
+    title_times: [i32; 3],
+    /// Camera entity id override set by the server.
+    camera_entity: Option<i32>,
+    /// MOTD string from the server data packet.
+    server_motd: String,
+    /// World default spawn: (block position, yaw, pitch).
+    spawn_position: Option<([i32; 3], f32, f32)>,
+    /// Server-provided transient block overrides (position -> block state id).
+    transient_blocks: std::collections::HashMap<[i32; 3], u32>,
 }
 
 impl GameClient {
@@ -407,6 +449,17 @@ impl GameClient {
             open_container: None,
             tab: Default::default(),
             scoreboard: Default::default(),
+            sign_editor: None,
+            open_book: None,
+            difficulty: 2,
+            difficulty_locked: false,
+            in_combat: false,
+            simulation_distance: 10,
+            title_times: [20, 60, 20],
+            camera_entity: None,
+            server_motd: String::new(),
+            spawn_position: None,
+            transient_blocks: std::collections::HashMap::new(),
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -472,6 +525,19 @@ impl GameClient {
     pub fn effects(&self) -> &[(String, i32, i32, u8)] { &self.effects }
     /// Active item cooldown groups: (group id, remaining ticks).
     pub fn cooldowns(&self) -> &[(String, i32)] { &self.cooldowns }
+    /// Pending sign editor, if the server asked us to edit a sign.
+    pub fn sign_editor(&self) -> Option<([i32; 3], bool)> { self.sign_editor }
+    /// Interaction hand of an opened book editor.
+    pub fn open_book(&self) -> Option<i32> { self.open_book }
+    /// Server difficulty (0..3) and lock flag.
+    pub fn difficulty(&self) -> (i32, bool) { (self.difficulty, self.difficulty_locked) }
+    pub fn in_combat(&self) -> bool { self.in_combat }
+    pub fn simulation_distance(&self) -> i32 { self.simulation_distance }
+    pub fn title_times(&self) -> [i32; 3] { self.title_times }
+    pub fn camera_entity(&self) -> Option<i32> { self.camera_entity }
+    pub fn server_motd(&self) -> &str { &self.server_motd }
+    pub fn spawn_position(&self) -> Option<([i32; 3], f32, f32)> { self.spawn_position }
+    pub fn transient_blocks(&self) -> &std::collections::HashMap<[i32; 3], u32> { &self.transient_blocks }
 
     /// Take the buffered sound events received since the last call.
     pub fn take_sounds(&mut self) -> Vec<SoundEvent> { self.sounds.drain(..).collect() }
@@ -581,6 +647,23 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         let mut w = Writer::new();
         w.varint(0);
         self.conn.send_packet(SB_PLAY_CLIENT_COMMAND, &w.into_vec())
+    }
+    /// Dismiss the pending sign editor without sending anything (player cancelled).
+    pub fn clear_sign_editor(&mut self) { self.sign_editor = None; }
+    /// Submit edited sign text (ServerboundSignUpdate): position, four lines and the side.
+    pub fn sign_update(&mut self, pos: [i32; 3], lines: [String; 4], front: bool) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("sign update can only be sent in play state".into()));
+        }
+        let mut w = Writer::new();
+        w.i64(block_pos_long(pos));
+        for line in &lines {
+            if line.len() > 384 { return Err(Error::Protocol("sign line too long".into())); }
+            w.utf(line);
+        }
+        w.varint(if front { 1 } else { 0 });
+        self.sign_editor = None;
+        self.conn.send_packet(SB_PLAY_SIGN_UPDATE, &w.into_vec())
     }
 
     /// Select a hotbar slot (0..=8) by sending `ServerboundSetCarriedItem`.
@@ -980,7 +1063,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
             State::Configuration => self.handle_configuration(id, &mut r),
             State::Play => self.handle_play(id, &mut r),
         }
-        .map_err(|e| Error::Protocol(format!("state={:?} id={id} len={}: {e}", self.state, body.len())))
+        .map_err(|e| { if std::env::var("XYCL_DEBUG_HEX").is_ok() { eprintln!("PKT id={id} hex={}", body.iter().map(|b| format!("{b:02x}")).collect::<String>()); } Error::Protocol(format!("state={:?} id={id} len={}: {e}", self.state, body.len())) })
     }
 
     fn handle_login(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {
@@ -1272,6 +1355,138 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 let duration = r.read_varint()?;
                 self.cooldowns.retain(|c| c.0 != group);
                 if duration > 0 { self.cooldowns.push((group, duration)); }
+                Ok(())
+            }
+            CB_PLAY_CHANGE_DIFFICULTY => {
+                self.difficulty = r.read_varint()?;
+                self.difficulty_locked = r.read_bool()?;
+                self.log(&format!("difficulty={} locked={}", self.difficulty, self.difficulty_locked));
+                Ok(())
+            }
+            CB_PLAY_DELETE_CHAT => {
+                // MessageSignature.Packed: id+1 (0 means a full 256-byte signature follows).
+                let packed = r.read_varint()?;
+                if packed == 0 { let _signature = r.read_bytes(256)?; }
+                Ok(())
+            }
+            CB_PLAY_DISGUISED_CHAT => {
+                let message = read_component(r)?;
+                let _chat_type = r.read_varint()?;
+                let name = read_component(r)?;
+                let _target = if r.read_bool()? { Some(read_component(r)?) } else { None };
+                let text = if name.is_empty() { message } else { format!("{name}: {message}") };
+                self.chat.push_back(text);
+                while self.chat.len() > 50 { self.chat.pop_front(); }
+                Ok(())
+            }
+            CB_PLAY_ADD_TRANSIENT_BLOCK => {
+                let packed = r.read_i64()?;
+                let state = r.read_varint()? as u32;
+                self.transient_blocks.insert(unpack_block_pos(packed), state);
+                Ok(())
+            }
+            CB_PLAY_MOVE_VEHICLE => {
+                let _x = r.read_f64()?; let _y = r.read_f64()?; let _z = r.read_f64()?;
+                let _yaw = r.read_f32()?; let _pitch = r.read_f32()?;
+                Ok(())
+            }
+            CB_PLAY_OPEN_BOOK => {
+                self.open_book = Some(r.read_varint()?);
+                self.log(&format!("open book hand={:?}", self.open_book));
+                Ok(())
+            }
+            CB_PLAY_OPEN_SIGN_EDITOR => {
+                let packed = r.read_i64()?;
+                let slot = r.read_varint()?;
+                let pos = unpack_block_pos(packed);
+                self.sign_editor = Some((pos, slot == 1));
+                self.log(&format!("open sign editor pos={pos:?} front={}", slot == 1));
+                Ok(())
+            }
+            CB_PLAY_PONG_RESPONSE => {
+                let _time = r.read_i64()?;
+                Ok(())
+            }
+            CB_PLAY_PLAYER_COMBAT_END => {
+                let _duration = r.read_varint()?;
+                self.in_combat = false;
+                Ok(())
+            }
+            CB_PLAY_PLAYER_COMBAT_ENTER => {
+                self.in_combat = true;
+                Ok(())
+            }
+            CB_PLAY_PLAYER_LOOK_AT => {
+                let _from = r.read_varint()?;
+                let _x = r.read_f64()?; let _y = r.read_f64()?; let _z = r.read_f64()?;
+                if r.read_bool()? {
+                    let _entity = r.read_varint()?;
+                    let _to = r.read_varint()?;
+                }
+                Ok(())
+            }
+            CB_PLAY_SERVER_DATA => {
+                let motd = read_component(r)?;
+                let icon = if r.read_bool()? { Some(r.read_byte_array(1 << 20)?) } else { None };
+                self.server_motd = motd;
+                self.log(&format!("server data motd={} icon_bytes={}", self.server_motd, icon.map(|b| b.len()).unwrap_or(0)));
+                Ok(())
+            }
+            CB_PLAY_SET_CAMERA => {
+                self.camera_entity = Some(r.read_varint()?);
+                Ok(())
+            }
+            CB_PLAY_SET_DEFAULT_SPAWN_POSITION => {
+                let dimension = r.read_utf(32767)?;
+                let packed = r.read_i64()?;
+                let yaw = r.read_f32()?;
+                let pitch = r.read_f32()?;
+                let pos = unpack_block_pos(packed);
+                self.spawn_position = Some((pos, yaw, pitch));
+                self.log(&format!("spawn position {pos:?} in {dimension} yaw={yaw} pitch={pitch}"));
+                Ok(())
+            }
+            CB_PLAY_SET_ENTITY_LINK => {
+                let source = r.read_i32()?;
+                let dest = r.read_i32()?;
+                self.log(&format!("entity link {source} -> {dest}"));
+                Ok(())
+            }
+            CB_PLAY_SET_PASSENGERS => {
+                let vehicle = r.read_varint()?;
+                let count = r.read_varint()?.max(0);
+                let mut passengers = Vec::with_capacity(count.min(64) as usize);
+                for _ in 0..count { passengers.push(r.read_varint()?); }
+                self.log(&format!("passengers vehicle={vehicle} ids={passengers:?}"));
+                Ok(())
+            }
+            CB_PLAY_SET_SIMULATION_DISTANCE => {
+                self.simulation_distance = r.read_varint()?;
+                self.log(&format!("simulation distance={}", self.simulation_distance));
+                Ok(())
+            }
+            CB_PLAY_SET_TITLES_ANIMATION => {
+                let fade_in = r.read_i32()?;
+                let stay = r.read_i32()?;
+                let fade_out = r.read_i32()?;
+                self.title_times = [fade_in, stay, fade_out];
+                Ok(())
+            }
+            CB_PLAY_SWING_ANIMATION => {
+                let entity = r.read_varint()?;
+                let hand = r.read_varint()?;
+                let _kind = r.read_varint()?;
+                let duration = r.read_varint()?;
+                if let Some(e) = self.entities.map.get_mut(&entity) {
+                    e.swing_ticks = duration.clamp(0, 255) as u8;
+                    e.swing_offhand = hand == 1;
+                }
+                Ok(())
+            }
+            CB_PLAY_PROJECTILE_POWER => {
+                let id = r.read_varint()?;
+                let power = r.read_f64()?;
+                self.log(&format!("projectile power id={id} power={power}"));
                 Ok(())
             }
             CB_PLAY_HURT_ANIMATION => {
