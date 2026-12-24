@@ -70,6 +70,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
 - 箱子开盖动画：解析 26.4 `BlockEvent`（play id 8，action 1 携带开箱玩家数），客户端按 0.1/tick 平滑开合度，`build_block_entity_mesh` 让箱盖与锁扣绕背部铰链旋转（`examples/chest_test` 离屏对比闭合/打开箱子）。
 - 双手箱：按 26.4 原版 `ChestModel` 几何渲染 left/right 半箱（15 像素宽、隐藏相邻内侧面、锁扣位于外侧边缘），使用对应的 `*_left`/`*_right` 贴图，开盖平滑为 `1-(1-open)^3` 并按原版角度绕背部铰链旋转。
 - 潜影盒：17 色潜影盒按 `ShulkerBoxModel` 几何（底座 16×8、盖子 16×12）与 `facing` 六向旋转渲染，使用 `textures/entity/shulker/shulker*.png`；开合沿用 `BlockEvent` 进度，盖子上升并绕 Y 轴旋转 270°×progress（`examples/shulker_test` 离屏验证）。
+- 头颅：骷髅、凋灵骷髅、僵尸、苦力怕、玩家头颅按原版 8×8×8 头部立方体渲染，地面 `rotation` 16 段与墙面 `facing` 四向按 `SkullBlockRenderer` 变换定位，玩家头颅叠加帽子层与默认 Steve 皮肤（`examples/skull_test` 离屏验证）；龙首、猪灵头暂未建模。
 - 服务器资源包握手：解析 26.4 `ResourcePackPush`（UUID/URL/hash/required/可选提示组件）与 `ResourcePackPop`，在配置和游戏阶段都回复 `ResourcePack` 包（ACCEPTED + SUCCESSFULLY_LOADED），避免服务端等待响应；目前仅确认握手，尚未把服务端资源包应用到渲染资源。
 - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），

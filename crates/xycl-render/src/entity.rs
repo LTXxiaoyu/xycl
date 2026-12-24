@@ -113,6 +113,11 @@ impl EntityAtlas {
             ("shulker:green", "entity/shulker/shulker_green.png"),
             ("shulker:red", "entity/shulker/shulker_red.png"),
             ("shulker:black", "entity/shulker/shulker_black.png"),
+            ("skull:skeleton", "entity/skeleton/skeleton.png"),
+            ("skull:wither_skeleton", "entity/skeleton/wither_skeleton.png"),
+            ("skull:zombie", "entity/zombie/zombie.png"),
+            ("skull:creeper", "entity/creeper/creeper.png"),
+            ("skull:player", "entity/player/wide/steve.png"),
         ] {
             let Some(bytes) = assets.read(&format!("assets/minecraft/textures/{file}")) else { continue };
             let Some((w, h, rgba)) = decode_png(&bytes) else { continue };
@@ -447,7 +452,7 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
         push_box_masked(&mut out, &lock, key, atlas, color, light, &lid_xf, hide);
             continue;
         }
-        let Some(key) = shulker_texture(block) else { continue };
+        if let Some(key) = shulker_texture(block) {
         if !atlas.has(key) { continue; }
         // Vanilla ShulkerBoxRenderer: model built in y-down pixels, rotated per facing via
         // Direction.getRotation(), with a 0.9995 scale around the block centre.
@@ -481,8 +486,61 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
         let lid = PartBox { u: 0.0, v: 0.0, ox: -8.0, oy: -4.0, oz: -8.0, w: 16.0, h: 12.0, d: 16.0, mirror: false };
         push_box(&mut out, &base, key, atlas, color, light, &xf);
         push_box(&mut out, &lid, key, atlas, color, light, &lid_xf);
+        continue;
+        }
+    let Some((key, wall)) = skull_texture(block) else { continue };
+    if !atlas.has(key) { continue; }
+    // Vanilla SkullBlockRenderer: 8x8x8 head cube (texOffs 0,0) in y-down model pixels, scaled
+    // (-1,-1,1), then placed on the floor (rotation segment) or a wall (facing offset).
+    let facing = props.get("facing").copied().unwrap_or("north");
+    let rotation = props.get("rotation").and_then(|r| r.parse::<i32>().ok()).unwrap_or(0);
+    let (yaw_deg, tx, ty, tz) = if wall {
+        let (sx, sz, yaw) = match facing {
+            "north" => (0.0, -1.0, 0.0),
+            "south" => (0.0, 1.0, 180.0),
+            "west" => (-1.0, 0.0, 270.0),
+            "east" => (1.0, 0.0, 90.0),
+            _ => (0.0, 0.0, 0.0),
+        };
+        (yaw, 0.5 - sx * 0.25, 0.25, 0.5 - sz * 0.25)
+    } else {
+        (rotation as f32 * 22.5, 0.5, 0.0, 0.5)
+    };
+    let (c, s) = (yaw_deg.to_radians().cos(), yaw_deg.to_radians().sin());
+    let light = world_light(world, [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5]);
+    let xf = |q: [f32; 3]| -> [f32; 3] {
+        // Our box keeps the face texture on +Z; vanilla skulls keep it on -Z, so mirror z here.
+        let lx = -q[0] / 16.0;
+        let ly = -q[1] / 16.0;
+        let lz = -q[2] / 16.0;
+        [x as f32 + tx + lx * c - lz * s, y as f32 + ty + ly, z as f32 + tz + lx * s + lz * c]
+    };
+    let color = [1.0, 1.0, 1.0];
+    let head = PartBox { u: 0.0, v: 0.0, ox: -4.0, oy: -8.0, oz: -4.0, w: 8.0, h: 8.0, d: 8.0, mirror: false };
+    push_box(&mut out, &head, key, atlas, color, light, &xf);
+    if key == "skull:player" {
+        let hat = PartBox { u: 32.0, v: 0.0, ox: -4.25, oy: -8.25, oz: -4.25, w: 8.5, h: 8.5, d: 8.5, mirror: false };
+        push_box(&mut out, &hat, key, atlas, color, light, &xf);
+    }
     }
     out
+}
+
+/// Head/skull block name -> (atlas texture key, is wall variant).
+fn skull_texture(block: &str) -> Option<(&'static str, bool)> {
+    match block {
+        "minecraft:skeleton_skull" => Some(("skull:skeleton", false)),
+        "minecraft:skeleton_wall_skull" => Some(("skull:skeleton", true)),
+        "minecraft:wither_skeleton_skull" => Some(("skull:wither_skeleton", false)),
+        "minecraft:wither_skeleton_wall_skull" => Some(("skull:wither_skeleton", true)),
+        "minecraft:zombie_head" => Some(("skull:zombie", false)),
+        "minecraft:zombie_wall_head" => Some(("skull:zombie", true)),
+        "minecraft:creeper_head" => Some(("skull:creeper", false)),
+        "minecraft:creeper_wall_head" => Some(("skull:creeper", true)),
+        "minecraft:player_head" => Some(("skull:player", false)),
+        "minecraft:player_wall_head" => Some(("skull:player", true)),
+        _ => None,
+    }
 }
 
 fn push_face_quad(out: &mut Vec<Vertex>, pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4], key: &str, atlas: &EntityAtlas,
@@ -781,6 +839,41 @@ mod tests {
         // Facing north: the base sits on the south half and the lid reaches over the north half.
         assert!(laid[..36].iter().all(|v| v.pos[2] >= 0.49));
         assert!(laid[36..].iter().all(|v| v.pos[2] <= 0.76));
+    }
+
+    #[test]
+    fn skull_mesh_places_ground_and_wall_heads() {
+        use xycl_game::world::{Chunk, ChunkSection, PalettedContainer};
+        let table = crate::blockstate::BlockStateTable::load();
+        let ground = table.find_state("minecraft:skeleton_skull", &[("rotation", "0")]).expect("ground skull");
+        let wall = table.find_state("minecraft:zombie_wall_head", &[("facing", "east")]).expect("wall head");
+        let mut world = World::default();
+        let mut sections = Vec::new();
+        for _ in 0..5 {
+            sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
+        }
+        world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
+        assert!(world.set_block_state(0, 0, 0, ground));
+        world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:skeleton_skull".into()))]));
+        let atlas = EntityAtlas { width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
+            ("skull:skeleton".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 }),
+            ("skull:zombie".to_string(), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
+        ].into_iter().collect() };
+        let verts = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        assert_eq!(verts.len(), 36);
+        // Floor head at rotation 0 faces north: the 8x8x8 cube sits in the lower half-block
+        // and its face (+Z model face mirrored to -Z) ends up at z=0.25.
+        assert!(verts.iter().all(|v| v.pos[1] >= -0.01 && v.pos[1] <= 0.51));
+        let min_z = verts.iter().map(|v| v.pos[2]).fold(f32::INFINITY, f32::min);
+        let max_z = verts.iter().map(|v| v.pos[2]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_z - 0.25).abs() < 1e-4 && (max_z - 0.75).abs() < 1e-4);
+        assert!(verts.iter().all(|v| v.pos[0] >= -0.01 && v.pos[0] <= 1.01));
+        // Wall head facing east shifts to the east wall (x centre 0.25) at head height.
+        assert!(world.set_block_state(0, 0, 0, wall));
+        let wall_verts = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        assert_eq!(wall_verts.len(), 36);
+        assert!(wall_verts.iter().all(|v| v.pos[0] >= -0.01 && v.pos[0] <= 0.51));
+        assert!(wall_verts.iter().all(|v| v.pos[1] >= 0.24 && v.pos[1] <= 0.76));
     }
 
     #[test]
