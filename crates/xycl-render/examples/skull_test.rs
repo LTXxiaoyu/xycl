@@ -53,12 +53,13 @@ fn main() {
     let a = place(&mut local.world, -2, gy, 3, "minecraft:skeleton_skull", ("rotation", "0"));
     let b = place(&mut local.world, -1, gy, 3, "minecraft:zombie_head", ("rotation", "4"));
     let c = place(&mut local.world, 1, gy, 3, "minecraft:player_head", ("rotation", "8"));
-    let d = place(&mut local.world, 2, gy, 3, "minecraft:creeper_head", ("rotation", "0"));
+    let d = place(&mut local.world, 2, gy, 3, "minecraft:dragon_head", ("rotation", "8"));
+    let i = place(&mut local.world, 0, gy, 3, "minecraft:piglin_head", ("rotation", "8"));
     let wall_y = gy + 1;
-    let e = place(&mut local.world, -2, wall_y, 4, "minecraft:skeleton_wall_skull", ("facing", "north"));
-    let f = place(&mut local.world, -1, wall_y, 4, "minecraft:zombie_wall_head", ("facing", "east"));
+    let e = place(&mut local.world, -2, wall_y, 4, "minecraft:dragon_wall_head", ("facing", "north"));
+    let f = place(&mut local.world, -1, wall_y, 4, "minecraft:piglin_wall_head", ("facing", "north"));
     let g = place(&mut local.world, 1, wall_y, 4, "minecraft:player_wall_head", ("facing", "north"));
-    let h = place(&mut local.world, 2, wall_y, 4, "minecraft:creeper_wall_head", ("facing", "west"));
+    let h = place(&mut local.world, 2, wall_y, 4, "minecraft:creeper_wall_head", ("facing", "north"));
     println!("dbg has_skull={} has_player={} name={:?} be_count={}", entity_atlas.has("skull:skeleton"), entity_atlas.has("skull:player"), table.block_name(local.world.block_state(-2, gy, 3)), local.world.iter_block_entities().count());
     let sy = surface(&local.world, table, 0, 1);
     let meshes = build_world_mesh(&local.world, &mut models, &atlas);
@@ -67,7 +68,7 @@ fn main() {
     renderer.set_entity_atlas(&gpu, &entity_atlas);
     for (key, m) in &meshes { renderer.upload_chunk(&gpu, *key, m); }
     let verts = build_block_entity_mesh(&local.world, &entity_atlas, table, &|_, _, _| 0.0);
-    println!("skulls floor={a:?},{b:?},{c:?},{d:?} wall={e:?},{f:?},{g:?},{h:?} verts={}", verts.len());
+    println!("skulls floor={a:?},{b:?},{c:?},{d:?},{i:?} wall={e:?},{f:?},{g:?},{h:?} verts={}", verts.len());
     renderer.upload_entities(&gpu, &verts);
     let eye = [0.0, sy as f32 + 2.0, 0.5];
     let camera = Camera { eye, yaw_deg: 0.0, pitch_deg: 25.0, fov_y_deg: 70.0, aspect: 1280.0 / 720.0 };

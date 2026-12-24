@@ -118,6 +118,8 @@ impl EntityAtlas {
             ("skull:zombie", "entity/zombie/zombie.png"),
             ("skull:creeper", "entity/creeper/creeper.png"),
             ("skull:player", "entity/player/wide/steve.png"),
+            ("skull:dragon", "entity/enderdragon/dragon.png"),
+            ("skull:piglin", "entity/piglin/piglin.png"),
         ] {
             let Some(bytes) = assets.read(&format!("assets/minecraft/textures/{file}")) else { continue };
             let Some((w, h, rgba)) = decode_png(&bytes) else { continue };
@@ -516,6 +518,61 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
         [x as f32 + tx + lx * c - lz * s, y as f32 + ty + ly, z as f32 + tz + lx * s + lz * c]
     };
     let color = [1.0, 1.0, 1.0];
+    if key == "skull:dragon" {
+        // DragonHeadModel: head is offset (0,-7.986666,0) and scaled 0.75; jaw is a child part
+        // at (0,4,-8) rotated by xRot = (sin(0)+1)*0.2 for the static animation frame.
+        let head_xf = |q: [f32; 3]| xf([q[0] * 0.75, q[1] * 0.75 - 7.986666, q[2] * 0.75]);
+        let jaw_xf = |q: [f32; 3]| {
+            let r = rotate_local(q, [0.2, 0.0, 0.0]);
+            xf([(r[0]) * 0.75, (r[1] + 4.0) * 0.75 - 7.986666, (r[2] - 8.0) * 0.75])
+        };
+        let boxes: [(f32, f32, f32, f32, f32, f32, f32, f32, f32, bool); 5] = [
+            (176.0, 44.0, -6.0, -1.0, -24.0, 12.0, 5.0, 16.0, 0.0, false),
+            (112.0, 30.0, -8.0, -8.0, -10.0, 16.0, 16.0, 16.0, 0.0, true),
+            (0.0, 0.0, -5.0, -12.0, -4.0, 2.0, 4.0, 6.0, 0.0, false),
+            (112.0, 0.0, -5.0, -3.0, -22.0, 2.0, 2.0, 4.0, 0.0, false),
+            (0.0, 0.0, 3.0, -12.0, -4.0, 2.0, 4.0, 6.0, 0.0, false),
+        ];
+        for (u, v, ox, oy, oz, w, h, d, _, mirror) in boxes {
+            let b = PartBox { u, v, ox, oy, oz, w, h, d, mirror };
+            push_box(&mut out, &b, key, atlas, color, light, &head_xf);
+        }
+        let boxes2: [(f32, f32, f32, f32, f32, f32, f32, f32, f32, bool); 1] = [
+            (112.0, 0.0, 3.0, -3.0, -22.0, 2.0, 2.0, 4.0, 0.0, false),
+        ];
+        for (u, v, ox, oy, oz, w, h, d, _, mirror) in boxes2 {
+            let b = PartBox { u, v, ox, oy, oz, w, h, d, mirror };
+            push_box(&mut out, &b, key, atlas, color, light, &head_xf);
+        }
+        let jaw = PartBox { u: 176.0, v: 65.0, ox: -6.0, oy: 0.0, oz: -16.0, w: 12.0, h: 4.0, d: 16.0, mirror: false };
+        push_box(&mut out, &jaw, key, atlas, color, light, &jaw_xf);
+        continue;
+    }
+    if key == "skull:piglin" {
+        let head_boxes: [(f32, f32, f32, f32, f32, f32, f32, f32, bool); 4] = [
+            (0.0, 0.0, -5.0, -8.0, -4.0, 10.0, 8.0, 8.0, false),
+            (31.0, 1.0, -2.0, -4.0, -5.0, 4.0, 4.0, 1.0, false),
+            (2.0, 4.0, 2.0, -2.0, -5.0, 1.0, 2.0, 1.0, false),
+            (2.0, 0.0, -3.0, -2.0, -5.0, 1.0, 2.0, 1.0, false),
+        ];
+        for (u, v, ox, oy, oz, w, h, d, mirror) in head_boxes {
+            let b = PartBox { u, v, ox, oy, oz, w, h, d, mirror };
+            push_box(&mut out, &b, key, atlas, color, light, &xf);
+        }
+        let left_ear_xf = |q: [f32; 3]| {
+            let r = rotate_local(q, [0.0, 0.0, -0.5235988]);
+            xf([r[0] + 4.5, r[1] - 6.0, r[2]])
+        };
+        let right_ear_xf = |q: [f32; 3]| {
+            let r = rotate_local(q, [0.0, 0.0, 0.5235988]);
+            xf([r[0] - 4.5, r[1] - 6.0, r[2]])
+        };
+        let left_ear = PartBox { u: 51.0, v: 6.0, ox: 0.0, oy: 0.0, oz: -2.0, w: 1.0, h: 5.0, d: 4.0, mirror: false };
+        let right_ear = PartBox { u: 39.0, v: 6.0, ox: -1.0, oy: 0.0, oz: -2.0, w: 1.0, h: 5.0, d: 4.0, mirror: false };
+        push_box(&mut out, &left_ear, key, atlas, color, light, &left_ear_xf);
+        push_box(&mut out, &right_ear, key, atlas, color, light, &right_ear_xf);
+        continue;
+    }
     let head = PartBox { u: 0.0, v: 0.0, ox: -4.0, oy: -8.0, oz: -4.0, w: 8.0, h: 8.0, d: 8.0, mirror: false };
     push_box(&mut out, &head, key, atlas, color, light, &xf);
     if key == "skull:player" {
@@ -539,6 +596,10 @@ fn skull_texture(block: &str) -> Option<(&'static str, bool)> {
         "minecraft:creeper_wall_head" => Some(("skull:creeper", true)),
         "minecraft:player_head" => Some(("skull:player", false)),
         "minecraft:player_wall_head" => Some(("skull:player", true)),
+        "minecraft:dragon_head" => Some(("skull:dragon", false)),
+        "minecraft:dragon_wall_head" => Some(("skull:dragon", true)),
+        "minecraft:piglin_head" => Some(("skull:piglin", false)),
+        "minecraft:piglin_wall_head" => Some(("skull:piglin", true)),
         _ => None,
     }
 }
@@ -874,6 +935,34 @@ mod tests {
         assert_eq!(wall_verts.len(), 36);
         assert!(wall_verts.iter().all(|v| v.pos[0] >= -0.01 && v.pos[0] <= 0.51));
         assert!(wall_verts.iter().all(|v| v.pos[1] >= 0.24 && v.pos[1] <= 0.76));
+    }
+
+    #[test]
+    fn dragon_and_piglin_skulls_render_all_parts() {
+        use xycl_game::world::{Chunk, ChunkSection, PalettedContainer};
+        let table = crate::blockstate::BlockStateTable::load();
+        let mut world = World::default();
+        let mut sections = Vec::new();
+        for _ in 0..5 {
+            sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
+        }
+        world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
+        let atlas = EntityAtlas { width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
+            ("skull:dragon".to_string(), Cell { cx: 0, cy: 0, tw: 256, th: 256 }),
+            ("skull:piglin".to_string(), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
+        ].into_iter().collect() };
+        let dragon = table.find_state("minecraft:dragon_head", &[]).expect("dragon head");
+        assert!(world.set_block_state(0, 0, 0, dragon));
+        world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:dragon_head".into()))]));
+        let verts = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        // Head, upper lip, two scales, two nostrils and the jaw.
+        assert_eq!(verts.len(), 7 * 36);
+        let piglin = table.find_state("minecraft:piglin_head", &[]).expect("piglin head");
+        assert!(world.set_block_state(0, 0, 0, piglin));
+        world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:piglin_head".into()))]));
+        let verts = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        // Head + snout + two tusks + two ears.
+        assert_eq!(verts.len(), 6 * 36);
     }
 
     #[test]
