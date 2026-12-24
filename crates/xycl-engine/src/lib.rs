@@ -52,8 +52,8 @@ struct Status {
     sounds: Vec<sound::Playback>,
     tab_header: String,
     tab_footer: String,
-    /// Listed tab-list players: (display name or name, latency ms).
-    tab_players: Vec<(String, i32)>,
+    /// Listed tab-list players: (display name or name, latency ms, team color id or -1).
+    tab_players: Vec<(String, i32, i32)>,
     /// Sidebar objective: (display title, rows of (owner, score) high to low).
     sidebar: Option<(String, Vec<(String, i32)>)>,
     /// Local player mob effects: (name, amplifier, duration ticks).
@@ -880,9 +880,10 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             let thunder_level = client.thunder_level();
             let tab_header = client.tab_list().header.clone();
             let tab_footer = client.tab_list().footer.clone();
-            let tab_players: Vec<(String, i32)> = client.tab_list().listed().iter().map(|e| (
+            let tab_players: Vec<(String, i32, i32)> = client.tab_list().listed().iter().map(|e| (
                 if e.display_name.as_deref().unwrap_or("").is_empty() { e.name.clone() } else { e.display_name.clone().unwrap_or_default() },
                 e.latency,
+                client.team_for_player(&e.name).and_then(|t| t.color).unwrap_or(-1),
             )).collect();
             let sidebar: Option<(String, Vec<(String, i32)>)> = client.scoreboard().sidebar_view().map(|(title, rows)| (
                 title,
@@ -1998,7 +1999,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let sign_editor_json: Option<serde_json::Value> = sign_editor.map(|(pos, front)| serde_json::json!({"x": pos[0], "y": pos[1], "z": pos[2], "front": front}));
     let spawn_position_json: Option<serde_json::Value> = spawn_position.map(|(pos, yaw, pitch)| serde_json::json!({"x": pos[0], "y": pos[1], "z": pos[2], "yaw": yaw, "pitch": pitch}));
     let (tab_header, tab_footer, tab_players, sidebar) = STATUS.lock().map(|s| (s.tab_header.clone(), s.tab_footer.clone(), s.tab_players.clone(), s.sidebar.clone())).unwrap_or_default();
-    let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency)| serde_json::json!({"name": name, "latency": latency})).collect();
+    let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency, color)| serde_json::json!({"name": name, "latency": latency, "color": color})).collect();
     let sidebar_json: Option<serde_json::Value> = sidebar.map(|(title, rows)| {
         let entries: Vec<serde_json::Value> = rows.iter().map(|(name, score)| serde_json::json!({"name": name, "score": score})).collect();
         serde_json::json!({"title": title, "entries": entries})

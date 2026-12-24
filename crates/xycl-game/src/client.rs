@@ -76,6 +76,10 @@ const CB_PLAY_SET_SIMULATION_DISTANCE: i32 = 114;
 const CB_PLAY_SET_TITLES_ANIMATION: i32 = 118;
 const CB_PLAY_SWING_ANIMATION: i32 = 124;
 const CB_PLAY_PROJECTILE_POWER: i32 = 139;
+const CB_PLAY_DAMAGE_EVENT: i32 = 26;
+const CB_PLAY_SET_PLAYER_TEAM: i32 = 112;
+const CB_PLAY_TAKE_ITEM_ENTITY: i32 = 128;
+const CB_PLAY_MERCHANT_OFFERS: i32 = 54;
 const CB_PLAY_HURT_ANIMATION: i32 = 44;
 const CB_PLAY_PLAYER_ROTATION: i32 = 75;
 const CB_PLAY_REMOVE_MOB_EFFECT: i32 = 80;
@@ -351,6 +355,22 @@ pub struct GameClient {
     spawn_position: Option<([i32; 3], f32, f32)>,
     /// Server-provided transient block overrides (position -> block state id).
     transient_blocks: std::collections::HashMap<[i32; 3], u32>,
+    /// Scoreboard teams by name (ClientboundSetPlayerTeamPacket).
+    teams: std::collections::HashMap<String, TeamInfo>,
+}
+
+/// A scoreboard team as sent by ClientboundSetPlayerTeamPacket method 0/2.
+#[derive(Clone, Debug, Default)]
+pub struct TeamInfo {
+    pub name: String,
+    pub display_name: String,
+    pub prefix: String,
+    pub suffix: String,
+    /// TeamColor enum id 0..15, or None for no color.
+    pub color: Option<i32>,
+    /// Option flags byte (bit 0 friendly fire, bit 1 see friendly invisibles).
+    pub options: u8,
+    pub players: Vec<String>,
 }
 
 impl GameClient {
@@ -460,6 +480,7 @@ impl GameClient {
             server_motd: String::new(),
             spawn_position: None,
             transient_blocks: std::collections::HashMap::new(),
+        teams: std::collections::HashMap::new(),
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -567,6 +588,11 @@ impl GameClient {
 pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn tab_list(&self) -> &crate::tablist::TabList { &self.tab }
     pub fn scoreboard(&self) -> &crate::scoreboard::Scoreboard { &self.scoreboard }
+    pub fn teams(&self) -> &std::collections::HashMap<String, TeamInfo> { &self.teams }
+    /// Finds the team a player name belongs to (teams list player names directly).
+    pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
+        self.teams.values().find(|t| t.players.iter().any(|p| p == player))
+    }
     /// Death screen message, set by ClientboundPlayerCombatKillPacket and cleared on respawn.
     pub fn death_message(&self) -> Option<&str> { self.death_message.as_deref() }
     pub fn is_dead(&self) -> bool { self.death_message.is_some() }
@@ -1787,6 +1813,69 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                     8 => self.thunder_level = param.clamp(0.0, 1.0),
                     _ => {}
                 }
+                Ok(())
+            }
+            CB_PLAY_DAMAGE_EVENT => {
+                let entity_id = r.read_varint()?;
+                let _damage_type = r.read_varint()?;
+                let source_cause = r.read_varint()? - 1;
+                let source_direct = r.read_varint()? - 1;
+                let position = if r.read_bool()? { Some([r.read_f64()?, r.read_f64()?, r.read_f64()?]) } else { None };
+                if let Some(e) = self.entities.map.get_mut(&entity_id) { e.hurt_ticks = 10; }
+                self.log(&format!("damage event entity={entity_id} cause={source_cause} direct={source_direct} pos={position:?}"));
+                Ok(())
+            }
+            CB_PLAY_TAKE_ITEM_ENTITY => {
+                let item_entity = r.read_varint()?;
+                let collector = r.read_varint()?;
+                let _amount = r.read_varint()?;
+                if self.entities.map.remove(&item_entity).is_none() {
+                    self.log(&format!("take item entity {item_entity} by {collector} (not tracked)"));
+                }
+                Ok(())
+            }
+            CB_PLAY_SET_PLAYER_TEAM => {
+                let name = r.read_utf(32767)?;
+                let method = r.read_u8()?;
+                let params = if method == 0 || method == 2 {
+                    let display_name = read_component(r)?;
+                    let prefix = read_component(r)?;
+                    let suffix = read_component(r)?;
+                    let _visibility = r.read_varint()?;
+                    let _collision = r.read_varint()?;
+                    let color = if r.read_bool()? { Some(r.read_varint()?) } else { None };
+                    let options = r.read_u8()?;
+                    Some((display_name, prefix, suffix, color, options))
+                } else { None };
+                let players = if method == 0 || method == 3 || method == 4 {
+                    let count = r.read_varint()?.clamp(0, 65536) as usize;
+                    let mut list = Vec::with_capacity(count.min(1024));
+                    for _ in 0..count { list.push(r.read_utf(32767)?); }
+                    list
+                } else { Vec::new() };
+                match method {
+                    0 => {
+                        let (display_name, prefix, suffix, color, options) = params.unwrap_or_default();
+                        let team = TeamInfo { name: name.clone(), display_name, prefix, suffix, color, options, players };
+                        self.log(&format!("team add {name} color={color:?} players={:?}", team.players));
+                        self.teams.insert(name, team);
+                    }
+                    1 => { self.teams.remove(&name); self.log(&format!("team remove {name}")); }
+                    2 => if let Some((display_name, prefix, suffix, color, options)) = params {
+                        if let Some(team) = self.teams.get_mut(&name) {
+                            team.display_name = display_name; team.prefix = prefix; team.suffix = suffix;
+                            team.color = color; team.options = options;
+                        }
+                    },
+                    3 => if let Some(team) = self.teams.get_mut(&name) { team.players.extend(players); },
+                    4 => if let Some(team) = self.teams.get_mut(&name) { team.players.retain(|p| !players.contains(p)); },
+                    _ => self.log(&format!("unknown team method {method} for {name}")),
+                }
+                Ok(())
+            }
+            CB_PLAY_MERCHANT_OFFERS => {
+                let container = r.read_varint()?;
+                self.log(&format!("merchant offers container={container} ({} bytes unparsed)", r.remaining()));
                 Ok(())
             }
             CB_PLAY_ADD_ENTITY => self.entities.add(r),
