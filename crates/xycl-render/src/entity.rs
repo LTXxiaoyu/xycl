@@ -297,6 +297,7 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:cod", "minecraft:salmon", "minecraft:turtle",
     "minecraft:frog", "minecraft:tadpole", "minecraft:pufferfish", "minecraft:tropical_fish",
     "minecraft:cat", "minecraft:llama", "minecraft:sniffer",
+    "minecraft:horse", "minecraft:donkey", "minecraft:mule",
 ];
 
 /// Blaze: floating head with twelve orbiting rods (static creation angles).
@@ -806,6 +807,51 @@ fn sniffer_parts() -> Vec<Part> {
         parts.push(posed_part(leg, vec![vbox(u, v, -3.5, -1.0, -4.0, 7.0, 10.0, 8.0)], Anim::Limb { phase }));
     }
     let _ = head;
+    parts
+}
+
+fn equine_parts(donkey: bool, scale: f32) -> Vec<Part> {
+    let k = scale;
+    let sc_pose = |p: ([f32; 3], Mat3)| -> ([f32; 3], Mat3) { ([p.0[0] * k, p.0[1] * k, p.0[2] * k], p.1) };
+    let v = |u: f32, v: f32, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32| vbox(u, v, x * k, y * k, z * k, w * k, h * k, d * k);
+    let body = sc_pose(root_pose([0.0, 11.0, 5.0], [0.0; 3]));
+    let head_parts = sc_pose(root_pose([0.0, 4.0, -12.0], [0.5235988, 0.0, 0.0]));
+    let head = child_pose(head_parts, [0.0, 0.0, 0.0], [0.0; 3]);
+    let mane = child_pose(head_parts, [0.0, 0.0, 0.0], [0.0; 3]);
+    let upper_mouth = child_pose(head_parts, [0.0, 0.0, 0.0], [0.0; 3]);
+    let (left_ear, right_ear) = if donkey {
+        (child_pose(head, [1.25, -10.0, 4.0], [0.2617994, 0.0, 0.2617994]), child_pose(head, [-1.25, -10.0, 4.0], [0.2617994, 0.0, -0.2617994]))
+    } else {
+        (child_pose(head, [0.0, 0.0, 0.0], [0.0; 3]), child_pose(head, [0.0, 0.0, 0.0], [0.0; 3]))
+    };
+    let left_hind = sc_pose(root_pose([4.0, 14.0, 7.0], [0.0; 3]));
+    let right_hind = sc_pose(root_pose([-4.0, 14.0, 7.0], [0.0; 3]));
+    let left_front = sc_pose(root_pose([4.0, 14.0, -10.0], [0.0; 3]));
+    let right_front = sc_pose(root_pose([-4.0, 14.0, -10.0], [0.0; 3]));
+    let tail = child_pose(body, [0.0, -5.0, 2.0], [0.5235988, 0.0, 0.0]);
+    let ear_boxes = |p: &([f32; 3], Mat3)| if donkey {
+        posed_part(*p, vec![v(0.0, 12.0, -1.0, -7.0, 0.0, 2.0, 7.0, 1.0)], Anim::None)
+    } else { panic!("unused") };
+    let _ = ear_boxes;
+    let mut parts = vec![
+        posed_part(body, vec![v(0.0, 32.0, -5.05, -8.05, -17.05, 10.1, 10.1, 22.1)], Anim::None),
+        posed_part(tail, vec![v(42.0, 36.0, -1.5, 0.0, 0.0, 3.0, 14.0, 4.0)], Anim::None),
+        posed_part(head_parts, vec![v(0.0, 35.0, -2.05, -6.0, -2.0, 4.0, 12.0, 7.0)], Anim::Head),
+        posed_part(head, vec![v(0.0, 13.0, -3.0, -11.0, -2.0, 6.0, 5.0, 7.0)], Anim::None),
+        posed_part(mane, vec![v(56.0, 36.0, -1.0, -11.0, 5.01, 2.0, 16.0, 2.0)], Anim::None),
+        posed_part(upper_mouth, vec![v(0.0, 25.0, -2.0, -11.0, -7.0, 4.0, 5.0, 5.0)], Anim::None),
+        posed_part(left_hind, vec![v(48.0, 21.0, -3.0, -1.01, -1.0, 4.0, 11.0, 4.0)], Anim::Limb { phase: 0.0 }),
+        posed_part(right_hind, vec![v(48.0, 21.0, -1.0, -1.01, -1.0, 4.0, 11.0, 4.0)], Anim::Limb { phase: PI }),
+        posed_part(left_front, vec![v(48.0, 21.0, -3.0, -1.01, -1.9, 4.0, 11.0, 4.0)], Anim::Limb { phase: PI }),
+        posed_part(right_front, vec![v(48.0, 21.0, -1.0, -1.01, -1.9, 4.0, 11.0, 4.0)], Anim::Limb { phase: 0.0 }),
+    ];
+    if donkey {
+        parts.push(posed_part(left_ear, vec![v(0.0, 12.0, -1.0, -7.0, 0.0, 2.0, 7.0, 1.0)], Anim::None));
+        parts.push(posed_part(right_ear, vec![v(0.0, 12.0, -1.0, -7.0, 0.0, 2.0, 7.0, 1.0)], Anim::None));
+    } else {
+        parts.push(posed_part(left_ear, vec![v(19.0, 16.0, 0.55, -13.0, 4.0, 2.0, 3.0, 1.0)], Anim::None));
+        parts.push(posed_part(right_ear, vec![v(19.0, 16.0, -2.55, -13.0, 4.0, 2.0, 3.0, 1.0)], Anim::None));
+    }
     parts
 }
 
@@ -1336,6 +1382,9 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:cat" => ("entity/cat/cat_tabby", cat_parts()),
         "minecraft:llama" => ("entity/llama/llama_white", llama_parts()),
         "minecraft:sniffer" => ("entity/sniffer/sniffer", sniffer_parts()),
+        "minecraft:horse" => ("entity/horse/horse_brown", equine_parts(false, 1.0)),
+        "minecraft:donkey" => ("entity/horse/donkey", equine_parts(true, 0.87)),
+        "minecraft:mule" => ("entity/horse/mule", equine_parts(true, 0.92)),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
@@ -2281,7 +2330,7 @@ mod tests {
 
     #[test]
     fn enderman_bee_wolf_and_fox_models_build() {
-        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11), ("minecraft:shulker", 3), ("minecraft:allay", 7), ("minecraft:axolotl", 11), ("minecraft:goat", 12), ("minecraft:panda", 9), ("minecraft:polar_bear", 10), ("minecraft:camel", 12), ("minecraft:armor_stand", 10), ("minecraft:strider", 9), ("minecraft:warden", 10), ("minecraft:breeze", 5), ("minecraft:ravager", 12), ("minecraft:rabbit", 9), ("minecraft:dolphin", 8), ("minecraft:hoglin", 11), ("minecraft:zoglin", 11), ("minecraft:phantom", 8), ("minecraft:cod", 7), ("minecraft:salmon", 8), ("minecraft:turtle", 8), ("minecraft:frog", 14), ("minecraft:tadpole", 2), ("minecraft:pufferfish", 11), ("minecraft:tropical_fish", 6), ("minecraft:cat", 11), ("minecraft:llama", 9), ("minecraft:sniffer", 12)] {
+        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11), ("minecraft:shulker", 3), ("minecraft:allay", 7), ("minecraft:axolotl", 11), ("minecraft:goat", 12), ("minecraft:panda", 9), ("minecraft:polar_bear", 10), ("minecraft:camel", 12), ("minecraft:armor_stand", 10), ("minecraft:strider", 9), ("minecraft:warden", 10), ("minecraft:breeze", 5), ("minecraft:ravager", 12), ("minecraft:rabbit", 9), ("minecraft:dolphin", 8), ("minecraft:hoglin", 11), ("minecraft:zoglin", 11), ("minecraft:phantom", 8), ("minecraft:cod", 7), ("minecraft:salmon", 8), ("minecraft:turtle", 8), ("minecraft:frog", 14), ("minecraft:tadpole", 2), ("minecraft:pufferfish", 11), ("minecraft:tropical_fish", 6), ("minecraft:cat", 11), ("minecraft:llama", 9), ("minecraft:sniffer", 12), ("minecraft:horse", 12), ("minecraft:donkey", 12), ("minecraft:mule", 12)] {
             let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
             let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
             assert_eq!(count, boxes, "{kind} box count");
