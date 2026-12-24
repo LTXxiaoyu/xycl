@@ -419,6 +419,11 @@ body.dark-mode .copy-titlebar{background:#262628;border-bottom-color:#3a3a3c;}
 body.dark-mode .copy-title-left,body.dark-mode .copy-body,body.dark-mode .copy-percent{color:#ececec;}
 body.dark-mode .copy-line,body.dark-mode .copy-meta{color:#c9c9c9;}
 body.dark-mode .copy-close{color:#c9c9c9;}
+.copy-progress-track{height:4px;background:rgba(127,127,127,.2);overflow:hidden;position:relative;}
+.copy-progress-fill{height:100%;width:0%;background:linear-gradient(90deg,#63b3ed,#3b82f6,#63b3ed);background-size:200% 100%;animation:copyShimmer 1.2s linear infinite;transition:width .25s ease;}
+.copy-progress-track.indeterminate .copy-progress-fill{width:35%;animation:copyIndeterminate 1.1s ease-in-out infinite alternate,copyShimmer 1.2s linear infinite;}
+@keyframes copyShimmer{from{background-position:200% 0}to{background-position:-200% 0}}
+@keyframes copyIndeterminate{from{margin-left:0}to{margin-left:65%}}
 .support-gate-text{font-size:13px;line-height:1.9;color:var(--text-light);max-height:38vh;overflow-y:auto;text-align:left;margin-bottom:16px;}
 .support-gate-text b{color:var(--text);}
 .support-go-btn{display:inline-flex;align-items:center;gap:8px;padding:10px 22px;border-radius:8px;border:none;background:linear-gradient(135deg,#3b82f6,#2563eb);color:#fff;font-size:14px;font-weight:600;cursor:pointer;}
@@ -1028,7 +1033,7 @@ body.has-bg.dark-mode .mp-ip{background:rgba(20,20,20,.3);}}
 <div class="custom-select-box" id="dlChannelBox" onclick="toggleDlSelect(event,'dlChannel')">
 <span id="dlChannelText" data-zh="正式版" data-en="Release">正式版</span><span class="arrow">▾</span>
 </div>
-<div class="custom-select-list dl-list" id="dlChannelList"><div class="dl-item" onclick="pickDlChannel('release','正式版')"><span class="dl-tx">正式版</span></div></div>
+<div class="custom-select-list dl-list" id="dlChannelList"><div class="dl-item" onclick="pickDlChannel('release','正式版')"><span class="dl-tx">正式版</span></div><div class="dl-item" onclick="pickDlChannel('snapshot','快照版')"><span class="dl-tx">快照版</span></div><div class="dl-item" onclick="pickDlChannel('old','远古版')"><span class="dl-tx">远古版</span></div></div>
 </div>
 </div>
 <div class="dl-field">
@@ -1075,6 +1080,7 @@ body.has-bg.dark-mode .mp-ip{background:rgba(20,20,20,.3);}}
 <div class="copy-title-left"><span id="copyTitle">已完成 0%</span></div>
 <button class="copy-close" onclick="hideCopyWindow()">×</button>
 </div>
+<div class="copy-progress-track" id="copyProgressTrack"><div class="copy-progress-fill" id="copyProgressFill"></div></div>
 <div class="copy-body">
 <div class="copy-line" id="copyLineFrom">正在下载 0 个项目</div>
 <div class="copy-percent" id="copyPercent">已完成 0%</div>
@@ -1181,7 +1187,7 @@ body.has-bg.dark-mode .mp-ip{background:rgba(20,20,20,.3);}}
 <button class="reset-btn" onclick="resetMemory()" data-zh="重置为自动分配" data-en="Reset to Auto">重置为自动分配</button>
 </div>
 <div class="settings-card">
-<div class="setting-header"><div class="setting-title" data-zh="下载源" data-en="Download Source">下载源</div></div>
+<div class="setting-header"><div class="setting-title" data-zh="XYCL下载源" data-en="XYCL Download Source">XYCL下载源</div></div>
 <div class="custom-select-wrapper">
 <div class="custom-select-box" onclick="toggleSettingSelect(event,'sourceSelect')">
 <span id="sourceSelectText" data-zh="自动选择" data-en="Auto">自动选择</span>
@@ -1196,7 +1202,7 @@ body.has-bg.dark-mode .mp-ip{background:rgba(20,20,20,.3);}}
 </div>
 <div class="settings-card">
 <div class="setting-header">
-<div class="setting-title" data-zh="渲染器" data-en="Renderer">渲染器</div>
+<div class="setting-title" data-zh="XYCL渲染器" data-en="XYCL Renderer">XYCL渲染器</div>
 </div>
 <div class="custom-select-wrapper">
 <div class="custom-select-box" onclick="toggleSettingSelect(event,'rendererSelect')">
@@ -1282,7 +1288,6 @@ body.has-bg.dark-mode .mp-ip{background:rgba(20,20,20,.3);}}
 <button class="reset-btn" id="skinFolderBtn" onclick="openSkinFolder()" data-zh="打开文件夹" data-en="Open Folder">打开文件夹</button>
 </div>
 <div id="skinList" style="margin-top:8px;"></div>
-<div style="font-size:11.5px;color:var(--text-light);margin-top:8px;line-height:1.55;" data-zh="皮肤是 PNG 文件（64×64 或 64×32）。Java 版原版不读本地皮肤，需在游戏里装 CustomSkinLoader 这类皮肤模组才会显示。" data-en="Skins are PNG files (64x64 or 64x32). Vanilla Java Edition does not read local skins; install a skin mod such as CustomSkinLoader to use them in game.">皮肤是 PNG 文件（64×64 或 64×32）。Java 版原版不读本地皮肤，需在游戏里装 CustomSkinLoader 这类皮肤模组才会显示。</div>
 </div>
 <div class="settings-card">
 <div class="setting-header"><div class="setting-title" data-zh="语言 / Language" data-en="Language">语言 / Language</div></div>
@@ -1548,7 +1553,7 @@ const zh=currentLang==='zh';
 const t=downloadToastEl();
 if(!t)return;
 t.className='toast downloading';
-t.innerHTML='<span class="toast-title">'+(zh?'正在下载世界':'Downloading world')+'</span><span class="toast-link">'+(zh?'查看详情 >':'View details >')+'</span>';
+t.innerHTML='<span class="toast-title">'+(zh?'正在下载…':'Downloading…')+(installingVersionName||currentVersion||'')+'…</span><span class="toast-link">'+(zh?'查看详情 >':'View details >')+'</span>';
 }
 
 function updateQueueToast(completed, total){
@@ -1557,7 +1562,7 @@ const t=downloadToastEl();
 if(!t)return;
 const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
 t.className='toast downloading';
-t.innerHTML='<span class="toast-title">'+(zh?'正在下载世界':'Downloading world')+' '+pct+'%</span><span class="toast-link">'+(zh?'查看详情 >':'View details >')+'</span>';
+t.innerHTML='<span class="toast-title">'+(zh?'正在下载…':'Downloading…')+(installingVersionName||currentVersion||'')+'…'+pct+'%</span><span class="toast-link">'+(zh?'查看详情 >':'View details >')+'</span>';
 }
 
 function finishQueueToast(success, msg){
@@ -1613,6 +1618,7 @@ t.innerHTML='<span class="toast-title">'+(ok?(zh?'下载完成':'Download comple
 if(!ok)setTextEl('copyTitle',zh?'下载失败':'Download failed');
 if(ok){
 playSound('click.mp4');
+try{hideCopyWindow();}catch(e){}
 setTimeout(function(){
 const el=document.getElementById('downloadToast');
 if(el){el.classList.add('slide-out-up');setTimeout(function(){if(el.parentNode)el.remove();},320);}
@@ -1728,6 +1734,7 @@ copyInfo.installMode=true;
 copyInfo.liveKind='prepare';
 setTextEl('copyTitle',zh?'正在准备游戏资源':text);
 setTextEl('copyPercent',zh?'准备中':'Preparing');
+var ptr0=document.getElementById('copyProgressTrack');if(ptr0){ptr0.classList.add('indeterminate');}
 setTextEl('copyLineFrom',text);
 setTextEl('copyName',currentVersion||'-');
 setTextEl('copyEta',zh?'请稍候':'Please wait');
@@ -5588,7 +5595,9 @@ if(dis)e.classList.add('dl-disabled');else e.classList.remove('dl-disabled');
 
 function refreshDlUi(){
 const btn=document.getElementById('dlConfirmBtn');
-if(btn)btn.disabled=!(dlChannel&&dlVersion&&dlLoaderId&&(dlLoaderId==='vanilla'||dlLoaderId==='xycl'||dlLoaderVer));
+var ok=!!(dlChannel&&dlVersion&&dlLoaderId&&(dlLoaderId==='vanilla'||(dlLoaderId==='xycl'&&dlLoaderVer)||dlLoaderVer));
+if(dlChannel==='old'&&dlLoaderId!=='vanilla'&&!dlLoaderVer)ok=false;
+if(btn)btn.disabled=!ok;
 }
 
 function overlayClose(e,id){
@@ -5661,13 +5670,13 @@ function openDownloadModal(){
   setTextEl('dlVersionText','26.4');
   setTextEl('dlLoaderText',dlLoaderName);
   setTextEl('dlLoaderVerText',zh?'基础包':'Base package');
-  var clist=document.getElementById('dlChannelList');if(clist)clist.innerHTML='<div class="dl-item" onclick="pickDlChannel(\'release\',\''+(zh?'正式版':'Release')+'\')"><span class="dl-tx">'+(zh?'正式版':'Release')+'</span></div>';
+  var clist=document.getElementById('dlChannelList');if(clist)clist.innerHTML='<div class="dl-item active" onclick="pickDlChannel(\'release\',\''+(zh?'正式版':'Release')+'\')"><span class="dl-tx">'+(zh?'正式版':'Release')+'</span></div><div class="dl-item" onclick="pickDlChannel(\'snapshot\',\''+(zh?'快照版':'Snapshot')+'\')"><span class="dl-tx">'+(zh?'快照版':'Snapshot')+'</span></div><div class="dl-item" onclick="pickDlChannel(\'old\',\''+(zh?'远古版':'Old')+'\')"><span class="dl-tx">'+(zh?'远古版':'Old')+'</span></div>';
   var vlist=document.getElementById('dlVersionList');if(vlist)vlist.innerHTML='<div class="dl-item active" onclick="pickDlVersion(\'26.4\')">'+dlGrassIcon()+'<span class="dl-tx">26.4</span></div>';
   var llist=document.getElementById('dlLoaderVerList');if(llist)llist.innerHTML='<div class="dl-item active" data-v="base" onclick="pickDlLoaderVersion(\'base\')"><span class="dl-tx">'+(zh?'基础包':'Base package')+'</span></div>';
   var warn=document.getElementById('dlVanillaWarn');if(warn)warn.style.display='none';
   renderDlLoaderList();
   syncDlApiHint();
-  setDlLock('dlChannelBox',false);setDlLock('dlVersionBox',false);setDlLock('dlLoaderBox',false);setDlLock('dlLoaderVerBox',false);
+  setDlLock('dlChannelBox',false);setDlLock('dlVersionBox',true);setDlLock('dlLoaderBox',true);setDlLock('dlLoaderVerBox',true);
   refreshDlUi();
   var m=document.getElementById('downloadModal');
   if(m)m.classList.add('show');
@@ -5724,13 +5733,32 @@ function toggleDlSelect(e,id){
   if(!open){list.classList.add('open');if(box)box.classList.add('open');}
 }
 
+function dlBaseVerHtml(){return '<div class="dl-item active" data-v="base" onclick="pickDlLoaderVersion(\'base\')"><span class="dl-tx">'+(currentLang==='zh'?'基础包':'Base package')+'</span></div>';}
+
 function pickDlChannel(cat,zhName){
-  dlChannel='release';dlVersion='26.4';dlLoaderId='xycl';dlLoaderName=currentLang==='zh'?'Rust重写':'Rust Rewrite';dlLoaderVer='base';
-  setTextEl('dlChannelText',currentLang==='zh'?'正式版':'Release');
-  setTextEl('dlVersionText','26.4');
-  setTextEl('dlLoaderText',dlLoaderName);
-  setTextEl('dlLoaderVerText',currentLang==='zh'?'基础包':'Base package');
-  setDlLock('dlVersionBox',false);setDlLock('dlLoaderBox',false);setDlLock('dlLoaderVerBox',false);
+  var zh=currentLang==='zh';
+  dlChannel=cat||'release';
+  setTextEl('dlChannelText',zhName||(dlChannel==='release'?(zh?'正式版':'Release'):dlChannel==='snapshot'?(zh?'快照版':'Snapshot'):(zh?'远古版':'Old')));
+  var llist=document.getElementById('dlLoaderVerList');
+  if(dlChannel==='old'){
+    dlVersion='';dlLoaderId='';dlLoaderName='';dlLoaderVer='';
+    var warn=document.getElementById('dlVanillaWarn');if(warn)warn.style.display='none';
+    setTextEl('dlVersionText',zh?'请选择游戏版本':'Select game version');
+    setTextEl('dlLoaderText',zh?'请先选择游戏版本':'Select game version first');
+    setTextEl('dlLoaderVerText',zh?'请先选择加载器':'Select loader first');
+    if(llist)llist.innerHTML='';
+    setDlLock('dlVersionBox',false);setDlLock('dlLoaderBox',true);setDlLock('dlLoaderVerBox',true);
+  }else{
+    dlVersion='26.4';dlLoaderId='xycl';dlLoaderName=zh?'Rust重写':'Rust Rewrite';dlLoaderVer='base';
+    setTextEl('dlVersionText','26.4');
+    setTextEl('dlLoaderText',dlLoaderName);
+    setTextEl('dlLoaderVerText',zh?'基础包':'Base package');
+    if(llist)llist.innerHTML=dlBaseVerHtml();
+    setDlLock('dlVersionBox',true);setDlLock('dlLoaderBox',true);setDlLock('dlLoaderVerBox',true);
+    renderDlLoaderList();
+  }
+  syncDlApiHint();
+  renderDlVersions();
   refreshDlUi();
   closeAllSelects();
 }
@@ -5738,20 +5766,47 @@ function pickDlChannel(cat,zhName){
 function renderDlVersions(){
   var list=document.getElementById('dlVersionList');
   if(!list)return;
+  var zh=currentLang==='zh';
+  if(dlChannel==='old'){
+    var items=[];
+    if(versionData)for(var i=0;i<versionData.length;i++)if(versionData[i].type==='old')items.push(versionData[i]);
+    if(!items.length){
+      list.innerHTML='<div class="dl-empty">'+(zh?'正在获取版本列表...':'Loading versions...')+'</div>';
+      try{loadDlManifest();}catch(e){}
+      return;
+    }
+    var html='';
+    for(var k=0;k<items.length;k++)html+='<div class="dl-item'+(dlVersion===items[k].id?' active':'')+'" data-v="'+items[k].id+'"><span class="dl-tx">'+items[k].id+'</span></div>';
+    list.innerHTML=html;
+    var nodes=list.querySelectorAll('.dl-item');
+    for(var n=0;n<nodes.length;n++)nodes[n].onclick=function(){pickDlVersion(this.getAttribute('data-v'));};
+    return;
+  }
   list.innerHTML='<div class="dl-item'+(dlVersion==='26.4'?' active':'')+'" onclick="pickDlVersion(\'26.4\')">'+dlGrassIcon()+'<span class="dl-tx">26.4</span></div>';
 }
 
 function pickDlVersion(v){
-  dlVersion='26.4';
-  dlLoaderVer='base';
-  setTextEl('dlVersionText','26.4');
-  setDlLock('dlLoaderBox',false);
-  setTextEl('dlLoaderText',currentLang==='zh'?'Rust重写':'Rust Rewrite');
-  setTextEl('dlLoaderVerText',currentLang==='zh'?'基础包':'Base package');
-  setDlLock('dlLoaderVerBox',false);
-  syncDlApiHint();
+  var zh=currentLang==='zh';
+  dlVersion=v;
   var llist=document.getElementById('dlLoaderVerList');
-  if(llist)llist.innerHTML='<div class="dl-item active" data-v="base" onclick="pickDlLoaderVersion(\'base\')"><span class="dl-tx">'+(currentLang==='zh'?'基础包':'Base package')+'</span></div>';
+  if(dlChannel==='old'){
+    dlLoaderId='';dlLoaderName='';dlLoaderVer='';
+    setTextEl('dlVersionText',v);
+    setTextEl('dlLoaderText',zh?'请选择加载器':'Select loader');
+    setTextEl('dlLoaderVerText',zh?'请先选择加载器':'Select loader first');
+    if(llist)llist.innerHTML='';
+    setDlLock('dlLoaderBox',false);setDlLock('dlLoaderVerBox',true);
+    renderDlLoaderList();
+  }else{
+    dlVersion='26.4';dlLoaderId='xycl';dlLoaderName=zh?'Rust重写':'Rust Rewrite';dlLoaderVer='base';
+    setTextEl('dlVersionText','26.4');
+    setTextEl('dlLoaderText',dlLoaderName);
+    setTextEl('dlLoaderVerText',zh?'基础包':'Base package');
+    if(llist)llist.innerHTML=dlBaseVerHtml();
+    setDlLock('dlVersionBox',true);setDlLock('dlLoaderBox',true);setDlLock('dlLoaderVerBox',true);
+  }
+  syncDlApiHint();
+  renderDlVersions();
   refreshDlUi();
   closeAllSelects();
 }
@@ -5769,17 +5824,18 @@ function syncDlApiHint(){
 }
 
 function pickDlLoader(id,name){
+  var zh=currentLang==='zh';
   dlLoaderId='xycl';
-  dlLoaderName=currentLang==='zh'?'Rust重写':'Rust Rewrite';
-  dlLoaderVer='base';
+  dlLoaderName=zh?'Rust重写':'Rust Rewrite';
+  dlLoaderVer='';
   var ltxt=document.getElementById('dlLoaderText');
   if(ltxt)ltxt.innerHTML='<span>'+dlLoaderName+'</span>'; else setTextEl('dlLoaderText',dlLoaderName);
   var warn=document.getElementById('dlVanillaWarn');
   if(warn)warn.style.display='none';
   syncDlApiHint();
   var llist=document.getElementById('dlLoaderVerList');
-  if(llist)llist.innerHTML='<div class="dl-item active" data-v="base" onclick="pickDlLoaderVersion(\'base\')"><span class="dl-tx">'+(currentLang==='zh'?'基础包':'Base package')+'</span></div>';
-  setTextEl('dlLoaderVerText',currentLang==='zh'?'基础包':'Base package');
+  if(llist)llist.innerHTML=dlBaseVerHtml();
+  setTextEl('dlLoaderVerText',zh?'请选择版本':'Select version');
   setDlLock('dlLoaderVerBox',false);
   renderDlLoaderList();
   refreshDlUi();
@@ -6177,6 +6233,7 @@ copyInfo.total=total;
 const zh=currentLang==='zh';
 const pct=total>0?Math.floor(done*100/total):0;
 setTextEl('copyTitle',(zh?'已完成':'Completed ')+pct+'%');
+var pf=document.getElementById('copyProgressFill'), ptr=document.getElementById('copyProgressTrack');if(pf)pf.style.width=pct+'%';if(ptr)ptr.classList.remove('indeterminate');
 setTextEl('copyPercent',(zh?'已完成':'Completed ')+pct+'%');
 setTextEl('copyLeft',String(Math.max(0,total-done)));
 setTextEl('copyLineFrom',(zh?'正在下载 ':'Downloading ')+total+(zh?' 个项目':' items'));
@@ -6202,9 +6259,10 @@ const ctx=cv.getContext("2d");
 if(!ctx)return;
 const w=cv.width,h=cv.height;
 ctx.clearRect(0,0,w,h);
-ctx.fillStyle="#ffffff";
+const _dark=document.body.classList.contains('dark-mode');
+ctx.fillStyle=_dark?"#0a1018":"#ffffff";
 ctx.fillRect(0,0,w,h);
-ctx.strokeStyle="#ededed";
+ctx.strokeStyle=_dark?"#16233a":"#ededed";
 ctx.lineWidth=1;
 for(let i=1;i<8;i++){
 const y=Math.round(h*i/8)+.5;
