@@ -118,6 +118,31 @@ impl EntityAtlas {
             ("skull:zombie", "entity/zombie/zombie.png"),
             ("skull:creeper", "entity/creeper/creeper.png"),
             ("skull:player", "entity/player/wide/steve.png"),
+            ("pot:base", "entity/decorated_pot/decorated_pot_base.png"),
+            ("pot:side", "entity/decorated_pot/decorated_pot_side.png"),
+            ("pot:angler_pottery_pattern", "entity/decorated_pot/angler_pottery_pattern.png"),
+            ("pot:archer_pottery_pattern", "entity/decorated_pot/archer_pottery_pattern.png"),
+            ("pot:arms_up_pottery_pattern", "entity/decorated_pot/arms_up_pottery_pattern.png"),
+            ("pot:blade_pottery_pattern", "entity/decorated_pot/blade_pottery_pattern.png"),
+            ("pot:brewer_pottery_pattern", "entity/decorated_pot/brewer_pottery_pattern.png"),
+            ("pot:burn_pottery_pattern", "entity/decorated_pot/burn_pottery_pattern.png"),
+            ("pot:danger_pottery_pattern", "entity/decorated_pot/danger_pottery_pattern.png"),
+            ("pot:explorer_pottery_pattern", "entity/decorated_pot/explorer_pottery_pattern.png"),
+            ("pot:flow_pottery_pattern", "entity/decorated_pot/flow_pottery_pattern.png"),
+            ("pot:friend_pottery_pattern", "entity/decorated_pot/friend_pottery_pattern.png"),
+            ("pot:guster_pottery_pattern", "entity/decorated_pot/guster_pottery_pattern.png"),
+            ("pot:heart_pottery_pattern", "entity/decorated_pot/heart_pottery_pattern.png"),
+            ("pot:heartbreak_pottery_pattern", "entity/decorated_pot/heartbreak_pottery_pattern.png"),
+            ("pot:howl_pottery_pattern", "entity/decorated_pot/howl_pottery_pattern.png"),
+            ("pot:miner_pottery_pattern", "entity/decorated_pot/miner_pottery_pattern.png"),
+            ("pot:mourner_pottery_pattern", "entity/decorated_pot/mourner_pottery_pattern.png"),
+            ("pot:plenty_pottery_pattern", "entity/decorated_pot/plenty_pottery_pattern.png"),
+            ("pot:prize_pottery_pattern", "entity/decorated_pot/prize_pottery_pattern.png"),
+            ("pot:scrape_pottery_pattern", "entity/decorated_pot/scrape_pottery_pattern.png"),
+            ("pot:sheaf_pottery_pattern", "entity/decorated_pot/sheaf_pottery_pattern.png"),
+            ("pot:shelter_pottery_pattern", "entity/decorated_pot/shelter_pottery_pattern.png"),
+            ("pot:skull_pottery_pattern", "entity/decorated_pot/skull_pottery_pattern.png"),
+            ("pot:snort_pottery_pattern", "entity/decorated_pot/snort_pottery_pattern.png"),
             ("skull:dragon", "entity/enderdragon/dragon.png"),
             ("skull:piglin", "entity/piglin/piglin.png"),
         ] {
@@ -490,6 +515,57 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
         push_box(&mut out, &lid, key, atlas, color, light, &lid_xf);
         continue;
         }
+    if block == "minecraft:decorated_pot" {
+        if !atlas.has("pot:base") { continue; }
+        let facing = props.get("facing").copied().unwrap_or("north");
+        let to_yrot = match facing {
+            "north" => 180.0f32, "south" => 0.0, "west" => 90.0, "east" => 270.0, _ => 0.0,
+        };
+        let angle = (180.0 - to_yrot).to_radians();
+        let (ca, sa) = (angle.cos(), angle.sin());
+        let light = world_light(world, [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5]);
+        let color = [1.0, 1.0, 1.0];
+        let (ox0, oy0, oz0) = (x as f32, y as f32, z as f32);
+        // Vanilla DecoratedPotRenderer: model is in y-down pixels, rotated around (0.5,0.5) by
+        // 180 - facing.toYRot(). Our box coordinates are y-up, so map (bx,by,bz) -> (bx,-by,bz).
+        let map = move |p: [f32; 3]| -> [f32; 3] {
+            let lx = p[0] / 16.0 - 0.5;
+            let lz = p[2] / 16.0 - 0.5;
+            [ox0 + 0.5 + lx * ca + lz * sa, oy0 + p[1] / 16.0, oz0 + 0.5 - lx * sa + lz * ca]
+        };
+        // Neck boxes: pose offset (0,37,16), rotation PI about X -> (qx, 37-qy, 16-qz).
+        let neck_xf = move |b: [f32; 3]| map([b[0], 37.0 + b[1], 16.0 - b[2]]);
+        let neck_a = PartBox { u: 0.0, v: 0.0, ox: 4.0, oy: -20.0, oz: 4.0, w: 8.0, h: 3.0, d: 8.0, mirror: false };
+        let neck_b = PartBox { u: 0.0, v: 5.0, ox: 5.0, oy: -21.0, oz: 5.0, w: 6.0, h: 1.0, d: 6.0, mirror: false };
+        push_box(&mut out, &neck_a, "pot:base", atlas, color, light, &neck_xf);
+        push_box(&mut out, &neck_b, "pot:base", atlas, color, light, &neck_xf);
+        // Top (y=16) and bottom (y=0) 14x14 planes, textured from the base sheet.
+        let top_xf = move |q: [f32; 3]| map([1.0 + q[0], 16.0, 1.0 + q[2]]);
+        push_face_quad(&mut out,
+            [[0.0, 0.0, 0.0], [14.0, 0.0, 0.0], [14.0, 0.0, 14.0], [0.0, 0.0, 14.0]],
+            [[0.0, 13.0], [14.0, 13.0], [14.0, 27.0], [0.0, 27.0]],
+            "pot:base", atlas, color, light, &top_xf);
+        let bottom_xf = move |q: [f32; 3]| map([1.0 + q[0], 0.0, 1.0 + q[2]]);
+        push_face_quad(&mut out,
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 14.0], [14.0, 0.0, 14.0], [14.0, 0.0, 0.0]],
+            [[14.0, 13.0], [28.0, 13.0], [28.0, 27.0], [14.0, 27.0]],
+            "pot:base", atlas, color, light, &bottom_xf);
+        // Four 14x16 side planes with the decorator's part poses from createSidesLayer.
+        let side_pts = [[0.0, 0.0, 0.0], [14.0, 0.0, 0.0], [14.0, 16.0, 0.0], [0.0, 16.0, 0.0]];
+        let side_uv = [[15.0, 0.0], [1.0, 0.0], [1.0, 16.0], [15.0, 16.0]];
+        let front_xf = |q: [f32; 3]| map([1.0 + q[0], 16.0 - q[1], 15.0 - q[2]]);
+        let back_xf = |q: [f32; 3]| map([15.0 - q[0], 16.0 - q[1], 1.0 + q[2]]);
+        let left_xf = |q: [f32; 3]| map([1.0 - q[2], 16.0 - q[1], 1.0 + q[0]]);
+        let right_xf = |q: [f32; 3]| map([15.0 + q[2], 16.0 - q[1], 15.0 - q[0]]);
+        let nbt = world.block_entity_at(x, y, z).map(|be| &be.nbt);
+        let sides = [("front", &front_xf as &dyn Fn([f32; 3]) -> [f32; 3]), ("back", &back_xf), ("left", &left_xf), ("right", &right_xf)];
+        for (side, xf) in sides {
+            let key = pot_side_key(nbt, side);
+            let key = if atlas.has(&key) { key.as_str() } else { "pot:side" };
+            push_face_quad(&mut out, side_pts, side_uv, key, atlas, color, light, xf);
+        }
+        continue;
+    }
     let Some((key, wall)) = skull_texture(block) else { continue };
     if !atlas.has(key) { continue; }
     // Vanilla SkullBlockRenderer: 8x8x8 head cube (texOffs 0,0) in y-down model pixels, scaled
@@ -581,6 +657,31 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
     }
     }
     out
+}
+
+/// Decorated pot side -> pattern atlas key derived from the block entity's sherd item.
+fn pot_side_key(nbt: Option<&xycl_game::nbt::Nbt>, side: &str) -> String {
+    use xycl_game::nbt::Nbt;
+    let Some(Nbt::Compound(entries)) = nbt else { return "pot:side".to_string(); };
+    let Some(Nbt::Compound(sherds)) = entries.iter().find(|(k, _)| k == "sherds").map(|(_, v)| v) else {
+        return "pot:side".to_string();
+    };
+    let Some(Nbt::Compound(item)) = sherds.iter().find(|(k, _)| k == side).map(|(_, v)| v) else {
+        return "pot:side".to_string();
+    };
+    let id = item.iter().find_map(|(k, v)| {
+        if k == "item" || k == "id" {
+            if let Nbt::String(s) = v { Some(s.as_str()) } else { None }
+        } else {
+            None
+        }
+    });
+    let Some(id) = id else { return "pot:side".to_string(); };
+    let short = id.strip_prefix("minecraft:").unwrap_or(id);
+    match short.strip_suffix("_pottery_sherd") {
+        Some(name) => format!("pot:{name}_pottery_pattern"),
+        None => "pot:side".to_string(),
+    }
 }
 
 /// Head/skull block name -> (atlas texture key, is wall variant).
@@ -963,6 +1064,37 @@ mod tests {
         let verts = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
         // Head + snout + two tusks + two ears.
         assert_eq!(verts.len(), 6 * 36);
+    }
+
+    #[test]
+    fn decorated_pot_mesh_places_neck_planes_and_sherd_sides() {
+        use xycl_game::world::{Chunk, ChunkSection, PalettedContainer};
+        let table = crate::blockstate::BlockStateTable::load();
+        let mut world = World::default();
+        let mut sections = Vec::new();
+        for _ in 0..5 {
+            sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
+        }
+        world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
+        let pot = table.find_state("minecraft:decorated_pot", &[("facing", "south"), ("waterlogged", "false"), ("cracked", "false")]).expect("pot");
+        assert!(world.set_block_state(0, 0, 0, pot));
+        let sherd = |name: &str| xycl_game::nbt::Nbt::Compound(vec![("item".into(), xycl_game::nbt::Nbt::String(format!("minecraft:{name}_pottery_sherd")))]);
+        let sherds = xycl_game::nbt::Nbt::Compound(vec![("front".into(), sherd("heart")), ("left".into(), sherd("angler"))]);
+        world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:decorated_pot".into())), ("sherds".into(), sherds)]));
+        let mut cells = [
+            ("pot:base".to_string(), Cell { cx: 0, cy: 0, tw: 32, th: 32 }),
+            ("pot:side".to_string(), Cell { cx: 64, cy: 0, tw: 16, th: 16 }),
+            ("pot:heart_pottery_pattern".to_string(), Cell { cx: 0, cy: 64, tw: 16, th: 16 }),
+            ("pot:angler_pottery_pattern".to_string(), Cell { cx: 64, cy: 64, tw: 16, th: 16 }),
+        ].into_iter().collect::<HashMap<_, _>>();
+        cells.insert("pot:heart_pottery_pattern".to_string(), Cell { cx: 0, cy: 64, tw: 16, th: 16 });
+        let atlas = EntityAtlas { width: 128, height: 128, pixels: vec![0; 128 * 128 * 4], cells };
+        let verts = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        // 2 neck boxes (72) + top/bottom planes (12) + 4 side planes (24).
+        assert_eq!(verts.len(), 108);
+        // Body planes span 0..16px; the neck reaches 20px (1.25 blocks), matching the vanilla model.
+        assert!(verts.iter().all(|v| v.pos[1] >= -0.01 && v.pos[1] <= 1.26));
+        assert!(verts.iter().any(|v| v.uv[1] >= 64.0 / 128.0 && v.uv[1] <= 128.0 / 128.0));
     }
 
     #[test]

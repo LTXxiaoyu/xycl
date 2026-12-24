@@ -71,6 +71,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
 - 双手箱：按 26.4 原版 `ChestModel` 几何渲染 left/right 半箱（15 像素宽、隐藏相邻内侧面、锁扣位于外侧边缘），使用对应的 `*_left`/`*_right` 贴图，开盖平滑为 `1-(1-open)^3` 并按原版角度绕背部铰链旋转。
 - 潜影盒：17 色潜影盒按 `ShulkerBoxModel` 几何（底座 16×8、盖子 16×12）与 `facing` 六向旋转渲染，使用 `textures/entity/shulker/shulker*.png`；开合沿用 `BlockEvent` 进度，盖子上升并绕 Y 轴旋转 270°×progress（`examples/shulker_test` 离屏验证）。
 - 头颅：骷髅、凋灵骷髅、僵尸、苦力怕、玩家、龙首、猪灵头按原版模型几何渲染（龙首 7 个组件含下颌、猪灵含耳朵与獠牙），地面 `rotation` 16 段与墙面 `facing` 四向按 `SkullBlockRenderer` 变换定位，玩家头颅叠加帽子层与默认 Steve 皮肤（`examples/skull_test` 离屏验证）。
+- 装饰陶罐：按 `DecoratedPotRenderer` 几何与朝向变换渲染陶罐（颈部两盒、上下 14×14 平面、四侧 16 像素平面），从方块实体 NBT `sherds` 的 front/back/left/right 读取 `*_pottery_sherd` 切换 23 种原版纹饰贴图，缺省用素面侧贴图（`examples/pot_test` 离屏验证）。
 - 服务器资源包握手：解析 26.4 `ResourcePackPush`（UUID/URL/hash/required/可选提示组件）与 `ResourcePackPop`，在配置和游戏阶段都回复 `ResourcePack` 包（ACCEPTED + SUCCESSFULLY_LOADED），避免服务端等待响应；目前仅确认握手，尚未把服务端资源包应用到渲染资源。
 - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），
