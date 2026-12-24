@@ -489,6 +489,41 @@ pub fn build_sky_mesh(day_time: i64) -> Vec<Vertex> {
     out
 }
 
+/// Build rain (or snow) streak line vertices around the camera eye.
+/// Each streak is two vertices (top, bottom); drawn with the weather line pipeline.
+pub fn build_weather_mesh(eye: [f32; 3], rain_level: f32, time: f32, snow: bool) -> Vec<Vertex> {
+    let level = rain_level.clamp(0.0, 1.0);
+    if level <= 0.01 { return Vec::new(); }
+    let count = (level * 700.0) as usize;
+    let span = 18.0f32;
+    let height = 22.0f32;
+    let speed = if snow { 2.5f32 } else { 16.0f32 };
+    let len = if snow { 0.16f32 } else { 0.55f32 };
+    let color = if snow { [0.95f32, 0.97, 1.0] } else { [0.55f32, 0.68, 0.95] };
+    let top = eye[1] + 10.0;
+    let mut out = Vec::with_capacity(count * 2);
+    for i in 0..count {
+        let h = splitmix64(i as u64 ^ 0x9E37_79B9_7F4A_7C15);
+        let rx = ((h & 0xFFFF) as f32 / 65535.0 - 0.5) * 2.0;
+        let rz = (((h >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5) * 2.0;
+        let phase = ((h >> 32) & 0xFFFF) as f32 / 65535.0;
+        let x = (eye[0] + rx * span).floor() + 0.5;
+        let z = (eye[2] + rz * span).floor() + 0.5;
+        let fall = (phase * height + time * speed) % height;
+        let y = top - fall;
+        out.push(Vertex { pos: [x, y, z], uv: [0.0; 2], color, light: [1.0, 1.0] });
+        out.push(Vertex { pos: [x, y - len, z], uv: [0.0; 2], color, light: [1.0, 1.0] });
+    }
+    out
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
@@ -510,6 +545,16 @@ mod sky_tests {
         assert!(v[6..].iter().all(|p| p.pos[1] < -300.0));
         assert!(v[..6].iter().all(|p| p.uv[0] <= 0.5));
         assert!(v[6..].iter().all(|p| p.uv[0] >= 0.5));
+    }
+    #[test]
+    fn weather_mesh_scales_with_rain_level_and_stays_near_eye() {
+        assert!(build_weather_mesh([0.0, 70.0, 0.0], 0.0, 0.0, false).is_empty());
+        let v = build_weather_mesh([0.0, 70.0, 0.0], 1.0, 0.5, false);
+        assert_eq!(v.len(), 1400);
+        assert!(v.iter().all(|p| p.pos[0].abs() <= 19.0 && p.pos[2].abs() <= 19.0));
+        assert!(v.iter().all(|p| p.pos[1] <= 80.5 && p.pos[1] >= 70.0 - 22.0));
+        let snow = build_weather_mesh([0.0, 70.0, 0.0], 1.0, 0.5, true);
+        assert!(snow.iter().all(|p| p.color[0] > 0.9));
     }
 }
 
