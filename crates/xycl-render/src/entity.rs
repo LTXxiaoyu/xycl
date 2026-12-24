@@ -289,6 +289,7 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:enderman", "minecraft:bee", "minecraft:wolf", "minecraft:fox",
     "minecraft:endermite", "minecraft:silverfish", "minecraft:bat", "minecraft:vex",
     "minecraft:piglin", "minecraft:pillager", "minecraft:vindicator", "minecraft:evoker", "minecraft:illusioner",
+    "minecraft:shulker", "minecraft:allay", "minecraft:axolotl", "minecraft:goat", "minecraft:panda", "minecraft:polar_bear",
     "minecraft:blaze", "minecraft:zombified_piglin", "minecraft:piglin_brute", "minecraft:witch",
     "minecraft:guardian", "minecraft:elder_guardian",
 ];
@@ -504,6 +505,102 @@ fn ghast_parts() -> Vec<Part> {
         ], Anim::None));
     }
     parts
+}
+
+fn shulker_entity_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 0.0, 0.0], vec![bx(0.0, 0.0, -8.0, 4.0, -8.0, 16.0, 12.0, 16.0)], Anim::None),
+        part([0.0, 0.0, 0.0], vec![bx(0.0, 28.0, -8.0, 0.0, -8.0, 16.0, 8.0, 16.0)], Anim::None),
+        part([0.0, 12.0, 0.0], vec![bx(0.0, 52.0, -3.0, -6.0, -3.0, 6.0, 6.0, 6.0)], Anim::Head),
+    ]
+}
+
+fn allay_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 4.49, 0.0], vec![bx(0.0, 0.0, -2.5, 0.0, -2.5, 5.0, 5.0, 5.0)], Anim::Head),
+        part([0.0, 4.5, 0.0], vec![
+            bx(0.0, 10.0, -1.5, -4.0, -1.0, 3.0, 4.0, 2.0),
+            bx(0.0, 16.0, -1.3, -4.8, -0.8, 2.6, 4.6, 1.6),
+        ], Anim::None),
+        part([-1.75, 4.0, 0.0], vec![bx(23.0, 0.0, -0.74, -3.49, -0.99, 0.98, 3.98, 1.98)], Anim::None),
+        part([1.75, 4.0, 0.0], vec![bx(23.0, 6.0, -0.24, -3.49, -0.99, 0.98, 3.98, 1.98)], Anim::None),
+        part([-0.5, 4.5, -0.6], vec![bx(16.0, 14.0, 0.0, -6.0, -8.0, 0.0, 5.0, 8.0)], Anim::None),
+        part([0.5, 4.5, -0.6], vec![bx(16.0, 14.0, 0.0, -6.0, -8.0, 0.0, 5.0, 8.0)], Anim::None),
+    ]
+}
+
+fn axolotl_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 4.5, -5.0], vec![
+            bx(0.0, 11.0, -4.001, -2.001, -1.001, 8.002, 4.002, 10.002),
+            bx(2.0, 17.0, -0.001, -2.001, -1.001, 0.002, 5.002, 9.002),
+        ], Anim::None),
+        part([0.0, 4.5, 4.0], vec![bx(0.0, 1.0, -4.001, -2.001, -0.001, 8.002, 5.002, 5.002)], Anim::Head),
+        part([0.0, 7.5, 5.0], vec![bx(3.0, 37.0, -4.001, -0.001, -0.001, 8.002, 3.002, 0.002)], Anim::Head),
+        part([-4.0, 4.5, 5.0], vec![bx(0.0, 40.0, -3.001, -2.001, -0.001, 3.002, 7.002, 0.002)], Anim::Head),
+        part([4.0, 4.5, 5.0], vec![bx(11.0, 40.0, -0.001, -2.001, -0.001, 3.002, 7.002, 0.002)], Anim::Head),
+        part([-3.5, 3.5, -4.0], vec![bx(2.0, 13.0, -2.001, -5.001, -0.001, 3.002, 5.002, 0.002)], Anim::None),
+        part([3.5, 3.5, -4.0], vec![bx(2.0, 13.0, -1.001, -5.001, -0.001, 3.002, 5.002, 0.002)], Anim::None),
+        part([-3.5, 3.5, 3.0], vec![bx(2.0, 13.0, -2.001, -5.001, -0.001, 3.002, 5.002, 0.002)], Anim::None),
+        part([3.5, 3.5, 3.0], vec![bx(2.0, 13.0, -1.001, -5.001, -0.001, 3.002, 5.002, 0.002)], Anim::None),
+        part([0.0, 4.5, -6.0], vec![bx(2.0, 19.0, -0.001, -2.001, -0.001, 0.002, 5.002, 12.002)], Anim::None),
+    ]
+}
+
+fn goat_parts() -> Vec<Part> {
+    vec![
+        part([1.0, 10.0, 0.0], vec![
+            bx(2.0, 61.0, -6.0, 9.0, 9.0, 3.0, 2.0, 1.0),
+            bxm(2.0, 61.0, 2.0, 9.0, 9.0, 3.0, 2.0, 1.0),
+            bx(23.0, 52.0, -0.5, -4.0, 9.0, 0.0, 7.0, 5.0),
+            bx(12.0, 55.0, -0.01, 9.0, 8.0, 2.0, 7.0, 2.0),
+            bx(12.0, 55.0, -2.99, 9.0, 8.0, 2.0, 7.0, 2.0),
+        ], Anim::Head),
+        part_rot([1.0, 18.0, 8.0], [0.9599, 0.0, 0.0], vec![bx(34.0, 46.0, -3.0, -3.0, -2.0, 5.0, 7.0, 10.0)], Anim::Head),
+        part([0.0, 0.0, 0.0], vec![
+            bx(1.0, 1.0, -4.0, 6.0, -9.0, 9.0, 11.0, 16.0),
+            bx(0.0, 28.0, -5.0, 4.0, -3.0, 11.0, 14.0, 11.0),
+        ], Anim::None),
+        part([1.0, 10.0, -4.0], vec![bx(36.0, 29.0, 0.0, -10.0, -3.0, 3.0, 6.0, 3.0)], Anim::Limb { phase: PI }),
+        part([-3.0, 10.0, -4.0], vec![bx(49.0, 29.0, 0.0, -10.0, -3.0, 3.0, 6.0, 3.0)], Anim::Limb { phase: 0.0 }),
+        part([1.0, 10.0, 6.0], vec![bx(49.0, 2.0, 0.0, -10.0, -3.0, 3.0, 10.0, 3.0)], Anim::Limb { phase: 0.0 }),
+        part([-3.0, 10.0, 6.0], vec![bx(35.0, 2.0, 0.0, -10.0, -3.0, 3.0, 10.0, 3.0)], Anim::Limb { phase: PI }),
+    ]
+}
+
+fn panda_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 12.5, 17.0], vec![
+            bx(0.0, 6.0, -6.5, -5.0, -5.0, 13.0, 10.0, 9.0),
+            bx(45.0, 16.0, -3.5, -5.0, 4.0, 7.0, 5.0, 2.0),
+            bx(52.0, 25.0, 3.5, 4.0, 0.0, 5.0, 4.0, 1.0),
+            bx(52.0, 25.0, -8.5, 4.0, 0.0, 5.0, 4.0, 1.0),
+        ], Anim::Head),
+        part_rot([0.0, 14.0, 0.0], [1.5707964, 0.0, 0.0], vec![bx(0.0, 25.0, -9.5, -13.0, -6.5, 19.0, 26.0, 13.0)], Anim::None),
+        part([-5.5, 9.0, -9.0], vec![bx(40.0, 0.0, -3.0, -9.0, -3.0, 6.0, 9.0, 6.0)], Anim::Limb { phase: PI }),
+        part([5.5, 9.0, -9.0], vec![bx(40.0, 0.0, -3.0, -9.0, -3.0, 6.0, 9.0, 6.0)], Anim::Limb { phase: 0.0 }),
+        part([-5.5, 9.0, 9.0], vec![bx(40.0, 0.0, -3.0, -9.0, -3.0, 6.0, 9.0, 6.0)], Anim::Limb { phase: 0.0 }),
+        part([5.5, 9.0, 9.0], vec![bx(40.0, 0.0, -3.0, -9.0, -3.0, 6.0, 9.0, 6.0)], Anim::Limb { phase: PI }),
+    ]
+}
+
+fn polar_bear_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 14.0, 16.0], vec![
+            bx(0.0, 0.0, -3.5, -4.0, -4.0, 7.0, 7.0, 7.0),
+            bx(0.0, 44.0, -2.5, -4.0, 3.0, 5.0, 3.0, 3.0),
+            bx(26.0, 0.0, -4.5, 2.0, 0.0, 2.0, 2.0, 1.0),
+            bxm(26.0, 0.0, 2.5, 2.0, 0.0, 2.0, 2.0, 1.0),
+        ], Anim::Head),
+        part_rot([-2.0, 15.0, -12.0], [1.5707964, 0.0, 0.0], vec![
+            bx(0.0, 19.0, -5.0, -1.0, -4.0, 14.0, 14.0, 11.0),
+            bx(39.0, 0.0, -4.0, 13.0, -3.0, 12.0, 12.0, 10.0),
+        ], Anim::None),
+        part([-4.5, 10.0, -6.0], vec![bx(50.0, 22.0, -2.0, -10.0, -6.0, 4.0, 10.0, 8.0)], Anim::Limb { phase: PI }),
+        part([4.5, 10.0, -6.0], vec![bx(50.0, 22.0, -2.0, -10.0, -6.0, 4.0, 10.0, 8.0)], Anim::Limb { phase: 0.0 }),
+        part([-3.5, 10.0, 8.0], vec![bx(50.0, 40.0, -2.0, -10.0, -4.0, 4.0, 10.0, 6.0)], Anim::Limb { phase: 0.0 }),
+        part([3.5, 10.0, 8.0], vec![bx(50.0, 40.0, -2.0, -10.0, -4.0, 4.0, 10.0, 6.0)], Anim::Limb { phase: PI }),
+    ]
 }
 
 fn villager_parts() -> Vec<Part> {
@@ -782,6 +879,12 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:witch" => ("entity/witch/witch", villager_parts()),
         "minecraft:guardian" => ("entity/guardian/guardian", guardian_parts(1.0)),
         "minecraft:elder_guardian" => ("entity/guardian/guardian_elder", guardian_parts(2.35)),
+        "minecraft:shulker" => ("entity/shulker/shulker", shulker_entity_parts()),
+        "minecraft:allay" => ("entity/allay/allay", allay_parts()),
+        "minecraft:axolotl" => ("entity/axolotl/axolotl_lucy", axolotl_parts()),
+        "minecraft:goat" => ("entity/goat/goat", goat_parts()),
+        "minecraft:panda" => ("entity/panda/panda", panda_parts()),
+        "minecraft:polar_bear" => ("entity/bear/polarbear", polar_bear_parts()),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
@@ -1662,7 +1765,7 @@ mod tests {
 
     #[test]
     fn enderman_bee_wolf_and_fox_models_build() {
-        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11)] {
+        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11), ("minecraft:shulker", 3), ("minecraft:allay", 7), ("minecraft:axolotl", 11), ("minecraft:goat", 12), ("minecraft:panda", 9), ("minecraft:polar_bear", 10)] {
             let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
             let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
             assert_eq!(count, boxes, "{kind} box count");
