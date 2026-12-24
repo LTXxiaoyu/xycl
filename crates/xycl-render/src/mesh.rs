@@ -517,6 +517,47 @@ pub fn build_weather_mesh(eye: [f32; 3], rain_level: f32, time: f32, snow: bool)
     out
 }
 
+/// Builds the world border curtain as four vertical translucent-red walls around the square
+/// centered at (cx, cz) with side length `size`. Sides farther than `view` blocks from the eye
+/// along their normal are skipped, and long sides are clipped to eye +/- `view` so the mesh
+/// stays small even for the default 60M-block border.
+pub fn build_border_mesh(cx: f64, cz: f64, size: f64, eye: [f32; 3], view: f64) -> Vec<Vertex> {
+    let half = size * 0.5;
+    let color = [0.92, 0.16, 0.16];
+    let min_y = -64.0f32;
+    let max_y = 320.0f32;
+    let ex = eye[0] as f64;
+    let ez = eye[2] as f64;
+    let mut out = Vec::new();
+    let wall_x = |out: &mut Vec<Vertex>, x: f64, z0: f64, z1: f64| {
+        let xf = x as f32;
+        let (z0, z1) = (z0 as f32, z1 as f32);
+        let q = [[xf, min_y, z0], [xf, min_y, z1], [xf, max_y, z1], [xf, min_y, z0], [xf, max_y, z1], [xf, max_y, z0]];
+        for p in q { out.push(Vertex { pos: p, uv: [0.0; 2], color, light: [1.0, 1.0] }); }
+    };
+    let wall_z = |out: &mut Vec<Vertex>, z: f64, x0: f64, x1: f64| {
+        let zf = z as f32;
+        let (x0, x1) = (x0 as f32, x1 as f32);
+        let q = [[x0, min_y, zf], [x1, min_y, zf], [x1, max_y, zf], [x0, min_y, zf], [x1, max_y, zf], [x0, max_y, zf]];
+        for p in q { out.push(Vertex { pos: p, uv: [0.0; 2], color, light: [1.0, 1.0] }); }
+    };
+    // East and west walls (constant X).
+    for x in [cx - half, cx + half] {
+        if (ex - x).abs() > view { continue; }
+        let z0 = (cz - half).max(ez - view);
+        let z1 = (cz + half).min(ez + view);
+        if z0 < z1 { wall_x(&mut out, x, z0, z1); }
+    }
+    // South and north walls (constant Z).
+    for z in [cz - half, cz + half] {
+        if (ez - z).abs() > view { continue; }
+        let x0 = (cx - half).max(ex - view);
+        let x1 = (cx + half).min(ex + view);
+        if x0 < x1 { wall_z(&mut out, z, x0, x1); }
+    }
+    out
+}
+
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

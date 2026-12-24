@@ -1101,6 +1101,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         let weather_dim = (1.0 - 0.25 * client.rain_level() - 0.1 * client.thunder_level()).clamp(0.3, 1.0);
         let weather_verts = xycl_render::mesh::build_weather_mesh(camera.eye, client.rain_level(), anim_start.elapsed().as_secs_f32(), false);
         renderer.upload_weather(&gpu, &weather_verts);
+        let border = client.world_border();
+        let border_verts = xycl_render::mesh::build_border_mesh(border.center_x, border.center_z, border.current_size(std::time::Instant::now()), camera.eye, 256.0);
+        renderer.upload_border(&gpu, &border_verts);
         let cloud_verts = xycl_render::mesh::build_cloud_mesh(camera.eye, anim_start.elapsed().as_secs_f32());
         renderer.upload_clouds(&gpu, &cloud_verts);
         let fog_end = client.world().radius.unwrap_or(4).max(2) as f32 * 16.0;

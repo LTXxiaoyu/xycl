@@ -86,8 +86,8 @@ fn main() {
     println!("center={:?} eye_pos={:?} min_y={}", center, pos, MIN_Y);
     let camera = Camera {
         eye: [pos[0] as f32, pos[1] as f32 + 1.62, pos[2] as f32],
-        yaw_deg: 30.0,
-        pitch_deg: 20.0,
+        yaw_deg: 0.0,
+        pitch_deg: 5.0,
         fov_y_deg: 70.0,
         aspect: 1280.0 / 720.0,
     };
@@ -95,6 +95,10 @@ fn main() {
     let sky_assets = Assets::open(Path::new(&jar)).expect("open client jar for sky");
     renderer.set_sky(&gpu, &sky_assets);
     renderer.upload_sky(&gpu, &xycl_render::mesh::build_sky_mesh(day_time));
+    let border = client.world_border();
+    let border_size = border.current_size(std::time::Instant::now());
+    println!("border center=({}, {}) size={}", border.center_x, border.center_z, border_size);
+    renderer.upload_border(&gpu, &xycl_render::mesh::build_border_mesh(border.center_x, border.center_z, border_size, camera.eye, 256.0));
     render_offscreen_png(&gpu, &renderer, &camera, xycl_render::gpu::sky_darken_for_time(day_time), 1280, 720, &out).expect("render");
     println!("wrote {out}");
 }

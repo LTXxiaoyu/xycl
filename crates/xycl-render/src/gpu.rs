@@ -207,6 +207,8 @@ pub struct WorldRenderer {
     fog_color_override: Option<[f32; 3]>,
     weather_pipeline: wgpu::RenderPipeline,
     weather: Option<(wgpu::Buffer, u32)>,
+    border_pipeline: wgpu::RenderPipeline,
+    border: Option<(wgpu::Buffer, u32)>,
     cloud_bind_group: Option<wgpu::BindGroup>,
     clouds: Option<(wgpu::Buffer, u32)>,
 }
@@ -330,6 +332,31 @@ fn make_outline_pipeline(
     })
 }
 
+fn make_weather_pipeline_topo(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, topology: wgpu::PrimitiveTopology, label: &str) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(WEATHER_SHADER.into()),
+    });
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 20, shader_location: 2 },
+        ],
+    };
+    let targets = [Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: "vs", compilation_options: Default::default(), buffers: &[vertex_layout] },
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: "fs", compilation_options: Default::default(), targets: &targets }),
+        primitive: wgpu::PrimitiveState { topology, strip_index_format: None, front_face: wgpu::FrontFace::Ccw, cull_mode: None, unclipped_depth: false, polygon_mode: wgpu::PolygonMode::Fill, conservative: false },
+        depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::Less, stencil: wgpu::StencilState::default(), bias: wgpu::DepthBiasState::default() }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    })
+}
 fn make_weather_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("weather"),
@@ -338,7 +365,12 @@ fn make_weather_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, f
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 2 => Float32x3],
+        // Explicit offsets: the weather shader skips location 1 (uv), so location 2 must sit
+        // at byte 20 (pos 12 + uv 8), not directly after pos as vertex_attr_array! would.
+        attributes: &[
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 20, shader_location: 2 },
+        ],
     };
     let targets = [Some(wgpu::ColorTargetState {
         format,
@@ -578,6 +610,7 @@ impl WorldRenderer {
         let hand_pipeline = make_pipeline(device, &pipeline_layout, format, false, wgpu::CompareFunction::Always, false);
         let outline_pipeline = make_outline_pipeline(device, &pipeline_layout, format);
         let weather_pipeline = make_weather_pipeline(device, &pipeline_layout, format);
+        let border_pipeline = make_weather_pipeline_topo(device, &pipeline_layout, format, wgpu::PrimitiveTopology::TriangleList, "world-border");
         let sky_pipeline = make_sky_pipeline(device, &pipeline_layout, format);
         let item_pipeline = make_item_pipeline(device, &pipeline_layout, format);
         let item_world_pipeline = make_item_world_pipeline(device, &pipeline_layout, format);
@@ -629,6 +662,8 @@ impl WorldRenderer {
             fog_color_override: None,
             weather_pipeline,
             weather: None,
+            border_pipeline,
+            border: None,
             cloud_bind_group: None,
             clouds: None,
         }
@@ -955,6 +990,10 @@ impl WorldRenderer {
     pub fn upload_weather(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
         Self::upload_dynamic(&gpu.device, &gpu.queue, &mut self.weather, vertices, "weather");
     }
+    /// Upload world-border wall triangles (drawn with the weather shader, triangle list).
+    pub fn upload_border(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
+        Self::upload_dynamic(&gpu.device, &gpu.queue, &mut self.border, vertices, "border");
+    }
 
     /// Set the world fog range in blocks (vanilla fades the far plane into the sky color).
     pub fn set_fog(&mut self, start: f32, end: f32) {
@@ -1085,6 +1124,12 @@ impl WorldRenderer {
         }
         if let Some((buf, count)) = &self.weather {
             pass.set_pipeline(&self.weather_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+        if let Some((buf, count)) = &self.border {
+            pass.set_pipeline(&self.border_pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..*count, 0..1);

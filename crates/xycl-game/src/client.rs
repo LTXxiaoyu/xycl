@@ -87,6 +87,12 @@ const CB_PLAY_SERVER_LINKS: i32 = 141;
 const CB_PLAY_MOVE_MINECART_ALONG_TRACK: i32 = 57;
 const CB_PLAY_COOKIE_REQUEST: i32 = 22;
 const CB_PLAY_WAYPOINT: i32 = 142;
+const CB_PLAY_INITIALIZE_BORDER: i32 = 45;
+const CB_PLAY_SET_BORDER_CENTER: i32 = 91;
+const CB_PLAY_SET_BORDER_LERP_SIZE: i32 = 92;
+const CB_PLAY_SET_BORDER_SIZE: i32 = 93;
+const CB_PLAY_SET_BORDER_WARNING_DELAY: i32 = 94;
+const CB_PLAY_SET_BORDER_WARNING_DISTANCE: i32 = 95;
 const SB_PLAY_COOKIE_RESPONSE: i32 = 21;
 const CB_PLAY_HURT_ANIMATION: i32 = 44;
 const CB_PLAY_PLAYER_ROTATION: i32 = 75;
@@ -376,6 +382,46 @@ pub struct GameClient {
     server_links: Vec<(String, String)>,
     /// Tracked waypoints (locator bars) from ClientboundTrackedWaypointPacket.
     waypoints: std::collections::HashMap<String, Waypoint>,
+    /// World border state from InitializeBorder / SetBorder* packets.
+    world_border: WorldBorder,
+}
+
+/// Client-side world border (center, size, lerp and warning settings).
+#[derive(Clone, Debug)]
+pub struct WorldBorder {
+    pub center_x: f64,
+    pub center_z: f64,
+    /// Size at the start of the current lerp (or the static size).
+    pub size: f64,
+    pub to_size: f64,
+    lerp_start: Option<Instant>,
+    lerp_duration_ms: i64,
+    pub absolute_max: i32,
+    pub warning_blocks: i32,
+    pub warning_time: i32,
+}
+impl Default for WorldBorder {
+    fn default() -> Self {
+        WorldBorder { center_x: 0.0, center_z: 0.0, size: 59999968.0, to_size: 59999968.0, lerp_start: None, lerp_duration_ms: 0, absolute_max: 29999984, warning_blocks: 5, warning_time: 15 }
+    }
+}
+impl WorldBorder {
+    /// Size in blocks at `now`, interpolating an in-progress lerp linearly.
+    pub fn current_size(&self, now: Instant) -> f64 {
+        match self.lerp_start {
+            Some(start) if self.lerp_duration_ms > 0 => {
+                let p = ((now.duration_since(start).as_millis() as f64) / self.lerp_duration_ms as f64).clamp(0.0, 1.0);
+                self.size + (self.to_size - self.size) * p
+            }
+            _ => self.size,
+        }
+    }
+    fn set_lerp(&mut self, old_size: f64, new_size: f64, lerp_ms: i64) {
+        self.size = old_size;
+        self.to_size = new_size;
+        self.lerp_start = Some(Instant::now());
+        self.lerp_duration_ms = lerp_ms;
+    }
 }
 
 /// A tracked waypoint (ClientboundTrackedWaypointPacket / TrackedWaypoint).
@@ -546,6 +592,7 @@ impl GameClient {
         tick_steps: 0,
         server_links: Vec::new(),
             waypoints: std::collections::HashMap::new(),
+            world_border: WorldBorder::default(),
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -660,6 +707,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn tick_steps(&self) -> i32 { self.tick_steps }
     pub fn server_links(&self) -> &[(String, String)] { &self.server_links }
     pub fn waypoints(&self) -> &std::collections::HashMap<String, Waypoint> { &self.waypoints }
+    pub fn world_border(&self) -> &WorldBorder { &self.world_border }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -2015,6 +2063,33 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
             CB_PLAY_REMOVE_ENTITIES => self.entities.remove_all(r),
             CB_PLAY_MOVE_MINECART_ALONG_TRACK => self.entities.move_minecart(r),
             CB_PLAY_WAYPOINT => self.handle_waypoint(r),
+            CB_PLAY_INITIALIZE_BORDER => {
+                let cx = r.read_f64()?; let cz = r.read_f64()?;
+                let old_size = r.read_f64()?; let new_size = r.read_f64()?;
+                let lerp_time = r.read_varlong()?;
+                let absolute_max = r.read_varint()?; let warning_blocks = r.read_varint()?; let warning_time = r.read_varint()?;
+                let b = &mut self.world_border;
+                b.center_x = cx; b.center_z = cz; b.absolute_max = absolute_max;
+                b.warning_blocks = warning_blocks; b.warning_time = warning_time;
+                if lerp_time > 0 { b.set_lerp(old_size, new_size, lerp_time.saturating_mul(50)); }
+                else { b.size = old_size; b.to_size = old_size; b.lerp_start = None; b.lerp_duration_ms = 0; }
+                self.log(&format!("border init center=({cx},{cz}) size={old_size}->{new_size} lerp={lerp_time} max={absolute_max} warn={warning_blocks}/{warning_time}"));
+                Ok(())
+            }
+            CB_PLAY_SET_BORDER_CENTER => { self.world_border.center_x = r.read_f64()?; self.world_border.center_z = r.read_f64()?; Ok(()) }
+            CB_PLAY_SET_BORDER_LERP_SIZE => {
+                let old_size = r.read_f64()?; let new_size = r.read_f64()?; let lerp_time = r.read_varlong()?;
+                if lerp_time > 0 { self.world_border.set_lerp(old_size, new_size, lerp_time.saturating_mul(50)); }
+                else { self.world_border.size = new_size; self.world_border.to_size = new_size; self.world_border.lerp_start = None; }
+                Ok(())
+            }
+            CB_PLAY_SET_BORDER_SIZE => {
+                let size = r.read_f64()?;
+                self.world_border.size = size; self.world_border.to_size = size; self.world_border.lerp_start = None; self.world_border.lerp_duration_ms = 0;
+                Ok(())
+            }
+            CB_PLAY_SET_BORDER_WARNING_DELAY => { self.world_border.warning_time = r.read_varint()?; Ok(()) }
+            CB_PLAY_SET_BORDER_WARNING_DISTANCE => { self.world_border.warning_blocks = r.read_varint()?; Ok(()) }
             CB_PLAY_COOKIE_REQUEST => {
                 let key = r.read_utf(32767)?;
                 let mut w = Writer::new(); w.utf(&key); w.bool(false);
