@@ -236,6 +236,7 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:villager", "minecraft:iron_golem", "minecraft:snow_golem", "minecraft:squid",
     "minecraft:enderman", "minecraft:bee", "minecraft:wolf", "minecraft:fox",
     "minecraft:endermite", "minecraft:silverfish", "minecraft:bat", "minecraft:vex",
+    "minecraft:piglin", "minecraft:pillager", "minecraft:vindicator", "minecraft:evoker", "minecraft:illusioner",
 ];
 
 fn humanoid_parts() -> Vec<Part> {
@@ -580,6 +581,49 @@ fn vex_parts() -> Vec<Part> {
     ]
 }
 
+/// Piglin: standard player limbs/body with a wider piglin head, snout, tusks and ears.
+fn piglin_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 24.0, 0.0], vec![
+            bx(0.0, 0.0, -5.0, 0.0, -4.0, 10.0, 8.0, 8.0),
+            bx(31.0, 1.0, -2.0, 0.0, 4.0, 4.0, 4.0, 1.0),
+            bx(2.0, 4.0, 2.0, 0.0, 4.0, 1.0, 2.0, 1.0),
+            bx(2.0, 0.0, -3.0, 0.0, 4.0, 1.0, 2.0, 1.0),
+        ], Anim::Head),
+        part_rot([4.5, 30.0, 0.0], [0.0, 0.0, 0.5236], vec![bx(51.0, 6.0, 0.0, -5.0, -2.0, 1.0, 5.0, 4.0)], Anim::None),
+        part_rot([-4.5, 30.0, 0.0], [0.0, 0.0, -0.5236], vec![bx(39.0, 6.0, -1.0, -5.0, -2.0, 1.0, 5.0, 4.0)], Anim::None),
+        part([0.0, 24.0, 0.0], vec![bx(16.0, 16.0, -4.0, -12.0, -2.0, 8.0, 12.0, 4.0)], Anim::None),
+        part_arm([-6.0, 22.0, 0.0], vec![bx(40.0, 16.0, -2.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }, 1),
+        part_arm([6.0, 22.0, 0.0], vec![bx(32.0, 48.0, -2.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }, 2),
+        part([-2.0, 12.0, 0.0], vec![bx(0.0, 16.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }),
+        part([2.0, 12.0, 0.0], vec![bx(16.0, 48.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }),
+    ]
+}
+
+/// Illagers (pillager/vindicator/evoker/illusioner): tall robe, big head with hat and nose, crossed arms.
+fn illager_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 24.0, 0.0], vec![
+            bx(0.0, 0.0, -4.0, 0.0, -4.0, 8.0, 10.0, 8.0),
+            bx(32.0, 0.0, -4.45, -2.45, -4.45, 8.9, 12.9, 8.9),
+        ], Anim::Head),
+        part([0.0, 26.0, 0.0], vec![bx(24.0, 0.0, -1.0, -3.0, 4.0, 2.0, 4.0, 2.0)], Anim::None),
+        part([0.0, 24.0, 0.0], vec![
+            bx(16.0, 20.0, -4.0, -12.0, -3.0, 8.0, 12.0, 6.0),
+            bx(0.0, 38.0, -4.5, -20.5, -3.5, 9.0, 20.0, 7.0),
+        ], Anim::None),
+        part_rot([0.0, 21.0, 1.0], [-0.75, 0.0, 0.0], vec![
+            bx(44.0, 22.0, -8.0, -6.0, -2.0, 4.0, 8.0, 4.0),
+            bx(40.0, 38.0, -4.0, -6.0, -2.0, 8.0, 4.0, 4.0),
+        ], Anim::None),
+        part_rot([0.0, 21.0, 1.0], [-0.75, 0.0, 0.0], vec![bxm(44.0, 22.0, 4.0, -6.0, -2.0, 4.0, 8.0, 4.0)], Anim::None),
+        part([-2.0, 12.0, 0.0], vec![bx(0.0, 22.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }),
+        part([2.0, 12.0, 0.0], vec![bxm(0.0, 22.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }),
+        part_arm([-5.0, 22.0, 0.0], vec![bx(40.0, 46.0, -3.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }, 1),
+        part_arm([5.0, 22.0, 0.0], vec![bxm(40.0, 46.0, -1.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }, 2),
+    ]
+}
+
 /// Model definition for an entity kind, or None if it uses the fallback box.
 pub fn model_for(kind: &str) -> Option<ModelDef> {
     let (texture, parts): (&'static str, Vec<Part>) = match kind {
@@ -615,6 +659,11 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:silverfish" => ("entity/silverfish/silverfish", silverfish_parts()),
         "minecraft:bat" => ("entity/bat/bat", bat_parts()),
         "minecraft:vex" => ("entity/illager/vex", vex_parts()),
+        "minecraft:piglin" => ("entity/piglin/piglin", piglin_parts()),
+        "minecraft:pillager" => ("entity/illager/pillager", illager_parts()),
+        "minecraft:vindicator" => ("entity/illager/vindicator", illager_parts()),
+        "minecraft:evoker" => ("entity/illager/evoker", illager_parts()),
+        "minecraft:illusioner" => ("entity/illager/illusioner", illager_parts()),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
@@ -1364,7 +1413,7 @@ mod tests {
 
     #[test]
     fn enderman_bee_wolf_and_fox_models_build() {
-        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7)] {
+        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12)] {
             let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
             let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
             assert_eq!(count, boxes, "{kind} box count");

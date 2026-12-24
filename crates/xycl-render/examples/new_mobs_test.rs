@@ -73,6 +73,11 @@ fn main() {
     add(13, "minecraft:silverfish", 3.0, 2.5, 180.0);
     add(14, "minecraft:bat", 3.8, 2.5, 180.0);
     add(15, "minecraft:vex", 4.6, 2.5, 180.0);
+    add(16, "minecraft:piglin", -0.6, 2.7, 180.0);
+    add(17, "minecraft:pillager", -5.4, 2.7, 180.0);
+    add(18, "minecraft:vindicator", -6.6, 2.7, 180.0);
+    add(19, "minecraft:evoker", -7.8, 2.7, 180.0);
+    add(20, "minecraft:illusioner", -9.0, 2.7, 180.0);
     let verts = build_entity_mesh(&entities, &|kind| ENTITY_TYPE_NAMES.get(kind as usize).map(|s| s.to_string()), &entity_atlas, &local.world, 0.9);
     println!("new mob verts={} entities={}", verts.len(), entities.len());
     renderer.upload_entities(&gpu, &verts);
