@@ -551,7 +551,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let solid_states = models.collision_table();
     let fluid_states = models.fluid_table();
     if server.is_empty() {
-        return run_local_loop(&game_dir, request.world.as_deref(), &mut models, &atlas, &entity_atlas, &icon_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states);
+        return run_local_loop(&game_dir, request.world.as_deref(), &mut models, &atlas, &entity_atlas, &icon_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states, sound_registry);
     }
     let join = join_callback(&request);
     log_line(&format!("connecting to {server}"));
@@ -1031,6 +1031,68 @@ fn stream_java_world(
 }
 /// 单机模式：本地生成地形、玩家物理与挖掘/放置，不依赖服务器。
 #[allow(clippy::too_many_arguments)]
+/// Map a block name to the vanilla `block.<kind>` sound event family used for break/place/step sounds.
+fn block_sound_kind(block: &str) -> &'static str {
+    let n = block.rsplit(':').next().unwrap_or(block);
+    if n.contains("grass") || n.contains("leaves") || n.contains("moss") || n.contains("fern") || n.contains("vine")
+        || n.contains("bamboo") || n.contains("wheat") || n.contains("crop") || n.contains("flower")
+        || n.contains("sapling") || n.contains("sugar") || n.contains("kelp") || n.contains("seagrass")
+        || n.contains("lily") || n.contains("roots") || n.contains("petals")
+    {
+        "grass"
+    } else if n.contains("dirt") || n.contains("clay") || n.contains("gravel") || n.contains("mud") || n.contains("soul") {
+        "gravel"
+    } else if n.contains("sand") {
+        "sand"
+    } else if n.contains("snow") {
+        "snow"
+    } else if n.contains("glass") {
+        "glass"
+    } else if n.contains("wool") || n.contains("carpet") {
+        "wool"
+    } else if n.contains("copper") {
+        "copper"
+    } else if n.contains("deepslate") || n.contains("blackstone") || n.contains("basalt") {
+        "deepslate"
+    } else if n.contains("log") || n.contains("planks") || n.contains("wood") || n.contains("fence") || n.contains("door")
+        || n.contains("trapdoor") || n.contains("sign") || n.contains("chest") || n.contains("barrel")
+        || n.contains("crafting_table") || n.contains("bookshelf")
+    {
+        "wood"
+    } else if n.contains("iron") || n.contains("anvil") || n.contains("bell") || n.contains("rail")
+        || n.contains("chain") || n.contains("ladder")
+    {
+        "metal"
+    } else {
+        "stone"
+    }
+}
+
+fn play_local_sound(
+    registry: &mut Option<sound::SoundRegistry>,
+    event: &str,
+    pos: [f64; 3],
+    listener: [f64; 3],
+    pitch: f32,
+) {
+    let Some(reg) = registry.as_mut() else { return };
+    let ev = xycl_game::SoundEvent {
+        event: event.to_string(),
+        source: 4,
+        pos,
+        entity: None,
+        volume: 1.0,
+        pitch,
+        seed: 0,
+    };
+    if let Some(pb) = reg.playback(&ev, listener) {
+        status_with(|s| {
+            if s.sounds.len() >= 24 { s.sounds.remove(0); }
+            s.sounds.push(pb);
+        });
+    }
+}
+
 fn run_local_loop(
     game_dir: &str,
     world_name: Option<&str>,
@@ -1044,6 +1106,7 @@ fn run_local_loop(
     config: &mut wgpu::SurfaceConfiguration,
     depth_view: &wgpu::TextureView,
     solid_states: Vec<bool>,
+    mut sound_registry: Option<sound::SoundRegistry>,
 ) -> Result<(), String> {
     use xycl_game::local::{ensure_around, raycast, LocalWorld, TerrainIds};
     use xycl_game::Player;
@@ -1282,6 +1345,11 @@ fn run_local_loop(
                             inventory.consume_held(local_held);
                             record_edit(&mut edits, tx, ty, tz, st.state);
                             uses += 1;
+                            if let Some(block) = table.block_name(st.state) {
+                                let event = format!("minecraft:block.{}.place", block_sound_kind(block));
+                                let listener = [player.eye_position()[0], player.eye_position()[1], player.eye_position()[2]];
+                                play_local_sound(&mut sound_registry, &event, [tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], listener, 0.8 + 0.4 * ((uses % 5) as f32 / 4.0));
+                            }
                         }
                     }
                 }
@@ -1300,6 +1368,9 @@ fn run_local_loop(
                             if xycl_game::builtin::item_id(name).is_some() {
                                 inventory.add(name, broken, 1);
                             }
+                            let event = format!("minecraft:block.{}.break", block_sound_kind(name));
+                            let listener = [player.eye_position()[0], player.eye_position()[1], player.eye_position()[2]];
+                            play_local_sound(&mut sound_registry, &event, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 0.8 + 0.4 * ((destroyed % 5) as f32 / 4.0));
                         }
                     }
                 }
@@ -1744,5 +1815,23 @@ mod tests {
         assert_eq!(inv.slots[38].as_ref().map(|s| s.count), Some(6));
         inv.add("minecraft:glass", 0, 5);
         assert_eq!(inv.slots[39].as_ref().map(|s| s.item.as_str()), Some("minecraft:glass"));
+    }
+
+    #[test]
+    fn block_sound_kinds_match_vanilla_families() {
+        assert_eq!(block_sound_kind("minecraft:stone"), "stone");
+        assert_eq!(block_sound_kind("minecraft:grass_block"), "grass");
+        assert_eq!(block_sound_kind("minecraft:oak_leaves"), "grass");
+        assert_eq!(block_sound_kind("minecraft:dirt"), "gravel");
+        assert_eq!(block_sound_kind("minecraft:gravel"), "gravel");
+        assert_eq!(block_sound_kind("minecraft:sand"), "sand");
+        assert_eq!(block_sound_kind("minecraft:snow_block"), "snow");
+        assert_eq!(block_sound_kind("minecraft:glass"), "glass");
+        assert_eq!(block_sound_kind("minecraft:white_wool"), "wool");
+        assert_eq!(block_sound_kind("minecraft:oak_log"), "wood");
+        assert_eq!(block_sound_kind("minecraft:oak_planks"), "wood");
+        assert_eq!(block_sound_kind("minecraft:deepslate"), "deepslate");
+        assert_eq!(block_sound_kind("minecraft:copper_block"), "copper");
+        assert_eq!(block_sound_kind("minecraft:iron_block"), "metal");
     }
 }
