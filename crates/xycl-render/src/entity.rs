@@ -235,6 +235,7 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:cave_spider", "minecraft:slime", "minecraft:magma_cube", "minecraft:ghast",
     "minecraft:villager", "minecraft:iron_golem", "minecraft:snow_golem", "minecraft:squid",
     "minecraft:enderman", "minecraft:bee", "minecraft:wolf", "minecraft:fox",
+    "minecraft:endermite", "minecraft:silverfish", "minecraft:bat", "minecraft:vex",
 ];
 
 fn humanoid_parts() -> Vec<Part> {
@@ -523,6 +524,62 @@ fn fox_parts() -> Vec<Part> {
     ]
 }
 
+/// Endermite: four body segments chained along z (EndermiteModel).
+fn endermite_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 3.0, 3.5], vec![bx(0.0, 0.0, -2.0, -3.0, -1.0, 4.0, 3.0, 2.0)], Anim::None),
+        part([0.0, 4.0, 0.0], vec![bx(0.0, 5.0, -3.0, -4.0, -2.5, 6.0, 4.0, 5.0)], Anim::None),
+        part([0.0, 3.0, -3.0], vec![bx(0.0, 14.0, -1.5, -3.0, -0.5, 3.0, 3.0, 1.0)], Anim::None),
+        part([0.0, 2.0, -4.0], vec![bx(0.0, 18.0, -0.5, -2.0, -0.5, 1.0, 2.0, 1.0)], Anim::None),
+    ]
+}
+
+/// Silverfish: seven body segments plus three fuzzy layer boxes (SilverfishModel).
+fn silverfish_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 2.0, 3.5], vec![bx(0.0, 0.0, -1.5, -2.0, -1.0, 3.0, 2.0, 2.0)], Anim::None),
+        part([0.0, 3.0, 1.5], vec![bx(0.0, 4.0, -2.0, -3.0, -1.0, 4.0, 3.0, 2.0)], Anim::None),
+        part([0.0, 4.0, -1.0], vec![bx(0.0, 9.0, -3.0, -4.0, -1.5, 6.0, 4.0, 3.0)], Anim::None),
+        part([0.0, 3.0, -4.0], vec![bx(0.0, 16.0, -1.5, -3.0, -1.5, 3.0, 3.0, 3.0)], Anim::None),
+        part([0.0, 2.0, -7.0], vec![bx(0.0, 22.0, -1.0, -2.0, -1.5, 2.0, 2.0, 3.0)], Anim::None),
+        part([0.0, 1.0, -9.5], vec![bx(11.0, 0.0, -1.0, -1.0, -1.0, 2.0, 1.0, 2.0)], Anim::None),
+        part([0.0, 1.0, -11.5], vec![bx(13.0, 4.0, -0.5, -1.0, -1.0, 1.0, 1.0, 2.0)], Anim::None),
+        part([0.0, 8.0, -1.0], vec![bx(20.0, 0.0, -5.0, -8.0, -1.5, 10.0, 8.0, 3.0)], Anim::None),
+        part([0.0, 4.0, -7.0], vec![bx(20.0, 11.0, -3.0, -4.0, -1.5, 6.0, 4.0, 3.0)], Anim::None),
+        part([0.0, 5.0, 1.5], vec![bx(20.0, 18.0, -3.0, -5.0, -1.5, 6.0, 5.0, 2.0)], Anim::None),
+    ]
+}
+
+/// Bat: body, head with ears, two-part wings and feet (BatModel).
+fn bat_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 7.0, 0.0], vec![bx(0.0, 0.0, -1.5, -5.0, -1.0, 3.0, 5.0, 2.0)], Anim::None),
+        part([0.0, 7.0, 0.0], vec![bx(0.0, 7.0, -2.0, 0.0, -1.0, 4.0, 3.0, 2.0)], Anim::Head),
+        part([-1.5, 9.0, 0.0], vec![bx(1.0, 15.0, -2.5, 1.0, 0.0, 3.0, 5.0, 0.0)], Anim::None),
+        part([1.1, 10.0, 0.0], vec![bx(8.0, 15.0, -0.1, 0.0, 0.0, 3.0, 5.0, 0.0)], Anim::None),
+        part([-1.5, 7.0, 0.0], vec![bx(12.0, 0.0, -2.0, 2.0, 0.0, 2.0, 7.0, 0.0)], Anim::None),
+        part([-3.5, 7.0, 0.0], vec![bx(16.0, 0.0, -6.0, 2.0, 0.0, 6.0, 8.0, 0.0)], Anim::None),
+        part([1.5, 7.0, 0.0], vec![bx(12.0, 7.0, 0.0, 2.0, 0.0, 2.0, 7.0, 0.0)], Anim::None),
+        part([3.5, 7.0, 0.0], vec![bx(16.0, 8.0, 0.0, 2.0, 0.0, 6.0, 8.0, 0.0)], Anim::None),
+        part([0.0, 2.0, 0.0], vec![bx(16.0, 16.0, -1.5, -2.0, 0.0, 3.0, 2.0, 0.0)], Anim::None),
+    ]
+}
+
+/// Vex: small floating humanoid with thin wings (VexModel, root offset -2.5).
+fn vex_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 6.5, 0.0], vec![bx(0.0, 0.0, -2.5, 0.0, -2.5, 5.0, 5.0, 5.0)], Anim::Head),
+        part([0.0, 6.5, 0.0], vec![
+            bx(0.0, 10.0, -1.5, -4.0, -1.0, 3.0, 4.0, 2.0),
+            bx(0.0, 16.0, -1.3, -5.8, -0.8, 2.6, 4.6, 1.6),
+        ], Anim::None),
+        part([-1.75, 3.75, 0.0], vec![bx(23.0, 0.0, -1.15, -3.4, -0.9, 1.8, 3.8, 1.8)], Anim::Limb { phase: PI }),
+        part([1.75, 3.75, 0.0], vec![bx(23.0, 6.0, -0.65, -3.4, -0.9, 1.8, 3.8, 1.8)], Anim::Limb { phase: 0.0 }),
+        part([0.5, 3.0, -1.0], vec![bxm(16.0, 14.0, 0.0, -5.0, -8.0, 0.0, 5.0, 8.0)], Anim::None),
+        part([-0.5, 3.0, -1.0], vec![bx(16.0, 14.0, 0.0, -5.0, -8.0, 0.0, 5.0, 8.0)], Anim::None),
+    ]
+}
+
 /// Model definition for an entity kind, or None if it uses the fallback box.
 pub fn model_for(kind: &str) -> Option<ModelDef> {
     let (texture, parts): (&'static str, Vec<Part>) = match kind {
@@ -554,6 +611,10 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:bee" => ("entity/bee/bee", bee_parts()),
         "minecraft:wolf" => ("entity/wolf/wolf", wolf_parts()),
         "minecraft:fox" => ("entity/fox/fox", fox_parts()),
+        "minecraft:endermite" => ("entity/endermite/endermite", endermite_parts()),
+        "minecraft:silverfish" => ("entity/silverfish/silverfish", silverfish_parts()),
+        "minecraft:bat" => ("entity/bat/bat", bat_parts()),
+        "minecraft:vex" => ("entity/illager/vex", vex_parts()),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
@@ -1303,7 +1364,7 @@ mod tests {
 
     #[test]
     fn enderman_bee_wolf_and_fox_models_build() {
-        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10)] {
+        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7)] {
             let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
             let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
             assert_eq!(count, boxes, "{kind} box count");

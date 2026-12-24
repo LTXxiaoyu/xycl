@@ -77,7 +77,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
 - 服务器资源包握手：解析 26.4 `ResourcePackPush`（UUID/URL/hash/required/可选提示组件）与 `ResourcePackPop`，在配置和游戏阶段都回复 `ResourcePack` 包（ACCEPTED + SUCCESSFULLY_LOADED），避免服务端等待响应；目前仅确认握手，尚未把服务端资源包应用到渲染资源。
 - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），
-  `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛、村民、史莱姆/岩浆怪、恶魂 9 触手），`Part::scale` 支持原版模型整体缩放（史莱姆 2x、恶魂 4.5x）；铁傀儡、雪傀儡、鱿鱼同样按原版几何加入；末影人（-14 抬高的人形，长肢 30px）、蜜蜂（身体/尾刺/触角/翅膀/足条纹）、狼、狐狸按原版几何加入（`examples/bee_test`、`new_mobs_test` 离屏验证），
+  `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛、村民、史莱姆/岩浆怪、恶魂 9 触手），`Part::scale` 支持原版模型整体缩放（史莱姆 2x、恶魂 4.5x）；铁傀儡、雪傀儡、鱿鱼同样按原版几何加入；末影人（-14 抬高的人形，长肢 30px）、蜜蜂（身体/尾刺/触角/翅膀/足条纹）、狼、狐狸、末影螨、蠹虫（7 节身体+3 层绒毛）、蝙蝠（两段翅膀）、恼鬼（小体型+薄翅）按原版几何加入（`examples/bee_test`、`new_mobs_test` 离屏验证），
   行走肢体摆动与头部转向/俯仰动画由实体速度与视角驱动；未知类型保留 uuid 色调盒；渲染器新增实体图集绑定
   （`set_entity_atlas`），引擎每帧上传实体网格（`examples/entity_test` 与 `examples/mob_lineup` 离屏验证）。
   `ClientboundEntityEvent`（id 35）驱动受击红闪（event 2，10 tick）与倒地死亡动画（event 3，20 tick），由 `Entities::tick` 每 tick 递减。

@@ -69,6 +69,10 @@ fn main() {
     add(9, "minecraft:wolf", 2.9, 3.2, 180.0);
     add(10, "minecraft:fox", 5.2, 3.2, 180.0);
     add(11, "minecraft:bee", -4.4, 2.6, 180.0);
+    add(12, "minecraft:endermite", 2.2, 2.5, 180.0);
+    add(13, "minecraft:silverfish", 3.0, 2.5, 180.0);
+    add(14, "minecraft:bat", 3.8, 2.5, 180.0);
+    add(15, "minecraft:vex", 4.6, 2.5, 180.0);
     let verts = build_entity_mesh(&entities, &|kind| ENTITY_TYPE_NAMES.get(kind as usize).map(|s| s.to_string()), &entity_atlas, &local.world, 0.9);
     println!("new mob verts={} entities={}", verts.len(), entities.len());
     renderer.upload_entities(&gpu, &verts);
