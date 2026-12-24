@@ -32,7 +32,7 @@ fn main() {
         gravel: pick("minecraft:gravel"),
     };
     println!("ids={ids:?} solids={}", solids.len());
-    let local = LocalWorld::new(ids, 2);
+    let mut local = LocalWorld::new(ids, 2);
     let spawn = local.spawn_point();
     println!("spawn={spawn:?} height={} chunks={}", height_at(0, 0), local.world.chunks.len());
     let mut player = Player::new(spawn, 0.0, 0.0);
@@ -42,6 +42,19 @@ fn main() {
     };
     for _ in 0..120 { player.tick(1.0 / 60.0, &Default::default(), &solid); }
     println!("settled pos={:?} on_ground={}", player.position, player.on_ground);
+    // Place a torch near spawn to verify the flood-filled block light.
+    let torch = table.find_state("minecraft:torch", &[]).expect("torch");
+    let (tx, tz) = (spawn[0].floor() as i32 + 2, spawn[2].floor() as i32 + 4);
+    let ty = (0..120).rev().find(|y| local.world.block_state(tx, *y, tz) != 0).map(|y| y + 1).unwrap_or(80);
+    local.world.set_block_state(tx, ty, tz, torch);
+    let props = |state: u32| -> (u8, u8) {
+        if state == 0 { return (0, 0); }
+        let solid = *solids.get(state as usize).unwrap_or(&true);
+        xycl_game::light::block_light_props(table.block_name(state).unwrap_or("minecraft:air"), solid)
+    };
+    xycl_game::light::relight_region(&mut local.world, 0, 0, 2, &props);
+    println!("torch at ({tx},{ty},{tz}) light={:?}", local.world.light_at(tx, ty, tz));
+    println!("ground beside torch light={:?}", local.world.light_at(tx, ty - 1, tz));
     let meshes = build_world_mesh(&local.world, &mut models, &atlas);
     let total: usize = meshes.values().map(|m| m.vertex_count()).sum();
     println!("meshed {} chunks, {} verts", meshes.len(), total);
@@ -97,7 +110,7 @@ fn main() {
         renderer.upload_hand(&gpu, &[]);
         renderer.upload_outline(&gpu, &[]);
         let cave_cam = Camera { eye: [x as f32 + 0.5, y as f32 + 0.1, z as f32 + 0.5], yaw_deg: 0.0, pitch_deg: 0.0, fov_y_deg: 85.0, aspect: 1280.0 / 720.0 };
-        let cave_out = out.replace("tmp_local", "tmp_cave");
+        let cave_out = out.replace("tmp_torch", "tmp_cave2");
         render_offscreen_png(&gpu, &renderer, &cave_cam, 0.25, 1280, 720, &cave_out).expect("render cave");
         println!("cave at ({x},{y},{z}) wrote {cave_out}");
     } else {

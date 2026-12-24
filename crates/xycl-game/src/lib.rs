@@ -11,6 +11,7 @@ pub mod framing;
 pub mod io;
 pub mod items;
 pub mod java;
+pub mod light;
 pub mod local;
 pub mod mobs;
 pub mod nbt;

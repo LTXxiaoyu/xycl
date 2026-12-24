@@ -1388,6 +1388,15 @@ fn local_entity_target(
     }
     best.map(|(_, id)| id)
 }
+
+/// (light_block, emission) for a block state, used by the local light flood fill.
+fn local_light_props(state: u32, table: &xycl_render::blockstate::BlockStateTable, solids: &[bool]) -> (u8, u8) {
+    if state == 0 { return (0, 0); }
+    let Some(name) = table.block_name(state) else { return (0, 0) };
+    let solid = *solids.get(state as usize).unwrap_or(&true);
+    xycl_game::light::block_light_props(name, solid)
+}
+
 fn run_local_loop(
     game_dir: &str,
     world_name: Option<&str>,
@@ -1500,6 +1509,7 @@ fn run_local_loop(
         ensure_around_ores(&mut world, &ids, &ores, start_center, 2);
     }
     apply_save_edits(&mut world, &edits);
+    xycl_game::light::relight_region(&mut world, start_center.0, start_center.1, 2, &|state| local_light_props(state, &table, &solid_states));
     let chunks_total = world.chunks.len() as u64;
     let (mut yaw, mut pitch) = (player.yaw, player.pitch);
     let mut chunk_meshes: std::collections::HashMap<(i32, i32), xycl_render::mesh::ChunkMesh> = std::collections::HashMap::new();
@@ -1552,6 +1562,7 @@ fn run_local_loop(
             };
             if streamed {
                 apply_save_edits(&mut world, &edits);
+                xycl_game::light::relight_region(&mut world, center.0, center.1, 2, &|state| local_light_props(state, &table, &solid_states));
                 chunks_total = world.chunks.len() as u64;
             }
         }
@@ -1707,6 +1718,7 @@ fn run_local_loop(
                 if !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
+                            xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                             inventory.consume_held(local_held);
                             record_edit(&mut edits, tx, ty, tz, st.state);
                             local_particles.spawn_burst([tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], [0.72, 0.72, 0.72], 6, 1.0, Some("particle/poof"));
@@ -1755,6 +1767,7 @@ fn run_local_loop(
                 if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {
                     let broken = world.block_state(hx, hy, hz);
                     if broken != 0 && world.set_block_state(hx, hy, hz, 0) {
+                        xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                         record_edit(&mut edits, hx, hy, hz, 0);
                         local_particles.spawn_burst([hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.62, 0.62, 0.62], 14, 1.8, Some("particle/poof"));
                         destroyed += 1;
