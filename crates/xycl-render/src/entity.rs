@@ -96,6 +96,23 @@ impl EntityAtlas {
             ("chest:copper_weathered_right", "entity/chest/copper_weathered_right.png"),
             ("chest:copper_oxidized_left", "entity/chest/copper_oxidized_left.png"),
             ("chest:copper_oxidized_right", "entity/chest/copper_oxidized_right.png"),
+            ("shulker:default", "entity/shulker/shulker.png"),
+            ("shulker:white", "entity/shulker/shulker_white.png"),
+            ("shulker:orange", "entity/shulker/shulker_orange.png"),
+            ("shulker:magenta", "entity/shulker/shulker_magenta.png"),
+            ("shulker:light_blue", "entity/shulker/shulker_light_blue.png"),
+            ("shulker:yellow", "entity/shulker/shulker_yellow.png"),
+            ("shulker:lime", "entity/shulker/shulker_lime.png"),
+            ("shulker:pink", "entity/shulker/shulker_pink.png"),
+            ("shulker:gray", "entity/shulker/shulker_gray.png"),
+            ("shulker:light_gray", "entity/shulker/shulker_light_gray.png"),
+            ("shulker:cyan", "entity/shulker/shulker_cyan.png"),
+            ("shulker:purple", "entity/shulker/shulker_purple.png"),
+            ("shulker:blue", "entity/shulker/shulker_blue.png"),
+            ("shulker:brown", "entity/shulker/shulker_brown.png"),
+            ("shulker:green", "entity/shulker/shulker_green.png"),
+            ("shulker:red", "entity/shulker/shulker_red.png"),
+            ("shulker:black", "entity/shulker/shulker_black.png"),
         ] {
             let Some(bytes) = assets.read(&format!("assets/minecraft/textures/{file}")) else { continue };
             let Some((w, h, rgba)) = decode_png(&bytes) else { continue };
@@ -351,7 +368,30 @@ fn chest_texture(block: &str) -> Option<&'static str> {
     }
 }
 
-/// Build vertex data for block entities that need custom models (chests).
+fn shulker_texture(block: &str) -> Option<&'static str> {
+    match block {
+        "minecraft:shulker_box" => Some("shulker:default"),
+        "minecraft:white_shulker_box" => Some("shulker:white"),
+        "minecraft:orange_shulker_box" => Some("shulker:orange"),
+        "minecraft:magenta_shulker_box" => Some("shulker:magenta"),
+        "minecraft:light_blue_shulker_box" => Some("shulker:light_blue"),
+        "minecraft:yellow_shulker_box" => Some("shulker:yellow"),
+        "minecraft:lime_shulker_box" => Some("shulker:lime"),
+        "minecraft:pink_shulker_box" => Some("shulker:pink"),
+        "minecraft:gray_shulker_box" => Some("shulker:gray"),
+        "minecraft:light_gray_shulker_box" => Some("shulker:light_gray"),
+        "minecraft:cyan_shulker_box" => Some("shulker:cyan"),
+        "minecraft:purple_shulker_box" => Some("shulker:purple"),
+        "minecraft:blue_shulker_box" => Some("shulker:blue"),
+        "minecraft:brown_shulker_box" => Some("shulker:brown"),
+        "minecraft:green_shulker_box" => Some("shulker:green"),
+        "minecraft:red_shulker_box" => Some("shulker:red"),
+        "minecraft:black_shulker_box" => Some("shulker:black"),
+        _ => None,
+    }
+}
+
+/// Build vertex data for block entities that need custom models (chests and shulker boxes).
 /// `open_amount` returns the lid openness (0..1) for a block position.
 pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate::blockstate::BlockStateTable,
                                open_amount: &dyn Fn(i32, i32, i32) -> f32) -> Vec<Vertex> {
@@ -359,8 +399,8 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
     for (x, y, z, _be) in world.iter_block_entities() {
         let state = world.block_state(x, y, z);
         let Some(block) = table.block_name(state) else { continue };
-        let Some(base_key) = chest_texture(block) else { continue };
         let props = crate::blockstate::parse_props(table.variant_key(state));
+        if let Some(base_key) = chest_texture(block) {
         let chest_type = props.get("type").copied().unwrap_or("single");
         let split_key = match chest_type {
             "left" => format!("{base_key}_left"),
@@ -405,6 +445,42 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
         push_box_masked(&mut out, &body, key, atlas, color, light, &xf, hide);
         push_box_masked(&mut out, &lid, key, atlas, color, light, &lid_xf, hide);
         push_box_masked(&mut out, &lock, key, atlas, color, light, &lid_xf, hide);
+            continue;
+        }
+        let Some(key) = shulker_texture(block) else { continue };
+        if !atlas.has(key) { continue; }
+        // Vanilla ShulkerBoxRenderer: model built in y-down pixels, rotated per facing via
+        // Direction.getRotation(), with a 0.9995 scale around the block centre.
+        let facing = props.get("facing").copied().unwrap_or("up");
+        let angles = match facing {
+            "down" => [PI, 0.0, 0.0],
+            "north" => [PI / 2.0, 0.0, PI],
+            "south" => [PI / 2.0, 0.0, 0.0],
+            "west" => [PI / 2.0, 0.0, PI / 2.0],
+            "east" => [PI / 2.0, 0.0, -PI / 2.0],
+            _ => [0.0, 0.0, 0.0],
+        };
+        let light = world_light(world, [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5]);
+        let open = open_amount(x, y, z).clamp(0.0, 1.0);
+        // Model points are block-centred in x/z and measured upward from the block-centre plane
+        // in pixels (base -8..0, closed lid -4..8), matching vanilla's flipped model space.
+        let xf = |q: [f32; 3]| -> [f32; 3] {
+            let local = [q[0] / 16.0, q[1] / 16.0, -q[2] / 16.0];
+            let r = rotate_joml(local, angles);
+            [x as f32 + 0.5 + r[0] * 0.9995, y as f32 + 0.5 + r[1] * 0.9995, z as f32 + 0.5 + r[2] * 0.9995]
+        };
+        let yaw_open = 1.5 * PI * open;
+        let lid_xf = |q: [f32; 3]| -> [f32; 3] {
+            let (s, c) = yaw_open.sin_cos();
+            let rx = q[0] * c + q[2] * s;
+            let rz = -q[0] * s + q[2] * c;
+            xf([rx, q[1] + 8.0 * open, rz])
+        };
+        let color = [1.0, 1.0, 1.0];
+        let base = PartBox { u: 0.0, v: 28.0, ox: -8.0, oy: -8.0, oz: -8.0, w: 16.0, h: 8.0, d: 16.0, mirror: false };
+        let lid = PartBox { u: 0.0, v: 0.0, ox: -8.0, oy: -4.0, oz: -8.0, w: 16.0, h: 12.0, d: 16.0, mirror: false };
+        push_box(&mut out, &base, key, atlas, color, light, &xf);
+        push_box(&mut out, &lid, key, atlas, color, light, &lid_xf);
     }
     out
 }
@@ -476,6 +552,19 @@ fn rotate_local(p: [f32; 3], rot: [f32; 3]) -> [f32; 3] {
     let (s, c) = rot[2].sin_cos();
     let (nx, ny) = (x * c - y * s, x * s + y * c); x = nx; y = ny;
     [x, y, z]
+}
+
+/// Rotation in JOML's right-handed convention (X, then Y, then Z applied as Rx*Ry*Rz).
+fn rotate_joml(mut p: [f32; 3], angles: [f32; 3]) -> [f32; 3] {
+    let (s, c) = angles[2].sin_cos();
+    let (x, y) = (p[0] * c - p[1] * s, p[0] * s + p[1] * c);
+    p = [x, y, p[2]];
+    let (s, c) = angles[1].sin_cos();
+    let (x, z) = (p[0] * c + p[2] * s, -p[0] * s + p[2] * c);
+    p = [x, p[1], z];
+    let (s, c) = angles[0].sin_cos();
+    let (y, z) = (p[1] * c - p[2] * s, p[1] * s + p[2] * c);
+    [p[0], y, z]
 }
 
 fn world_light(world: &World, pos: [f64; 3]) -> [f32; 2] {
@@ -658,6 +747,40 @@ mod tests {
         // The left half samples the left texture cell; the right half the right cell.
         assert!(verts.iter().any(|v| v.uv[0] < 0.5));
         assert!(verts.iter().any(|v| v.uv[0] >= 0.5));
+    }
+
+    #[test]
+    fn shulker_box_mesh_opens_and_rotates_with_facing() {
+        use xycl_game::world::{Chunk, ChunkSection, PalettedContainer};
+        let table = crate::blockstate::BlockStateTable::load();
+        let up = table.find_state("minecraft:red_shulker_box", &[("facing", "up")]).expect("shulker up");
+        let north = table.find_state("minecraft:red_shulker_box", &[("facing", "north")]).expect("shulker north");
+        let mut world = World::default();
+        let mut sections = Vec::new();
+        for _ in 0..5 {
+            sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
+        }
+        world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
+        assert!(world.set_block_state(0, 0, 0, up));
+        world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:red_shulker_box".into()))]));
+        let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("shulker:red".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+        let closed = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        let opened = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.8);
+        assert_eq!(closed.len(), 2 * 36);
+        assert_eq!(opened.len(), closed.len());
+        // Base stays put; the lid moves up and rotates when opening.
+        assert!(closed[..36].iter().zip(&opened[..36]).all(|(a, b)| a.pos == b.pos));
+        assert!(closed[36..].iter().zip(&opened[36..]).any(|(a, b)| a.pos != b.pos));
+        // Upright box base spans the block footprint 0..1 in x/z and y within 0..1.
+        assert!(closed[..36].iter().all(|v| v.pos[1] >= -0.01 && v.pos[1] <= 1.01));
+        // Facing north lays the box against the north side: lid (closed) should extend towards -Z.
+        assert!(world.set_block_state(0, 0, 0, north));
+        let laid = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        assert_eq!(laid.len(), 2 * 36);
+        assert!(laid.iter().all(|v| v.pos[1] >= -0.01 && v.pos[1] <= 1.01 && v.pos[2] >= -0.01 && v.pos[2] <= 1.01));
+        // Facing north: the base sits on the south half and the lid reaches over the north half.
+        assert!(laid[..36].iter().all(|v| v.pos[2] >= 0.49));
+        assert!(laid[36..].iter().all(|v| v.pos[2] <= 0.76));
     }
 
     #[test]
