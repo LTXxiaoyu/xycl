@@ -289,8 +289,27 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:enderman", "minecraft:bee", "minecraft:wolf", "minecraft:fox",
     "minecraft:endermite", "minecraft:silverfish", "minecraft:bat", "minecraft:vex",
     "minecraft:piglin", "minecraft:pillager", "minecraft:vindicator", "minecraft:evoker", "minecraft:illusioner",
+    "minecraft:blaze", "minecraft:zombified_piglin", "minecraft:piglin_brute", "minecraft:witch",
 ];
 
+/// Blaze: floating head with twelve orbiting rods (static creation angles).
+fn blaze_parts() -> Vec<Part> {
+    let rod = || PartBox { u: 0.0, v: 16.0, ox: 0.0, oy: -8.0, oz: 0.0, w: 2.0, h: 8.0, d: 2.0, mirror: false };
+    let mut parts = vec![part([0.0, 24.0, 0.0], vec![bx(0.0, 0.0, -4.0, -4.0, -4.0, 8.0, 8.0, 8.0)], Anim::None)];
+    for i in 0..12 {
+        let (angle, radius, y) = if i < 4 {
+            (i as f32 * PI / 2.0, 9.0, -2.0 + ((i * 2) as f32 * 0.25).cos())
+        } else if i < 8 {
+            (PI / 4.0 + (i - 4) as f32 * PI / 2.0, 7.0, 2.0 + ((i * 2) as f32 * 0.25).cos())
+        } else {
+            (0.47123894 + (i - 8) as f32 * PI / 2.0, 5.0, 11.0 + (i as f32 * 1.5 * 0.5).cos())
+        };
+        let x = angle.cos() * radius;
+        let z = angle.sin() * radius;
+        parts.push(part([x, 24.0 - y, z], vec![rod()], Anim::None));
+    }
+    parts
+}
 fn humanoid_parts() -> Vec<Part> {
     vec![
         part([0.0, 24.0, 0.0], vec![bx(0.0, 0.0, -4.0, 0.0, -4.0, 8.0, 8.0, 8.0)], Anim::Head),
@@ -716,6 +735,10 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:vindicator" => ("entity/illager/vindicator", illager_parts()),
         "minecraft:evoker" => ("entity/illager/evoker", illager_parts()),
         "minecraft:illusioner" => ("entity/illager/illusioner", illager_parts()),
+        "minecraft:blaze" => ("entity/blaze/blaze", blaze_parts()),
+        "minecraft:zombified_piglin" => ("entity/piglin/zombified_piglin", piglin_parts()),
+        "minecraft:piglin_brute" => ("entity/piglin/piglin_brute", piglin_parts()),
+        "minecraft:witch" => ("entity/witch/witch", villager_parts()),
         _ => return None,
     };
     Some(ModelDef { texture, parts })

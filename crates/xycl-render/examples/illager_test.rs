@@ -15,7 +15,7 @@ use xycl_render::models::BlockModels;
 
 fn main() {
     let jar = std::env::args().nth(1).unwrap_or_else(|| "D:\\启动器工作区\\minecraft-26.4\\client.jar".into());
-    let out = std::env::args().nth(2).unwrap_or_else(|| "D:\\启动器工作区\\xycl\\tmp_illagers.png".into());
+    let out = std::env::args().nth(2).unwrap_or_else(|| "D:\\启动器工作区\\xycl\\tmp_mobs3.png".into());
     let assets = Assets::open(Path::new(&jar)).expect("open jar");
     let atlas = Atlas::build(&assets);
     let entity_atlas = EntityAtlas::build(&assets);
@@ -42,11 +42,11 @@ fn main() {
     let mut renderer = WorldRenderer::new(&gpu, &atlas, wgpu::TextureFormat::Rgba8UnormSrgb);
     renderer.set_entity_atlas(&gpu, &entity_atlas);
     for (key, m) in &meshes { renderer.upload_chunk(&gpu, *key, m); }
-    let kinds = ["minecraft:pillager", "minecraft:vindicator", "minecraft:evoker", "minecraft:illusioner"];
+    let kinds = ["minecraft:blaze", "minecraft:zombified_piglin", "minecraft:piglin_brute", "minecraft:witch"];
     let mut entities = HashMap::new();
     for (i, name) in kinds.iter().enumerate() {
         let kind = ENTITY_TYPE_NAMES.iter().position(|n| n == name).unwrap_or_else(|| panic!("missing {name}")) as i32;
-        let x: f64 = -1.5 + i as f64 * 1.0;
+        let x: f64 = -0.6 - i as f64 * 1.0;
         let z: f64 = 2.6;
         let gy = surface(&local.world, table, x.floor() as i32, z.floor() as i32) as f64;
         let id = i as i32 + 1;
