@@ -80,6 +80,20 @@ impl ParticleSystem {
         self.particles.retain(|p| p.age < p.lifetime);
     }
 
+    /// Spawn a burst of small debris particles around a world position (used for local block
+    /// break/place feedback in single-player).
+    pub fn spawn_burst(&mut self, center: [f64; 3], color: [f32; 3], count: usize, speed: f64, texture: Option<&'static str>) {
+        for _ in 0..count.min(MAX_PER_PACKET) {
+            let ox = (self.uniform() - 0.5) * 0.6;
+            let oy = (self.uniform() - 0.5) * 0.6;
+            let oz = (self.uniform() - 0.5) * 0.6;
+            let vx = (self.uniform() - 0.5) * speed * 2.0;
+            let vy = self.uniform() * speed;
+            let vz = (self.uniform() - 0.5) * speed * 2.0;
+            self.spawn(center[0] + ox, center[1] + oy, center[2] + oz, vx, vy, vz, color, 0.12, 0.5, texture);
+        }
+    }
+
     /// Decode a ClientboundLevelParticlesPacket body and spawn particles.
     /// Unsupported particle payloads make the packet a no-op (no stream desync, since
     /// the whole packet body is already buffered).
@@ -433,5 +447,14 @@ mod tests {
         sys.handle_particle_packet(&mut reader).unwrap();
         assert!(!sys.particles().is_empty());
         assert!(sys.particles().iter().all(|p| p.texture == Some("particle/flame")));
+    }
+    #[test]
+    fn spawn_burst_emits_particles_that_tick_away() {
+        let mut sys = ParticleSystem::new();
+        sys.spawn_burst([1.0, 2.0, 3.0], [0.5, 0.5, 0.5], 10, 1.5, Some("particle/poof"));
+        assert_eq!(sys.len(), 10);
+        assert!(sys.particles().iter().all(|p| p.texture == Some("particle/poof") && (p.pos[0] - 1.0).abs() <= 0.3));
+        for _ in 0..30 { sys.tick(0.05); }
+        assert!(sys.is_empty(), "burst particles should expire after a second and a half");
     }
 }

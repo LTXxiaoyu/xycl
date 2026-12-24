@@ -1208,6 +1208,8 @@ fn run_local_loop(
     let mut chunks_total = chunks_total;
     let mut day_time = 6000.0f64;
     let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
+    let mut last_crack_verts: Vec<xycl_render::mesh::Vertex> = Vec::new();
+    let mut local_particles = xycl_game::ParticleSystem::new();
     let mut last_outline: Option<[i32; 3]> = None;
     let mut last_local_sky_bucket: i64 = i64::MIN;
     let mut last_hand_state: Option<(Option<u32>, Option<[u32; 2]>)> = None;
@@ -1368,6 +1370,7 @@ fn run_local_loop(
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             inventory.consume_held(local_held);
                             record_edit(&mut edits, tx, ty, tz, st.state);
+                            local_particles.spawn_burst([tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], [0.72, 0.72, 0.72], 6, 1.0, Some("particle/poof"));
                             uses += 1;
                             if let Some(block) = table.block_name(st.state) {
                                 let event = format!("minecraft:block.{}.place", block_sound_kind(block));
@@ -1387,6 +1390,7 @@ fn run_local_loop(
                     let broken = world.block_state(hx, hy, hz);
                     if broken != 0 && world.set_block_state(hx, hy, hz, 0) {
                         record_edit(&mut edits, hx, hy, hz, 0);
+                        local_particles.spawn_burst([hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.62, 0.62, 0.62], 14, 1.8, Some("particle/poof"));
                         destroyed += 1;
                         if let Some(name) = table.block_name(broken) {
                             if xycl_game::builtin::item_id(name).is_some() {
@@ -1410,11 +1414,14 @@ fn run_local_loop(
                 cracks.push(([hx, hy, hz], stage));
             }
         }
+        local_particles.tick(dt as f32);
         if cracks != last_cracks {
-            let overlay = xycl_render::mesh::build_crack_mesh(&cracks, atlas);
-            renderer.upload_overlay(gpu, &overlay);
+            last_crack_verts = xycl_render::mesh::build_crack_mesh(&cracks, atlas);
             last_cracks = cracks;
         }
+        let mut overlay = last_crack_verts.clone();
+        overlay.extend(xycl_render::mesh::build_particle_mesh(local_particles.particles(), atlas, yaw, pitch));
+        renderer.upload_overlay(gpu, &overlay);
         let outline = raycast(&world, eye, dir, 5.0).map(|(x, y, z, _)| [x, y, z]);
         if outline != last_outline {
             last_outline = outline;
