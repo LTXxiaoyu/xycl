@@ -234,6 +234,7 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:mooshroom", "minecraft:sheep", "minecraft:chicken", "minecraft:spider",
     "minecraft:cave_spider", "minecraft:slime", "minecraft:magma_cube", "minecraft:ghast",
     "minecraft:villager", "minecraft:iron_golem", "minecraft:snow_golem", "minecraft:squid",
+    "minecraft:enderman", "minecraft:bee", "minecraft:wolf", "minecraft:fox",
 ];
 
 fn humanoid_parts() -> Vec<Part> {
@@ -455,6 +456,73 @@ fn squid_parts() -> Vec<Part> {
     parts
 }
 
+/// Enderman: humanoid-derived with raised parts (vanilla yOffset -14).
+fn enderman_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 37.0, 0.0], vec![
+            bx(0.0, 0.0, -4.0, 0.0, -4.0, 8.0, 8.0, 8.0),
+            bx(0.0, 16.0, -3.5, 0.5, -3.5, 7.0, 7.0, 7.0),
+        ], Anim::Head),
+        part([0.0, 38.0, 0.0], vec![bx(32.0, 16.0, -4.0, -12.0, -2.0, 8.0, 12.0, 4.0)], Anim::None),
+        part_arm([-5.0, 36.0, 0.0], vec![bx(56.0, 0.0, -1.0, -28.0, -1.0, 2.0, 30.0, 2.0)], Anim::Limb { phase: PI }, 1),
+        part_arm([5.0, 36.0, 0.0], vec![bxm(56.0, 0.0, -1.0, -28.0, -1.0, 2.0, 30.0, 2.0)], Anim::Limb { phase: 0.0 }, 2),
+        part([-2.0, 29.0, 0.0], vec![bx(56.0, 0.0, -1.0, -30.0, -1.0, 2.0, 30.0, 2.0)], Anim::Limb { phase: 0.0 }),
+        part([2.0, 29.0, 0.0], vec![bxm(56.0, 0.0, -1.0, -30.0, -1.0, 2.0, 30.0, 2.0)], Anim::Limb { phase: PI }),
+    ]
+}
+
+/// Bee: body, stinger, antennae, wings and flat leg stripes (AdultBeeModel).
+fn bee_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 5.0, 0.0], vec![bx(0.0, 0.0, -3.5, -3.0, -5.0, 7.0, 7.0, 10.0)], Anim::None),
+        part([0.0, 5.0, 0.0], vec![bx(26.0, 7.0, 0.0, 0.0, -7.0, 0.0, 1.0, 2.0)], Anim::None),
+        part([0.0, 7.0, 5.0], vec![bx(2.0, 0.0, 1.5, 0.0, 0.0, 1.0, 2.0, 3.0)], Anim::Head),
+        part([0.0, 7.0, 5.0], vec![bx(2.0, 3.0, -2.5, 0.0, 0.0, 1.0, 2.0, 3.0)], Anim::Head),
+        part_rot([-1.5, 9.0, 3.0], [0.0, -0.2618, 0.0], vec![bx(0.0, 18.0, -9.0, 0.0, -6.0, 9.0, 0.002, 6.0)], Anim::None),
+        part_rot([1.5, 9.0, 3.0], [0.0, 0.2618, 0.0], vec![bxm(0.0, 18.0, 0.0, 0.0, -6.0, 9.0, 0.002, 6.0)], Anim::None),
+        part([1.5, 2.0, 2.0], vec![bx(26.0, 1.0, -5.0, -2.0, 0.0, 7.0, 2.0, 0.0)], Anim::None),
+        part([1.5, 2.0, 0.0], vec![bx(26.0, 3.0, -5.0, -2.0, 0.0, 7.0, 2.0, 0.0)], Anim::None),
+        part([1.5, 2.0, -2.0], vec![bx(26.0, 5.0, -5.0, -2.0, 0.0, 7.0, 2.0, 0.0)], Anim::None),
+    ]
+}
+
+/// Adult wolf: head (with muzzle, ears), tilted body and upper torso, four legs and tail.
+fn wolf_parts() -> Vec<Part> {
+    vec![
+        part([-1.0, 10.5, 7.0], vec![
+            bx(0.0, 0.0, -2.0, -3.0, -2.0, 6.0, 6.0, 4.0),
+            bx(16.0, 14.0, -2.0, -3.0, -1.0, 2.0, 2.0, 1.0),
+            bx(16.0, 14.0, 2.0, -3.0, -1.0, 2.0, 2.0, 1.0),
+            bx(0.0, 10.0, -0.5, -2.999, 1.0, 3.0, 3.0, 4.0),
+        ], Anim::Head),
+        part_rot([0.0, 10.0, -2.0], [PI / 2.0, 0.0, 0.0], vec![bx(18.0, 14.0, -3.0, -7.0, -3.0, 6.0, 9.0, 6.0)], Anim::None),
+        part_rot([-1.0, 10.0, 3.0], [PI / 2.0, 0.0, 0.0], vec![bx(21.0, 0.0, -3.0, -3.0, -3.0, 8.0, 6.0, 7.0)], Anim::None),
+        part([-2.5, 8.0, -7.0], vec![bxm(0.0, 18.0, 0.0, -8.0, -1.0, 2.0, 8.0, 2.0)], Anim::Limb { phase: PI }),
+        part([0.5, 8.0, -7.0], vec![bx(0.0, 18.0, 0.0, -8.0, -1.0, 2.0, 8.0, 2.0)], Anim::Limb { phase: 0.0 }),
+        part([-2.5, 8.0, 4.0], vec![bxm(0.0, 18.0, 0.0, -8.0, -1.0, 2.0, 8.0, 2.0)], Anim::Limb { phase: 0.0 }),
+        part([0.5, 8.0, 4.0], vec![bx(0.0, 18.0, 0.0, -8.0, -1.0, 2.0, 8.0, 2.0)], Anim::Limb { phase: PI }),
+        part_rot([-1.0, 12.0, -8.0], [0.6283, 0.0, 0.0], vec![bx(9.0, 18.0, 0.0, -8.0, -1.0, 2.0, 8.0, 2.0)], Anim::None),
+    ]
+}
+
+/// Adult fox: head with ears and snout, tilted body, four legs and a body-attached tail.
+fn fox_parts() -> Vec<Part> {
+    vec![
+        part([-1.0, 7.5, 3.0], vec![
+            bx(1.0, 5.0, -3.0, -4.0, 1.0, 8.0, 6.0, 6.0),
+            bx(8.0, 1.0, -3.0, 2.0, 3.0, 2.0, 2.0, 1.0),
+            bx(15.0, 1.0, 3.0, 2.0, 3.0, 2.0, 2.0, 1.0),
+            bx(6.0, 18.0, -1.0, -4.01, 5.0, 4.0, 2.0, 3.0),
+        ], Anim::Head),
+        part_rot([0.0, 8.0, 6.0], [PI / 2.0, 0.0, 0.0], vec![bx(24.0, 15.0, -3.0, -14.999, -2.5, 6.0, 11.0, 6.0)], Anim::None),
+        part_rot([-4.0, 7.0, -9.0], [1.51844, 0.0, 0.0], vec![bx(30.0, 0.0, 2.0, -9.0, -4.0, 4.0, 9.0, 5.0)], Anim::None),
+        part([-5.0, 6.5, -7.0], vec![bx(13.0, 24.0, 2.0, -6.5, -1.0, 2.0, 6.0, 2.0)], Anim::Limb { phase: PI }),
+        part([-1.0, 6.5, -7.0], vec![bx(4.0, 24.0, 2.0, -6.5, -1.0, 2.0, 6.0, 2.0)], Anim::Limb { phase: 0.0 }),
+        part([-5.0, 6.5, 0.0], vec![bx(13.0, 24.0, 2.0, -6.5, -1.0, 2.0, 6.0, 2.0)], Anim::Limb { phase: 0.0 }),
+        part([-1.0, 6.5, 0.0], vec![bx(4.0, 24.0, 2.0, -6.5, -1.0, 2.0, 6.0, 2.0)], Anim::Limb { phase: PI }),
+    ]
+}
+
 /// Model definition for an entity kind, or None if it uses the fallback box.
 pub fn model_for(kind: &str) -> Option<ModelDef> {
     let (texture, parts): (&'static str, Vec<Part>) = match kind {
@@ -482,6 +550,10 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:iron_golem" => ("entity/iron_golem/iron_golem", iron_golem_parts()),
         "minecraft:snow_golem" => ("entity/snow_golem/snow_golem", snow_golem_parts()),
         "minecraft:squid" => ("entity/squid/squid", squid_parts()),
+        "minecraft:enderman" => ("entity/enderman/enderman", enderman_parts()),
+        "minecraft:bee" => ("entity/bee/bee", bee_parts()),
+        "minecraft:wolf" => ("entity/wolf/wolf", wolf_parts()),
+        "minecraft:fox" => ("entity/fox/fox", fox_parts()),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
@@ -1227,5 +1299,19 @@ mod tests {
         let verts = build_entity_mesh(&entities, &|_| Some("minecraft:zombie".to_string()), &atlas, &world, 0.0);
         let boxes: usize = humanoid_parts().iter().map(|p| p.boxes.len()).sum();
         assert_eq!(verts.len(), boxes * 36);
+    }
+
+    #[test]
+    fn enderman_bee_wolf_and_fox_models_build() {
+        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10)] {
+            let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
+            let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
+            assert_eq!(count, boxes, "{kind} box count");
+            let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [(kind.to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+            let mut entities = HashMap::new();
+            entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
+            let verts = build_entity_mesh(&entities, &|_| Some(kind.to_string()), &atlas, &World::default(), 0.0);
+            assert_eq!(verts.len(), boxes * 36, "{kind} verts");
+        }
     }
 }
