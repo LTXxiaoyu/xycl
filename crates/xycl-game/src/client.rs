@@ -83,6 +83,7 @@ const CB_PLAY_MERCHANT_OFFERS: i32 = 54;
 const CB_PLAY_POST_EFFECTS: i32 = 84;
 const CB_PLAY_TICKING_STATE: i32 = 131;
 const CB_PLAY_TICKING_STEP: i32 = 132;
+const CB_PLAY_SERVER_LINKS: i32 = 141;
 const CB_PLAY_HURT_ANIMATION: i32 = 44;
 const CB_PLAY_PLAYER_ROTATION: i32 = 75;
 const CB_PLAY_REMOVE_MOB_EFFECT: i32 = 80;
@@ -367,6 +368,8 @@ pub struct GameClient {
     tick_frozen: bool,
     /// Pending tick steps from ClientboundTickingStepPacket.
     tick_steps: i32,
+    /// Server links (label, url) from ClientboundServerLinksPacket.
+    server_links: Vec<(String, String)>,
 }
 
 /// A scoreboard team as sent by ClientboundSetPlayerTeamPacket method 0/2.
@@ -495,6 +498,7 @@ impl GameClient {
         tick_rate: 20.0,
         tick_frozen: false,
         tick_steps: 0,
+        server_links: Vec::new(),
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -607,6 +611,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn tick_frozen(&self) -> bool { self.tick_frozen }
     pub fn tick_rate(&self) -> f32 { self.tick_rate }
     pub fn tick_steps(&self) -> i32 { self.tick_steps }
+    pub fn server_links(&self) -> &[(String, String)] { &self.server_links }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -1920,6 +1925,22 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 let steps = r.read_varint()?;
                 self.tick_steps = steps;
                 self.log(&format!("ticking step {steps}"));
+                Ok(())
+            }
+            CB_PLAY_SERVER_LINKS => {
+                const KNOWN: [&str; 10] = ["report_bug", "community_guidelines", "support", "status", "feedback", "community", "website", "forums", "news", "announcements"];
+                let count = r.read_varint()?.clamp(0, 256) as usize;
+                let mut links = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let label = if r.read_bool()? {
+                        let id = r.read_varint()?;
+                        KNOWN.get(id.max(0) as usize).copied().unwrap_or("unknown").to_string()
+                    } else { read_component(r)? };
+                    let url = r.read_utf(32767)?;
+                    links.push((label, url));
+                }
+                self.log(&format!("server links: {:?}", links.iter().map(|(l, u)| format!("{l} -> {u}")).collect::<Vec<_>>()));
+                self.server_links = links;
                 Ok(())
             }
             CB_PLAY_MERCHANT_OFFERS => {
