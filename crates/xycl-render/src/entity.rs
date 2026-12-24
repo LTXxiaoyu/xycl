@@ -268,7 +268,7 @@ impl EntityAtlas {
     }
 
     /// Copy a downloaded skin PNG into a free atlas cell and remember it for this player uuid.
-    pub fn add_player_skin(&mut self, uuid: [u8; 16], width: u32, height: u32, rgba: &[u8]) -> bool {
+    pub fn add_player_skin(&mut self, uuid: [u8; 16], width: u32, height: u32, rgba: &[u8], slim: bool) -> bool {
         if self.player_skins.contains_key(&uuid) || self.next_cell >= COLS * ROWS { return false; }
         let Some(img) = Self::modern_skin(width, height, rgba) else { return false; };
         let idx = self.next_cell;
@@ -280,7 +280,8 @@ impl EntityAtlas {
             let src_row = y * 64 * 4;
             self.pixels[dst..dst + 64 * 4].copy_from_slice(&img[src_row..src_row + 64 * 4]);
         }
-        let key = format!("player_skin:{}", uuid.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let prefix = if slim { "player_slim:" } else { "player_skin:" };
+        let key = format!("{prefix}{}", uuid.iter().map(|b| format!("{b:02x}")).collect::<String>());
         self.cells.insert(key.clone(), Cell { cx, cy, tw: 64, th: 64 });
         self.player_skins.insert(uuid, key);
         true
@@ -439,6 +440,18 @@ fn humanoid_parts() -> Vec<Part> {
         part([0.0, 24.0, 0.0], vec![bx(16.0, 16.0, -4.0, -12.0, -2.0, 8.0, 12.0, 4.0)], Anim::None),
         part_arm([-6.0, 22.0, 0.0], vec![bx(40.0, 16.0, -2.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }, 1),
         part_arm([6.0, 22.0, 0.0], vec![bx(32.0, 48.0, -2.0, -10.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }, 2),
+        part([-2.0, 12.0, 0.0], vec![bx(0.0, 16.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }),
+        part([2.0, 12.0, 0.0], vec![bx(16.0, 48.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }),
+    ]
+}
+
+/// Slim (3px arms) player model used for skins whose metadata says "slim".
+fn humanoid_parts_slim() -> Vec<Part> {
+    vec![
+        part([0.0, 24.0, 0.0], vec![bx(0.0, 0.0, -4.0, 0.0, -4.0, 8.0, 8.0, 8.0)], Anim::Head),
+        part([0.0, 24.0, 0.0], vec![bx(16.0, 16.0, -4.0, -12.0, -2.0, 8.0, 12.0, 4.0)], Anim::None),
+        part_arm([-6.0, 22.0, 0.0], vec![bx(40.0, 16.0, -1.0, -10.0, -2.0, 3.0, 12.0, 4.0)], Anim::Limb { phase: PI }, 1),
+        part_arm([6.0, 22.0, 0.0], vec![bx(32.0, 48.0, -2.0, -10.0, -2.0, 3.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }, 2),
         part([-2.0, 12.0, 0.0], vec![bx(0.0, 16.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: 0.0 }),
         part([2.0, 12.0, 0.0], vec![bx(16.0, 48.0, -2.0, -12.0, -2.0, 4.0, 12.0, 4.0)], Anim::Limb { phase: PI }),
     ]
@@ -2230,7 +2243,12 @@ pub fn build_entity_mesh(
             } else {
                 key
             };
-            for p in &def.parts {
+            let parts = if kind.as_deref() == Some("minecraft:player") && uv_key.starts_with("player_slim:") {
+                humanoid_parts_slim()
+            } else {
+                def.parts
+            };
+            for p in &parts {
                 let mut rot = p.rot;
                 match p.anim {
                     Anim::None => {}
@@ -2543,8 +2561,8 @@ mod tests {
             ].into_iter().collect(),
         };
         let uuid = [7u8; 16];
-        assert!(atlas.add_player_skin(uuid, 64, 32, &rgba));
-        assert!(!atlas.add_player_skin(uuid, 64, 32, &rgba));
+        assert!(atlas.add_player_skin(uuid, 64, 32, &rgba, false));
+        assert!(!atlas.add_player_skin(uuid, 64, 32, &rgba, false));
         let key = atlas.player_skin_key(uuid).unwrap().to_string();
         // Legacy right-leg pixel (0,20) is mirrored into the left leg region (cell column 64 + 31, row 52).
         assert_eq!(&atlas.pixels[(52 * 128 + 95) * 4..][..4], &[255, 0, 0, 255]);
@@ -2554,6 +2572,24 @@ mod tests {
         let verts = build_entity_mesh(&entities, &|_| Some("minecraft:player".to_string()), &atlas, &World::default(), 0.0);
         assert!(!verts.is_empty());
         assert!(verts.iter().all(|v| v.uv[0] >= 64.0 / 128.0 && v.uv[0] <= 128.0 / 128.0), "all player vertices sample the skin cell");
+        // Slim model: arms are 3px wide so the body is 1px narrower on each outer side.
+        let mut slim_atlas = EntityAtlas {
+            player_skins: HashMap::new(),
+            next_cell: 1,
+            width: 128, height: 64, pixels: vec![0; 128 * 64 * 4],
+            cells: [
+                ("minecraft:player".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 }),
+                ("white".to_string(), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
+            ].into_iter().collect(),
+        };
+        let slim_uuid = [8u8; 16];
+        assert!(slim_atlas.add_player_skin(slim_uuid, 64, 64, &vec![255u8; 64 * 64 * 4], true));
+        assert!(slim_atlas.player_skin_key(slim_uuid).unwrap().starts_with("player_slim:"));
+        let mut slim_entities = HashMap::new();
+        slim_entities.insert(1, Entity { id: 1, uuid: slim_uuid, kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
+        let slim_verts = build_entity_mesh(&slim_entities, &|_| Some("minecraft:player".to_string()), &slim_atlas, &World::default(), 0.0);
+        let span = |vs: &[Vertex]| -> f32 { vs.iter().map(|v| v.pos[0]).fold(0.0f32, f32::max) - vs.iter().map(|v| v.pos[0]).fold(1.0f32, f32::min) };
+        assert!(span(&slim_verts) < span(&verts), "slim arms are narrower than wide arms");
     }
     #[test]
     fn skin_uv_scales_by_source_texture_size() {

@@ -675,7 +675,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     // Player skins announced by the tab list are fetched on helper threads and added to the atlas.
     let mut skin_tried: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
     let mut skin_inflight = 0usize;
-    let (skin_tx, skin_rx) = std::sync::mpsc::channel::<([u8; 16], Result<(u32, u32, Vec<u8>), String>)>();
+    let (skin_tx, skin_rx) = std::sync::mpsc::channel::<([u8; 16], bool, Result<(u32, u32, Vec<u8>), String>)>();
     let mut last_skin_scan = Instant::now() - Duration::from_secs(2);
 
     while RUNNING.load(Ordering::SeqCst) {
@@ -698,11 +698,11 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             }
         }
         client.smooth_entities(frame_dt);
-        while let Ok((uuid, result)) = skin_rx.try_recv() {
+        while let Ok((uuid, slim, result)) = skin_rx.try_recv() {
             skin_inflight = skin_inflight.saturating_sub(1);
             match result {
                 Ok((w, h, rgba)) => {
-                    if entity_atlas.add_player_skin(uuid, w, h, &rgba) {
+                    if entity_atlas.add_player_skin(uuid, w, h, &rgba, slim) {
                         renderer.set_entity_atlas(&gpu, &entity_atlas);
                         log_line(&format!("player skin loaded ({}x{})", w, h));
                     }
@@ -712,15 +712,15 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         }
         if last_skin_scan.elapsed() >= Duration::from_millis(500) && skin_inflight < 4 {
             last_skin_scan = Instant::now();
-            let candidates: Vec<([u8; 16], String)> = client
+            let candidates: Vec<([u8; 16], String, bool)> = client
                 .tab_list()
                 .players
                 .iter()
                 .filter(|(uuid, entry)| !skin_tried.contains(*uuid) && entry.skin.is_some())
-                .filter_map(|(uuid, entry)| skins::skin_url_from_property(entry.skin.as_deref()?).map(|url| (*uuid, url)))
+                .filter_map(|(uuid, entry)| skins::skin_from_property(entry.skin.as_deref()?).map(|(url, slim)| (*uuid, url, slim)))
                 .take(4 - skin_inflight)
                 .collect();
-            for (uuid, url) in candidates {
+            for (uuid, url, slim) in candidates {
                 skin_tried.insert(uuid);
                 #[cfg(feature = "online")]
                 {
@@ -730,7 +730,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                         let result = skins::fetch_bytes(&url).and_then(|png| {
                             xycl_render::atlas::decode_png(&png).ok_or_else(|| "skin png could not be decoded".to_string())
                         });
-                        let _ = tx.send((uuid, result));
+                        let _ = tx.send((uuid, slim, result));
                     });
                 }
                 #[cfg(not(feature = "online"))]
@@ -740,7 +740,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             }
             // Also mark entries without a usable URL as tried so they are not scanned forever.
             for (uuid, entry) in client.tab_list().players.iter() {
-                if entry.skin.is_some() && skins::skin_url_from_property(entry.skin.as_deref().unwrap_or("")).is_none() {
+                if entry.skin.is_some() && skins::skin_from_property(entry.skin.as_deref().unwrap_or("")).is_none() {
                     skin_tried.insert(*uuid);
                 }
             }

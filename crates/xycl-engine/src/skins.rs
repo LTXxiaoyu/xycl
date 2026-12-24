@@ -49,6 +49,13 @@ pub fn skin_url_from_property(property: &str) -> Option<String> {
     skin_url_from_json(&json)
 }
 
+/// Parse a textures property into (skin URL, slim model flag).
+pub fn skin_from_property(property: &str) -> Option<(String, bool)> {
+    let bytes = decode_base64(property)?;
+    let json = String::from_utf8(bytes).ok()?;
+    Some((skin_url_from_json(&json)?, is_slim_json(&json)))
+}
+
 #[cfg(feature = "online")]
 pub fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
