@@ -86,6 +86,7 @@ const CB_PLAY_TICKING_STEP: i32 = 132;
 const CB_PLAY_SERVER_LINKS: i32 = 141;
 const CB_PLAY_MOVE_MINECART_ALONG_TRACK: i32 = 57;
 const CB_PLAY_COOKIE_REQUEST: i32 = 22;
+const CB_PLAY_WAYPOINT: i32 = 142;
 const SB_PLAY_COOKIE_RESPONSE: i32 = 21;
 const CB_PLAY_HURT_ANIMATION: i32 = 44;
 const CB_PLAY_PLAYER_ROTATION: i32 = 75;
@@ -373,6 +374,48 @@ pub struct GameClient {
     tick_steps: i32,
     /// Server links (label, url) from ClientboundServerLinksPacket.
     server_links: Vec<(String, String)>,
+    /// Tracked waypoints (locator bars) from ClientboundTrackedWaypointPacket.
+    waypoints: std::collections::HashMap<String, Waypoint>,
+}
+
+/// A tracked waypoint (ClientboundTrackedWaypointPacket / TrackedWaypoint).
+#[derive(Clone, Debug, Default)]
+pub struct Waypoint {
+    /// Identifier: UUID hex or namespaced string key.
+    pub id: String,
+    /// Icon style identifier (Waypoint.Icon style).
+    pub style: String,
+    /// Optional RGB color from Waypoint.Icon.
+    pub color: Option<i32>,
+    /// 0 EMPTY, 1 VEC3I, 2 CHUNK, 3 AZIMUTH.
+    pub kind: u8,
+    /// VEC3I block position, or CHUNK (x, 0, z).
+    pub pos: [i32; 3],
+    /// AZIMUTH angle in degrees.
+    pub angle: f32,
+}
+
+/// Decodes a ClientboundTrackedWaypointPacket payload (operation + TrackedWaypoint)
+/// into (operation, identifier key, waypoint).
+fn decode_waypoint(r: &mut Reader<'_>) -> Result<(u8, String, Waypoint)> {
+    let op = r.read_u8()?;
+    let id = if r.read_bool()? {
+        format!("uuid:{}", r.read_uuid()?.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    } else {
+        format!("id:{}", r.read_utf(32767)?)
+    };
+    let style = r.read_utf(32767)?;
+    let color = if r.read_bool()? { Some(r.read_i32()?) } else { None };
+    let kind = r.read_u8()?;
+    let mut wp = Waypoint { id: id.clone(), style, color, kind, pos: [0; 3], angle: 0.0 };
+    match kind {
+        0 => {}
+        1 => wp.pos = [r.read_varint()?, r.read_varint()?, r.read_varint()?],
+        2 => { wp.pos[0] = r.read_varint()?; wp.pos[2] = r.read_varint()?; }
+        3 => wp.angle = r.read_f32()?,
+        other => return Err(Error::Protocol(format!("waypoint type {other}"))),
+    }
+    Ok((op, id, wp))
 }
 
 /// A scoreboard team as sent by ClientboundSetPlayerTeamPacket method 0/2.
@@ -502,6 +545,7 @@ impl GameClient {
         tick_frozen: false,
         tick_steps: 0,
         server_links: Vec::new(),
+            waypoints: std::collections::HashMap::new(),
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -615,6 +659,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn tick_rate(&self) -> f32 { self.tick_rate }
     pub fn tick_steps(&self) -> i32 { self.tick_steps }
     pub fn server_links(&self) -> &[(String, String)] { &self.server_links }
+    pub fn waypoints(&self) -> &std::collections::HashMap<String, Waypoint> { &self.waypoints }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -1233,6 +1278,19 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         let mut w = Writer::new();
         w.utf("en_us"); w.u8(2); w.varint(0); w.bool(true); w.u8(0); w.varint(1); w.bool(false); w.bool(false); w.varint(0);
         self.conn.send_packet(SB_CFG_CLIENT_INFORMATION, &w.into_vec())
+    }
+
+    /// ClientboundTrackedWaypointPacket (142): Operation byte (0 TRACK, 1 UNTRACK, 2 UPDATE)
+    /// followed by a TrackedWaypoint: Either<UUID, String> id, Waypoint.Icon
+    /// (style Identifier + optional RGB int), Type enum byte, then per-type contents.
+    fn handle_waypoint(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let (op, id, wp) = decode_waypoint(r)?;
+        match op {
+            1 => { self.waypoints.remove(&id); }
+            0 | 2 => { self.waypoints.insert(id, wp); }
+            other => self.log(&format!("waypoint op {other}")),
+        }
+        Ok(())
     }
 
     fn handle_configuration(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {
@@ -1956,6 +2014,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
             CB_PLAY_ENTITY_POSITION_SYNC => self.entities.position_sync(r),
             CB_PLAY_REMOVE_ENTITIES => self.entities.remove_all(r),
             CB_PLAY_MOVE_MINECART_ALONG_TRACK => self.entities.move_minecart(r),
+            CB_PLAY_WAYPOINT => self.handle_waypoint(r),
             CB_PLAY_COOKIE_REQUEST => {
                 let key = r.read_utf(32767)?;
                 let mut w = Writer::new(); w.utf(&key); w.bool(false);
@@ -2381,6 +2440,30 @@ mod tests {
         assert!(required);
         assert_eq!(prompt.as_deref(), Some("Pack"));
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn waypoint_packet_decodes_vec3i_and_azimuth() {
+        let mut w = Writer::new();
+        w.u8(0); w.bool(false); w.utf("home"); w.utf("minecraft:default"); w.bool(true); w.i32(0xff112233u32 as i32);
+        w.u8(1); w.varint(100); w.varint(-64); w.varint(200);
+        let buf = w.into_vec();
+        let (op, id, wp) = decode_waypoint(&mut Reader::new(&buf)).unwrap();
+        assert_eq!(op, 0);
+        assert_eq!(id, "id:home");
+        assert_eq!(wp.style, "minecraft:default");
+        assert_eq!(wp.color, Some(0xff112233u32 as i32));
+        assert_eq!(wp.kind, 1);
+        assert_eq!(wp.pos, [100, -64, 200]);
+        let mut w2 = Writer::new();
+        w2.u8(2); w2.bool(true); w2.uuid(&[7; 16]); w2.utf("minecraft:bowtie"); w2.bool(false); w2.u8(3); w2.f32(45.5);
+        let buf2 = w2.into_vec();
+        let (op2, id2, wp2) = decode_waypoint(&mut Reader::new(&buf2)).unwrap();
+        assert_eq!(op2, 2);
+        assert!(id2.starts_with("uuid:07070707"));
+        assert_eq!(wp2.color, None);
+        assert_eq!(wp2.kind, 3);
+        assert_eq!(wp2.angle, 45.5);
     }
 }
 
