@@ -115,6 +115,7 @@ const CB_PLAY_ANIMATE: i32 = 3;
 const CB_PLAY_TELEPORT_ENTITY: i32 = 129;
 const CB_PLAY_CHUNK_BATCH_FINISHED: i32 = 12;
 const CB_PLAY_CHUNK_BATCH_START: i32 = 13;
+const CB_PLAY_CHUNKS_BIOMES: i32 = 14;
 const CB_PLAY_BLOCK_CHANGED_ACK: i32 = 5;
 const CB_PLAY_LEVEL_PARTICLES: i32 = 49;
 const CB_PLAY_SOUND: i32 = 120;
@@ -297,6 +298,8 @@ pub struct GameClient {
     position: Option<[f64; 3]>,
     world: World,
     entities: Entities,
+    /// Last biome section buffer received per chunk (ChunkPos packed long -> raw buffer).
+    chunk_biomes: std::collections::HashMap<i64, Vec<u8>>,
     dimension: Option<String>,
     chunks_received: u64,
     last_tick: Instant,
@@ -506,6 +509,21 @@ pub struct Waypoint {
 
 /// Decodes a ClientboundTrackedWaypointPacket payload (operation + TrackedWaypoint)
 /// into (operation, identifier key, waypoint).
+/// ChunksBiomes packet: (ChunkPos packed long, raw biome PalettedContainer buffer) list.
+fn decode_chunk_biomes(r: &mut Reader<'_>) -> Result<Vec<(i64, Vec<u8>)>> {
+    let count = r.read_varint()?;
+    if !(0..=4096).contains(&count) {
+        return Err(Error::Protocol(format!("bad chunk biome count {count}")));
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let pos = r.read_i64()?;
+        let data = r.read_byte_array(0x200000)?;
+        out.push((pos, data));
+    }
+    Ok(out)
+}
+
 /// ClientboundTransferPacket: host (UTF), port (VarInt), properties map<string,string>.
 fn decode_transfer(r: &mut Reader<'_>) -> Result<TransferTarget> {
     let host = r.read_utf(32767)?;
@@ -683,6 +701,7 @@ impl GameClient {
             position: None,
             world: World::default(),
             entities: Entities::default(),
+            chunk_biomes: std::collections::HashMap::new(),
             dimension: None,
             chunks_received: 0,
             last_tick: Instant::now(),
@@ -884,6 +903,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn server_links(&self) -> &[(String, String)] { &self.server_links }
     pub fn waypoints(&self) -> &std::collections::HashMap<String, Waypoint> { &self.waypoints }
     pub fn world_border(&self) -> &WorldBorder { &self.world_border }
+    pub fn chunk_biomes(&self) -> &std::collections::HashMap<i64, Vec<u8>> { &self.chunk_biomes }
 
     /// Take a pending server transfer request, if one arrived.
     pub fn take_transfer(&mut self) -> Option<TransferTarget> { self.transfer.take() }
@@ -1969,6 +1989,15 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 Ok(())
             }
             CB_PLAY_CHUNK_BATCH_START => Ok(()),
+            CB_PLAY_CHUNKS_BIOMES => {
+                let entries = decode_chunk_biomes(r)?;
+                let count = entries.len();
+                for (pos, data) in entries {
+                    self.chunk_biomes.insert(pos, data);
+                }
+                self.log(&format!("chunk biomes received count={count}"));
+                Ok(())
+            }
             CB_PLAY_DISCONNECT => { let reason = read_component(r)?; Err(Error::Disconnected(reason)) }
             CB_PLAY_FORGET_LEVEL_CHUNK => {
                 let packed = r.read_i64()? as u64;
@@ -2804,6 +2833,33 @@ mod tests {
         assert!(required);
         assert_eq!(prompt.as_deref(), Some("Pack"));
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn chunks_biomes_packet_decodes_chunk_buffers() {
+        let mut w = Writer::new();
+        w.varint(2);
+        w.i64(0x0000_0002_0000_0001);
+        w.varint(3); w.bytes(&[1, 2, 3]);
+        w.i64(0x0000_0005_0000_0004);
+        w.varint(0);
+        let buf = w.into_vec();
+        let mut r = Reader::new(&buf);
+        let entries = decode_chunk_biomes(&mut r).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, 0x0000_0002_0000_0001);
+        assert_eq!(entries[0].1, vec![1, 2, 3]);
+        assert!(entries[1].1.is_empty());
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn chunks_biomes_rejects_absurd_count() {
+        let mut w = Writer::new();
+        w.varint(100_000);
+        let buf = w.into_vec();
+        let err = decode_chunk_biomes(&mut Reader::new(&buf)).unwrap_err().to_string();
+        assert!(err.contains("bad chunk biome count"), "{err}");
     }
 
     #[test]
