@@ -369,6 +369,38 @@ impl Entities {
         Ok(())
     }
 
+    /// ClientboundMoveMinecartAlongTrackPacket (play id 57): VarInt entity id, then a list of
+    /// MinecartStep { position: Vec3, movement: Vec3, yRot: byte, xRot: byte, weight: f32 }.
+    /// The final step becomes the entity's goal position; large jumps snap.
+    pub fn move_minecart(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let id = r.read_varint()?;
+        let count = r.read_varint()?.clamp(0, 512) as usize;
+        let mut last: Option<([f64; 3], [f64; 3], f32, f32)> = None;
+        for _ in 0..count {
+            let pos = [r.read_f64()?, r.read_f64()?, r.read_f64()?];
+            let mv = [r.read_f64()?, r.read_f64()?, r.read_f64()?];
+            let yr = angle(r.read_u8()?);
+            let xr = angle(r.read_u8()?);
+            let _weight = r.read_f32()?;
+            last = Some((pos, mv, yr, xr));
+        }
+        if let Some((pos, mv, yr, xr)) = last {
+            if let Some(e) = self.map.get_mut(&id) {
+                let dx = pos[0] - e.pos[0];
+                let dy = pos[1] - e.pos[1];
+                let dz = pos[2] - e.pos[2];
+                if dx * dx + dy * dy + dz * dz > 9.0 {
+                    e.pos = pos;
+                }
+                e.goal_pos = pos;
+                e.goal_yaw = yr;
+                e.goal_pitch = xr;
+                e.velocity = mv;
+            }
+        }
+        Ok(())
+    }
+
     /// Ease render position/rotation toward server targets (exponential smoothing per frame).
     pub fn smooth(&mut self, dt: f64) {
         if dt <= 0.0 { return; }
@@ -439,6 +471,28 @@ mod tests {
         // remove id 1
         ents.remove_all(&mut Reader::new(&[1u8, 1u8])).unwrap();
         assert!(ents.map.is_empty());
+    }
+
+    #[test]
+    fn move_minecart_along_track_updates_goal() {
+        let mut ents = Entities::default();
+        let pkt = add_packet();
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        // id=1, two steps: (4,5,6) then (8,9,10) with yaw byte 64 (90deg), pitch byte 128 (180deg), weight 1.0
+        let mut b = vec![1u8, 2u8];
+        for (i, step) in [([4.0f64, 5.0, 6.0], [0.1, 0.0, 0.0]), ([8.0, 9.0, 10.0], [0.2, 0.0, 0.0])].iter().enumerate() {
+            for v in [step.0[0], step.0[1], step.0[2], step.1[0], step.1[1], step.1[2]] { b.extend_from_slice(&v.to_be_bytes()); }
+            b.push(if i == 0 { 0 } else { 64 });
+            b.push(128);
+            b.extend_from_slice(&1.0f32.to_be_bytes());
+        }
+        ents.move_minecart(&mut Reader::new(&b)).unwrap();
+        let e = ents.map.get(&1).unwrap();
+        assert_eq!(e.goal_pos, [8.0, 9.0, 10.0]);
+        assert_eq!(e.pos, [8.0, 9.0, 10.0], "large jump snaps the render position");
+        assert!((e.goal_yaw - 90.0).abs() < 1e-4);
+        assert!((e.goal_pitch.abs() - 180.0).abs() < 1e-4);
+        assert_eq!(e.velocity, [0.2, 0.0, 0.0]);
     }
 
     #[test]
