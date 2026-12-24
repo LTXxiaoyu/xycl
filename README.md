@@ -68,6 +68,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
 - 游泳与实体运动：`BlockModels::fluid_table` 按方块状态给出流体种类（水/海草/海带=1、岩浆=2），玩家在水中减速下沉、按住跳跃上浮（`Player::tick_with_fluid`）；解析 26.4 `SetEntityMotion` / `AddEntityMotion`（LpVec3）与 `EntityPositionSync`（Linear / Stepped 路径）更新远端实体速度与位置。
 - 方块实体：区块包与 `BlockEntityData` 包里的方块实体 NBT 现在会保存在 `World` 中；箱子、陷阱箱、末影箱与铜箱子按方块状态朝向用 `entity.rs::build_block_entity_mesh` 自建 14×14 模型渲染（`examples/chest_test` 离屏验证），同时修复了空模型方块（箱子/流体）被错误渲染成 missingno 方块，以及调色板容器从 0 位扩展到 4 位时写入原始状态 id 而不是调色板索引的问题（导致新放置方块不显示的根因）。
 - 箱子开盖动画：解析 26.4 `BlockEvent`（play id 8，action 1 携带开箱玩家数），客户端按 0.1/tick 平滑开合度，`build_block_entity_mesh` 让箱盖与锁扣绕背部铰链旋转（`examples/chest_test` 离屏对比闭合/打开箱子）。
+- 双手箱：按 26.4 原版 `ChestModel` 几何渲染 left/right 半箱（15 像素宽、隐藏相邻内侧面、锁扣位于外侧边缘），使用对应的 `*_left`/`*_right` 贴图，开盖平滑为 `1-(1-open)^3` 并按原版角度绕背部铰链旋转。
 - 服务器资源包握手：解析 26.4 `ResourcePackPush`（UUID/URL/hash/required/可选提示组件）与 `ResourcePackPop`，在配置和游戏阶段都回复 `ResourcePack` 包（ACCEPTED + SUCCESSFULLY_LOADED），避免服务端等待响应；目前仅确认握手，尚未把服务端资源包应用到渲染资源。
 - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），

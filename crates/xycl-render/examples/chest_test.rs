@@ -1,4 +1,4 @@
-//! Offscreen render of a chest block entity placed in the local world.
+//! Offscreen render of chest block entities: closed single, open single and a double chest.
 use std::path::Path;
 use xycl_game::local::{LocalWorld, TerrainIds};
 use xycl_game::nbt::Nbt;
@@ -43,24 +43,28 @@ fn main() {
         }
         64
     }
-    let cy = surface(&local.world, table, 1, 3);
-    let chest = table.find_state("minecraft:chest", &[("facing", "north"), ("type", "single"), ("waterlogged", "false")]).expect("chest state");
-    local.world.set_block_state(1, cy, 3, chest);
-    local.world.set_block_entity(1, cy, 3, 0, Nbt::Compound(vec![("id".into(), Nbt::String("minecraft:chest".into()))]));
-    let open_x = -1;
-    let open_y = surface(&local.world, table, open_x, 3);
-    local.world.set_block_state(open_x, open_y, 3, chest);
-    local.world.set_block_entity(open_x, open_y, 3, 0, Nbt::Compound(vec![("id".into(), Nbt::String("minecraft:chest".into()))]));
-    let sy = surface(&local.world, table, 1, 1);
+    let place = |world: &mut xycl_game::world::World, x: i32, z: i32, chest_type: &str| -> (i32, i32, i32) {
+        let y = surface(world, table, x, z);
+        let state = table.find_state("minecraft:chest", &[("facing", "north"), ("type", chest_type), ("waterlogged", "false")]).expect("chest state");
+        world.set_block_state(x, y, z, state);
+        world.set_block_entity(x, y, z, 0, Nbt::Compound(vec![("id".into(), Nbt::String("minecraft:chest".into()))]));
+        (x, y, z)
+    };
+    let closed = place(&mut local.world, 1, 3, "single");
+    let open = place(&mut local.world, 0, 3, "single");
+    let left = place(&mut local.world, -2, 3, "left");
+    let right = place(&mut local.world, -1, 3, "right");
+    let sy = surface(&local.world, table, 0, 1);
     let meshes = build_world_mesh(&local.world, &mut models, &atlas);
     let gpu = Gpu::new().expect("gpu");
     let mut renderer = WorldRenderer::new(&gpu, &atlas, wgpu::TextureFormat::Rgba8UnormSrgb);
     renderer.set_entity_atlas(&gpu, &entity_atlas);
     for (key, m) in &meshes { renderer.upload_chunk(&gpu, *key, m); }
-    let chest_verts = build_block_entity_mesh(&local.world, &entity_atlas, table, &|x, y, z| if (x, y, z) == (open_x, open_y, 3) { 0.8 } else { 0.0 });
-    println!("chest at (1,{cy},3) verts={} surface_y={sy}", chest_verts.len());
+    let open_y = open.1;
+    let chest_verts = build_block_entity_mesh(&local.world, &entity_atlas, table, &|x, y, z| if (x, y, z) == (0, open_y, 3) { 0.8 } else { 0.0 });
+    println!("chests closed={closed:?} open={open:?} left={left:?} right={right:?} verts={}", chest_verts.len());
     renderer.upload_entities(&gpu, &chest_verts);
-    let eye = [0.5, sy as f32 + 1.62, 1.5];
+    let eye = [0.0, sy as f32 + 2.4, 0.0];
     let camera = Camera { eye, yaw_deg: 0.0, pitch_deg: 35.0, fov_y_deg: 70.0, aspect: 1280.0 / 720.0 };
     render_offscreen_png(&gpu, &renderer, &camera, 1.0, 1280, 720, &out).expect("render");
     println!("wrote {out}");

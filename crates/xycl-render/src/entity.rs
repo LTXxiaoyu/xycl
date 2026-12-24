@@ -82,6 +82,20 @@ impl EntityAtlas {
             ("chest:copper_exposed", "entity/chest/copper_exposed.png"),
             ("chest:copper_weathered", "entity/chest/copper_weathered.png"),
             ("chest:copper_oxidized", "entity/chest/copper_oxidized.png"),
+            ("chest:normal_left", "entity/chest/normal_left.png"),
+            ("chest:normal_right", "entity/chest/normal_right.png"),
+            ("chest:trapped_left", "entity/chest/trapped_left.png"),
+            ("chest:trapped_right", "entity/chest/trapped_right.png"),
+            ("chest:christmas_left", "entity/chest/christmas_left.png"),
+            ("chest:christmas_right", "entity/chest/christmas_right.png"),
+            ("chest:copper_left", "entity/chest/copper_left.png"),
+            ("chest:copper_right", "entity/chest/copper_right.png"),
+            ("chest:copper_exposed_left", "entity/chest/copper_exposed_left.png"),
+            ("chest:copper_exposed_right", "entity/chest/copper_exposed_right.png"),
+            ("chest:copper_weathered_left", "entity/chest/copper_weathered_left.png"),
+            ("chest:copper_weathered_right", "entity/chest/copper_weathered_right.png"),
+            ("chest:copper_oxidized_left", "entity/chest/copper_oxidized_left.png"),
+            ("chest:copper_oxidized_right", "entity/chest/copper_oxidized_right.png"),
         ] {
             let Some(bytes) = assets.read(&format!("assets/minecraft/textures/{file}")) else { continue };
             let Some((w, h, rgba)) = decode_png(&bytes) else { continue };
@@ -345,9 +359,16 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
     for (x, y, z, _be) in world.iter_block_entities() {
         let state = world.block_state(x, y, z);
         let Some(block) = table.block_name(state) else { continue };
-        let Some(key) = chest_texture(block) else { continue };
-        if !atlas.has(key) { continue; }
+        let Some(base_key) = chest_texture(block) else { continue };
         let props = crate::blockstate::parse_props(table.variant_key(state));
+        let chest_type = props.get("type").copied().unwrap_or("single");
+        let split_key = match chest_type {
+            "left" => format!("{base_key}_left"),
+            "right" => format!("{base_key}_right"),
+            _ => base_key.to_string(),
+        };
+        // Double chests use the split textures when present; fall back to the single texture.
+        let key = if atlas.has(&split_key) { split_key.as_str() } else if atlas.has(base_key) { base_key } else { continue };
         let facing = props.get("facing").copied().unwrap_or("north");
         let yaw = match facing {
             "north" => PI,
@@ -362,20 +383,28 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
             [x as f32 + 0.5 + px * c - pz * s, y as f32 + py, z as f32 + 0.5 + px * s + pz * c]
         };
         let color = [1.0, 1.0, 1.0];
-        let body = PartBox { u: 0.0, v: 19.0, ox: -7.0, oy: 0.0, oz: -7.0, w: 14.0, h: 10.0, d: 14.0, mirror: false };
-        let lid = PartBox { u: 0.0, v: 0.0, ox: -7.0, oy: 10.0, oz: -7.0, w: 14.0, h: 5.0, d: 14.0, mirror: false };
-        let lock = PartBox { u: 0.0, v: 0.0, ox: -1.0, oy: 8.0, oz: 7.0, w: 2.0, h: 4.0, d: 1.0, mirror: false };
-        let open = open_amount(x, y, z).clamp(0.0, 1.0);
-        let lid_angle = -open * 1.5;
-        // Hinge at the back top edge of the body: model point (0, 10, -7).
-        let lid_xf = |q: [f32; 3]| -> [f32; 3] {
-            let p = [q[0], q[1] - 10.0, q[2] + 7.0];
-            let r = rotate_local(p, [lid_angle, 0.0, 0.0]);
-            xf([r[0], r[1] + 10.0, r[2] - 7.0])
+        // Vanilla ChestModel geometry (centered model pixels): halves are 15 wide and hide the
+        // side that faces the other half; locks sit on the outer edge of each half.
+        let (ox, w, lock_ox, lock_w, hide) = match chest_type {
+            "left" => (-8.0, 15.0, -8.0, 1.0, HIDE_NEG_X),
+            "right" => (-7.0, 15.0, 7.0, 1.0, HIDE_POS_X),
+            _ => (-7.0, 14.0, -1.0, 2.0, 0),
         };
-        push_box(&mut out, &body, key, atlas, color, light, &xf);
-        push_box(&mut out, &lid, key, atlas, color, light, &lid_xf);
-        push_box(&mut out, &lock, key, atlas, color, light, &lid_xf);
+        let body = PartBox { u: 0.0, v: 19.0, ox, oy: 0.0, oz: -7.0, w, h: 10.0, d: 14.0, mirror: false };
+        let lid = PartBox { u: 0.0, v: 0.0, ox, oy: 9.0, oz: -7.0, w, h: 5.0, d: 14.0, mirror: false };
+        let lock = PartBox { u: 0.0, v: 0.0, ox: lock_ox, oy: 7.0, oz: 7.0, w: lock_w, h: 4.0, d: 1.0, mirror: false };
+        let raw_open = open_amount(x, y, z).clamp(0.0, 1.0);
+        let open = 1.0 - (1.0 - raw_open).powi(3);
+        let lid_angle = -open * std::f32::consts::FRAC_PI_2;
+        // Hinge at the top back edge of the body: model point (0, 9, -7).
+        let lid_xf = |q: [f32; 3]| -> [f32; 3] {
+            let p = [q[0], q[1] - 9.0, q[2] + 7.0];
+            let r = rotate_local(p, [lid_angle, 0.0, 0.0]);
+            xf([r[0], r[1] + 9.0, r[2] - 7.0])
+        };
+        push_box_masked(&mut out, &body, key, atlas, color, light, &xf, hide);
+        push_box_masked(&mut out, &lid, key, atlas, color, light, &lid_xf, hide);
+        push_box_masked(&mut out, &lock, key, atlas, color, light, &lid_xf, hide);
     }
     out
 }
@@ -391,6 +420,15 @@ fn push_face_quad(out: &mut Vec<Vertex>, pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4],
 
 fn push_box(out: &mut Vec<Vertex>, b: &PartBox, key: &str, atlas: &EntityAtlas,
             color: [f32; 3], light: [f32; 2], xf: &dyn Fn([f32; 3]) -> [f32; 3]) {
+    push_box_masked(out, b, key, atlas, color, light, xf, 0);
+}
+
+/// Hidden face bits for `push_box_masked`.
+const HIDE_POS_X: u8 = 1;
+const HIDE_NEG_X: u8 = 2;
+
+fn push_box_masked(out: &mut Vec<Vertex>, b: &PartBox, key: &str, atlas: &EntityAtlas,
+                   color: [f32; 3], light: [f32; 2], xf: &dyn Fn([f32; 3]) -> [f32; 3], hide: u8) {
     let (x0, y0, z0) = (b.ox, b.oy, b.oz);
     let (x1, y1, z1) = (b.ox + b.w, b.oy + b.h, b.oz + b.d);
     let (w, h, d) = (b.w, b.h, b.d);
@@ -405,13 +443,17 @@ fn push_box(out: &mut Vec<Vertex>, b: &PartBox, key: &str, atlas: &EntityAtlas,
     push_face_quad(out, [[x1, y1, z0], [x0, y1, z0], [x0, y0, z0], [x1, y0, z0]],
         [[u, v], [mir(ou + d + w + d + w), v], [mir(ou + d + w + d + w), v + h], [u, v + h]], key, atlas, color, light, xf);
     // right (-X)
-    let (u, v) = (mir(ou), ov + d);
-    push_face_quad(out, [[x0, y1, z0], [x0, y1, z1], [x0, y0, z1], [x0, y0, z0]],
-        [[u, v], [mir(ou + d), v], [mir(ou + d), v + h], [u, v + h]], key, atlas, color, light, xf);
+    if hide & HIDE_NEG_X == 0 {
+        let (u, v) = (mir(ou), ov + d);
+        push_face_quad(out, [[x0, y1, z0], [x0, y1, z1], [x0, y0, z1], [x0, y0, z0]],
+            [[u, v], [mir(ou + d), v], [mir(ou + d), v + h], [u, v + h]], key, atlas, color, light, xf);
+    }
     // left (+X)
-    let (u, v) = (mir(ou + d + w), ov + d);
-    push_face_quad(out, [[x1, y1, z1], [x1, y1, z0], [x1, y0, z0], [x1, y0, z1]],
-        [[u, v], [mir(ou + d + w + d), v], [mir(ou + d + w + d), v + h], [u, v + h]], key, atlas, color, light, xf);
+    if hide & HIDE_POS_X == 0 {
+        let (u, v) = (mir(ou + d + w), ov + d);
+        push_face_quad(out, [[x1, y1, z1], [x1, y1, z0], [x1, y0, z0], [x1, y0, z1]],
+            [[u, v], [mir(ou + d + w + d), v], [mir(ou + d + w + d), v + h], [u, v + h]], key, atlas, color, light, xf);
+    }
     // top (+Y)
     let (u, v) = (mir(ou + d), ov);
     push_face_quad(out, [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
@@ -587,6 +629,35 @@ mod tests {
         // Body vertices stay put, lid/lock vertices move when the lid opens.
         assert!(closed[..36].iter().zip(&opened[..36]).all(|(a, b)| a.pos == b.pos));
         assert!(closed[36..72].iter().zip(&opened[36..72]).any(|(a, b)| a.pos != b.pos));
+    }
+
+    #[test]
+    fn double_chest_halves_hide_their_inner_face() {
+        use xycl_game::world::{Chunk, ChunkSection, PalettedContainer};
+        let table = crate::blockstate::BlockStateTable::load();
+        let left = table.find_state("minecraft:chest", &[("facing", "north"), ("type", "left"), ("waterlogged", "false")]).expect("left chest state");
+        let right = table.find_state("minecraft:chest", &[("facing", "north"), ("type", "right"), ("waterlogged", "false")]).expect("right chest state");
+        let mut world = World::default();
+        let mut sections = Vec::new();
+        for _ in 0..5 {
+            sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
+        }
+        world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
+        assert!(world.set_block_state(0, 0, 0, left));
+        assert!(world.set_block_state(1, 0, 0, right));
+        for x in [0, 1] {
+            world.set_block_entity(x, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:chest".into()))]));
+        }
+        let atlas = EntityAtlas { width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
+            ("chest:normal_left".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 }),
+            ("chest:normal_right".to_string(), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
+        ].into_iter().collect() };
+        let verts = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        // Each half: body, lid, lock with the inner side face removed => 5 faces * 6 verts * 3 boxes.
+        assert_eq!(verts.len(), 2 * 3 * 5 * 6);
+        // The left half samples the left texture cell; the right half the right cell.
+        assert!(verts.iter().any(|v| v.uv[0] < 0.5));
+        assert!(verts.iter().any(|v| v.uv[0] >= 0.5));
     }
 
     #[test]
