@@ -85,6 +85,8 @@ const CB_PLAY_TICKING_STATE: i32 = 131;
 const CB_PLAY_TICKING_STEP: i32 = 132;
 const CB_PLAY_SERVER_LINKS: i32 = 141;
 const CB_PLAY_MOVE_MINECART_ALONG_TRACK: i32 = 57;
+const CB_PLAY_COOKIE_REQUEST: i32 = 22;
+const SB_PLAY_COOKIE_RESPONSE: i32 = 21;
 const CB_PLAY_HURT_ANIMATION: i32 = 44;
 const CB_PLAY_PLAYER_ROTATION: i32 = 75;
 const CB_PLAY_REMOVE_MOB_EFFECT: i32 = 80;
@@ -1954,6 +1956,11 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
             CB_PLAY_ENTITY_POSITION_SYNC => self.entities.position_sync(r),
             CB_PLAY_REMOVE_ENTITIES => self.entities.remove_all(r),
             CB_PLAY_MOVE_MINECART_ALONG_TRACK => self.entities.move_minecart(r),
+            CB_PLAY_COOKIE_REQUEST => {
+                let key = r.read_utf(32767)?;
+                let mut w = Writer::new(); w.utf(&key); w.bool(false);
+                self.conn.send_packet(SB_PLAY_COOKIE_RESPONSE, &w.into_vec())
+            }
             CB_PLAY_SET_PLAYER_INVENTORY => {
                 let slot = r.read_varint()?;
                 match read_item_stack(r) {
