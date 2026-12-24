@@ -48,7 +48,8 @@ fn main() {
         "minecraft:zombie", "minecraft:skeleton", "minecraft:creeper", "minecraft:pig", "minecraft:cow",
         "minecraft:sheep", "minecraft:chicken", "minecraft:spider", "minecraft:drowned", "minecraft:husk",
         "minecraft:stray", "minecraft:wither_skeleton", "minecraft:bogged", "minecraft:mooshroom",
-        "minecraft:cave_spider", "minecraft:zombie_villager",
+        "minecraft:cave_spider", "minecraft:zombie_villager", "minecraft:villager", "minecraft:slime",
+        "minecraft:magma_cube", "minecraft:ghast",
     ].iter().filter(|k| model_for(k).is_some()).map(|k| *k).collect();
     let mut entities = HashMap::new();
     let half = kinds.len() as f64 / 2.0;

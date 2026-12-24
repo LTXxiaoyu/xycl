@@ -205,16 +205,20 @@ struct Part {
     anim: Anim,
     /// 0 = not an arm, 1 = main (right) arm, 2 = offhand (left) arm.
     arm: u8,
+    scale: f32,
 }
 
 fn part(pivot: [f32; 3], boxes: Vec<PartBox>, anim: Anim) -> Part {
-    Part { pivot, rot: [0.0; 3], boxes, anim, arm: 0 }
+    Part { pivot, rot: [0.0; 3], boxes, anim, arm: 0, scale: 1.0 }
 }
 fn part_rot(pivot: [f32; 3], rot: [f32; 3], boxes: Vec<PartBox>, anim: Anim) -> Part {
-    Part { pivot, rot, boxes, anim, arm: 0 }
+    Part { pivot, rot, boxes, anim, arm: 0, scale: 1.0 }
 }
 fn part_arm(pivot: [f32; 3], boxes: Vec<PartBox>, anim: Anim, arm: u8) -> Part {
-    Part { pivot, rot: [0.0; 3], boxes, anim, arm }
+    Part { pivot, rot: [0.0; 3], boxes, anim, arm, scale: 1.0 }
+}
+fn part_scale(pivot: [f32; 3], scale: f32, boxes: Vec<PartBox>, anim: Anim) -> Part {
+    Part { pivot, rot: [0.0; 3], boxes, anim, arm: 0, scale }
 }
 
 pub struct ModelDef {
@@ -228,7 +232,8 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:drowned", "minecraft:skeleton", "minecraft:stray", "minecraft:wither_skeleton",
     "minecraft:bogged", "minecraft:creeper", "minecraft:pig", "minecraft:cow",
     "minecraft:mooshroom", "minecraft:sheep", "minecraft:chicken", "minecraft:spider",
-    "minecraft:cave_spider",
+    "minecraft:cave_spider", "minecraft:slime", "minecraft:magma_cube", "minecraft:ghast",
+    "minecraft:villager",
 ];
 
 fn humanoid_parts() -> Vec<Part> {
@@ -359,6 +364,53 @@ fn spider_parts() -> Vec<Part> {
     parts
 }
 
+fn slime_parts() -> Vec<Part> {
+    // Slime cube (size 1) drawn at 2x from the inner-layer texture with eyes and mouth on the front.
+    vec![part_scale([0.0, 46.0, 0.0], 2.0, vec![
+        bx(0.0, 16.0, -3.0, -23.0, -3.0, 6.0, 6.0, 6.0),
+        bx(32.0, 0.0, -3.25, -20.0, 1.5, 2.0, 2.0, 2.0),
+        bx(32.0, 4.0, 1.25, -20.0, 1.5, 2.0, 2.0, 2.0),
+        bx(32.0, 8.0, 0.0, -22.0, 2.5, 1.0, 1.0, 1.0),
+    ], Anim::None)]
+}
+
+fn ghast_parts() -> Vec<Part> {
+    let mut parts = vec![part_scale([0.0, 46.0, 0.0], 4.5, vec![
+        bx(0.0, 0.0, -8.0, -8.0, -8.0, 16.0, 16.0, 16.0),
+    ], Anim::None)];
+    // Tentacle lengths come from vanilla's RandomSource seed 1660.
+    let lengths = [8.0f32, 13.0, 9.0, 11.0, 11.0, 10.0, 12.0, 9.0, 12.0];
+    for (i, len) in lengths.iter().enumerate() {
+        let i = i as f32;
+        let xo = ((i % 3.0 - (i / 3.0 % 2.0) * 0.5 + 0.25) / 2.0 * 2.0 - 1.0) * 5.0;
+        let yo = ((i / 3.0) / 2.0 * 2.0 - 1.0) * 5.0;
+        parts.push(part_scale([xo * 4.5, 14.0, -yo * 4.5], 4.5, vec![
+            bx(0.0, 0.0, -1.0, -*len, -1.0, 2.0, *len, 2.0),
+        ], Anim::None));
+    }
+    parts
+}
+
+fn villager_parts() -> Vec<Part> {
+    // Villager models are rendered at 0.9375 scale; the box values below are pre-scaled.
+    let s = 0.9375f32;
+    vec![
+        part([0.0, 24.0 * s, 0.0], vec![bx(0.0, 0.0, -4.0 * s, 0.0, -4.0 * s, 8.0 * s, 10.0 * s, 8.0 * s)], Anim::Head),
+        part([0.0, 24.0 * s, 0.0], vec![bx(32.0, 0.0, -4.51 * s, -0.51 * s, -4.51 * s, 9.02 * s, 11.02 * s, 9.02 * s)], Anim::Head),
+        part_rot([0.0, 24.0 * s, 0.0], [-PI / 2.0, 0.0, 0.0], vec![bx(30.0, 47.0, -8.0 * s, -8.0 * s, 5.0 * s, 16.0 * s, 16.0 * s, 1.0 * s)], Anim::Head),
+        part([0.0, 26.0 * s, 0.0], vec![bx(24.0, 0.0, -1.0 * s, -3.0 * s, 4.0 * s, 2.0 * s, 4.0 * s, 2.0 * s)], Anim::Head),
+        part([0.0, 24.0 * s, 0.0], vec![bx(16.0, 20.0, -4.0 * s, -12.0 * s, -3.0 * s, 8.0 * s, 12.0 * s, 6.0 * s)], Anim::None),
+        part([0.0, 24.0 * s, 0.0], vec![bx(0.0, 38.0, -4.5 * s, -20.5 * s, -3.5 * s, 9.0 * s, 21.0 * s, 7.0 * s)], Anim::None),
+        part_rot([0.0, 21.0 * s, 1.0 * s], [-0.75, 0.0, 0.0], vec![
+            bx(44.0, 22.0, -8.0 * s, -6.0 * s, -2.0 * s, 4.0 * s, 8.0 * s, 4.0 * s),
+            bxm(44.0, 22.0, 4.0 * s, -6.0 * s, -2.0 * s, 4.0 * s, 8.0 * s, 4.0 * s),
+            bx(40.0, 38.0, -4.0 * s, -6.0 * s, -2.0 * s, 8.0 * s, 4.0 * s, 4.0 * s),
+        ], Anim::None),
+        part([-2.0 * s, 12.0 * s, 0.0], vec![bx(0.0, 22.0, -2.0 * s, -12.0 * s, -2.0 * s, 4.0 * s, 12.0 * s, 4.0 * s)], Anim::Limb { phase: 0.0 }),
+        part([2.0 * s, 12.0 * s, 0.0], vec![bxm(0.0, 22.0, -2.0 * s, -12.0 * s, -2.0 * s, 4.0 * s, 12.0 * s, 4.0 * s)], Anim::Limb { phase: PI }),
+    ]
+}
+
 /// Model definition for an entity kind, or None if it uses the fallback box.
 pub fn model_for(kind: &str) -> Option<ModelDef> {
     let (texture, parts): (&'static str, Vec<Part>) = match kind {
@@ -379,6 +431,10 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:chicken" => ("entity/chicken/chicken_temperate", chicken_parts()),
         "minecraft:spider" => ("entity/spider/spider", spider_parts()),
         "minecraft:cave_spider" => ("entity/spider/cave_spider", spider_parts()),
+        "minecraft:slime" => ("entity/slime/slime", slime_parts()),
+        "minecraft:magma_cube" => ("entity/slime/magmacube", slime_parts()),
+        "minecraft:ghast" => ("entity/ghast/ghast", ghast_parts()),
+        "minecraft:villager" => ("entity/villager/villager", villager_parts()),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
@@ -855,11 +911,12 @@ pub fn build_entity_mesh(
                     rot[0] -= (p0 * std::f32::consts::PI).sin() * 1.1;
                 }
                 let pivot = p.pivot;
+                let scale = p.scale;
                 let xf = |q: [f32; 3]| -> [f32; 3] {
                     let r = rotate_local(q, rot);
-                    let px = (r[0] + pivot[0]) / 16.0;
-                    let py = (r[1] + pivot[1]) / 16.0;
-                    let pz = (r[2] + pivot[2]) / 16.0;
+                    let px = (r[0] * scale + pivot[0]) / 16.0;
+                    let py = (r[1] * scale + pivot[1]) / 16.0;
+                    let pz = (r[2] * scale + pivot[2]) / 16.0;
                     let dx = px * c - pz * s;
                     let dz = px * s + pz * c;
                     let (tx, ty) = tilt_xy(dx, py);
@@ -912,7 +969,10 @@ mod tests {
             let def = model_for(kind).unwrap_or_else(|| panic!("missing model for {kind}"));
             assert!(!def.parts.is_empty());
         }
-        assert!(model_for("minecraft:ghast").is_none());
+        for kind in ["minecraft:slime", "minecraft:magma_cube", "minecraft:ghast", "minecraft:villager"] {
+            let def = model_for(kind).unwrap_or_else(|| panic!("missing model for {kind}"));
+            assert!(!def.parts.is_empty());
+        }
     }
 
     #[test]
