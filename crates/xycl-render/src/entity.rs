@@ -338,7 +338,9 @@ fn chest_texture(block: &str) -> Option<&'static str> {
 }
 
 /// Build vertex data for block entities that need custom models (chests).
-pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate::blockstate::BlockStateTable) -> Vec<Vertex> {
+/// `open_amount` returns the lid openness (0..1) for a block position.
+pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate::blockstate::BlockStateTable,
+                               open_amount: &dyn Fn(i32, i32, i32) -> f32) -> Vec<Vertex> {
     let mut out = Vec::new();
     for (x, y, z, _be) in world.iter_block_entities() {
         let state = world.block_state(x, y, z);
@@ -363,9 +365,17 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
         let body = PartBox { u: 0.0, v: 19.0, ox: -7.0, oy: 0.0, oz: -7.0, w: 14.0, h: 10.0, d: 14.0, mirror: false };
         let lid = PartBox { u: 0.0, v: 0.0, ox: -7.0, oy: 10.0, oz: -7.0, w: 14.0, h: 5.0, d: 14.0, mirror: false };
         let lock = PartBox { u: 0.0, v: 0.0, ox: -1.0, oy: 8.0, oz: 7.0, w: 2.0, h: 4.0, d: 1.0, mirror: false };
+        let open = open_amount(x, y, z).clamp(0.0, 1.0);
+        let lid_angle = -open * 1.5;
+        // Hinge at the back top edge of the body: model point (0, 10, -7).
+        let lid_xf = |q: [f32; 3]| -> [f32; 3] {
+            let p = [q[0], q[1] - 10.0, q[2] + 7.0];
+            let r = rotate_local(p, [lid_angle, 0.0, 0.0]);
+            xf([r[0], r[1] + 10.0, r[2] - 7.0])
+        };
         push_box(&mut out, &body, key, atlas, color, light, &xf);
-        push_box(&mut out, &lid, key, atlas, color, light, &xf);
-        push_box(&mut out, &lock, key, atlas, color, light, &xf);
+        push_box(&mut out, &lid, key, atlas, color, light, &lid_xf);
+        push_box(&mut out, &lock, key, atlas, color, light, &lid_xf);
     }
     out
 }
@@ -568,10 +578,15 @@ mod tests {
         assert!(world.set_block_state(0, 0, 0, chest));
         assert_eq!(world.block_state(0, 0, 0), chest);
         let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("chest:normal".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
-        assert!(build_block_entity_mesh(&world, &atlas, table).is_empty());
+        assert!(build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0).is_empty());
         world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:chest".into()))]));
-        let verts = build_block_entity_mesh(&world, &atlas, table);
-        assert_eq!(verts.len(), 3 * 36);
+        let closed = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        let opened = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 1.0);
+        assert_eq!(closed.len(), 3 * 36);
+        assert_eq!(opened.len(), closed.len());
+        // Body vertices stay put, lid/lock vertices move when the lid opens.
+        assert!(closed[..36].iter().zip(&opened[..36]).all(|(a, b)| a.pos == b.pos));
+        assert!(closed[36..72].iter().zip(&opened[36..72]).any(|(a, b)| a.pos != b.pos));
     }
 
     #[test]

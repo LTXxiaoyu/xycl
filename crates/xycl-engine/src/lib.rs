@@ -800,6 +800,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             client.world(),
             &entity_atlas,
             xycl_render::blockstate::BlockStateTable::load(),
+            &|x, y, z| client.chest_open_amount(x, y, z),
         ));
         renderer.upload_entities(&gpu, &entity_verts);
         let item_verts = xycl_render::mesh::build_item_sprite_mesh(
@@ -1227,6 +1228,7 @@ fn run_local_loop(
                 &world,
                 entity_atlas,
                 xycl_render::blockstate::BlockStateTable::load(),
+                &|_, _, _| 0.0,
             ));
             renderer.upload_entities(gpu, &entity_verts);
         }

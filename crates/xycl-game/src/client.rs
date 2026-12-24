@@ -37,6 +37,8 @@ const CB_CFG_FINISH_CONFIGURATION: i32 = 3;
 const CB_CFG_KEEP_ALIVE: i32 = 4;
 const CB_CFG_PING: i32 = 5;
 const CB_CFG_REGISTRY_DATA: i32 = 7;
+const CB_CFG_RESOURCE_PACK_POP: i32 = 8;
+const CB_CFG_RESOURCE_PACK_PUSH: i32 = 9;
 const CB_CFG_SELECT_KNOWN_PACKS: i32 = 15;
 const CB_CFG_CODE_OF_CONDUCT: i32 = 20;
 const SB_CFG_CLIENT_INFORMATION: i32 = 0;
@@ -45,6 +47,7 @@ const SB_CFG_CUSTOM_PAYLOAD: i32 = 2;
 const SB_CFG_FINISH_CONFIGURATION: i32 = 3;
 const SB_CFG_KEEP_ALIVE: i32 = 4;
 const SB_CFG_PONG: i32 = 5;
+const SB_CFG_RESOURCE_PACK: i32 = 6;
 const SB_CFG_SELECT_KNOWN_PACKS: i32 = 7;
 const SB_CFG_ACCEPT_CODE_OF_CONDUCT: i32 = 9;
 
@@ -72,6 +75,7 @@ const CB_PLAY_SOUND_ENTITY: i32 = 119;
 const CB_PLAY_STOP_SOUND: i32 = 122;
 const CB_PLAY_BLOCK_DESTRUCTION: i32 = 6;
 const CB_PLAY_BLOCK_UPDATE: i32 = 9;
+const CB_PLAY_BLOCK_EVENT: i32 = 8;
 const CB_PLAY_DISCONNECT: i32 = 33;
 const CB_PLAY_FORGET_LEVEL_CHUNK: i32 = 39;
 const CB_PLAY_KEEP_ALIVE: i32 = 46;
@@ -115,6 +119,8 @@ const CB_PLAY_SET_DISPLAY_OBJECTIVE: i32 = 101;
 const CB_PLAY_SET_SCORE: i32 = 113;
 const CB_PLAY_RESET_SCORE: i32 = 81;
 const CB_PLAY_TAB_LIST: i32 = 126;
+const CB_PLAY_RESOURCE_PACK_POP: i32 = 82;
+const CB_PLAY_RESOURCE_PACK_PUSH: i32 = 83;
 const CB_PLAY_BLOCK_ENTITY_DATA: i32 = 7;
 const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
 const SB_PLAY_ATTACK: i32 = 1;
@@ -123,6 +129,7 @@ const SB_PLAY_CHAT_COMMAND: i32 = 7;
 const SB_PLAY_CHAT: i32 = 9;
 const SB_PLAY_CHUNK_BATCH_RECEIVED: i32 = 11;
 const SB_PLAY_CLIENT_TICK_END: i32 = 13;
+const SB_PLAY_RESOURCE_PACK: i32 = 50;
 const SB_PLAY_CLIENT_COMMAND: i32 = 12;
 const SB_PLAY_PLAYER_ACTION: i32 = 41;
 const SB_PLAY_PUNCH: i32 = 46;
@@ -266,6 +273,9 @@ pub struct GameClient {
     day_time: i64,
     /// Block destruction animations reported by the server: entity id -> (pos, progress stage 0..9).
     block_destroying: std::collections::HashMap<i32, ([i32; 3], u8)>,
+    /// Chest lid openness per block position, 0..1, smoothed toward `chest_targets`.
+    chest_open: std::collections::HashMap<[i32; 3], f32>,
+    chest_targets: std::collections::HashMap<[i32; 3], bool>,
     particles: crate::particles::ParticleSystem,
     /// Sound events received from the server, in arrival order.
     sounds: VecDeque<SoundEvent>,
@@ -367,6 +377,8 @@ impl GameClient {
             game_time: 0,
             day_time: 6000,
             block_destroying: std::collections::HashMap::new(),
+            chest_open: std::collections::HashMap::new(),
+            chest_targets: std::collections::HashMap::new(),
             death_message: None,
             abilities: Abilities::default(),
             game_mode: 0,
@@ -408,6 +420,10 @@ impl GameClient {
     pub fn dimension(&self) -> Option<&str> { self.dimension.as_deref() }
     pub fn chunks_received(&self) -> u64 { self.chunks_received }
     pub fn player(&self) -> &Player { &self.player }
+    /// Openness (0..1) of a chest lid at the given block position.
+    pub fn chest_open_amount(&self, x: i32, y: i32, z: i32) -> f32 {
+        self.chest_open.get(&[x, y, z]).copied().unwrap_or(0.0)
+    }
     pub fn look(&self) -> (f32, f32) { (self.player.yaw, self.player.pitch) }
     pub fn set_look(&mut self, yaw: f32, pitch: f32) {
         self.player.yaw = yaw;
@@ -892,6 +908,15 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                         }
                         self.particles.tick(TICK_INTERVAL.as_secs_f32());
                         self.entities.tick();
+                        let targets = std::mem::take(&mut self.chest_targets);
+                        for (pos, target) in &targets {
+                            let v = self.chest_open.entry(*pos).or_insert(0.0);
+                            if *target { *v = (*v + 0.1).min(1.0); } else { *v = (*v - 0.1).max(0.0); }
+                        }
+                        let chest_open = &mut self.chest_open;
+                        let targets_ref = &targets;
+                        chest_open.retain(|p, v| *v > 0.0 || targets_ref.get(p).copied().unwrap_or(false));
+                        self.chest_targets = targets;
                         if self.title_ticks > 0 {
                             self.title_ticks -= 1;
                             if self.title_ticks == 0 { self.title = None; self.subtitle = None; }
@@ -1070,8 +1095,33 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 let _code = r.read_utf(65535)?;
                 self.conn.send_packet(SB_CFG_ACCEPT_CODE_OF_CONDUCT, &[])
             }
+            CB_CFG_RESOURCE_PACK_PUSH => self.handle_resource_pack_push(r, SB_CFG_RESOURCE_PACK),
+            CB_CFG_RESOURCE_PACK_POP => self.handle_resource_pack_pop(r),
             other => { self.log(&format!("ignoring configuration packet id {other} ({} bytes)", r.remaining())); Ok(()) }
         }
+    }
+
+    /// 26.4 ResourcePackPush: UUID, url, hash(<=40), required, optional prompt component.
+    /// The native client does not apply server resource packs yet; acknowledge the pack so the
+    /// server does not wait for a response, and log it for diagnostics.
+    fn handle_resource_pack_push(&mut self, r: &mut Reader<'_>, response_id: i32) -> Result<()> {
+        let (id, url, hash, required, prompt) = parse_resource_pack_push(r)?;
+        self.log(&format!("resource pack push url={url} hash={hash} required={required} prompt={prompt:?}"));
+        let mut w = Writer::new();
+        w.bytes(&id);
+        w.varint(3); // ACCEPTED
+        self.conn.send_packet(response_id, &w.into_vec())?;
+        let mut w = Writer::new();
+        w.bytes(&id);
+        w.varint(0); // SUCCESSFULLY_LOADED
+        self.conn.send_packet(response_id, &w.into_vec())
+    }
+
+    fn handle_resource_pack_pop(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let has_id = r.read_bool()?;
+        if has_id { let _ = r.read_uuid()?; }
+        self.log(&format!("resource pack pop all={}", !has_id));
+        Ok(())
     }
 
     fn handle_play(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {
@@ -1145,6 +1195,18 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                             if m.pos == pos { self.mining = None; self.blocks_destroyed += 1; }
                         }
                     }
+                }
+                Ok(())
+            }
+            CB_PLAY_BLOCK_EVENT => {
+                let packed = r.read_i64()?;
+                let action = r.read_u8()?;
+                let param = r.read_u8()?;
+                // BlockAction: action 1 on chests carries the number of players with the lid open.
+                if action == 1 {
+                    let pos = unpack_block_pos(packed);
+                    self.chest_targets.insert(pos, param > 0);
+                    self.log(&format!("chest event pos={pos:?} open={}", param > 0));
                 }
                 Ok(())
             }
@@ -1625,9 +1687,22 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
             CB_PLAY_SET_DISPLAY_OBJECTIVE => self.scoreboard.handle_display_objective(r),
             CB_PLAY_SET_SCORE => self.scoreboard.handle_set_score(r),
             CB_PLAY_RESET_SCORE => self.scoreboard.handle_reset_score(r),
+            CB_PLAY_RESOURCE_PACK_PUSH => self.handle_resource_pack_push(r, SB_PLAY_RESOURCE_PACK),
+            CB_PLAY_RESOURCE_PACK_POP => self.handle_resource_pack_pop(r),
             other => { self.log(&format!("ignoring play packet id {other} ({} bytes)", r.remaining())); Ok(()) }
         }
     }
+}
+
+/// ClientboundResourcePackPushPacket (26.4 common): UUID, URL, SHA-1 hash (<=40 chars),
+/// required flag and an optional prompt component.
+fn parse_resource_pack_push(r: &mut Reader<'_>) -> Result<([u8; 16], String, String, bool, Option<String>)> {
+    let id = r.read_uuid()?;
+    let url = r.read_utf(32767)?;
+    let hash = r.read_utf(40)?;
+    let required = r.read_bool()?;
+    let prompt = if r.read_bool()? { Some(read_component(r)?) } else { None };
+    Ok((id, url, hash, required, prompt))
 }
 
 /// CommonPlayerSpawnInfo (26.4): dimension type holder id, dimension id,
@@ -1746,6 +1821,27 @@ mod tests {
         let (dim, mode) = read_spawn_info(&mut r).unwrap();
         assert_eq!(dim, "minecraft:overworld");
         assert_eq!(mode, 1);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn resource_pack_push_reads_url_hash_and_prompt() {
+        let mut w = Writer::new();
+        w.bytes(&[7u8; 16]);
+        w.utf("https://example.invalid/pack.zip");
+        w.utf("0123456789abcdef");
+        w.bool(true);
+        w.bool(true);
+        // Network component NBT: compound { text: "Pack" }
+        w.u8(10); w.u8(8); w.u16(4); w.bytes(b"text"); w.u16(4); w.bytes(b"Pack"); w.u8(0);
+        let bytes = w.into_vec();
+        let mut r = Reader::new(&bytes);
+        let (id, url, hash, required, prompt) = parse_resource_pack_push(&mut r).unwrap();
+        assert_eq!(id, [7u8; 16]);
+        assert_eq!(url, "https://example.invalid/pack.zip");
+        assert_eq!(hash, "0123456789abcdef");
+        assert!(required);
+        assert_eq!(prompt.as_deref(), Some("Pack"));
         assert_eq!(r.remaining(), 0);
     }
 }
