@@ -62,6 +62,9 @@ fn main() {
     add(2, "minecraft:slime", 0.0, 4.0, 180.0);
     add(3, "minecraft:magma_cube", 1.6, 4.0, 180.0);
     add(4, "minecraft:ghast", 1.5, 12.0, 180.0);
+    add(5, "minecraft:iron_golem", -4.0, 4.0, 180.0);
+    add(6, "minecraft:snow_golem", 4.5, 4.0, 180.0);
+    add(7, "minecraft:squid", 0.8, 6.5, 180.0);
     let verts = build_entity_mesh(&entities, &|kind| ENTITY_TYPE_NAMES.get(kind as usize).map(|s| s.to_string()), &entity_atlas, &local.world, 0.9);
     println!("new mob verts={} entities={}", verts.len(), entities.len());
     renderer.upload_entities(&gpu, &verts);

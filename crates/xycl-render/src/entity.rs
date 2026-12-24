@@ -233,7 +233,7 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:bogged", "minecraft:creeper", "minecraft:pig", "minecraft:cow",
     "minecraft:mooshroom", "minecraft:sheep", "minecraft:chicken", "minecraft:spider",
     "minecraft:cave_spider", "minecraft:slime", "minecraft:magma_cube", "minecraft:ghast",
-    "minecraft:villager",
+    "minecraft:villager", "minecraft:iron_golem", "minecraft:snow_golem", "minecraft:squid",
 ];
 
 fn humanoid_parts() -> Vec<Part> {
@@ -411,6 +411,50 @@ fn villager_parts() -> Vec<Part> {
     ]
 }
 
+fn iron_golem_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 31.0, 2.0], vec![
+            bx(0.0, 0.0, -4.0, 2.0, -2.5, 8.0, 10.0, 8.0),
+            bx(24.0, 0.0, -1.0, 1.0, 5.5, 2.0, 4.0, 2.0),
+        ], Anim::Head),
+        part([0.0, 31.0, 0.0], vec![
+            bx(0.0, 40.0, -9.0, -10.0, -5.0, 18.0, 12.0, 11.0),
+            bx(0.0, 70.0, -5.0, -15.5, -3.5, 10.0, 6.0, 7.0),
+        ], Anim::None),
+        part_arm([0.0, 31.0, 0.0], vec![bx(60.0, 21.0, -13.0, -27.5, -3.0, 4.0, 30.0, 6.0)], Anim::Limb { phase: 0.0 }, 1),
+        part_arm([0.0, 31.0, 0.0], vec![bx(60.0, 58.0, 9.0, -27.5, -3.0, 4.0, 30.0, 6.0)], Anim::Limb { phase: PI }, 2),
+        part([-4.0, 13.0, 0.0], vec![bx(37.0, 0.0, -3.5, -13.0, -2.0, 6.0, 16.0, 5.0)], Anim::Limb { phase: PI }),
+        part([5.0, 13.0, 0.0], vec![bxm(60.0, 0.0, -3.5, -13.0, -2.0, 6.0, 16.0, 5.0)], Anim::Limb { phase: 0.0 }),
+    ]
+}
+
+fn snow_golem_parts() -> Vec<Part> {
+    let arm = || vec![bx(32.0, 0.0, -1.5, -1.5, 0.5, 11.0, 1.0, 1.0)];
+    vec![
+        part([0.0, 20.0, 0.0], vec![bx(0.0, 0.0, -3.5, 1.5, -3.5, 7.0, 7.0, 7.0)], Anim::Head),
+        part_rot([5.0, 18.0, -1.0], [0.0, 0.0, 1.0], arm(), Anim::None),
+        part_rot([-5.0, 18.0, 1.0], [0.0, PI, -1.0], arm(), Anim::None),
+        part([0.0, 11.0, 0.0], vec![bx(0.0, 16.0, -5.5, 1.5, -3.5, 9.0, 9.0, 9.0)], Anim::None),
+        part([0.0, 0.0, 0.0], vec![bx(0.0, 36.0, -6.5, 1.5, -4.5, 11.0, 11.0, 11.0)], Anim::None),
+    ]
+}
+
+fn squid_parts() -> Vec<Part> {
+    let mut parts = vec![part([0.0, 16.0, 0.0], vec![
+        bx(0.0, 0.0, -6.02, -8.02, -6.02, 12.04, 16.04, 12.04),
+    ], Anim::None)];
+    for i in 0..8 {
+        let angle = i as f32 * 2.0 * PI / 8.0;
+        let x = angle.cos() * 5.0;
+        let z = angle.sin() * 5.0;
+        let y_rot = i as f32 * -2.0 * PI / 8.0 + PI / 2.0;
+        let mut p = part([x, 9.0, -z], vec![bx(48.0, 0.0, -1.0, -18.0, -1.0, 2.0, 18.0, 2.0)], Anim::None);
+        p.rot = [0.0, y_rot, 0.0];
+        parts.push(p);
+    }
+    parts
+}
+
 /// Model definition for an entity kind, or None if it uses the fallback box.
 pub fn model_for(kind: &str) -> Option<ModelDef> {
     let (texture, parts): (&'static str, Vec<Part>) = match kind {
@@ -435,6 +479,9 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:magma_cube" => ("entity/slime/magmacube", slime_parts()),
         "minecraft:ghast" => ("entity/ghast/ghast", ghast_parts()),
         "minecraft:villager" => ("entity/villager/villager", villager_parts()),
+        "minecraft:iron_golem" => ("entity/iron_golem/iron_golem", iron_golem_parts()),
+        "minecraft:snow_golem" => ("entity/snow_golem/snow_golem", snow_golem_parts()),
+        "minecraft:squid" => ("entity/squid/squid", squid_parts()),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
