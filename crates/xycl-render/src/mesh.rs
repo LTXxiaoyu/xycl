@@ -558,6 +558,28 @@ mod sky_tests {
     }
 }
 
+
+/// Tiled cloud layer quad at vanilla cloud height (y = 192), following the camera.
+pub fn build_cloud_mesh(eye: [f32; 3], time: f32) -> Vec<Vertex> {
+    let r = 3072.0f32;
+    let y = 192.0f32;
+    let drift = time * 0.002;
+    let cx = eye[0];
+    let cz = eye[2];
+    let corners: [([f32; 3], [f32; 2]); 4] = [
+        ([cx - r, y, cz - r], [drift, 0.0]),
+        ([cx + r, y, cz - r], [2.0 + drift, 0.0]),
+        ([cx + r, y, cz + r], [2.0 + drift, 2.0]),
+        ([cx - r, y, cz + r], [drift, 2.0]),
+    ];
+    let mut out = Vec::with_capacity(6);
+    for i in [0usize, 1, 2, 0, 2, 3] {
+        let (pos, uv) = corners[i];
+        out.push(Vertex { pos, uv, color: [1.0, 1.0, 1.0], light: [1.0, 0.0] });
+    }
+    out
+}
+
 #[cfg(test)]
 mod hand_item_tests {
     use super::*;
@@ -571,5 +593,15 @@ mod hand_item_tests {
         assert_eq!(v[2].uv, [1.0, 0.5]);
         assert_eq!(v[5].uv, [0.5, 0.5]);
         assert!(v.iter().all(|vertex| vertex.pos[2] == 0.0 && vertex.light == [1.0, 1.0]));
+    }
+
+    #[test]
+    fn cloud_layer_follows_camera_and_drifts() {
+        let a = build_cloud_mesh([5.0, 80.0, -7.0], 0.0);
+        let b = build_cloud_mesh([5.0, 80.0, -7.0], 100.0);
+        assert_eq!(a.len(), 6);
+        assert!(a.iter().all(|v| v.pos[1] == 192.0 && v.color == [1.0, 1.0, 1.0]));
+        assert!(a.iter().any(|v| v.pos[0] == 5.0 - 3072.0 && v.pos[2] == -7.0 - 3072.0));
+        assert_ne!(a[0].uv[0], b[0].uv[0]);
     }
 }

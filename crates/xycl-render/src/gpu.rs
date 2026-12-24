@@ -204,6 +204,8 @@ pub struct WorldRenderer {
     fog_end: f32,
     weather_pipeline: wgpu::RenderPipeline,
     weather: Option<(wgpu::Buffer, u32)>,
+    cloud_bind_group: Option<wgpu::BindGroup>,
+    clouds: Option<(wgpu::Buffer, u32)>,
 }
 
 struct ChunkBuffers {
@@ -622,6 +624,8 @@ impl WorldRenderer {
             fog_end: 180.0,
             weather_pipeline,
             weather: None,
+            cloud_bind_group: None,
+            clouds: None,
         }
     }
 
@@ -669,6 +673,60 @@ impl WorldRenderer {
         Self::upload_dynamic(&gpu.device, &gpu.queue, &mut self.entities, vertices, "entities");
     }
 
+
+
+    /// Load the tiled cloud texture (environment/clouds.png). Grayscale masks are converted to white with alpha.
+    pub fn set_clouds_from_png(&mut self, gpu: &Gpu, png_bytes: &[u8]) -> bool {
+        let Some((w, h, mut rgba)) = crate::atlas::decode_png(png_bytes) else { return false; };
+        let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
+        if opaque {
+            for p in rgba.chunks_exact_mut(4) {
+                let lum = ((p[0] as u16 + p[1] as u16 + p[2] as u16) / 3) as u8;
+                p[0] = 255; p[1] = 255; p[2] = 255; p[3] = lum;
+            }
+        }
+        let device = &gpu.device;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("clouds"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu.queue.write_texture(
+            wgpu::ImageCopyTexture { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &rgba,
+            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let cloud_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("clouds"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        self.cloud_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("clouds"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&cloud_sampler) },
+            ],
+        }));
+        true
+    }
+
+    /// Upload the tiled cloud layer vertices (drawn with alpha blending into the world pass).
+    pub fn upload_clouds(&mut self, gpu: &Gpu, vertices: &[Vertex]) {
+        Self::upload_dynamic(&gpu.device, &gpu.queue, &mut self.clouds, vertices, "clouds");
+    }
 
     /// Upload the 64x64-cell entity skin atlas; entity vertices then sample this texture.
     pub fn set_entity_atlas(&mut self, gpu: &Gpu, atlas: &crate::entity::EntityAtlas) {
@@ -982,6 +1040,13 @@ impl WorldRenderer {
                     pass.draw(0..*count, 0..1);
                 }
             }
+        }
+        if let (Some((buf, count)), Some(bg)) = (&self.clouds, &self.cloud_bind_group) {
+            pass.set_pipeline(&self.translucent_pipeline);
+            pass.set_bind_group(0, bg, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..*count, 0..1);
+            pass.set_bind_group(0, &self.bind_group, &[]);
         }
         if let Some((buf, count)) = &self.overlay {
             pass.set_pipeline(&self.translucent_pipeline);
