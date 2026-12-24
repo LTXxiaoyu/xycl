@@ -147,6 +147,56 @@ impl Entities {
         Ok(())
     }
 
+    /// ClientboundSetEntityMotionPacket (104) and ClientboundAddEntityMotionPacket (2):
+    /// entity id followed by an LpVec3 velocity/impulse.
+    pub fn set_motion(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let id = r.read_varint()?;
+        let v = lp_vec3(r)?;
+        if let Some(e) = self.map.get_mut(&id) {
+            e.velocity = v;
+        }
+        Ok(())
+    }
+
+    /// ClientboundEntityPositionSyncPacket (36): id, PositionPath, yaw, pitch, head yaw, onGround.
+    /// PositionPath type 0 (Linear) is a single Vec3 end position; type 1 (Stepped) is a list of
+    /// Vec3 + tick offset steps followed by a startImmediately flag.
+    pub fn position_sync(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let id = r.read_varint()?;
+        let kind = r.read_varint()?;
+        let pos = match kind {
+            0 => [r.read_f64()?, r.read_f64()?, r.read_f64()?],
+            1 => {
+                let count = r.read_varint()?.clamp(0, 256);
+                let mut last = [0.0f64; 3];
+                for _ in 0..count {
+                    last = [r.read_f64()?, r.read_f64()?, r.read_f64()?];
+                    let _tick = r.read_varint()?;
+                }
+                let _start = r.read_bool()?;
+                last
+            }
+            other => return Err(crate::error::Error::Protocol(format!("unknown position path type {other}"))),
+        };
+        let yaw = r.read_f32()?;
+        let pitch = r.read_f32()?;
+        let head_yaw = r.read_f32()?;
+        let on_ground = r.read_bool()?;
+        if let Some(e) = self.map.get_mut(&id) {
+            e.pos = pos;
+            e.goal_pos = pos;
+            e.velocity = [0.0; 3];
+            e.yaw = yaw;
+            e.goal_yaw = yaw;
+            e.pitch = pitch;
+            e.goal_pitch = pitch;
+            e.head_yaw = head_yaw;
+            e.goal_head_yaw = head_yaw;
+            e.on_ground = on_ground;
+        }
+        Ok(())
+    }
+
     /// ClientboundTeleportEntityPacket: absolute/relative position, velocity and rotation.
     /// Relative mask bits: X=0, Y=1, Z=2, Y_ROT=3, X_ROT=4, DELTA_X=5, DELTA_Y=6, DELTA_Z=7, ROTATE_DELTA=8.
     pub fn teleport(&mut self, r: &mut Reader<'_>) -> Result<()> {
@@ -399,6 +449,32 @@ mod tests {
         assert_eq!(lp_vec3(&mut Reader::new(&[0u8])).unwrap(), [0.0, 0.0, 0.0]);
         // lowest=1 (scale 1), middle=0, highest=0 -> x component of buffer >> 3 is 0 -> -1
         assert_eq!(lp_vec3(&mut Reader::new(&[1u8, 0, 0, 0, 0, 0])).unwrap()[0], -1.0);
+    }
+
+    #[test]
+    fn set_motion_updates_velocity_and_position_sync_moves_entity() {
+        let mut ents = Entities::default();
+        let mut w = crate::io::Writer::new();
+        w.varint(7); w.uuid(&[9; 16]); w.varint(0);
+        w.f64(1.0); w.f64(2.0); w.f64(3.0);
+        w.u8(0); w.u8(0); w.u8(0); w.u8(0); w.u8(0); w.u8(0); w.u8(0); w.varint(0);
+        let bytes = w.into_vec();
+        ents.add(&mut Reader::new(&bytes)).unwrap();
+        let mut m = crate::io::Writer::new();
+        m.varint(7); m.u8(1); m.u8(0); m.u8(0); m.u8(0); m.u8(0); m.u8(0);
+        let mb = m.into_vec();
+        ents.set_motion(&mut Reader::new(&mb)).unwrap();
+        assert_eq!(ents.map[&7].velocity, [-1.0, -1.0, -1.0]);
+        let mut s = crate::io::Writer::new();
+        s.varint(7); s.varint(0); s.f64(10.0); s.f64(20.0); s.f64(30.0);
+        s.f32(90.0); s.f32(10.0); s.f32(45.0); s.bool(true);
+        let sb = s.into_vec();
+        ents.position_sync(&mut Reader::new(&sb)).unwrap();
+        let e = &ents.map[&7];
+        assert_eq!(e.pos, [10.0, 20.0, 30.0]);
+        assert_eq!(e.goal_pos, [10.0, 20.0, 30.0]);
+        assert_eq!(e.yaw, 90.0);
+        assert!(e.on_ground);
     }
 
     #[test]

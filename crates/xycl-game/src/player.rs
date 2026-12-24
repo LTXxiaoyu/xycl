@@ -46,11 +46,13 @@ pub struct Player {
     pub pitch: f32,
     pub on_ground: bool,
     pub horizontal_collision: bool,
+    /// True while the player's body is inside water/kelp/seagrass or lava.
+    pub in_water: bool,
 }
 
 impl Default for Player {
     fn default() -> Self {
-        Self { position: [0.0; 3], velocity: [0.0; 3], yaw: 0.0, pitch: 0.0, on_ground: false, horizontal_collision: false }
+        Self { position: [0.0; 3], velocity: [0.0; 3], yaw: 0.0, pitch: 0.0, on_ground: false, horizontal_collision: false, in_water: false }
     }
 }
 
@@ -87,7 +89,42 @@ impl Player {
     /// Advances physics by `dt` seconds. `solid` reports whether the block at
     /// integer coordinates blocks movement (missing chunks count as air).
     pub fn tick(&mut self, dt: f64, input: &PlayerInput, solid: &dyn Fn(i32, i32, i32) -> bool) {
+        self.tick_with_fluid(dt, input, solid, &|_, _, _| 0);
+    }
+
+    /// Like [`Player::tick`], but with a fluid query returning 0 (none), 1 (water) or 2 (lava).
+    /// Inside fluids the player sinks slowly, moves at reduced speed and swims upward while jump is held.
+    pub fn tick_with_fluid(
+        &mut self,
+        dt: f64,
+        input: &PlayerInput,
+        solid: &dyn Fn(i32, i32, i32) -> bool,
+        fluid: &dyn Fn(i32, i32, i32) -> u8,
+    ) {
         let dt = dt.clamp(0.0, 0.1);
+        let mut body_fluid = 0u8;
+        {
+            let eps = 1e-6;
+            let half = PLAYER_WIDTH / 2.0 - 0.05;
+            let min_x = (self.position[0] - half).floor() as i32;
+            let max_x = (self.position[0] + half).floor() as i32;
+            let min_y = (self.position[1] + 0.01).floor() as i32;
+            let max_y = (self.position[1] + PLAYER_HEIGHT - eps).floor() as i32;
+            let min_z = (self.position[2] - half).floor() as i32;
+            let max_z = (self.position[2] + half).floor() as i32;
+            'outer: for by in min_y..=max_y {
+                for bz in min_z..=max_z {
+                    for bx in min_x..=max_x {
+                        let f = fluid(bx, by, bz);
+                        if f != 0 {
+                            body_fluid = f;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        self.in_water = body_fluid != 0;
         let fwd = (input.forward as i32 - input.backward as i32) as f64;
         let strafe = (input.right as i32 - input.left as i32) as f64;
         let (sin_y, cos_y) = self.yaw.to_radians().sin_cos();
@@ -102,14 +139,27 @@ impl Player {
         }
         let sprinting = input.sprint && input.forward;
         let speed = if input.sneak { SNEAK_SPEED } else if sprinting { SPRINT_SPEED } else { WALK_SPEED };
-        let accel = if self.on_ground { 0.35 } else { 0.08 };
-        self.velocity[0] += (dir_x * speed - self.velocity[0]) * accel;
-        self.velocity[2] += (dir_z * speed - self.velocity[2]) * accel;
-        if input.jump && self.on_ground {
-            self.velocity[1] = JUMP_VELOCITY;
-            self.on_ground = false;
+        if self.in_water {
+            let swim_speed = speed * 0.55;
+            self.velocity[0] += (dir_x * swim_speed - self.velocity[0]) * 0.22;
+            self.velocity[2] += (dir_z * swim_speed - self.velocity[2]) * 0.22;
+            let gravity = if body_fluid == 2 { 22.0 } else { 9.0 };
+            self.velocity[1] -= gravity * dt;
+            if input.jump {
+                self.velocity[1] += 30.0 * dt;
+            }
+            self.velocity[1] *= (1.0 - 3.0 * dt).max(0.0);
+            self.velocity[1] = self.velocity[1].clamp(-4.0, 4.5);
+        } else {
+            let accel = if self.on_ground { 0.35 } else { 0.08 };
+            self.velocity[0] += (dir_x * speed - self.velocity[0]) * accel;
+            self.velocity[2] += (dir_z * speed - self.velocity[2]) * accel;
+            if input.jump && self.on_ground {
+                self.velocity[1] = JUMP_VELOCITY;
+                self.on_ground = false;
+            }
+            self.velocity[1] = (self.velocity[1] - GRAVITY * dt).max(-60.0);
         }
-        self.velocity[1] = (self.velocity[1] - GRAVITY * dt).max(-60.0);
 
         self.horizontal_collision = false;
         // X axis
@@ -211,5 +261,24 @@ mod tests {
         }
         assert!(p.position[2] < 1.7, "z={}", p.position[2]);
         assert!(p.horizontal_collision);
+    }
+
+    #[test]
+    fn water_slows_falling_and_jump_swims_up() {
+        let solid = |_x: i32, y: i32, _z: i32| y <= 60;
+        let water = |_x: i32, y: i32, _z: i32| if (61..=70).contains(&y) { 1 } else { 0 };
+        let mut sink = Player::new([0.5, 69.0, 0.5], 0.0, 0.0);
+        for _ in 0..20 {
+            sink.tick_with_fluid(0.05, &PlayerInput::default(), &solid, &water);
+        }
+        assert!(sink.in_water);
+        let sunk = 69.0 - sink.position[1];
+        assert!(sunk > 0.05 && sunk < 6.0, "sunk={sunk}");
+        let mut swim = Player::new([0.5, 66.0, 0.5], 0.0, 0.0);
+        let up = PlayerInput { jump: true, ..Default::default() };
+        for _ in 0..40 {
+            swim.tick_with_fluid(0.05, &up, &solid, &water);
+        }
+        assert!(swim.position[1] > 66.5, "y={}", swim.position[1]);
     }
 }

@@ -65,6 +65,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
 - 实体装备：解析 `ClientboundSetEquipment`（play id 105，slot 字节高位置 1 表示继续，随后一个 ItemStack）写入 `Entity::equipment`（0 主手/1 副手/2 靴/3 腿/4 胸/5 头）；人形生物主手/副手物品用物品图标精灵画在手部附近（依实体 yaw 旋转），`examples/equipment_test` 在离线服验证（骷髅弓 `equipment[0]=Some((1031,1))`）。
  - 距离雾：世界着色器把片元按到相机的距离（顶点输出世界坐标，uniform 中 eye/fog/fog_color）混合到与天空一致的雾色，清屏色与雾色共用 `sky_color_for_darken`（午夜深蓝到白天天蓝）；`WorldRenderer::set_fog(start, end)` 由引擎按服务器视距（chunk radius × 16，0.75 起雾）或单机流式半径设置，手持物品管线用 1000/1001 的雾范围避免受影响（`examples/render_world` 用 40/200 验证远景融入天空）。
  - 重生后的移动抑制：`GameClient` 收到 `Respawn` 后设 `respawn_pending`，在服务端随后的 `PlayerPosition` 到达前不再发送旧坐标的移动包，避免死亡重生后服务端报 moved too quickly 与位置回弹。
+- 游泳与实体运动：`BlockModels::fluid_table` 按方块状态给出流体种类（水/海草/海带=1、岩浆=2），玩家在水中减速下沉、按住跳跃上浮（`Player::tick_with_fluid`）；解析 26.4 `SetEntityMotion` / `AddEntityMotion`（LpVec3）与 `EntityPositionSync`（Linear / Stepped 路径）更新远端实体速度与位置。
 - 进行中：iOS 真机验证与更多游戏包。
   实体渲染：`xycl-render/src/entity.rs` 从 client.jar 构建 64x64 格实体皮肤图集（`EntityAtlas`），
   `model_for` 提供通用盒模型（人形含细臂骷髅、苦力怕、猪/牛/哞菇/羊/鸡四足、蜘蛛/洞穴蜘蛛），

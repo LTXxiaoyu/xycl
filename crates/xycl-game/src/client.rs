@@ -50,6 +50,9 @@ const SB_CFG_ACCEPT_CODE_OF_CONDUCT: i32 = 9;
 
 // Play protocol (26.4).
 const CB_PLAY_ADD_ENTITY: i32 = 1;
+const CB_PLAY_ADD_ENTITY_MOTION: i32 = 2;
+const CB_PLAY_ENTITY_POSITION_SYNC: i32 = 36;
+const CB_PLAY_SET_ENTITY_MOTION: i32 = 104;
 const CB_PLAY_REMOVE_ENTITIES: i32 = 79;
 const CB_PLAY_MOVE_ENTITY_POS: i32 = 55;
 const CB_PLAY_MOVE_ENTITY_POS_ROT: i32 = 56;
@@ -235,6 +238,7 @@ pub struct GameClient {
     respawn_pending: bool,
     join_server: Option<Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>>,
     solid_states: Vec<bool>,
+    fluid_states: Vec<u8>,
     sequence: i32,
     acked_sequence: i32,
     mining: Option<Mining>,
@@ -337,6 +341,7 @@ impl GameClient {
             respawn_pending: false,
             join_server,
             solid_states: Vec::new(),
+            fluid_states: Vec::new(),
             sequence: 0,
             acked_sequence: 0,
             mining: None,
@@ -786,6 +791,9 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     /// registry). Empty means "state id != 0 is solid".
     pub fn set_solid_states(&mut self, table: Vec<bool>) { self.solid_states = table; }
 
+    /// Fluid-kind table indexed by block-state id (0 none, 1 water, 2 lava).
+    pub fn set_fluid_states(&mut self, table: Vec<u8>) { self.fluid_states = table; }
+
     fn block_is_solid(&self, x: i32, y: i32, z: i32) -> bool {
         let state = self.world.block_state(x, y, z);
         match self.solid_states.get(state as usize) {
@@ -807,7 +815,12 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 None => state != 0,
             }
         };
-        self.player.tick(TICK_INTERVAL.as_secs_f64(), &self.input, &solid);
+        let fluids = &self.fluid_states;
+        let liquid = |x: i32, y: i32, z: i32| -> u8 {
+            let state = world.block_state(x, y, z);
+            fluids.get(state as usize).copied().unwrap_or(0)
+        };
+        self.player.tick_with_fluid(TICK_INTERVAL.as_secs_f64(), &self.input, &solid, &liquid);
         if self.input != self.last_input {
             self.conn.send_packet(SB_PLAY_PLAYER_INPUT, &[self.input.flags()])?;
             self.last_input = self.input;
@@ -1343,6 +1356,8 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 Ok(())
             }
             CB_PLAY_ADD_ENTITY => self.entities.add(r),
+            CB_PLAY_ADD_ENTITY_MOTION | CB_PLAY_SET_ENTITY_MOTION => self.entities.set_motion(r),
+            CB_PLAY_ENTITY_POSITION_SYNC => self.entities.position_sync(r),
             CB_PLAY_REMOVE_ENTITIES => self.entities.remove_all(r),
             CB_PLAY_SET_PLAYER_INVENTORY => {
                 let slot = r.read_varint()?;

@@ -523,6 +523,22 @@ impl BlockModels {
         table
     }
 
+    /// Fluid kind table indexed by block-state id: 0 none, 1 water, 2 lava.
+    pub fn fluid_table(&self) -> Vec<u8> {
+        let count = self.table.len();
+        let mut table = vec![0u8; count];
+        for id in 0..count as u32 {
+            let name = self.table.block_name(id).unwrap_or("minecraft:air").to_string();
+            let path = name.split(':').nth(1).unwrap_or(&name);
+            table[id as usize] = match path {
+                "water" | "bubble_column" | "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" => 1,
+                "lava" => 2,
+                _ => 0,
+            };
+        }
+        table
+    }
+
     /// Bake all quads for a global block state id (blockstate variant dispatch).
     pub fn state_geometry(&mut self, state_id: u32) -> Rc<StateGeometry> {
         if let Some(g) = self.geometry.get(&state_id) {

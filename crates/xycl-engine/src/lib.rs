@@ -545,6 +545,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let _ = format!("{}", gpu.adapter_info);
 
     let solid_states = models.collision_table();
+    let fluid_states = models.fluid_table();
     if server.is_empty() {
         return run_local_loop(&game_dir, request.world.as_deref(), &mut models, &atlas, &entity_atlas, &icon_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states);
     }
@@ -553,6 +554,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut client = GameClient::connect_with_join(&server, &username, Duration::from_secs(15), join)
         .map_err(|e| format!("连接服务器 {server} 失败: {e}"))?;
     client.set_solid_states(solid_states);
+    client.set_fluid_states(fluid_states);
     status_with(|s| s.connected = true);
     log_line(&format!("connected to {server}; world dimension={:?}", client.dimension()));
 
@@ -1016,6 +1018,7 @@ fn run_local_loop(
     use xycl_game::Player;
     use xycl_render::blockstate::BlockStateTable;
     log_line("starting single-player world");
+    let fluid_states = models.fluid_table();
     let table = BlockStateTable::load();
     let pick = |name: &str| table.find_state(name, &[]).ok_or_else(|| format!("客户端缺少方块状态 {name}"));
     let ids = TerrainIds {
@@ -1199,7 +1202,11 @@ fn run_local_loop(
                 let state = world_ref.block_state(x, y, z);
                 state != 0 && *solid_states.get(state as usize).unwrap_or(&true)
             };
-            player.tick(dt, &input, &solid);
+            let fluid = |x: i32, y: i32, z: i32| -> u8 {
+                let state = world_ref.block_state(x, y, z);
+                fluid_states.get(state as usize).copied().unwrap_or(0)
+            };
+            player.tick_with_fluid(dt, &input, &solid, &fluid);
         }
         {
             local_mobs.tick(dt, &world);
