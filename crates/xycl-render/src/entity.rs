@@ -299,6 +299,8 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:cat", "minecraft:llama", "minecraft:sniffer",
     "minecraft:horse", "minecraft:donkey", "minecraft:mule",
     "minecraft:parrot", "minecraft:armadillo",
+    "minecraft:glow_squid", "minecraft:skeleton_horse", "minecraft:zombie_horse",
+    "minecraft:trader_llama", "minecraft:wandering_trader", "minecraft:ocelot",
 ];
 
 /// Blaze: floating head with twelve orbiting rods (static creation angles).
@@ -1444,6 +1446,12 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:mule" => ("entity/horse/mule", equine_parts(true, 0.92)),
         "minecraft:parrot" => ("entity/parrot/parrot_red_blue", parrot_parts()),
         "minecraft:armadillo" => ("entity/armadillo/armadillo", armadillo_parts()),
+        "minecraft:glow_squid" => ("entity/squid/glow_squid", squid_parts()),
+        "minecraft:skeleton_horse" => ("entity/horse/horse_skeleton", equine_parts(false, 1.0)),
+        "minecraft:zombie_horse" => ("entity/horse/horse_zombie", equine_parts(false, 1.0)),
+        "minecraft:trader_llama" => ("entity/llama/llama_brown", llama_parts()),
+        "minecraft:wandering_trader" => ("entity/wandering_trader/wandering_trader", villager_parts()),
+        "minecraft:ocelot" => ("entity/cat/ocelot", cat_parts()),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
@@ -2389,7 +2397,7 @@ mod tests {
 
     #[test]
     fn enderman_bee_wolf_and_fox_models_build() {
-        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11), ("minecraft:shulker", 3), ("minecraft:allay", 7), ("minecraft:axolotl", 11), ("minecraft:goat", 12), ("minecraft:panda", 9), ("minecraft:polar_bear", 10), ("minecraft:camel", 12), ("minecraft:armor_stand", 10), ("minecraft:strider", 9), ("minecraft:warden", 10), ("minecraft:breeze", 5), ("minecraft:ravager", 12), ("minecraft:rabbit", 9), ("minecraft:dolphin", 8), ("minecraft:hoglin", 11), ("minecraft:zoglin", 11), ("minecraft:phantom", 8), ("minecraft:cod", 7), ("minecraft:salmon", 8), ("minecraft:turtle", 8), ("minecraft:frog", 14), ("minecraft:tadpole", 2), ("minecraft:pufferfish", 11), ("minecraft:tropical_fish", 6), ("minecraft:cat", 11), ("minecraft:llama", 9), ("minecraft:sniffer", 12), ("minecraft:horse", 12), ("minecraft:donkey", 12), ("minecraft:mule", 12), ("minecraft:parrot", 11), ("minecraft:armadillo", 10)] {
+        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11), ("minecraft:shulker", 3), ("minecraft:allay", 7), ("minecraft:axolotl", 11), ("minecraft:goat", 12), ("minecraft:panda", 9), ("minecraft:polar_bear", 10), ("minecraft:camel", 12), ("minecraft:armor_stand", 10), ("minecraft:strider", 9), ("minecraft:warden", 10), ("minecraft:breeze", 5), ("minecraft:ravager", 12), ("minecraft:rabbit", 9), ("minecraft:dolphin", 8), ("minecraft:hoglin", 11), ("minecraft:zoglin", 11), ("minecraft:phantom", 8), ("minecraft:cod", 7), ("minecraft:salmon", 8), ("minecraft:turtle", 8), ("minecraft:frog", 14), ("minecraft:tadpole", 2), ("minecraft:pufferfish", 11), ("minecraft:tropical_fish", 6), ("minecraft:cat", 11), ("minecraft:llama", 9), ("minecraft:sniffer", 12), ("minecraft:horse", 12), ("minecraft:donkey", 12), ("minecraft:mule", 12), ("minecraft:parrot", 11), ("minecraft:armadillo", 10), ("minecraft:glow_squid", 9), ("minecraft:skeleton_horse", 12), ("minecraft:zombie_horse", 12), ("minecraft:trader_llama", 9), ("minecraft:wandering_trader", 11), ("minecraft:ocelot", 11)] {
             let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
             let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
             assert_eq!(count, boxes, "{kind} box count");
