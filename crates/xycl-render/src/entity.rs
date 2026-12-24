@@ -21,6 +21,7 @@ pub struct EntityAtlas {
     pub height: u32,
     pub pixels: Vec<u8>,
     cells: HashMap<String, Cell>,
+    next_cell: u32,
 }
 
 fn fit_skin(width: u32, height: u32, data: &[u8]) -> Vec<u8> {
@@ -145,6 +146,7 @@ impl EntityAtlas {
             ("pot:snort_pottery_pattern", "entity/decorated_pot/snort_pottery_pattern.png"),
             ("skull:dragon", "entity/enderdragon/dragon.png"),
             ("skull:piglin", "entity/piglin/piglin.png"),
+            ("banner:base", "entity/banner/banner_base.png"),
         ] {
             let Some(bytes) = assets.read(&format!("assets/minecraft/textures/{file}")) else { continue };
             let Some((w, h, rgba)) = decode_png(&bytes) else { continue };
@@ -160,10 +162,60 @@ impl EntityAtlas {
             }
             cells.insert(key.to_string(), Cell { cx, cy, tw: w, th: h });
         }
-        Self { width, height, pixels, cells }
+        Self { width, height, pixels, cells, next_cell }
     }
 
     pub fn has(&self, key: &str) -> bool { self.cells.contains_key(key) }
+
+    /// Compose a banner flag texture (base color + pattern layers) into a free atlas cell.
+    /// Returns true when a new cell was written (the GPU texture then needs re-uploading).
+    pub fn ensure_banner(&mut self, key: &str, banner: &BannerAtlas, base: usize, layers: &[(String, u8)]) -> bool {
+        if self.cells.contains_key(key) || self.next_cell >= COLS * ROWS || banner.base.len() < 64 * 64 * 4 {
+            return false;
+        }
+        let mut img = vec![0u8; 64 * 64 * 4];
+        let bc = DYE_COLORS[base.min(15)];
+        for i in 0..4096 {
+            let sa = banner.base[i * 4 + 3];
+            if sa == 0 { continue; }
+            for k in 0..3 {
+                img[i * 4 + k] = ((banner.base[i * 4 + k] as u16 * bc[k] as u16) / 255) as u8;
+            }
+            img[i * 4 + 3] = sa;
+        }
+        for (name, color) in layers {
+            let Some(tex) = banner.patterns.get(name) else { continue };
+            if tex.len() < 64 * 64 * 4 { continue; }
+            let c = DYE_COLORS[(*color as usize) % 16];
+            for i in 0..4096 {
+                let sa = tex[i * 4 + 3];
+                if sa == 0 { continue; }
+                let a = sa as f32 / 255.0;
+                for k in 0..3 {
+                    let src = tex[i * 4 + k] as f32 * c[k] as f32 / 255.0;
+                    img[i * 4 + k] = (src * a + img[i * 4 + k] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                }
+                img[i * 4 + 3] = sa.max(img[i * 4 + 3]);
+            }
+        }
+        // Thin box edges (and any transparent gaps) get the plain base color.
+        for i in 0..4096 {
+            if img[i * 4 + 3] == 0 {
+                img[i * 4..i * 4 + 4].copy_from_slice(&[bc[0], bc[1], bc[2], 255]);
+            }
+        }
+        let idx = self.next_cell;
+        self.next_cell += 1;
+        let cx = (idx % COLS) * CELL;
+        let cy = (idx / COLS) * CELL;
+        for y in 0..CELL as usize {
+            let dst = (((cy as usize + y) * self.width as usize + cx as usize) * 4) as usize;
+            let src_row = y * 64 * 4;
+            self.pixels[dst..dst + 64 * 4].copy_from_slice(&img[src_row..src_row + 64 * 4]);
+        }
+        self.cells.insert(key.to_string(), Cell { cx, cy, tw: 64, th: 64 });
+        true
+    }
 
     /// Convert skin pixel coordinates (in the source texture's texels) to atlas UVs.
     pub fn skin_uv(&self, key: &str, u: f32, v: f32) -> [f32; 2] {
@@ -708,6 +760,93 @@ fn shulker_texture(block: &str) -> Option<&'static str> {
     }
 }
 
+/// Vanilla TEXTURE_TINT_COLORS (DyeColor ordinal order: white .. black).
+pub const DYE_COLORS: [[u8; 3]; 16] = [
+    [249, 255, 254], [249, 128, 29], [199, 78, 189], [58, 179, 218],
+    [254, 216, 61], [128, 199, 31], [243, 139, 170], [71, 79, 82],
+    [157, 157, 151], [22, 156, 156], [137, 50, 184], [60, 68, 170],
+    [131, 84, 50], [94, 124, 22], [176, 46, 38], [29, 29, 33],
+];
+const BANNER_COLORS: [&str; 16] = [
+    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+    "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+];
+
+/// Decoded 64x64 banner base template and pattern masks from the client jar.
+pub struct BannerAtlas {
+    base: Vec<u8>,
+    patterns: HashMap<String, Vec<u8>>,
+}
+
+impl BannerAtlas {
+    pub fn load(assets: &Assets) -> Self {
+        let mut patterns = HashMap::new();
+        for name in assets.names() {
+            let s: &str = name;
+            let Some(rest) = s.strip_prefix("assets/minecraft/textures/entity/banner/") else { continue };
+            let Some(stem) = rest.strip_suffix(".png") else { continue };
+            if stem == "banner_base" { continue; }
+            let Some(bytes) = assets.read(s) else { continue };
+            let Some((w, h, rgba)) = decode_png(&bytes) else { continue };
+            patterns.insert(stem.to_string(), fit_skin(w, h, &rgba));
+        }
+        let base = assets.read("assets/minecraft/textures/entity/banner/base.png")
+            .and_then(|b| decode_png(&b))
+            .map(|(w, h, rgba)| fit_skin(w, h, &rgba))
+            .unwrap_or_default();
+        Self { base, patterns }
+    }
+}
+
+fn banner_color(block: &str) -> Option<usize> {
+    let name = block.strip_prefix("minecraft:")?;
+    let name = name.strip_suffix("_wall_banner").or_else(|| name.strip_suffix("_banner"))?;
+    BANNER_COLORS.iter().position(|c| *c == name)
+}
+
+fn banner_layers(nbt: Option<&xycl_game::nbt::Nbt>) -> Vec<(String, u8)> {
+    use xycl_game::nbt::Nbt;
+    let mut out = Vec::new();
+    let Some(Nbt::Compound(root)) = nbt else { return out };
+    let Some(Nbt::List(list)) = root.iter().find(|(k, _)| k == "patterns").map(|(_, v)| v) else { return out };
+    for entry in list {
+        let Nbt::Compound(fields) = entry else { continue };
+        let pat = fields.iter().find(|(k, _)| k == "pattern").and_then(|(_, v)| match v { Nbt::String(s) => Some(s.clone()), _ => None });
+        let col = fields.iter().find(|(k, _)| k == "color").and_then(|(_, v)| match v { Nbt::Int(c) => Some(*c), _ => None });
+        if let Some(pat) = pat {
+            let name = pat.strip_prefix("minecraft:").unwrap_or(&pat).to_string();
+            out.push((name, col.unwrap_or(0).rem_euclid(16) as u8));
+        }
+    }
+    out
+}
+
+fn banner_key(base: usize, layers: &[(String, u8)]) -> String {
+    let mut key = format!("banner:{base}");
+    for (name, color) in layers {
+        key.push(':');
+        key.push_str(name);
+        key.push('-');
+        key.push_str(&color.to_string());
+    }
+    key
+}
+
+/// Compose any banner flag textures not yet in the atlas; returns true when the atlas changed.
+pub fn prepare_banners(world: &World, atlas: &mut EntityAtlas, banner: &BannerAtlas,
+                       table: &crate::blockstate::BlockStateTable) -> bool {
+    let mut changed = false;
+    for (x, y, z, be) in world.iter_block_entities() {
+        let state = world.block_state(x, y, z);
+        let Some(block) = table.block_name(state) else { continue };
+        let Some(base) = banner_color(block) else { continue };
+        let layers = banner_layers(Some(&be.nbt));
+        let key = banner_key(base, &layers);
+        if atlas.ensure_banner(&key, banner, base, &layers) { changed = true; }
+    }
+    changed
+}
+
 /// Build vertex data for block entities that need custom models (chests and shulker boxes).
 /// `open_amount` returns the lid openness (0..1) for a block position.
 pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate::blockstate::BlockStateTable,
@@ -717,6 +856,49 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
         let state = world.block_state(x, y, z);
         let Some(block) = table.block_name(state) else { continue };
         let props = crate::blockstate::parse_props(table.variant_key(state));
+        if let Some(base_color) = banner_color(block) {
+            let wall = block.ends_with("_wall_banner");
+            let angle = if wall {
+                match props.get("facing").copied().unwrap_or("north") {
+                    "south" => 0.0, "west" => 90.0, "east" => 270.0, _ => 180.0,
+                }
+            } else {
+                let seg: i32 = props.get("rotation").and_then(|s| s.parse().ok()).unwrap_or(0);
+                let mut deg = seg as f32 * 22.5;
+                if deg >= 180.0 { deg -= 360.0; }
+                deg
+            };
+            let layers = banner_layers(Some(&_be.nbt));
+            let key = banner_key(base_color, &layers);
+            let base_key = if atlas.has("banner:base") { "banner:base" } else { continue };
+            let flag_key = if atlas.has(&key) { key.as_str() } else { base_key };
+            let rad = angle.to_radians();
+            let (s, c) = (rad.sin(), rad.cos());
+            let light = world_light(world, [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5]);
+            let color = [1.0, 1.0, 1.0];
+            let k = 2.0 / 3.0 / 16.0;
+            let xf = |q: [f32; 3]| -> [f32; 3] {
+                let (px, py, pz) = (q[0] * k, q[1] * k, q[2] * k);
+                [x as f32 + 0.5 + px * c - pz * s, y as f32 + py, z as f32 + 0.5 + px * s + pz * c]
+            };
+            if !wall {
+                let pole = PartBox { u: 44.0, v: 0.0, ox: -1.0, oy: 0.0, oz: -1.0, w: 2.0, h: 42.0, d: 2.0, mirror: false };
+                push_box(&mut out, &pole, base_key, atlas, color, light, &xf);
+            }
+            let bar = if wall {
+                PartBox { u: 0.0, v: 42.0, ox: -10.0, oy: 18.5, oz: -11.5, w: 20.0, h: 2.0, d: 2.0, mirror: false }
+            } else {
+                PartBox { u: 0.0, v: 42.0, ox: -10.0, oy: 42.0, oz: -1.0, w: 20.0, h: 2.0, d: 2.0, mirror: false }
+            };
+            push_box(&mut out, &bar, base_key, atlas, color, light, &xf);
+            let flag = if wall {
+                PartBox { u: 0.0, v: 0.0, ox: -10.0, oy: -19.5, oz: -9.5, w: 20.0, h: 40.0, d: 1.0, mirror: false }
+            } else {
+                PartBox { u: 0.0, v: 0.0, ox: -10.0, oy: 4.0, oz: 1.0, w: 20.0, h: 40.0, d: 1.0, mirror: false }
+            };
+            push_box(&mut out, &flag, flag_key, atlas, color, light, &xf);
+            continue;
+        }
         if let Some(base_key) = chest_texture(block) {
         let chest_type = props.get("type").copied().unwrap_or("single");
         let split_key = match chest_type {
@@ -1217,7 +1399,7 @@ mod tests {
         world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
         assert!(world.set_block_state(0, 0, 0, chest));
         assert_eq!(world.block_state(0, 0, 0), chest);
-        let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("chest:normal".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+        let atlas = EntityAtlas { next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("chest:normal".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         assert!(build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0).is_empty());
         world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:chest".into()))]));
         let closed = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
@@ -1246,7 +1428,7 @@ mod tests {
         for x in [0, 1] {
             world.set_block_entity(x, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:chest".into()))]));
         }
-        let atlas = EntityAtlas { width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
+        let atlas = EntityAtlas { next_cell: 0, width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
             ("chest:normal_left".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 }),
             ("chest:normal_right".to_string(), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
         ].into_iter().collect() };
@@ -1272,7 +1454,7 @@ mod tests {
         world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
         assert!(world.set_block_state(0, 0, 0, up));
         world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:red_shulker_box".into()))]));
-        let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("shulker:red".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+        let atlas = EntityAtlas { next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("shulker:red".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         let closed = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
         let opened = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.8);
         assert_eq!(closed.len(), 2 * 36);
@@ -1306,7 +1488,7 @@ mod tests {
         world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
         assert!(world.set_block_state(0, 0, 0, ground));
         world.set_block_entity(0, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:skeleton_skull".into()))]));
-        let atlas = EntityAtlas { width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
+        let atlas = EntityAtlas { next_cell: 0, width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
             ("skull:skeleton".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 }),
             ("skull:zombie".to_string(), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
         ].into_iter().collect() };
@@ -1337,7 +1519,7 @@ mod tests {
             sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
         }
         world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
-        let atlas = EntityAtlas { width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
+        let atlas = EntityAtlas { next_cell: 0, width: 128, height: 64, pixels: vec![0; 128 * 64 * 4], cells: [
             ("skull:dragon".to_string(), Cell { cx: 0, cy: 0, tw: 256, th: 256 }),
             ("skull:piglin".to_string(), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
         ].into_iter().collect() };
@@ -1377,7 +1559,7 @@ mod tests {
             ("pot:angler_pottery_pattern".to_string(), Cell { cx: 64, cy: 64, tw: 16, th: 16 }),
         ].into_iter().collect::<HashMap<_, _>>();
         cells.insert("pot:heart_pottery_pattern".to_string(), Cell { cx: 0, cy: 64, tw: 16, th: 16 });
-        let atlas = EntityAtlas { width: 128, height: 128, pixels: vec![0; 128 * 128 * 4], cells };
+        let atlas = EntityAtlas { next_cell: 0, width: 128, height: 128, pixels: vec![0; 128 * 128 * 4], cells };
         let verts = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
         // 2 neck boxes (72) + top/bottom planes (12) + 4 side planes (24).
         assert_eq!(verts.len(), 108);
@@ -1389,6 +1571,7 @@ mod tests {
     #[test]
     fn skin_uv_scales_by_source_texture_size() {
         let atlas = EntityAtlas {
+                next_cell: 0,
             width: 64, height: 64, pixels: vec![0; 64 * 64 * 4],
             cells: [
                 ("minecraft:creeper".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 32 }),
@@ -1405,7 +1588,7 @@ mod tests {
         let mut entities = HashMap::new();
         entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
         let world = World::default();
-        let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("minecraft:zombie".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+        let atlas = EntityAtlas { next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("minecraft:zombie".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         let verts = build_entity_mesh(&entities, &|_| Some("minecraft:zombie".to_string()), &atlas, &world, 0.0);
         let boxes: usize = humanoid_parts().iter().map(|p| p.boxes.len()).sum();
         assert_eq!(verts.len(), boxes * 36);
@@ -1417,11 +1600,71 @@ mod tests {
             let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
             let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
             assert_eq!(count, boxes, "{kind} box count");
-            let atlas = EntityAtlas { width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [(kind.to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+            let atlas = EntityAtlas { next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [(kind.to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
             let mut entities = HashMap::new();
             entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
             let verts = build_entity_mesh(&entities, &|_| Some(kind.to_string()), &atlas, &World::default(), 0.0);
             assert_eq!(verts.len(), boxes * 36, "{kind} verts");
         }
+    }
+
+    #[test]
+    fn banner_layers_compose_colors_and_patterns() {
+        let white = vec![236u8; 64 * 64 * 3];
+        let mut base = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..64 * 64 { base.extend_from_slice(&[236, 236, 236, 255]); }
+        let mut pattern = vec![0u8; 64 * 64 * 4];
+        for i in 0..64 { pattern[(i * 64 + 5) * 4..(i * 64 + 5) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]); }
+        let banner = BannerAtlas { base: base.clone(), patterns: [("border".to_string(), pattern)].into_iter().collect() };
+        let mut atlas = EntityAtlas { next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [(String::from("banner:base"), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
+        assert!(atlas.ensure_banner("banner:0:border-14", &banner, 0, &[("border".to_string(), 14)]));
+        assert!(!atlas.ensure_banner("banner:0:border-14", &banner, 0, &[("border".to_string(), 14)]));
+        let px = |o: &EntityAtlas, x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4; [o.pixels[i], o.pixels[i + 1], o.pixels[i + 2], o.pixels[i + 3]]
+        };
+        // Plain area is white base color; the pattern column is tinted red.
+        let plain = px(&atlas, 2, 2);
+        assert!(plain[0] > 200 && plain[1] > 200 && plain[2] > 200 && plain[3] == 255);
+        let striped = px(&atlas, 5, 2);
+        assert!(striped[0] > 150 && striped[1] < 60 && striped[2] < 60, "striped={striped:?} white={white:?}");
+    }
+
+    #[test]
+    fn banner_mesh_has_pole_bar_and_flag() {
+        use xycl_game::world::{Chunk, ChunkSection, PalettedContainer};
+        let table = crate::blockstate::BlockStateTable::load();
+        let standing = table.find_state("minecraft:red_banner", &[("rotation", "8")]).expect("banner state");
+        let wall = table.find_state("minecraft:red_wall_banner", &[("facing", "north")]).expect("wall banner state");
+        let mut world = World::default();
+        let mut sections = Vec::new();
+        for _ in 0..5 {
+            sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
+        }
+        world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 5], block_light: vec![None; 5] });
+        assert!(world.set_block_state(0, 0, 0, standing));
+        assert!(world.set_block_state(1, 0, 0, wall));
+        let nbt = xycl_game::nbt::Nbt::Compound(vec![
+            ("id".into(), xycl_game::nbt::Nbt::String("minecraft:red_banner".into())),
+            ("patterns".into(), xycl_game::nbt::Nbt::List(vec![xycl_game::nbt::Nbt::Compound(vec![
+                ("pattern".into(), xycl_game::nbt::Nbt::String("minecraft:skull".into())),
+                ("color".into(), xycl_game::nbt::Nbt::Int(15)),
+            ])])),
+        ]);
+        world.set_block_entity(0, 0, 0, 0, nbt);
+        world.set_block_entity(1, 0, 0, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:red_wall_banner".into()))]));
+        let mut pixels = vec![0u8; 256 * 64 * 4];
+        for i in 0..64 * 64 { pixels[i * 4..i * 4 + 4].copy_from_slice(&[255, 255, 255, 255]); }
+        let mut banner = BannerAtlas { base: pixels.clone(), patterns: HashMap::new() };
+        let mut white = vec![0u8; 64 * 64 * 4];
+        for i in 0..64 * 64 { white[i * 4 + 3] = 255; }
+        banner.patterns.insert("skull".to_string(), white);
+        let mut atlas = EntityAtlas { next_cell: 1, width: 256, height: 64, pixels, cells: [
+            (String::from("banner:base"), Cell { cx: 0, cy: 0, tw: 64, th: 64 }),
+            (String::from("banner:1"), Cell { cx: 64, cy: 0, tw: 64, th: 64 }),
+        ].into_iter().collect() };
+        assert!(prepare_banners(&world, &mut atlas, &banner, table));
+        let verts = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        // Standing: pole + bar + flag; wall: bar + flag.
+        assert_eq!(verts.len(), (3 + 2) * 36);
     }
 }

@@ -13,3 +13,4 @@ tmp_inv*.txt
 xycl_item_icons.json
 xycl_item_icons.png
 logs/
+tmp_bn_*

@@ -495,7 +495,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     }
     let assets = Assets::open(&jar_path)?;
     let atlas = Atlas::build(&assets);
-    let entity_atlas = xycl_render::entity::EntityAtlas::build(&assets);
+    let mut entity_atlas = xycl_render::entity::EntityAtlas::build(&assets);
+    let banner_atlas = xycl_render::entity::BannerAtlas::load(&assets);
     let icon_atlas = xycl_render::icons::IconAtlas::build(&assets);
     let mut sound_registry = sound::SoundRegistry::open(std::path::Path::new(&game_dir), &version);
     let _ = icon_atlas.write_all(&game_dir);
@@ -792,6 +793,10 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             }
             status_with(|s| s.uses = client.uses());
         }
+        let state_table = xycl_render::blockstate::BlockStateTable::load();
+        if xycl_render::entity::prepare_banners(client.world(), &mut entity_atlas, &banner_atlas, state_table) {
+            renderer.set_entity_atlas(&gpu, &entity_atlas);
+        }
         let mut entity_verts = xycl_render::entity::build_entity_mesh(
             client.entities(),
             &|kind| client.entity_type_name(kind as u32).map(String::from).or_else(|| xycl_game::builtin::entity_type_name(kind as u32).map(String::from)),
@@ -802,7 +807,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         entity_verts.extend(xycl_render::entity::build_block_entity_mesh(
             client.world(),
             &entity_atlas,
-            xycl_render::blockstate::BlockStateTable::load(),
+            state_table,
             &|x, y, z| client.chest_open_amount(x, y, z),
         ));
         renderer.upload_entities(&gpu, &entity_verts);
