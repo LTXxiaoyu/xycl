@@ -290,9 +290,50 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:endermite", "minecraft:silverfish", "minecraft:bat", "minecraft:vex",
     "minecraft:piglin", "minecraft:pillager", "minecraft:vindicator", "minecraft:evoker", "minecraft:illusioner",
     "minecraft:blaze", "minecraft:zombified_piglin", "minecraft:piglin_brute", "minecraft:witch",
+    "minecraft:guardian", "minecraft:elder_guardian",
 ];
 
 /// Blaze: floating head with twelve orbiting rods (static creation angles).
+/// Guardian / elder guardian: body head box, 12 spikes, eye and 3-segment tail.
+fn guardian_parts(scale: f32) -> Vec<Part> {
+    let s = scale;
+    let b = |u: f32, v: f32, ox: f32, oy: f32, oz: f32, w: f32, h: f32, d: f32| bx(u, v, ox * s, oy * s, oz * s, w * s, h * s, d * s);
+    let m = |u: f32, v: f32, ox: f32, oy: f32, oz: f32, w: f32, h: f32, d: f32| bxm(u, v, ox * s, oy * s, oz * s, w * s, h * s, d * s);
+    let mut boxes = vec![
+        b(0.0, 0.0, -6.0, -22.0, -8.0, 12.0, 12.0, 16.0),
+        b(0.0, 28.0, -8.0, -22.0, -6.0, 2.0, 12.0, 12.0),
+        m(0.0, 28.0, 6.0, -22.0, -6.0, 2.0, 12.0, 12.0),
+        b(16.0, 40.0, -6.0, -10.0, -6.0, 12.0, 2.0, 12.0),
+        b(16.0, 40.0, -6.0, -24.0, -6.0, 12.0, 2.0, 12.0),
+    ];
+    let mut parts = vec![part([0.0, 24.0 * s, 0.0], std::mem::take(&mut boxes), Anim::None)];
+    // Eye (offset vanilla z -8.25 -> our +8.25).
+    parts.push(part([0.0, 24.0 * s, 8.25 * s], vec![b(8.0, 0.0, -1.0, -17.0, -1.0, 2.0, 2.0, 1.0)], Anim::None));
+    const SX: [f32; 12] = [0.0, 0.0, 8.0, -8.0, -8.0, 8.0, 8.0, -8.0, 0.0, 0.0, 8.0, -8.0];
+    const SY: [f32; 12] = [-8.0, -8.0, -8.0, -8.0, 0.0, 0.0, 0.0, 0.0, 8.0, 8.0, 8.0, 8.0];
+    const SZ: [f32; 12] = [8.0, -8.0, 0.0, 0.0, -8.0, -8.0, 8.0, 8.0, 8.0, -8.0, 0.0, 0.0];
+    const XR: [f32; 12] = [1.75, 0.25, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5, 1.25, 0.75, 0.0, 0.0];
+    const YR: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.25, 1.75, 1.25, 0.75, 0.0, 0.0, 0.0, 0.0];
+    const ZR: [f32; 12] = [0.0, 0.0, 0.25, 1.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.75, 1.25];
+    for i in 0..12 {
+        let off = 1.0 + (i as f32).cos() * 0.01;
+        let p = part_rot(
+            [SX[i] * off * s, (24.0 - (16.0 + SY[i] * off)) * s, -(SZ[i] * off) * s],
+            [PI * XR[i], PI * YR[i], -PI * ZR[i]],
+            vec![b(0.0, 0.0, -1.0, -4.5, -1.0, 2.0, 9.0, 2.0)],
+            Anim::None,
+        );
+        parts.push(p);
+    }
+    // Tail: tail0 at origin, tail1 offset (-1.5,0.5,14), tail2 at its end.
+    parts.push(part([0.0, 24.0 * s, 0.0], vec![b(40.0, 0.0, -2.0, -18.0, -15.0, 4.0, 4.0, 8.0)], Anim::None));
+    parts.push(part([-1.5 * s, 23.5 * s, -14.0 * s], vec![b(0.0, 54.0, 0.0, -17.0, -7.0, 3.0, 3.0, 7.0)], Anim::None));
+    parts.push(part([-1.0 * s, 23.0 * s, -20.0 * s], vec![
+        b(41.0, 32.0, 0.0, -16.0, -6.0, 2.0, 2.0, 6.0),
+        b(25.0, 19.0, 1.0, -19.5, -12.0, 1.0, 9.0, 9.0),
+    ], Anim::None));
+    parts
+}
 fn blaze_parts() -> Vec<Part> {
     let rod = || PartBox { u: 0.0, v: 16.0, ox: 0.0, oy: -8.0, oz: 0.0, w: 2.0, h: 8.0, d: 2.0, mirror: false };
     let mut parts = vec![part([0.0, 24.0, 0.0], vec![bx(0.0, 0.0, -4.0, -4.0, -4.0, 8.0, 8.0, 8.0)], Anim::None)];
@@ -739,6 +780,8 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:zombified_piglin" => ("entity/piglin/zombified_piglin", piglin_parts()),
         "minecraft:piglin_brute" => ("entity/piglin/piglin_brute", piglin_parts()),
         "minecraft:witch" => ("entity/witch/witch", villager_parts()),
+        "minecraft:guardian" => ("entity/guardian/guardian", guardian_parts(1.0)),
+        "minecraft:elder_guardian" => ("entity/guardian/guardian_elder", guardian_parts(2.35)),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
@@ -1619,7 +1662,7 @@ mod tests {
 
     #[test]
     fn enderman_bee_wolf_and_fox_models_build() {
-        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12)] {
+        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11)] {
             let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
             let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
             assert_eq!(count, boxes, "{kind} box count");
