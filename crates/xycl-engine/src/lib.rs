@@ -1596,7 +1596,8 @@ fn run_local_loop(
             renderer.upload_sky(gpu, &xycl_render::mesh::build_sky_mesh(sky_bucket));
         }
         let held_stack = inventory.held(local_held);
-        let held_state = held_stack.map(|s| s.state);
+        // Non-block items (coal, raw iron, diamonds...) carry state 0 and are drawn as an icon sprite.
+        let held_state = held_stack.map(|s| s.state).filter(|&st| st != 0);
         let held_icon = if held_state.is_none() { held_stack.and_then(|s| icon_atlas.cells.get(&s.item).copied()) } else { None };
         if Some((held_state, held_icon)) != last_hand_state {
             last_hand_state = Some((held_state, held_icon));
