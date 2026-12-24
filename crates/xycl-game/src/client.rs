@@ -1829,8 +1829,13 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 let item_entity = r.read_varint()?;
                 let collector = r.read_varint()?;
                 let _amount = r.read_varint()?;
-                if self.entities.map.remove(&item_entity).is_none() {
-                    self.log(&format!("take item entity {item_entity} by {collector} (not tracked)"));
+                let target = self.entities.map.get(&collector).map(|c| [c.pos[0], c.pos[1] + 1.0, c.pos[2]])
+                    .or_else(|| if self.player_id == Some(collector) { Some(self.player.eye_position()) } else { None });
+                match target {
+                    Some(target) => self.entities.start_pickup(item_entity, target),
+                    None => { if self.entities.map.remove(&item_entity).is_none() {
+                        self.log(&format!("take item entity {item_entity} by {collector} (not tracked)"));
+                    } }
                 }
                 Ok(())
             }

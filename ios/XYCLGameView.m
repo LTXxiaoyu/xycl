@@ -1189,15 +1189,27 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         [head drawInRect:CGRectMake(panel.origin.x + 12.0, panel.origin.y + 10.0, pw - 24.0, 22.0) withAttributes:headAttrs];
         NSMutableParagraphStyle *left = [[NSMutableParagraphStyle alloc] init];
         left.lineBreakMode = NSLineBreakByTruncatingTail;
-        NSDictionary *nameAttrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:14.0], NSForegroundColorAttributeName: [UIColor colorWithWhite:0.92 alpha:1.0], NSParagraphStyleAttributeName: left };
         NSDictionary *pingAttrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:12.0], NSForegroundColorAttributeName: [UIColor colorWithWhite:0.7 alpha:1.0] };
         CGFloat py = panel.origin.y + 40.0;
         NSInteger shown = 0;
+        // Team color ids 0..15 (TeamColor enum order); matches Minecraft's chat colors.
+        static const CGFloat teamColors[16][3] = {
+            {0, 0, 0}, {0, 0, 0.667}, {0, 0.667, 0}, {0, 0.667, 0.667},
+            {0.667, 0, 0}, {0.667, 0, 0.667}, {1.0, 0.667, 0}, {0.667, 0.667, 0.667},
+            {0.333, 0.333, 0.333}, {0.333, 0.333, 1.0}, {0.333, 1.0, 0.333}, {0.333, 1.0, 1.0},
+            {1.0, 0.333, 0.333}, {1.0, 0.333, 1.0}, {1.0, 1.0, 0.333}, {1.0, 1.0, 1.0},
+        };
         for (NSDictionary *p in self.tabPlayers) {
             if (shown >= maxPlayers) break;
             if (![p isKindOfClass:[NSDictionary class]]) continue;
             NSString *name = [p[@"name"] isKindOfClass:[NSString class]] ? p[@"name"] : @"";
             NSString *ping = [NSString stringWithFormat:@"%ld ms", (long)[p[@"latency"] longValue]];
+            NSInteger colorId = [p[@"color"] isKindOfClass:[NSNumber class]] ? [p[@"color"] integerValue] : -1;
+            UIColor *nameColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+            if (colorId >= 0 && colorId < 16) {
+                nameColor = [UIColor colorWithRed:teamColors[colorId][0] green:teamColors[colorId][1] blue:teamColors[colorId][2] alpha:1.0];
+            }
+            NSDictionary *nameAttrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:14.0], NSForegroundColorAttributeName: nameColor, NSParagraphStyleAttributeName: left };
             CGSize ps = [ping sizeWithAttributes:pingAttrs];
             [ping drawInRect:CGRectMake(panel.origin.x + pw - ps.width - 14.0, py + 2.0, ps.width, 18.0) withAttributes:pingAttrs];
             [name drawInRect:CGRectMake(panel.origin.x + 16.0, py, pw - 90.0, 20.0) withAttributes:nameAttrs];

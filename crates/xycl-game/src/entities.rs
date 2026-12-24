@@ -40,6 +40,21 @@ pub struct Entity {
 #[derive(Default)]
 pub struct Entities {
     pub map: HashMap<i32, Entity>,
+    /// Entities flying toward a collector after ClientboundTakeItemEntity: id -> (target, ticks left).
+    pickup: HashMap<i32, ([f64; 3], u8)>,
+}
+
+impl Entities {
+    /// Starts the pickup animation for an item entity: it eases toward `target` over 12 ticks,
+    /// then is removed.
+    pub fn start_pickup(&mut self, id: i32, target: [f64; 3]) {
+        if self.map.contains_key(&id) {
+            self.pickup.insert(id, (target, 12));
+        }
+    }
+
+    /// Number of entities currently playing the pickup animation (for tests/logs).
+    pub fn picking_up(&self) -> usize { self.pickup.len() }
 }
 
 fn angle(b: u8) -> f32 {
@@ -263,6 +278,20 @@ impl Entities {
             e.death_ticks = e.death_ticks.saturating_sub(1);
             e.swing_ticks = e.swing_ticks.saturating_sub(1);
         }
+        let mut done = Vec::new();
+        for (id, (target, ticks)) in self.pickup.iter_mut() {
+            *ticks = ticks.saturating_sub(1);
+            if let Some(e) = self.map.get_mut(id) {
+                for i in 0..3 { e.pos[i] += (target[i] - e.pos[i]) * 0.35; }
+                e.goal_pos = e.pos;
+                e.velocity = [0.0; 3];
+            }
+            if *ticks == 0 { done.push(*id); }
+        }
+        for id in done {
+            self.pickup.remove(&id);
+            self.map.remove(&id);
+        }
     }
 
     /// ClientboundAnimate (play id 3): VarInt entity id, u8 action.
@@ -410,6 +439,26 @@ mod tests {
         // remove id 1
         ents.remove_all(&mut Reader::new(&[1u8, 1u8])).unwrap();
         assert!(ents.map.is_empty());
+    }
+
+    #[test]
+    fn pickup_animation_moves_and_removes_entity() {
+        let mut ents = Entities::default();
+        let pkt = add_packet();
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        assert!(ents.map.contains_key(&1));
+        ents.start_pickup(1, [11.0, 2.0, 3.0]);
+        assert_eq!(ents.picking_up(), 1);
+        ents.tick();
+        let e = ents.map.get(&1).unwrap();
+        assert!(e.pos[0] > 1.0 && e.pos[0] < 11.0, "item eases toward collector, got {}", e.pos[0]);
+        assert_eq!(e.goal_pos, e.pos);
+        for _ in 0..11 { ents.tick(); }
+        assert!(!ents.map.contains_key(&1), "item entity removed after pickup animation");
+        assert_eq!(ents.picking_up(), 0);
+        // Unknown ids are ignored safely.
+        ents.start_pickup(99, [0.0; 3]);
+        assert_eq!(ents.picking_up(), 0);
     }
 
     #[test]
