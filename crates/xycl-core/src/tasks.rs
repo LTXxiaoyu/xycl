@@ -27,15 +27,19 @@ impl Launcher {
             return String::new();
         }
         let agent = crate::http::agent();
-        let Ok(resp) = agent.get(url).call() else {
-            return String::new();
-        };
-        let mut body = String::new();
-        let _ = resp
-            .into_reader()
-            .take(MAX_TEXT_BYTES)
-            .read_to_string(&mut body);
-        body
+        let source = self.settings().download_source;
+        for candidate in crate::http::attempt_urls(url, &source) {
+            let Ok(resp) = agent.get(&candidate).call() else {
+                continue;
+            };
+            let mut body = String::new();
+            let _ = resp
+                .into_reader()
+                .take(MAX_TEXT_BYTES)
+                .read_to_string(&mut body);
+            return body;
+        }
+        String::new()
     }
 
     /// downloadFile(url, filename)：异步下载到游戏目录内，完成后回调 onDownloadComplete。
@@ -54,9 +58,9 @@ impl Launcher {
         });
     }
 
-    /// getLoaderVersions(loader, mc, seq)：XYCL 引擎只有一个内置版本。
+    /// getLoaderVersions(loader, mc, seq)：XYCL 是内置引擎而不是加载器，没有可选加载器版本。
     pub(crate) fn start_loader_versions(&self, loader: &str, _mc: &str, seq: &str) {
-        let arr: Vec<&str> = if loader == "xycl" { vec!["base"] } else { Vec::new() };
+        let arr: Vec<&str> = Vec::new();
         event::emit("onLoaderVersions", &[json!(seq), json!(loader), json!(arr)]);
     }
 
@@ -114,11 +118,20 @@ fn download_into(launcher: &Launcher, url: &str, filename: &str) -> Result<(), S
     }
     let tmp = temp_sibling(&path);
     let agent = crate::http::agent();
+    let source = launcher.settings().download_source;
     let result = (|| -> Result<(), String> {
-        let resp = agent
-            .get(url)
-            .call()
-            .map_err(|e| format!("{}: {}", url, e))?;
+        let mut last = String::new();
+        let mut response = None;
+        for candidate in crate::http::attempt_urls(url, &source) {
+            match agent.get(&candidate).call() {
+                Ok(resp) => {
+                    response = Some(resp);
+                    break;
+                }
+                Err(e) => last = crate::http::friendly_error(url, &e.to_string()),
+            }
+        }
+        let resp = response.ok_or_else(|| last.clone())?;
         let mut reader = resp.into_reader();
         let mut file = fs::File::create(&tmp).map_err(|e| format!("写文件失败: {}", e))?;
         let mut buf = [0u8; 64 * 1024];
@@ -155,11 +168,13 @@ fn temp_sibling(path: &Path) -> std::path::PathBuf {
 fn install_game_version(launcher: &Launcher, version_id: &str, seq: &str) -> Result<String, String> {
     event::emit("onLoaderProgress", &[json!(seq), json!(0), json!("download")]);
     let agent = crate::http::agent();
-    let manifest = manifest::fetch_manifest(&agent).map_err(|e| format!("获取版本清单失败: {}", e))?;
+    let source = launcher.settings().download_source;
+    let manifest = manifest::fetch_manifest_with_source(&agent, &source)
+        .map_err(|e| format!("获取版本清单失败: {}", e))?;
     let entry = manifest
         .find(version_id)
         .ok_or_else(|| format!("版本清单中没有 {}", version_id))?;
-    let raw = manifest::fetch_version_raw(&agent, &entry.url)
+    let raw = manifest::fetch_version_raw_with_source(&agent, &entry.url, &source)
         .map_err(|e| format!("获取版本 JSON 失败: {}", e))?;
     let settings = launcher.settings();
     let opts = InstallOptions {
@@ -168,6 +183,7 @@ fn install_game_version(launcher: &Launcher, version_id: &str, seq: &str) -> Res
         include_libraries: true,
         os: OsInfo::host(),
         features: Default::default(),
+        source: settings.download_source.clone(),
     };
     let report = install_from_raw(&launcher.root, &raw, &opts, Some(&|phase: &str, ev: &DownloadEvent| {
         let frac = if ev.total > 0 { ev.done as f64 / ev.total as f64 } else { 1.0 };

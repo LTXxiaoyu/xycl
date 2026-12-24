@@ -2085,6 +2085,7 @@ dependencies = [
  "ureq",
  "uuid",
  "xycl-engine",
+ "zip",
 ]
 
 [[package]]

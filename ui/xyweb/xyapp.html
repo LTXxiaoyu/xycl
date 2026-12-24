@@ -622,6 +622,8 @@ body.has-bg.dark-mode .mp-ip{background:rgba(20,20,20,.3);}}
 .bg-thumb img{width:100%;height:100%;object-fit:cover;display:block;}
 .bg-thumb:active{border-color:var(--primary);}
 @media (max-width:768px){.bg-grid{grid-template-columns:repeat(3,1fr);}}
+#xyOfflineBanner{position:fixed;top:0;left:0;right:0;z-index:99999;background:#b45309;color:#fff;font-size:13px;line-height:1.4;text-align:center;padding:6px 12px;display:none;}
+body.xy-offline #dlConfirmBtn{opacity:.45;pointer-events:none;}
 </style>
 </head>
 <body>
@@ -1068,7 +1070,7 @@ body.has-bg.dark-mode .mp-ip{background:rgba(20,20,20,.3);}}
 <div class="dl-label" data-zh="加载器版本" data-en="Loader Version">加载器版本</div>
 <div class="custom-select-wrapper">
 <div class="custom-select-box" id="dlLoaderVerBox" onclick="toggleDlSelect(event,'dlLoaderVer')">
-<span id="dlLoaderVerText">基础包</span><span class="arrow">▾</span>
+<span id="dlLoaderVerText">无可用版本</span><span class="arrow">▾</span>
 </div>
 <div class="custom-select-list dl-list" id="dlLoaderVerList"></div>
 </div>
@@ -1296,6 +1298,15 @@ body.has-bg.dark-mode .mp-ip{background:rgba(20,20,20,.3);}}
 <button class="reset-btn" id="skinFolderBtn" onclick="openSkinFolder()" data-zh="打开文件夹" data-en="Open Folder">打开文件夹</button>
 </div>
 <div id="skinList" style="margin-top:8px;"></div>
+</div>
+<div class="settings-card">
+<div class="setting-header"><div class="setting-title" data-zh="地图管理" data-en="Worlds">地图管理</div></div>
+<div id="worldList" style="font-size:12px;color:var(--text-light);margin-bottom:8px;"></div>
+<div class="bg-btn-row">
+<button class="reset-btn" onclick="importWorld()" data-zh="导入地图（zip）" data-en="Import World (zip)">导入地图（zip）</button>
+<button class="reset-btn" onclick="refreshWorlds()" data-zh="刷新" data-en="Refresh">刷新</button>
+</div>
+<div class="setting-desc" data-zh="支持导入 Java 版存档 zip（压缩包内含 level.dat）到 saves 文件夹" data-en="Import Java Edition world zips (containing level.dat) into the saves folder">支持导入 Java 版存档 zip（压缩包内含 level.dat）到 saves 文件夹</div>
 </div>
 <div class="settings-card">
 <div class="setting-header"><div class="setting-title" data-zh="语言 / Language" data-en="Language">语言 / Language</div></div>
@@ -2106,6 +2117,7 @@ if(m)m.classList.remove('show');
 
 function confirmCreateAccount(){
 if(accountMode==='ms'){
+if(!xyclRequireOnline())return;
 closeAccountModal();
 try{Android.microsoftLogin();}catch(e){showToast(currentLang==='zh'?'无法打开登录页':'Cannot open login','error');}
 return;
@@ -4924,6 +4936,31 @@ tick();
 }
 document.addEventListener('DOMContentLoaded',function(){try{xyStartFrameWatch();}catch(e){}});
 setTimeout(function(){try{xyStartFrameWatch();}catch(e){}},1200);
+/* XYCL: 断网提示与联网功能禁用（下载、登录等需要网络的入口在断网时提示并禁用） */
+function xyclIsOnline(){try{return navigator.onLine!==false;}catch(e){return true;}}
+function xyclOfflineBlock(){
+  var zh=(typeof currentLang!=='undefined'&&currentLang==='zh');
+  try{showToast(zh?'网络已断开，请检查网络连接后重试':'No network connection. Check your connection and retry','error');}catch(e){}
+  return false;
+}
+function xyclRequireOnline(){if(xyclIsOnline())return true;return xyclOfflineBlock();}
+function xyclApplyOnlineUi(){
+  var on=xyclIsOnline();
+  var zh=(typeof currentLang!=='undefined'&&currentLang==='zh');
+  try{
+    var b=document.getElementById('xyOfflineBanner');
+    if(!b&&document.body){b=document.createElement('div');b.id='xyOfflineBanner';document.body.appendChild(b);}
+    if(b){
+      b.style.display=on?'none':'block';
+      b.textContent=zh?'网络已断开：下载、登录等联网功能暂不可用':'No network: downloads and sign-in are unavailable';
+    }
+    if(document.body)document.body.classList.toggle('xy-offline',!on);
+  }catch(e){}
+  try{refreshDlUi();}catch(e){}
+}
+window.addEventListener('offline',function(){xyclApplyOnlineUi();var zh=(typeof currentLang!=='undefined'&&currentLang==='zh');try{showToast(zh?'网络已断开，联网功能已禁用':'Network lost','warning');}catch(e){}});
+window.addEventListener('online',function(){xyclApplyOnlineUi();var zh=(typeof currentLang!=='undefined'&&currentLang==='zh');try{showToast(zh?'网络已恢复':'Network restored','success');}catch(e){}});
+setTimeout(xyclApplyOnlineUi,600);
 
 window.onBackgroundPicked=function(kind,path){
 if(!path)return;
@@ -5118,6 +5155,7 @@ if(fabBtn) fabBtn.style.display='none';
 }
 if(viewId==='view-game-download')fetchVersionManifest();
 if(viewId==='view-logs')refreshLogs();
+if(viewId==='view-settings'){try{refreshWorlds();}catch(e){}}
 if(viewId==='view-support'){var agreed='';try{agreed=localStorage.getItem('xy_support_agreed')||'';}catch(e){}var sg=document.getElementById('supportGate');if(sg&&agreed!=='1')sg.classList.add('show');}
 if(viewId==='view-mod-download'){renderModList('');}
 if(viewId==='view-mods')loadMods();
@@ -5322,6 +5360,66 @@ let msg='';
 try{msg=Android.clearCache?String(Android.clearCache()||''):'';}catch(e){showToast(''+(e&&e.message?e.message:e),'error');return;}
 showToast(zh?('已删除缓存'+(msg?'（'+msg+'）':'')):('Cache cleared'+(msg?' ('+msg+')':'')),'success');
 try{refreshLogs();}catch(e){}
+}
+
+// XYCL: 地图（存档）管理 —— 列出 / 导入 / 导出 / 删除
+function refreshWorlds(){
+const box=document.getElementById('worldList');
+if(!box)return;
+const zh=(currentLang==='zh');
+let arr=[];
+try{if(window.Android&&Android.listWorlds)arr=parseJson(Android.listWorlds()||'[]',[]);}catch(e){arr=[];}
+if(!Array.isArray(arr)||!arr.length){box.innerHTML='<div style="padding:6px 0;">'+(zh?'暂无地图':'No worlds yet')+'</div>';return;}
+window.xyWorldNames=arr.map(function(w){return String(w&&w.name||'');});
+box.innerHTML=arr.map(function(w,i){
+var nm=window.xyWorldNames[i];
+return '<div style="display:flex;align-items:center;gap:6px;padding:6px 0;border-bottom:1px solid var(--border);">'+
+'<div style="flex:1;min-width:0;"><div style="color:var(--text);font-size:13px;word-break:break-all;">'+escHtml(nm)+(w&&w.hasLevel?'':' <span style="color:#f59e0b;">('+(zh?'缺少 level.dat':'no level.dat')+')</span>')+'</div>'+
+'<div style="font-size:11px;">'+escHtml((w&&w.timeText||'')+' · '+(w&&w.sizeText||''))+'</div></div>'+
+'<button class="reset-btn" style="padding:4px 10px;" onclick="exportWorld(window.xyWorldNames['+i+'])">'+(zh?'导出':'Export')+'</button>'+
+ '<button class="reset-btn" style="padding:4px 10px;" onclick="enterWorld(window.xyWorldNames['+i+'])">'+(zh?'进入':'Play')+'</button>'+
+'<button class="reset-btn" style="padding:4px 10px;" onclick="deleteWorld(window.xyWorldNames['+i+'])">'+(zh?'删除':'Delete')+'</button></div>';
+}).join('');
+}
+function enterWorld(name){
+const zh=(currentLang==='zh');
+if(!window.Android||!Android.selectWorld){showToast(zh?'当前平台不支持进入地图':'Select world not supported','error');return;}
+let res='';
+try{res=Android.selectWorld(name)||'';}catch(e){showToast(''+(e&&e.message?e.message:e),'error');return;}
+if(!res){showToast(zh?'无法进入地图：缺少 level.dat 或存档损坏':'Cannot open world: missing level.dat or corrupt','error');return;}
+launchGame();
+}
+function importWorld(){
+const zh=(currentLang==='zh');
+if(!window.Android||!Android.importWorld){showToast(zh?'当前平台不支持导入地图':'Import not supported','error');return;}
+try{Android.importWorld();}catch(e){showToast(''+(e&&e.message?e.message:e),'error');}
+}
+window.xyOnWorldImported=function(ok,msg){
+const zh=(currentLang==='zh');
+if(ok){showToast(zh?('地图已导入：'+(msg||'')):('World imported: '+(msg||'')),'success');refreshWorlds();}
+else if(msg){showToast(zh?('导入失败：'+msg):('Import failed: '+msg),'error');}
+};
+function exportWorld(name){
+const zh=(currentLang==='zh');
+let raw='';
+try{raw=Android.exportWorld(name)||'';}catch(e){showToast(''+(e&&e.message?e.message:e),'error');return;}
+var res=parseJson(raw,null);
+if(res&&res.ok){showToast(zh?('正在导出：'+name):('Exporting: '+name),'success');}
+else if(res&&res.ok===false){showToast(zh?('导出失败：'+(res.err||'')):('Export failed: '+(res.err||'')),'error');}
+}
+window.xyOnWorldExported=function(ok,msg){
+const zh=(currentLang==='zh');
+if(ok)showToast(zh?('已导出：'+(msg||'')):('Exported: '+(msg||'')),'success');
+else if(msg)showToast(zh?('导出失败：'+msg):('Export failed: '+msg),'error');
+};
+function deleteWorld(name){
+const zh=(currentLang==='zh');
+if(!window.confirm((zh?'删除地图 ':'Delete world ')+name+(zh?'？此操作不可恢复':'? This cannot be undone')))return;
+let raw='';
+try{raw=Android.deleteWorld(name)||'';}catch(e){showToast(''+(e&&e.message?e.message:e),'error');return;}
+var res=parseJson(raw,null);
+if(res&&res.ok){showToast(zh?'已删除':'Deleted','success');refreshWorlds();}
+else showToast(zh?('删除失败：'+(res&&res.err||'')):('Delete failed: '+(res&&res.err||'')),'error');
 }
 
 function shareCurrentLog(){
@@ -5603,9 +5701,8 @@ if(dis)e.classList.add('dl-disabled');else e.classList.remove('dl-disabled');
 
 function refreshDlUi(){
 const btn=document.getElementById('dlConfirmBtn');
-var ok=!!(dlChannel&&dlVersion&&dlLoaderId&&(dlLoaderId==='vanilla'||(dlLoaderId==='xycl'&&dlLoaderVer)||dlLoaderVer));
-if(dlChannel==='old'&&dlLoaderId!=='vanilla'&&!dlLoaderVer)ok=false;
-if(btn)btn.disabled=!ok;
+var ok=!!(dlChannel&&dlVersion&&dlLoaderId&&(dlLoaderId==='vanilla'||dlLoaderId==='xycl'||dlLoaderVer));
+if(btn)btn.disabled=!ok||!xyclIsOnline();
 }
 
 function overlayClose(e,id){
@@ -5672,15 +5769,15 @@ function setDlLock(id,locked){
 function openDownloadModal(){
   closeAllSelects();
   var zh=currentLang==='zh';
-  dlChannel='release';dlVersion='26.4';dlLoaderId='xycl';dlLoaderName=zh?'Rust重写':'Rust Rewrite';dlLoaderVer='base';
+  dlChannel='release';dlVersion='26.4';dlLoaderId='xycl';dlLoaderName=zh?'Rust重写':'Rust Rewrite';dlLoaderVer='';
   pendingFabricApi=null;
   setTextEl('dlChannelText',zh?'正式版':'Release');
   setTextEl('dlVersionText','26.4');
   setTextEl('dlLoaderText',dlLoaderName);
-  setTextEl('dlLoaderVerText',zh?'基础包':'Base package');
+  setTextEl('dlLoaderVerText',zh?'无可用版本':'No available versions');
   var clist=document.getElementById('dlChannelList');if(clist)clist.innerHTML='<div class="dl-item active" onclick="pickDlChannel(\'release\',\''+(zh?'正式版':'Release')+'\')"><span class="dl-tx">'+(zh?'正式版':'Release')+'</span></div><div class="dl-item" onclick="pickDlChannel(\'snapshot\',\''+(zh?'快照版':'Snapshot')+'\')"><span class="dl-tx">'+(zh?'快照版':'Snapshot')+'</span></div><div class="dl-item" onclick="pickDlChannel(\'old\',\''+(zh?'远古版':'Old')+'\')"><span class="dl-tx">'+(zh?'远古版':'Old')+'</span></div>';
   var vlist=document.getElementById('dlVersionList');if(vlist)vlist.innerHTML='<div class="dl-item active" onclick="pickDlVersion(\'26.4\')">'+dlGrassIcon()+'<span class="dl-tx">26.4</span></div>';
-  var llist=document.getElementById('dlLoaderVerList');if(llist)llist.innerHTML='<div class="dl-item active" data-v="base" onclick="pickDlLoaderVersion(\'base\')"><span class="dl-tx">'+(zh?'基础包':'Base package')+'</span></div>';
+  var llist=document.getElementById('dlLoaderVerList');if(llist)llist.innerHTML='<div class="dl-empty">'+(zh?'该加载器无可用版本':'No available versions for this loader')+'</div>';
   var warn=document.getElementById('dlVanillaWarn');if(warn)warn.style.display='none';
   renderDlLoaderList();
   syncDlApiHint();
@@ -5697,6 +5794,7 @@ function closeDownloadModal(){
 }
 
 function loadDlManifest(){
+  if(!xyclIsOnline()){dlManifestLoading=false;return;}
   if(versionData&&versionData.length){if(dlChannel)renderDlVersions();try{initModGameVerList();}catch(e){}return;}
   if(dlManifestLoading)return;
   dlManifestLoading=true;
@@ -5757,11 +5855,11 @@ function pickDlChannel(cat,zhName){
     if(llist)llist.innerHTML='';
     setDlLock('dlVersionBox',false);setDlLock('dlLoaderBox',true);setDlLock('dlLoaderVerBox',true);
   }else{
-    dlVersion='26.4';dlLoaderId='xycl';dlLoaderName=zh?'Rust重写':'Rust Rewrite';dlLoaderVer='base';
+    dlVersion='26.4';dlLoaderId='xycl';dlLoaderName=zh?'Rust重写':'Rust Rewrite';dlLoaderVer='';
     setTextEl('dlVersionText','26.4');
     setTextEl('dlLoaderText',dlLoaderName);
-    setTextEl('dlLoaderVerText',zh?'基础包':'Base package');
-    if(llist)llist.innerHTML=dlBaseVerHtml();
+    setTextEl('dlLoaderVerText',zh?'无可用版本':'No available versions');
+    if(llist)llist.innerHTML='<div class="dl-empty">'+(zh?'该加载器无可用版本':'No available versions for this loader')+'</div>';
     setDlLock('dlVersionBox',true);setDlLock('dlLoaderBox',true);setDlLock('dlLoaderVerBox',true);
     renderDlLoaderList();
   }
@@ -5806,11 +5904,11 @@ function pickDlVersion(v){
     setDlLock('dlLoaderBox',false);setDlLock('dlLoaderVerBox',true);
     renderDlLoaderList();
   }else{
-    dlVersion='26.4';dlLoaderId='xycl';dlLoaderName=zh?'Rust重写':'Rust Rewrite';dlLoaderVer='base';
+    dlVersion='26.4';dlLoaderId='xycl';dlLoaderName=zh?'Rust重写':'Rust Rewrite';dlLoaderVer='';
     setTextEl('dlVersionText','26.4');
     setTextEl('dlLoaderText',dlLoaderName);
-    setTextEl('dlLoaderVerText',zh?'基础包':'Base package');
-    if(llist)llist.innerHTML=dlBaseVerHtml();
+    setTextEl('dlLoaderVerText',zh?'无可用版本':'No available versions');
+    if(llist)llist.innerHTML='<div class="dl-empty">'+(zh?'该加载器无可用版本':'No available versions for this loader')+'</div>';
     setDlLock('dlVersionBox',true);setDlLock('dlLoaderBox',true);setDlLock('dlLoaderVerBox',true);
   }
   syncDlApiHint();
@@ -5842,9 +5940,9 @@ function pickDlLoader(id,name){
   if(warn)warn.style.display='none';
   syncDlApiHint();
   var llist=document.getElementById('dlLoaderVerList');
-  if(llist)llist.innerHTML=dlBaseVerHtml();
-  setTextEl('dlLoaderVerText',zh?'请选择版本':'Select version');
-  setDlLock('dlLoaderVerBox',false);
+  if(llist)llist.innerHTML='<div class="dl-empty">'+(zh?'该加载器无可用版本':'No available versions for this loader')+'</div>';
+  setTextEl('dlLoaderVerText',zh?'无可用版本':'No available versions');
+  setDlLock('dlLoaderVerBox',true);
   renderDlLoaderList();
   refreshDlUi();
   closeAllSelects();
@@ -5856,6 +5954,7 @@ function loadDlLoaderVersions(){
   if(!list)return;
   var zh=currentLang==='zh';
   if(!dlLoaderId||dlLoaderId==='vanilla'){list.innerHTML='';return;}
+  if(dlLoaderId==='xycl'){list.innerHTML='<div class="dl-empty">'+(zh?'该加载器无可用版本':'No available versions for this loader')+'</div>';return;}
   if(!dlVersion){list.innerHTML='<div class="dl-empty">'+(zh?'请先选择游戏版本':'Choose a game version first')+'</div>';return;}
   if(dlLoaderId==='optifine'){list.innerHTML='<div class="dl-empty">'+(zh?'OptiFine 暂不支持自动安装':'OptiFine auto install unsupported')+'</div>';return;}
   var seq=''+(++dlLoaderVerSeq);
@@ -5883,8 +5982,14 @@ window.onLoaderVersions=function(seq,loader,arr){
   if(!list)return;
   var zh=currentLang==='zh';
   if(!arr||!arr.length){
-    setTextEl('dlLoaderVerText',zh?'请选择版本':'Select version');
-    list.innerHTML='<div class="dl-empty">'+(zh?'该版本没有可用的加载器版本':'No loader versions')+'</div>';
+    if(loader==='xycl'){
+      setTextEl('dlLoaderVerText',zh?'无可用版本':'No available versions');
+      list.innerHTML='<div class="dl-empty">'+(zh?'该加载器无可用版本':'No available versions for this loader')+'</div>';
+      setDlLock('dlLoaderVerBox',true);
+    }else{
+      setTextEl('dlLoaderVerText',zh?'请选择版本':'Select version');
+      list.innerHTML='<div class="dl-empty">'+(zh?'该版本没有可用的加载器版本':'No loader versions')+'</div>';
+    }
     return;
   }
   if(!dlLoaderVer)setTextEl('dlLoaderVerText',zh?'请选择版本':'Select version');
@@ -6119,6 +6224,7 @@ window.onLoaderInstalled=function(seq,ok,msg){
   }
 };
 function confirmDownloadModal(){
+if(!xyclRequireOnline())return;
 const version=dlVersion;
 const loader=dlLoaderId||'vanilla';
 if(!version)return;

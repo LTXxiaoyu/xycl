@@ -302,6 +302,12 @@ impl Launcher {
             }
             "clearCache" => json!(self.clear_cache()),
 
+            // ---------- 存档（地图） ----------
+            "listWorlds" => json!(self.json_list_worlds()),
+            "importWorld" => json!(self.json_import_world(arg_str(args, 0))),
+            "exportWorld" => json!(self.json_export_world(arg_str(args, 0))),
+            "deleteWorld" => json!(self.json_delete_world(arg_str(args, 0))),
+
             // ---------- 皮肤 ----------
             "listSkins" => json!(self.json_list_skins()),
             "deleteSkin" => json!(self.delete_skin(arg_str(args, 0))),
@@ -334,6 +340,7 @@ impl Launcher {
                 let normalized = normalize_server_addr(raw);
                 if let Ok(mut guard) = self.inner.lock() {
                     guard.pending_server = normalized.clone();
+                    if normalized.is_some() { guard.pending_world = None; }
                 }
                 json!(normalized.unwrap_or_default())
             }
@@ -342,6 +349,15 @@ impl Launcher {
                     guard.pending_server = None;
                 }
                 Value::Null
+            }
+            "selectWorld" => {
+                let raw = arg_str(args, 0);
+                let chosen = self.resolve_world_name(&raw);
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.pending_world = chosen.clone();
+                    if chosen.is_some() { guard.pending_server = None; }
+                }
+                json!(chosen.unwrap_or_default())
             }
             "roomStatus" => json!("{}"),
             "getLocalIp" => json!(self.local_ip()),
@@ -733,11 +749,17 @@ impl Launcher {
                 "name": name, "uuid": uuid, "type": "microsoft", "accessToken": access_token
             }),
         };
-        // 取走待连接的联机地址：一次启动后清空，后续单机启动不会误连上次的服务器。
-        let server = self.inner.lock().ok().and_then(|mut g| g.pending_server.take());
+        // 取走待连接地址与选中存档：一次启动后清空，后续启动不会误连上次的服务器/世界。
+        let (server, world) = self
+            .inner
+            .lock()
+            .ok()
+            .map(|mut g| (g.pending_server.take(), g.pending_world.take()))
+            .unwrap_or((None, None));
         let plan = json!({
             "version": version,
             "server": server,
+            "world": world,
             "gameDirectory": self.root.to_string_lossy(),
             "assetsDirectory": self.paths.assets.to_string_lossy(),
             "account": account_value,

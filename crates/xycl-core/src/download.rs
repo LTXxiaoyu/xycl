@@ -84,14 +84,14 @@ fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{}.part", name))
 }
 
-fn fetch_once(agent: &ureq::Agent, task: &DownloadTask, tmp: &Path) -> Result<()> {
+fn fetch_once(agent: &ureq::Agent, task: &DownloadTask, url: &str, tmp: &Path) -> Result<()> {
     if let Some(parent) = task.path.parent() {
         fs::create_dir_all(parent)?;
     }
     let resp = agent
-        .get(&task.url)
+        .get(url)
         .call()
-        .map_err(|e| Error::Download(format!("{}: {}", task.url, e)))?;
+        .map_err(|e| Error::Download(http::friendly_error(url, &e.to_string())))?;
     let mut reader = resp.into_reader();
     let mut file = fs::File::create(tmp)?;
     let mut hasher = Sha1::new();
@@ -100,7 +100,7 @@ fn fetch_once(agent: &ureq::Agent, task: &DownloadTask, tmp: &Path) -> Result<()
     loop {
         let n = reader
             .read(&mut buf)
-            .map_err(|e| Error::Download(format!("{}: {}", task.url, e)))?;
+            .map_err(|e| Error::Download(http::friendly_error(url, &e.to_string())))?;
         if n == 0 {
             break;
         }
@@ -114,7 +114,7 @@ fn fetch_once(agent: &ureq::Agent, task: &DownloadTask, tmp: &Path) -> Result<()
         if total != size {
             return Err(Error::Download(format!(
                 "{}: size mismatch, expected {} got {}",
-                task.url, size, total
+                url, size, total
             )));
         }
     }
@@ -123,18 +123,18 @@ fn fetch_once(agent: &ureq::Agent, task: &DownloadTask, tmp: &Path) -> Result<()
         if &got != want {
             return Err(Error::Download(format!(
                 "{}: sha1 mismatch, expected {} got {}",
-                task.url, want, got
+                url, want, got
             )));
         }
     }
     Ok(())
 }
 
-fn download_one(agent: &ureq::Agent, task: &DownloadTask) -> Result<()> {
+fn download_one(agent: &ureq::Agent, task: &DownloadTask, source: &str) -> Result<()> {
     let tmp = temp_path(&task.path);
     let mut last: Option<Error> = None;
-    for attempt in 0..4 {
-        if let Err(e) = fetch_once(agent, task, &tmp) {
+    for (attempt, url) in http::attempt_urls(&task.url, source).into_iter().enumerate() {
+        if let Err(e) = fetch_once(agent, task, &url, &tmp) {
             last = Some(e);
             let _ = fs::remove_file(&tmp);
             std::thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
@@ -155,10 +155,21 @@ pub fn download_all(
     workers: usize,
     progress: Option<&(dyn Fn(&DownloadEvent) + Sync)>,
 ) -> DownloadSummary {
+    download_all_with_source(tasks, workers, "official", progress)
+}
+
+/// 同 `download_all`，但按下载源设置自动切换加速地址并回退直连。
+pub fn download_all_with_source(
+    tasks: &[DownloadTask],
+    workers: usize,
+    source: &str,
+    progress: Option<&(dyn Fn(&DownloadEvent) + Sync)>,
+) -> DownloadSummary {
     let total = tasks.len();
     if total == 0 {
         return DownloadSummary::default();
     }
+    let source = source.to_string();
     let queue: Mutex<VecDeque<usize>> = Mutex::new((0..total).collect());
     let summary: Mutex<DownloadSummary> = Mutex::new(DownloadSummary::default());
     let done = AtomicUsize::new(0);
@@ -178,7 +189,7 @@ pub fn download_all(
                     let task = &tasks[idx];
                     let existed =
                         file_matches(&task.path, task.sha1.as_deref(), task.size);
-                    let result = if existed { Ok(()) } else { download_one(&agent, task) };
+                    let result = if existed { Ok(()) } else { download_one(&agent, task, &source) };
                     let (ok, error) = match result {
                         Ok(()) => (true, None),
                         Err(e) => (false, Some(e.to_string())),

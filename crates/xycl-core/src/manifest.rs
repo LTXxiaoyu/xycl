@@ -43,8 +43,16 @@ pub fn fetch_manifest(agent: &ureq::Agent) -> Result<VersionManifest> {
     http::fetch_json(agent, VERSION_MANIFEST_URL)
 }
 
+pub fn fetch_manifest_with_source(agent: &ureq::Agent, source: &str) -> Result<VersionManifest> {
+    http::fetch_json_with_source(agent, VERSION_MANIFEST_URL, source)
+}
+
 pub fn fetch_version_raw(agent: &ureq::Agent, url: &str) -> Result<String> {
     http::fetch_string(agent, url)
+}
+
+pub fn fetch_version_raw_with_source(agent: &ureq::Agent, url: &str, source: &str) -> Result<String> {
+    http::fetch_string_with_source(agent, url, source)
 }
 
 pub fn parse_version(raw: &str) -> Result<VersionJson> {

@@ -1,5 +1,5 @@
 use crate::assets::AssetIndex;
-use crate::download::{download_all, file_matches, DownloadEvent, DownloadSummary, DownloadTask};
+use crate::download::{download_all_with_source, file_matches, DownloadEvent, DownloadSummary, DownloadTask};
 use crate::error::{Error, Result};
 use crate::http;
 use crate::paths::{safe_relative_path, valid_component, GamePaths};
@@ -16,6 +16,8 @@ pub struct InstallOptions {
     pub include_libraries: bool,
     pub os: OsInfo,
     pub features: BTreeMap<String, bool>,
+    /// 下载源：official 直连 / bmclapi 国内镜像 / auto 自动切换。
+    pub source: String,
 }
 
 impl Default for InstallOptions {
@@ -26,6 +28,7 @@ impl Default for InstallOptions {
             include_libraries: true,
             os: OsInfo::host(),
             features: BTreeMap::new(),
+            source: "auto".to_string(),
         }
     }
 }
@@ -46,14 +49,15 @@ fn run_tasks(
     tasks: &[DownloadTask],
     workers: usize,
     phase: &str,
+    source: &str,
     progress: Option<InstallProgress<'_>>,
 ) -> DownloadSummary {
     match progress {
         Some(cb) => {
             let wrapped = |event: &DownloadEvent| cb(phase, event);
-            download_all(tasks, workers, Some(&wrapped))
+            download_all_with_source(tasks, workers, source, Some(&wrapped))
         }
-        None => download_all(tasks, workers, None),
+        None => download_all_with_source(tasks, workers, source, None),
     }
 }
 
@@ -121,7 +125,7 @@ pub fn install_from_raw(
                     sha1: asset_index.sha1.clone(),
                     size: asset_index.size,
                 };
-                let summary = download_all(&[index_task], 1, None);
+                let summary = download_all_with_source(&[index_task], 1, &opts.source, None);
                 if let Some((_, err)) = summary.failed.first() {
                     return Err(Error::Download(format!(
                         "asset index {}: {}",
@@ -137,7 +141,7 @@ pub fn install_from_raw(
         }
     }
 
-    let mut first = run_tasks(&tasks, opts.workers, "客户端与库", progress);
+    let mut first = run_tasks(&tasks, opts.workers, "客户端与库", &opts.source, progress);
     report.downloaded += first.downloaded;
     report.skipped += first.skipped;
     report.failed.extend(
@@ -148,7 +152,7 @@ pub fn install_from_raw(
     );
 
     if !asset_tasks.is_empty() {
-        let mut second = run_tasks(&asset_tasks, opts.workers, "资源文件", progress);
+        let mut second = run_tasks(&asset_tasks, opts.workers, "资源文件", &opts.source, progress);
         report.downloaded += second.downloaded;
         report.skipped += second.skipped;
         report.failed.extend(

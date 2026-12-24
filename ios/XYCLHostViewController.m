@@ -17,6 +17,7 @@ typedef NS_ENUM(NSInteger, XYCLPickMode) {
     XYCLPickShader,
     XYCLPickControls,
     XYCLPickMod,
+    XYCLPickWorld,
 };
 
 static void xycl_event_callback(void *user_data, const char *event_json);
@@ -417,6 +418,14 @@ static void xycl_event_callback(void *user_data, const char *event_json);
         [self openDocumentPicker:types mode:XYCLPickMod kind:@""];
         return;
     }
+    if ([method isEqualToString:@"importWorld"]) {
+        [self openDocumentPicker:@[UTTypeZIP] mode:XYCLPickWorld kind:@""];
+        return;
+    }
+    if ([method isEqualToString:@"exportWorld"]) {
+        [self exportWorld:(args.count > 0 ? [NSString stringWithFormat:@"%@", args[0]] : @"")];
+        return;
+    }
     // Unknown native methods fall through to Rust dispatch.
     NSString *raw = [self rustCallRaw:method args:args];
     if (raw.length) NSLog(@"[XYCL] native method %@ handled by core: %@", method, raw);
@@ -435,6 +444,7 @@ static void xycl_event_callback(void *user_data, const char *event_json);
         case XYCLPickShader: [self finishShaderPick:sourcePath]; break;
         case XYCLPickControls: [self finishControlsPick:sourcePath]; break;
         case XYCLPickMod: [self finishModPick:sourcePath]; break;
+        case XYCLPickWorld: [self finishWorldPick:sourcePath]; break;
         default: break;
     }
     if (scoped) [source stopAccessingSecurityScopedResource];
@@ -454,6 +464,8 @@ static void xycl_event_callback(void *user_data, const char *event_json);
             break;
         case XYCLPickControls:
             [self callJSFunction:@"xyOnControlLayoutPicked" args:@[@NO, @""]];
+            break;
+        case XYCLPickWorld:
             break;
         default: break;
     }
@@ -505,6 +517,53 @@ static void xycl_event_callback(void *user_data, const char *event_json);
 
 - (void)finishModPick:(NSString *)sourcePath {
     [self rustCall:@"importModPath" args:@[sourcePath ?: @""]];
+}
+
+#pragma mark - World import / export
+
+- (void)finishWorldPick:(NSString *)sourcePath {
+    NSString *dir = [self.documentsURL.path stringByAppendingPathComponent:@"imports"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *dst = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"world_%.0f.zip", [[NSDate date] timeIntervalSince1970] * 1000.0]];
+    [[NSFileManager defaultManager] removeItemAtPath:dst error:NULL];
+    NSError *err = nil;
+    if (![[NSFileManager defaultManager] copyItemAtPath:sourcePath toPath:dst error:&err]) {
+        NSString *msg = err.localizedDescription ?: @"复制文件失败";
+        [self callJSFunction:@"xyOnWorldImported" args:@[@NO, msg]];
+        return;
+    }
+    NSString *raw = [self rustCallRaw:@"importWorld" args:@[dst ?: @""]];
+    NSData *data = [raw dataUsingEncoding:NSUTF8StringEncoding];
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    BOOL ok = [parsed isKindOfClass:[NSDictionary class]] && [((NSDictionary *)parsed)[@"ok"] boolValue];
+    NSString *info = @"";
+    if ([parsed isKindOfClass:[NSDictionary class]]) {
+        id v = ok ? ((NSDictionary *)parsed)[@"name"] : ((NSDictionary *)parsed)[@"err"];
+        if ([v isKindOfClass:[NSString class]]) info = v;
+    }
+    [self callJSFunction:@"xyOnWorldImported" args:@[@(ok), info]];
+}
+
+- (void)exportWorld:(NSString *)name {
+    NSString *raw = [self rustCallRaw:@"exportWorld" args:@[name ?: @""]];
+    NSData *data = [raw dataUsingEncoding:NSUTF8StringEncoding];
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    BOOL ok = [parsed isKindOfClass:[NSDictionary class]] && [((NSDictionary *)parsed)[@"ok"] boolValue];
+    if (!ok) {
+        NSString *msg = [parsed isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)parsed)[@"err"] : @"导出失败";
+        [self callJSFunction:@"xyOnWorldExported" args:@[@NO, msg ?: @"导出失败"]];
+        return;
+    }
+    NSString *path = ((NSDictionary *)parsed)[@"path"] ?: @"";
+    [self callJSFunction:@"xyOnWorldExported" args:@[@YES, name ?: @""]];
+    NSURL *fileURL = [NSURL fileURLWithPath:path];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[fileURL] applicationActivities:nil];
+    if (share.popoverPresentationController) {
+        share.popoverPresentationController.sourceView = self.view;
+        share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    }
+    [self presentViewController:share animated:YES completion:nil];
 }
 
 #pragma mark - Export controls
@@ -579,8 +638,9 @@ completionHandler:(void (^)(NSString * _Nullable))completionHandler {
     if ([method isEqualToString:@"exportControls"] ||
         [method isEqualToString:@"pickBackground"] || [method isEqualToString:@"pickSkin"] ||
         [method isEqualToString:@"pickShaderPack"] || [method isEqualToString:@"pickControlLayout"] ||
-        [method isEqualToString:@"importMod"]) {
-        BOOL isExport = [method isEqualToString:@"exportControls"];
+        [method isEqualToString:@"importMod"] || [method isEqualToString:@"importWorld"] ||
+        [method isEqualToString:@"exportWorld"]) {
+        BOOL isExport = [method isEqualToString:@"exportControls"] || [method isEqualToString:@"exportWorld"];
         completionHandler(isExport ? [self jsonReply:nil] : [self jsonReply:@YES]);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self handleNativeCall:method args:args reply:YES];

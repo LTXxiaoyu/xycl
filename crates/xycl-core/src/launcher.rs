@@ -28,6 +28,8 @@ pub(crate) struct Inner {
     pub dev_unlocked: bool,
     /// 界面通过联机页输入的服务器地址，启动时写入启动请求。
     pub pending_server: Option<String>,
+    /// 界面在地图管理里选中的本地存档目录名，启动时写入启动请求。
+    pub pending_world: Option<String>,
 }
 
 impl Launcher {
@@ -53,7 +55,7 @@ impl Launcher {
             config_dir,
             paths,
             settings_path,
-            inner: Mutex::new(Inner { settings, dev_unlocked: false, pending_server: None }),
+            inner: Mutex::new(Inner { settings, dev_unlocked: false, pending_server: None, pending_world: None }),
             installing: AtomicBool::new(false),
             self_ref: OnceLock::new(),
         });

@@ -23,4 +23,5 @@ sha1 = "0.10"
 md-5 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 ureq = { version = "2.12", default-features = false, features = ["gzip", "json"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 xycl-engine = { path = "../xycl-engine" }

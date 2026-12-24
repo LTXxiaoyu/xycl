@@ -437,6 +437,155 @@ impl Launcher {
             }
         });
     }
+
+    // ---------- 存档（地图）管理 ----------
+    fn saves_dir(&self) -> PathBuf {
+        self.root.join("saves")
+    }
+
+    pub(crate) fn json_list_worlds(&self) -> String {
+        let saves = self.saves_dir();
+        let mut items: Vec<Value> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&saves) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() { continue; }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let level = path.join("level.dat");
+                let has_level = level.is_file();
+                let modified = fs::metadata(&level).or_else(|_| fs::metadata(&path)).ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64).unwrap_or(0);
+                items.push(json!({
+                    "name": name,
+                    "hasLevel": has_level,
+                    "size": dir_size(&path),
+                    "sizeText": format_size(dir_size(&path)),
+                    "time": modified as i64,
+                    "timeText": format_time(modified),
+                }));
+            }
+        }
+        items.sort_by(|a, b| b["time"].as_i64().unwrap_or(0).cmp(&a["time"].as_i64().unwrap_or(0)));
+        json!(items).to_string()
+    }
+
+    /// 导入 zip 地图：支持压缩包根目录直接是 level.dat，或外面包一层文件夹。
+    /// 返回 JSON `{ok, name}` 或 `{ok:false, err}`。
+    pub(crate) fn json_import_world(&self, zip_path: &str) -> String {
+        let fail = |msg: &str| json!({"ok": false, "err": msg}).to_string();
+        if zip_path.trim().is_empty() { return fail("未选择地图文件"); }
+        let file = match fs::File::open(zip_path) { Ok(f) => f, Err(e) => return fail(&format!("无法打开文件: {e}")) };
+        let mut archive = match zip::ZipArchive::new(file) { Ok(a) => a, Err(e) => return fail(&format!("不是有效的 zip 文件: {e}")) };
+        let mut names: Vec<String> = Vec::new();
+        for i in 0..archive.len() {
+            if let Ok(f) = archive.by_index(i) {
+                if !f.is_dir() { names.push(f.name().replace('\\', "/")); }
+            }
+        }
+        // 找到 xxx/level.dat 的最近根前缀（优先根目录 level.dat）。
+        let mut prefix: Option<String> = None;
+        for n in &names {
+            if n == "level.dat" { prefix = Some(String::new()); break; }
+            if let Some(pos) = n.find("level.dat") {
+                if pos == 0 || n[..pos].ends_with('/') {
+                    let p = n[..pos].to_string();
+                    if prefix.as_ref().map(|cur| p.len() < cur.len()).unwrap_or(true) { prefix = Some(p); }
+                }
+            }
+        }
+        let prefix = match prefix { Some(p) => p, None => return fail("压缩包里没有找到 level.dat（不是 Minecraft 地图）") };
+        let zip_name = Path::new(zip_path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "world.zip".into());
+        let base = zip_name.trim_end_matches(".zip").trim_end_matches(".ZIP").trim().to_string();
+        let mut world_name = sanitize_world_name(if base.is_empty() { "Imported" } else { &base });
+        let saves = self.saves_dir();
+        if let Err(e) = fs::create_dir_all(&saves) { return fail(&format!("无法创建 saves 目录: {e}")); }
+        if world_name.is_empty() { world_name = "Imported".to_string(); }
+        let mut target = saves.join(&world_name);
+        let mut n = 2;
+        while target.exists() {
+            world_name = format!("{}-{}", sanitize_world_name(if base.is_empty() { "Imported" } else { &base }), n);
+            target = saves.join(&world_name);
+            n += 1;
+        }
+        if let Err(e) = fs::create_dir_all(&target) { return fail(&format!("无法创建存档目录: {e}")); }
+        let mut extracted = 0usize;
+        for i in 0..archive.len() {
+            let mut f = match archive.by_index(i) { Ok(f) => f, Err(_) => continue };
+            let name = f.name().replace('\\', "/");
+            if name.starts_with('/') || name.contains("..") { continue; }
+            if !name.starts_with(&prefix) { continue; }
+            let rel = name[prefix.len()..].trim_start_matches('/');
+            if rel.is_empty() { continue; }
+            let out = target.join(rel);
+            if f.is_dir() { let _ = fs::create_dir_all(&out); continue; }
+            if let Some(parent) = out.parent() { let _ = fs::create_dir_all(parent); }
+            if let Ok(mut dst) = fs::File::create(&out) {
+                if std::io::copy(&mut f, &mut dst).is_ok() { extracted += 1; }
+            }
+        }
+        if extracted == 0 {
+            let _ = fs::remove_dir_all(&target);
+            return fail("压缩包里没有可解压的存档文件");
+        }
+        if !target.join("level.dat").is_file() {
+            let _ = fs::remove_dir_all(&target);
+            return fail("解压后缺少 level.dat");
+        }
+        json!({"ok": true, "name": world_name, "files": extracted}).to_string()
+    }
+
+    /// 导出 saves/<name> 到 config_dir/exports/<name>.zip；返回 `{ok, path}`。
+    pub(crate) fn json_export_world(&self, name: &str) -> String {
+        let fail = |msg: &str| json!({"ok": false, "err": msg}).to_string();
+        let clean = sanitize_world_name(name);
+        if clean.is_empty() { return fail("存档名无效"); }
+        let src = self.saves_dir().join(&clean);
+        if !src.is_dir() { return fail("存档不存在"); }
+        let dir = self.config_dir.join("exports");
+        if let Err(e) = fs::create_dir_all(&dir) { return fail(&format!("无法创建导出目录: {e}")); }
+        let out_path = dir.join(format!("{}.zip", clean));
+        let _ = fs::remove_file(&out_path);
+        let file = match fs::File::create(&out_path) { Ok(f) => f, Err(e) => return fail(&format!("无法写入导出文件: {e}")) };
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut files: Vec<PathBuf> = Vec::new();
+        collect_files(&src, &mut files);
+        for path in files {
+            let rel = match path.strip_prefix(&src) { Ok(r) => r.to_string_lossy().replace('\\', "/"), Err(_) => continue };
+            if zw.start_file(rel, opts).is_err() { continue; }
+            if let Ok(data) = fs::read(&path) { let _ = std::io::Write::write_all(&mut zw, &data); }
+        }
+        if let Err(e) = zw.finish() { return fail(&format!("写入 zip 失败: {e}")); }
+        json!({"ok": true, "path": out_path.to_string_lossy().to_string()}).to_string()
+    }
+
+    pub(crate) fn json_delete_world(&self, name: &str) -> String {
+        let clean = sanitize_world_name(name);
+        if clean.is_empty() { return json!({"ok": false, "err": "存档名无效"}).to_string(); }
+        let target = self.saves_dir().join(&clean);
+        if !target.is_dir() { return json!({"ok": false, "err": "存档不存在"}).to_string(); }
+        match fs::remove_dir_all(&target) {
+            Ok(_) => json!({"ok": true}).to_string(),
+            Err(e) => json!({"ok": false, "err": format!("删除失败: {e}")}).to_string(),
+        }
+    }
+    /// 校验并规范化地图管理里选择的存档名；只有包含 level.dat 的存档才会被接受。
+    pub(crate) fn resolve_world_name(&self, name: &str) -> Option<String> {
+        let clean = sanitize_world_name(name);
+        if clean.is_empty() { return None; }
+        if self.saves_dir().join(&clean).join("level.dat").is_file() { Some(clean) } else { None }
+    }
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() { collect_files(&path, out); } else { out.push(path); }
+        }
+    }
 }
 
 fn log_entry(root: &Path, path: &Path, kind: &str) -> Option<Value> {
@@ -526,6 +675,18 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
+fn sanitize_world_name(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return String::new();
+    }
+    let out: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '(' | ')'))
+        .collect();
+    out.trim().trim_matches('.').to_string()
+}
+
 fn sanitize_layout_name(name: &str) -> String {
     let name = name.trim();
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
@@ -582,4 +743,55 @@ fn default_control_body() -> Value {
             { "i": 1, "x": 0.55, "y": 0.03, "width": 0.22, "height": 0.35, "name": "视角" },
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn world_import_export_list_and_delete() {
+        let base = std::env::temp_dir().join("xycl-worlds-test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let launcher = Launcher::open(base.join("game"), base.join("config")).unwrap();
+        let src = base.join("MyWorld.zip");
+        make_zip(&src, &[("MyWorld/level.dat", b"level"), ("MyWorld/region/r.0.0.mca", b"region")]);
+        let imported: Value = serde_json::from_str(&launcher.json_import_world(src.to_str().unwrap())).unwrap();
+        assert_eq!(imported["ok"], json!(true));
+        assert_eq!(imported["name"], json!("MyWorld"));
+        let saves = base.join("game").join("saves");
+        assert!(saves.join("MyWorld").join("level.dat").is_file());
+        assert!(saves.join("MyWorld").join("region").join("r.0.0.mca").is_file());
+        let again: Value = serde_json::from_str(&launcher.json_import_world(src.to_str().unwrap())).unwrap();
+        assert_eq!(again["name"], json!("MyWorld-2"));
+        let listed: Value = serde_json::from_str(&launcher.json_list_worlds()).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+        let exported: Value = serde_json::from_str(&launcher.json_export_world("MyWorld")).unwrap();
+        assert_eq!(exported["ok"], json!(true));
+        let out_zip = PathBuf::from(exported["path"].as_str().unwrap());
+        let mut za = zip::ZipArchive::new(fs::File::open(&out_zip).unwrap()).unwrap();
+        assert!(za.by_name("level.dat").is_ok());
+        assert!(za.by_name("region/r.0.0.mca").is_ok());
+        let deleted: Value = serde_json::from_str(&launcher.json_delete_world("MyWorld")).unwrap();
+        assert_eq!(deleted["ok"], json!(true));
+        assert!(!saves.join("MyWorld").exists());
+        let bad = base.join("bad.zip");
+        make_zip(&bad, &[("readme.txt", b"x")]);
+        let failed: Value = serde_json::from_str(&launcher.json_import_world(bad.to_str().unwrap())).unwrap();
+        assert_eq!(failed["ok"], json!(false));
+        let _ = fs::remove_dir_all(&base);
+    }
 }

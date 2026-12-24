@@ -372,6 +372,7 @@ struct LaunchRequest {
     access_token: Option<String>,
     uuid: Option<String>,
     account_type: String,
+    world: Option<String>,
 }
 
 fn parse_request(request_path: &str) -> Result<LaunchRequest, String> {
@@ -410,7 +411,12 @@ fn parse_request(request_path: &str) -> Result<LaunchRequest, String> {
     let account_type = field("type").unwrap_or_default();
     let access_token = field("accessToken");
     let uuid = field("uuid");
-    Ok(LaunchRequest { username, server, version, game_dir, access_token, uuid, account_type })
+    let world = value
+        .get("world")
+        .and_then(|w| w.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    Ok(LaunchRequest { username, server, version, game_dir, access_token, uuid, account_type, world })
 }
 
 #[cfg(feature = "online")]
@@ -446,11 +452,35 @@ fn join_callback(_request: &LaunchRequest) -> Option<Box<dyn Fn(&str) -> std::re
     None
 }
 
+static GAME_LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+fn open_game_log(game_dir: &str) {
+    let path = std::path::Path::new(game_dir).join("latestlog.txt");
+    let file = std::fs::File::create(&path).ok();
+    if let Ok(mut guard) = GAME_LOG.lock() {
+        *guard = file;
+    }
+}
+
+fn log_line(msg: &str) {
+    eprintln!("[xycl] {msg}");
+    if let Ok(mut guard) = GAME_LOG.lock() {
+        if let Some(file) = guard.as_mut() {
+            use std::io::Write;
+            let _ = writeln!(file, "[XYCL] {msg}");
+            let _ = file.flush();
+        }
+    }
+}
+
 fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Result<(), String> {
     let LaunchRequest { username, server, version, game_dir, .. } = &request;
     let (username, server, version, game_dir) = (username.clone(), server.clone(), version.clone(), game_dir.clone());
+    open_game_log(&game_dir);
+    log_line(&format!("XYCL native client starting: version={version} user={username} server={}", if server.is_empty() { "<single-player>" } else { &server }));
     let jar_path = std::path::Path::new(&game_dir).join("versions").join(&version).join(format!("{version}.jar"));
     if !jar_path.is_file() {
+        log_line(&format!("missing client resources: {}", jar_path.display()));
         return Err(format!("缺少客户端资源: {}", jar_path.display()));
     }
     let assets = Assets::open(&jar_path)?;
@@ -480,6 +510,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     ))
     .map_err(|e| format!("创建设备失败: {e}"))?;
     let gpu = Gpu { device, queue, adapter_info };
+    log_line(&format!("gpu adapter: {}", gpu.adapter_info));
     let mut config = surface
         .get_default_config(&adapter, width.max(1), height.max(1))
         .ok_or_else(|| "当前设备不支持该表面配置".to_string())?;
@@ -505,13 +536,15 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
 
     let solid_states = models.collision_table();
     if server.is_empty() {
-        return run_local_loop(&game_dir, &mut models, &atlas, &entity_atlas, &icon_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states);
+        return run_local_loop(&game_dir, request.world.as_deref(), &mut models, &atlas, &entity_atlas, &icon_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states);
     }
     let join = join_callback(&request);
+    log_line(&format!("connecting to {server}"));
     let mut client = GameClient::connect_with_join(&server, &username, Duration::from_secs(15), join)
         .map_err(|e| format!("连接服务器 {server} 失败: {e}"))?;
     client.set_solid_states(solid_states);
     status_with(|s| s.connected = true);
+    log_line(&format!("connected to {server}; world dimension={:?}", client.dimension()));
 
     let (mut yaw, mut pitch) = client.look();
     let mut last_chunk_count = u64::MAX;
@@ -537,6 +570,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         let frame_dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.1);
         last_frame = frame_start;
         if let Err(e) = client.run_for(Duration::from_millis(12)) {
+            log_line(&format!("connection lost: {e}"));
             return Err(format!("连接中断: {e}"));
         }
         client.smooth_entities(frame_dt);
@@ -606,6 +640,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         if count != last_chunk_count {
             last_chunk_count = count;
             last_change = Instant::now();
+            if count == 1 || count % 16 == 0 {
+                log_line(&format!("chunks received: {count}"));
+            }
         }
         let block_updates = client.block_updates();
         if block_updates != last_block_updates {
@@ -816,10 +853,130 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
 }
 
 
+/// Convert a chunk read from a Java Anvil region file into a client chunk.
+fn java_chunk_to_world(
+    jc: &xycl_game::anvil::JavaChunk,
+    table: &xycl_render::blockstate::BlockStateTable,
+) -> Result<xycl_game::world::Chunk, String> {
+    use xycl_game::world::{Chunk, ChunkSection, PalettedContainer, DEFAULT_SECTIONS};
+    let empty = |v: i32| PalettedContainer { bits: 0, palette: vec![v], data: Vec::new() };
+    let mut sections: Vec<ChunkSection> = (0..DEFAULT_SECTIONS)
+        .map(|_| ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: empty(0), biomes: empty(-1) })
+        .collect();
+    for js in &jc.sections {
+        let si = js.y + 4;
+        if si < 0 || si as usize >= DEFAULT_SECTIONS { continue; }
+        let mut palette_states: Vec<i32> = Vec::with_capacity(js.palette.len());
+        for block in &js.palette {
+            let props: Vec<(&str, &str)> = block.props.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let state = table
+                .find_state(&block.name, &props)
+                .or_else(|| table.find_state(&block.name, &[]))
+                .unwrap_or(0);
+            palette_states.push(state as i32);
+        }
+        let mut values = vec![0i32; 4096];
+        let mut non_empty = 0u16;
+        let mut fluid = 0u16;
+        for (i, v) in values.iter_mut().enumerate() {
+            let idx = js.values.get(i).copied().unwrap_or(0) as usize;
+            let state = palette_states.get(idx).copied().unwrap_or(0);
+            *v = state;
+            if state != 0 { non_empty = non_empty.saturating_add(1); }
+            if let Some(name) = table.block_name(state as u32) {
+                if name == "minecraft:water" || name == "minecraft:lava" { fluid = fluid.saturating_add(1); }
+            }
+        }
+        sections[si as usize] = ChunkSection {
+            non_empty_blocks: non_empty,
+            fluid_count: fluid,
+            states: PalettedContainer::from_values(&values),
+            biomes: empty(-1),
+        };
+    }
+    // Column height of the highest sky-blocking block, used for an approximate sky-light column.
+    let air_name = "minecraft:air";
+    let mut top = [-65i32; 256];
+    for (si, section) in sections.iter().enumerate() {
+        if section.non_empty_blocks == 0 { continue; }
+        for i in 0..4096usize {
+            let state = section.states.value(i);
+            if state == 0 { continue; }
+            let Some(name) = table.block_name(state as u32) else { continue };
+            if name == air_name || name.ends_with(":leaves") || name == "minecraft:water" { continue; }
+            let ly = i >> 8;
+            let col = i & 255;
+            let wy = -64 + si as i32 * 16 + ly as i32;
+            if wy > top[col] { top[col] = wy; }
+        }
+    }
+    let mut sky_light: Vec<Option<Vec<u8>>> = Vec::with_capacity(DEFAULT_SECTIONS);
+    for si in 0..DEFAULT_SECTIONS {
+        let base = -64 + si as i32 * 16;
+        let mut any_dark = false;
+        for col in 0..256usize {
+            if top[col] >= base { any_dark = true; break; }
+        }
+        if !any_dark { sky_light.push(None); continue; }
+        let mut data = vec![0u8; 2048];
+        for col in 0..256usize {
+            for ly in 0..16usize {
+                let wy = base + ly as i32;
+                if wy > top[col] {
+                    let idx = (ly << 8) | ((col & 15) << 4) | (col >> 4);
+                    data[idx >> 1] |= 15 << ((idx & 1) * 4);
+                }
+            }
+        }
+        sky_light.push(Some(data));
+    }
+    Ok(Chunk {
+        x: jc.x,
+        z: jc.z,
+        heightmaps: std::collections::HashMap::new(),
+        sections,
+        block_entities: Vec::new(),
+        light: None,
+        sky_light,
+        block_light: Vec::new(),
+    })
+}
+
+/// Insert Java chunks within `radius` of `center` and drop chunks beyond `radius + 1`.
+fn stream_java_world(
+    world: &mut xycl_game::world::World,
+    save: &xycl_game::anvil::JavaSave,
+    table: &xycl_render::blockstate::BlockStateTable,
+    center: (i32, i32),
+    radius: i32,
+) -> Result<bool, String> {
+    let mut changed = false;
+    for dcx in -radius..=radius {
+        for dcz in -radius..=radius {
+            let key = (center.0 + dcx, center.1 + dcz);
+            if world.chunks.contains_key(&key) { continue; }
+            if let Some(jc) = save.chunks.get(&key) {
+                let chunk = java_chunk_to_world(jc, table)?;
+                world.insert_chunk(chunk);
+                changed = true;
+            }
+        }
+    }
+    let far: Vec<(i32, i32)> = world
+        .chunks
+        .keys()
+        .copied()
+        .filter(|k| (k.0 - center.0).abs() > radius + 1 || (k.1 - center.1).abs() > radius + 1)
+        .collect();
+    for (cx, cz) in far { world.forget(cx, cz); changed = true; }
+    world.center = Some(center);
+    Ok(changed)
+}
 /// 单机模式：本地生成地形、玩家物理与挖掘/放置，不依赖服务器。
 #[allow(clippy::too_many_arguments)]
 fn run_local_loop(
     game_dir: &str,
+    world_name: Option<&str>,
     models: &mut BlockModels,
     atlas: &Atlas,
     entity_atlas: &xycl_render::entity::EntityAtlas,
@@ -834,6 +991,7 @@ fn run_local_loop(
     use xycl_game::local::{ensure_around, raycast, LocalWorld, TerrainIds};
     use xycl_game::Player;
     use xycl_render::blockstate::BlockStateTable;
+    log_line("starting single-player world");
     let table = BlockStateTable::load();
     let pick = |name: &str| table.find_state(name, &[]).ok_or_else(|| format!("客户端缺少方块状态 {name}"));
     let ids = TerrainIds {
@@ -859,7 +1017,19 @@ fn run_local_loop(
         ("minecraft:glass".to_string(), pick("minecraft:glass")?),
     ]);
     let mut local_held = 0i32;
-    let save_path = local_save_path(game_dir);
+    let saves_root = std::path::Path::new(game_dir).join("saves");
+    let java_save = match world_name {
+        Some(name) => {
+            let dir = saves_root.join(name);
+            log_line(&format!("loading Java world {} from {}", name, dir.display()));
+            Some(xycl_game::anvil::JavaSave::load(&dir).map_err(|e| format!("读取存档 {name} 失败: {e}"))?)
+        }
+        None => None,
+    };
+    let save_path = match (world_name, &java_save) {
+        (Some(name), Some(_)) => saves_root.join(name).join("xycl_edits.json"),
+        _ => local_save_path(game_dir),
+    };
     let save = std::fs::read_to_string(&save_path)
         .ok()
         .and_then(|t| serde_json::from_str::<LocalSave>(&t).ok())
@@ -873,15 +1043,21 @@ fn run_local_loop(
         }
     }
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
-    let local = LocalWorld::new(ids, 2);
-    let spawn = local.spawn_point();
-    let mut world = local.world;
+    let (mut world, spawn) = match &java_save {
+        Some(java) => (xycl_game::world::World::default(), java.spawn),
+        None => {
+            let local = LocalWorld::new(ids, 2);
+            let spawn = local.spawn_point();
+            (local.world, spawn)
+        }
+    };
     // Spawn a handful of passive mobs around the spawn point that wander on the terrain.
     let mob_kinds: Vec<i32> = xycl_game::mobs::MOB_IDS
         .iter()
         .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
         .collect();
-    let mut local_mobs = xycl_game::mobs::LocalMobs::spawn(spawn, &mob_kinds, 14, 0x5EED_1234_ABCD_9876);
+    let mob_count = if java_save.is_some() { 0 } else { 14 };
+    let mut local_mobs = xycl_game::mobs::LocalMobs::spawn(spawn, &mob_kinds, mob_count, 0x5EED_1234_ABCD_9876);
     let mut player = Player::new(spawn, 0.0, 0.0);
     if save.player[0] != 0.0 || save.player[1] != 0.0 || save.player[2] != 0.0 {
         player.position = [save.player[0], save.player[1], save.player[2]];
@@ -889,7 +1065,11 @@ fn run_local_loop(
         player.pitch = save.player[4] as f32;
     }
     let start_center = ((player.position[0].floor() as i32) >> 4, (player.position[2].floor() as i32) >> 4);
-    ensure_around(&mut world, &ids, start_center, 2);
+    if let Some(java) = &java_save {
+        stream_java_world(&mut world, java, &table, start_center, 2)?;
+    } else {
+        ensure_around(&mut world, &ids, start_center, 2);
+    }
     apply_save_edits(&mut world, &edits);
     let chunks_total = world.chunks.len() as u64;
     let (mut yaw, mut pitch) = (player.yaw, player.pitch);
@@ -918,7 +1098,11 @@ fn run_local_loop(
         if last_recenter.elapsed() >= Duration::from_millis(500) {
             last_recenter = Instant::now();
             let center = ((player.position[0].floor() as i32) >> 4, (player.position[2].floor() as i32) >> 4);
-            if ensure_around(&mut world, &ids, center, 2) {
+            let streamed = match &java_save {
+                Some(java) => stream_java_world(&mut world, java, &table, center, 2)?,
+                None => ensure_around(&mut world, &ids, center, 2),
+            };
+            if streamed {
                 apply_save_edits(&mut world, &edits);
                 chunks_total = world.chunks.len() as u64;
             }
@@ -1196,9 +1380,9 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     let spawned = std::thread::Builder::new().name("xycl-game".into()).spawn(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_game(layer, width, height, request)));
         match outcome {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => set_error(e),
-            Err(payload) => set_error(format!("引擎线程崩溃: {}", panic_message(&payload))),
+            Ok(Ok(())) => log_line("game loop exited"),
+            Ok(Err(e)) => { log_line(&format!("game stopped with error: {e}")); set_error(e); }
+            Err(payload) => { let msg = format!("引擎线程崩溃: {}", panic_message(&payload)); log_line(&msg); set_error(msg); }
         }
         RUNNING.store(false, Ordering::SeqCst);
         ACTIVE.store(false, Ordering::SeqCst);
@@ -1390,6 +1574,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn java_chunk_converts_into_world_chunk() {
+        use xycl_game::anvil::{JavaBlock, JavaChunk, JavaSection};
+        let table = xycl_render::blockstate::BlockStateTable::load();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap() as i32;
+        let grass = table.find_state("minecraft:grass_block", &[("snowy", "false")]).unwrap() as i32;
+        let mut values = vec![0u16; 4096];
+        for (i, v) in values.iter_mut().enumerate() {
+            *v = if i >> 8 == 15 { 1 } else { 0 };
+        }
+        let jc = JavaChunk {
+            x: 3,
+            z: -2,
+            sections: vec![JavaSection {
+                y: 4,
+                palette: vec![
+                    JavaBlock { name: "minecraft:stone".into(), props: vec![] },
+                    JavaBlock { name: "minecraft:grass_block".into(), props: vec![("snowy".into(), "false".into())] },
+                ],
+                values,
+            }],
+        };
+        let chunk = java_chunk_to_world(&jc, table).unwrap();
+        assert_eq!((chunk.x, chunk.z), (3, -2));
+        assert_eq!(chunk.sections.len(), 24);
+        assert_eq!(chunk.sections[8].states.value(0), stone);
+        assert_eq!(chunk.sections[8].states.value(15 << 8), grass);
+        let mut world = xycl_game::world::World::default();
+        world.insert_chunk(chunk);
+        assert_eq!(world.block_state(3 * 16, 79, -2 * 16), grass as u32);
+        assert_eq!(world.light_at(3 * 16, 79, -2 * 16), (0, 0));
+        assert_eq!(world.light_at(3 * 16, 80, -2 * 16), (15, 0));
+    }
     #[test]
     fn local_inventory_pickup_place_merge_and_quick_move() {
         let mut inv = LocalInventory::new(&[("minecraft:dirt".to_string(), 10)]);
