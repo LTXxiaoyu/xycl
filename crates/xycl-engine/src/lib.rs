@@ -392,6 +392,7 @@ fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, 
 }
 
 #[cfg_attr(not(any(target_os = "ios", target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy)]
 struct Layer(*mut c_void);
 unsafe impl Send for Layer {}
 
@@ -408,6 +409,7 @@ unsafe fn create_metal_surface(_instance: &wgpu::Instance, _layer: Layer) -> Res
 }
 
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
+#[derive(Clone)]
 struct LaunchRequest {
     username: String,
     server: String,
@@ -417,6 +419,15 @@ struct LaunchRequest {
     uuid: Option<String>,
     account_type: String,
     world: Option<String>,
+}
+
+/// Build the `host:port` connect address for a server Transfer request.
+fn transfer_address(host: &str, port: i32) -> Option<String> {
+    let host = host.trim();
+    if host.is_empty() || !(1..=65535).contains(&port) {
+        return None;
+    }
+    Some(if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") })
 }
 
 fn parse_request(request_path: &str) -> Result<LaunchRequest, String> {
@@ -715,7 +726,13 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         let frame_start = Instant::now();
         let frame_dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.1);
         last_frame = frame_start;
-        if let Err(e) = client.run_for(Duration::from_millis(12)) {
+        let poll_result = client.run_for(Duration::from_millis(12));
+        if let Some(target) = client.take_transfer() {
+            let _ = &target.properties;
+            log_line(&format!("server requested transfer to {}:{}", target.host, target.port));
+            return Err(format!("XYCL_TRANSFER {} {}", target.host, target.port));
+        }
+        if let Err(e) = poll_result {
             log_line(&format!("connection lost: {e}"));
             return Err(format!("连接中断: {e}"));
         }
@@ -1941,7 +1958,28 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
     let spawned = std::thread::Builder::new().name("xycl-game".into()).spawn(move || {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_game(layer, width, height, request)));
+        let mut current = request;
+        let outcome = loop {
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_game(layer, width, height, current.clone())));
+            match attempt {
+                // The server asked us to reconnect elsewhere (Transfer packet): keep the same
+                // session and engine thread, just point the connect address at the new host.
+                Ok(Err(e)) if e.starts_with("XYCL_TRANSFER ") => {
+                    let mut parts = e.split_whitespace();
+                    let _ = parts.next();
+                    let host = parts.next().unwrap_or("");
+                    let port: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(25565);
+                    let Some(addr) = transfer_address(host, port) else {
+                        break Ok(Err("服务器转移地址无效".to_string()));
+                    };
+                    log_line(&format!("transferring to {addr}"));
+                    current.server = addr;
+                    status_with(|s| { s.connected = false; s.chunks = 0; s.meshed = 0; s.error = None; });
+                    continue;
+                }
+                other => break other,
+            }
+        };
         match outcome {
             Ok(Ok(())) => log_line("game loop exited"),
             Ok(Err(e)) => { log_line(&format!("game stopped with error: {e}")); set_error(e); }
@@ -2167,6 +2205,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn transfer_address_handles_ipv6_and_rejects_bad_port() {
+        assert_eq!(transfer_address("play.example.org", 25566).as_deref(), Some("play.example.org:25566"));
+        assert_eq!(transfer_address(" 2001:db8::1 ", 25565).as_deref(), Some("[2001:db8::1]:25565"));
+        assert_eq!(transfer_address("", 25565), None);
+        assert_eq!(transfer_address("host", 0), None);
+        assert_eq!(transfer_address("host", 70000), None);
+    }
 
     #[test]
     fn local_save_edits_replace_and_append() {

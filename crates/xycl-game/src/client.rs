@@ -77,6 +77,7 @@ const CB_PLAY_SET_TITLES_ANIMATION: i32 = 118;
 const CB_PLAY_SWING_ANIMATION: i32 = 124;
 const CB_PLAY_PROJECTILE_POWER: i32 = 139;
 const CB_PLAY_DAMAGE_EVENT: i32 = 26;
+const CB_PLAY_TRANSFER: i32 = 133;
 const CB_PLAY_SET_PLAYER_TEAM: i32 = 112;
 const CB_PLAY_TAKE_ITEM_ENTITY: i32 = 128;
 const CB_PLAY_MERCHANT_OFFERS: i32 = 54;
@@ -384,6 +385,16 @@ pub struct GameClient {
     waypoints: std::collections::HashMap<String, Waypoint>,
     /// World border state from InitializeBorder / SetBorder* packets.
     world_border: WorldBorder,
+    /// Server-requested transfer to another host (ClientboundTransferPacket).
+    transfer: Option<TransferTarget>,
+}
+
+/// Where the server asked the client to reconnect (Transfer packet).
+#[derive(Clone, Debug)]
+pub struct TransferTarget {
+    pub host: String,
+    pub port: i32,
+    pub properties: Vec<(String, String)>,
 }
 
 /// Client-side world border (center, size, lerp and warning settings).
@@ -443,6 +454,23 @@ pub struct Waypoint {
 
 /// Decodes a ClientboundTrackedWaypointPacket payload (operation + TrackedWaypoint)
 /// into (operation, identifier key, waypoint).
+/// ClientboundTransferPacket: host (UTF), port (VarInt), properties map<string,string>.
+fn decode_transfer(r: &mut Reader<'_>) -> Result<TransferTarget> {
+    let host = r.read_utf(32767)?;
+    let port = r.read_varint()?;
+    let count = r.read_varint()?;
+    if !(0..=256).contains(&count) {
+        return Err(Error::Protocol(format!("bad transfer property count {count}")));
+    }
+    let mut properties = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let k = r.read_utf(32767)?;
+        let v = r.read_utf(32767)?;
+        properties.push((k, v));
+    }
+    Ok(TransferTarget { host, port, properties })
+}
+
 fn decode_waypoint(r: &mut Reader<'_>) -> Result<(u8, String, Waypoint)> {
     let op = r.read_u8()?;
     let id = if r.read_bool()? {
@@ -593,6 +621,7 @@ impl GameClient {
         server_links: Vec::new(),
             waypoints: std::collections::HashMap::new(),
             world_border: WorldBorder::default(),
+        transfer: None,
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -708,6 +737,9 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn server_links(&self) -> &[(String, String)] { &self.server_links }
     pub fn waypoints(&self) -> &std::collections::HashMap<String, Waypoint> { &self.waypoints }
     pub fn world_border(&self) -> &WorldBorder { &self.world_border }
+
+    /// Take a pending server transfer request, if one arrived.
+    pub fn take_transfer(&mut self) -> Option<TransferTarget> { self.transfer.take() }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -2090,6 +2122,12 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
             }
             CB_PLAY_SET_BORDER_WARNING_DELAY => { self.world_border.warning_time = r.read_varint()?; Ok(()) }
             CB_PLAY_SET_BORDER_WARNING_DISTANCE => { self.world_border.warning_blocks = r.read_varint()?; Ok(()) }
+            CB_PLAY_TRANSFER => {
+                let target = decode_transfer(r)?;
+                self.log(&format!("server requested transfer to {}:{} ({} properties)", target.host, target.port, target.properties.len()));
+                self.transfer = Some(target);
+                Ok(())
+            }
             CB_PLAY_COOKIE_REQUEST => {
                 let key = r.read_utf(32767)?;
                 let mut w = Writer::new(); w.utf(&key); w.bool(false);
@@ -2515,6 +2553,33 @@ mod tests {
         assert!(required);
         assert_eq!(prompt.as_deref(), Some("Pack"));
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn transfer_packet_decodes_host_port_and_properties() {
+        let mut w = Writer::new();
+        w.utf("lobby.example.net");
+        w.varint(25577);
+        w.varint(2);
+        w.utf("key");
+        w.utf("value");
+        w.utf("bungeecord");
+        w.utf("true");
+        let buf = w.into_vec();
+        let target = decode_transfer(&mut Reader::new(&buf)).unwrap();
+        assert_eq!(target.host, "lobby.example.net");
+        assert_eq!(target.port, 25577);
+        assert_eq!(target.properties, vec![("key".to_string(), "value".to_string()), ("bungeecord".to_string(), "true".to_string())]);
+    }
+
+    #[test]
+    fn transfer_packet_rejects_absurd_property_count() {
+        let mut w = Writer::new();
+        w.utf("h");
+        w.varint(1);
+        w.varint(100000);
+        let buf = w.into_vec();
+        assert!(decode_transfer(&mut Reader::new(&buf)).is_err());
     }
 
     #[test]
