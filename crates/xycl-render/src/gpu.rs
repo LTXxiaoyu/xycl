@@ -179,6 +179,7 @@ pub struct WorldRenderer {
     bind_group: wgpu::BindGroup,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    atlas_texture: wgpu::Texture,
     entity_bind_group: Option<wgpu::BindGroup>,
     uniform_buffer: wgpu::Buffer,
     opaque: Option<(wgpu::Buffer, u32)>,
@@ -603,6 +604,7 @@ impl WorldRenderer {
             bind_group,
             bind_group_layout,
             sampler,
+            atlas_texture,
             entity_bind_group: None,
             uniform_buffer,
             opaque: None,
@@ -732,6 +734,26 @@ impl WorldRenderer {
     }
 
     /// Upload the 64x64-cell entity skin atlas; entity vertices then sample this texture.
+    /// Replace the block texture atlas pixels (e.g. after applying a server resource pack).
+    /// UV cell assignment is unchanged, so existing meshes stay valid.
+    pub fn update_atlas(&mut self, gpu: &Gpu, atlas: &Atlas) {
+        gpu.queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &self.atlas_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &atlas.pixels,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(ATLAS_SIZE * 4),
+                rows_per_image: Some(ATLAS_SIZE),
+            },
+            wgpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_SIZE, depth_or_array_layers: 1 },
+        );
+    }
+
     pub fn set_entity_atlas(&mut self, gpu: &Gpu, atlas: &crate::entity::EntityAtlas) {
         let device = &gpu.device;
         let texture = device.create_texture(&wgpu::TextureDescriptor {

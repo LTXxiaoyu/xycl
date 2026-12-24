@@ -276,6 +276,8 @@ pub struct GameClient {
     /// Chest lid openness per block position, 0..1, smoothed toward `chest_targets`.
     chest_open: std::collections::HashMap<[i32; 3], f32>,
     chest_targets: std::collections::HashMap<[i32; 3], bool>,
+    /// Server resource packs pushed since the last poll: (id hex, url, sha1 hash).
+    pending_resource_packs: Vec<([u8; 16], String, String)>,
     particles: crate::particles::ParticleSystem,
     /// Sound events received from the server, in arrival order.
     sounds: VecDeque<SoundEvent>,
@@ -379,6 +381,7 @@ impl GameClient {
             block_destroying: std::collections::HashMap::new(),
             chest_open: std::collections::HashMap::new(),
             chest_targets: std::collections::HashMap::new(),
+        pending_resource_packs: Vec::new(),
             death_message: None,
             abilities: Abilities::default(),
             game_mode: 0,
@@ -560,6 +563,11 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     }
 
     /// Select a hotbar slot (0..=8) by sending `ServerboundSetCarriedItem`.
+    /// Take server resource pack pushes received since the last call.
+    pub fn take_resource_packs(&mut self) -> Vec<([u8; 16], String, String)> {
+        std::mem::take(&mut self.pending_resource_packs)
+    }
+
     pub fn select_hotbar(&mut self, slot: i32) -> Result<()> {
         if self.state != State::Play {
             return Err(Error::Protocol("hotbar selection can only be sent in play state".into()));
@@ -1113,6 +1121,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     fn handle_resource_pack_push(&mut self, r: &mut Reader<'_>, response_id: i32) -> Result<()> {
         let (id, url, hash, required, prompt) = parse_resource_pack_push(r)?;
         self.log(&format!("resource pack push url={url} hash={hash} required={required} prompt={prompt:?}"));
+        self.pending_resource_packs.push((id, url.clone(), hash.clone()));
         let mut w = Writer::new();
         w.bytes(&id);
         w.varint(3); // ACCEPTED
@@ -1126,6 +1135,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     fn handle_resource_pack_pop(&mut self, r: &mut Reader<'_>) -> Result<()> {
         let has_id = r.read_bool()?;
         if has_id { let _ = r.read_uuid()?; }
+        if !has_id { self.pending_resource_packs.clear(); }
         self.log(&format!("resource pack pop all={}", !has_id));
         Ok(())
     }

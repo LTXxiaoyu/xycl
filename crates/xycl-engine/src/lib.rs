@@ -483,6 +483,83 @@ fn log_line(msg: &str) {
     }
 }
 
+#[cfg(feature = "online")]
+fn download_server_pack(game_dir: &str, id: &[u8; 16], url: &str) -> Result<std::path::PathBuf, String> {
+    use std::io::Read;
+    if url.is_empty() { return Err("empty resource pack url".into()); }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(format!("unsupported resource pack url: {url}"));
+    }
+    let dir = std::path::Path::new(game_dir).join("resourcepacks");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create resourcepacks dir: {e}"))?;
+    let mut name = String::new();
+    for b in id { name.push_str(&format!("{b:02x}")); }
+    let path = dir.join(format!("server_{name}.zip"));
+    if path.is_file() { return Ok(path); }
+    let resp = ureq::get(url).call().map_err(|e| format!("resource pack download failed: {e}"))?;
+    let limit = 64 * 1024 * 1024u64;
+    let mut reader = resp.into_reader().take(limit + 1);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).map_err(|e| format!("read resource pack: {e}"))?;
+    if bytes.len() as u64 > limit { return Err("resource pack too large".into()); }
+    std::fs::write(&path, &bytes).map_err(|e| format!("write resource pack: {e}"))?;
+    Ok(path)
+}
+
+/// Apply pushed server resource packs: download each zip (when online support is enabled), then
+/// rebuild the block atlas, entity atlas, icons and banners with the packs layered over the jar.
+#[allow(clippy::too_many_arguments)]
+fn apply_server_packs(
+    game_dir: &str,
+    jar_path: &std::path::Path,
+    packs: &[([u8; 16], String, String)],
+    pack_paths: &mut Vec<std::path::PathBuf>,
+    gpu: &Gpu,
+    renderer: &mut WorldRenderer,
+    atlas: &mut Atlas,
+    entity_atlas: &mut xycl_render::entity::EntityAtlas,
+    icon_atlas: &mut xycl_render::icons::IconAtlas,
+    banner_atlas: &mut xycl_render::entity::BannerAtlas,
+) -> Result<usize, String> {
+    #[cfg(not(feature = "online"))]
+    {
+        let _ = (game_dir, jar_path, packs, pack_paths, gpu, renderer, atlas, entity_atlas, icon_atlas, banner_atlas);
+        return Err("this build has no TLS backend to download server resource packs".into());
+    }
+    #[cfg(feature = "online")]
+    {
+        let mut added = 0usize;
+        for (id, url, _hash) in packs {
+            let path = download_server_pack(game_dir, id, url)?;
+            if !pack_paths.contains(&path) {
+                log_line(&format!("applying server resource pack {}", path.display()));
+                pack_paths.push(path);
+                added += 1;
+            }
+        }
+        if added == 0 { return Ok(0); }
+        let mut pack_assets = Assets::open(jar_path)?;
+        let mut merged = 0usize;
+        for p in pack_paths.iter() {
+            match pack_assets.add_pack(p) {
+                Ok(n) => { merged = n; log_line(&format!("resource pack {} entries={n}", p.display())); }
+                Err(e) => log_line(&format!("skip resource pack {}: {e}", p.display())),
+            }
+        }
+        if merged == 0 { return Ok(0); }
+        let new_atlas = Atlas::build(&pack_assets);
+        renderer.update_atlas(gpu, &new_atlas);
+        *atlas = new_atlas;
+        *entity_atlas = xycl_render::entity::EntityAtlas::build(&pack_assets);
+        renderer.set_entity_atlas(gpu, entity_atlas);
+        *icon_atlas = xycl_render::icons::IconAtlas::build(&pack_assets);
+        renderer.set_icon_atlas(gpu, icon_atlas);
+        let _ = icon_atlas.write_all(game_dir);
+        *banner_atlas = xycl_render::entity::BannerAtlas::load(&pack_assets);
+        Ok(added)
+    }
+}
+
 fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Result<(), String> {
     let LaunchRequest { username, server, version, game_dir, .. } = &request;
     let (username, server, version, game_dir) = (username.clone(), server.clone(), version.clone(), game_dir.clone());
@@ -494,10 +571,10 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         return Err(format!("缺少客户端资源: {}", jar_path.display()));
     }
     let assets = Assets::open(&jar_path)?;
-    let atlas = Atlas::build(&assets);
+    let mut atlas = Atlas::build(&assets);
     let mut entity_atlas = xycl_render::entity::EntityAtlas::build(&assets);
-    let banner_atlas = xycl_render::entity::BannerAtlas::load(&assets);
-    let icon_atlas = xycl_render::icons::IconAtlas::build(&assets);
+    let mut banner_atlas = xycl_render::entity::BannerAtlas::load(&assets);
+    let mut icon_atlas = xycl_render::icons::IconAtlas::build(&assets);
     let mut sound_registry = sound::SoundRegistry::open(std::path::Path::new(&game_dir), &version);
     let _ = icon_atlas.write_all(&game_dir);
 
@@ -578,6 +655,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_hand_state: Option<(Option<u32>, Option<[u32; 2]>)> = None;
     let mut dead_since: Option<Instant> = None;
     let mut respawn_sent = false;
+    let mut pack_paths: Vec<std::path::PathBuf> = Vec::new();
     let aspect = config.width as f32 / config.height.max(1) as f32;
     let mut last_frame = Instant::now();
 
@@ -588,6 +666,17 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         if let Err(e) = client.run_for(Duration::from_millis(12)) {
             log_line(&format!("connection lost: {e}"));
             return Err(format!("连接中断: {e}"));
+        }
+        let pushed_packs = client.take_resource_packs();
+        if !pushed_packs.is_empty() {
+            match apply_server_packs(&game_dir, &jar_path, &pushed_packs, &mut pack_paths, &gpu, &mut renderer, &mut atlas, &mut entity_atlas, &mut icon_atlas, &mut banner_atlas) {
+                Ok(n) if n > 0 => {
+                    log_line(&format!("server resource packs applied: {n}"));
+                    last_hand_state = None;
+                }
+                Ok(_) => {}
+                Err(err) => log_line(&format!("server resource pack not applied: {err}")),
+            }
         }
         client.smooth_entities(frame_dt);
         // 死亡后显示死亡信息，1.5 秒后自动发送重生请求并等待服务器 Respawn 包。
