@@ -1213,6 +1213,10 @@ fn run_local_loop(
         .collect();
     let mob_count = if java_save.is_some() { 0 } else { 14 };
     let mut local_mobs = xycl_game::mobs::LocalMobs::spawn(spawn, &mob_kinds, mob_count, 0x5EED_1234_ABCD_9876);
+    let zombie_kind = xycl_game::builtin::entity_type_id("minecraft:zombie").map(|id| id as i32);
+    let mut local_health = 20.0f32;
+    let mut player_dead = false;
+    let mut respawn_at: Option<Instant> = None;
     let mut player = Player::new(spawn, 0.0, 0.0);
     if save.player[0] != 0.0 || save.player[1] != 0.0 || save.player[2] != 0.0 {
         player.position = [save.player[0], save.player[1], save.player[2]];
@@ -1255,6 +1259,20 @@ fn run_local_loop(
         let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
         last_frame = frame_start;
         day_time += dt * 20.0;
+        {
+            let time_of_day = day_time.rem_euclid(24000.0) as i32;
+            let has_hostile = local_mobs.entities.values().any(|e| xycl_game::mobs::is_hostile_kind(e.kind));
+            if (13000..23000).contains(&time_of_day) {
+                if !has_hostile {
+                    if let Some(zid) = zombie_kind {
+                        let mut night = xycl_game::mobs::LocalMobs::spawn_hostile(player.position, &[zid], 4, 0x5EED_0000 + time_of_day as u64);
+                        local_mobs.entities.extend(night.entities.drain());
+                    }
+                }
+            } else if time_of_day < 12000 && has_hostile {
+                local_mobs.entities.retain(|_, e| !xycl_game::mobs::is_hostile_kind(e.kind));
+            }
+        }
         if last_recenter.elapsed() >= Duration::from_millis(500) {
             last_recenter = Instant::now();
             let center = ((player.position[0].floor() as i32) >> 4, (player.position[2].floor() as i32) >> 4);
@@ -1327,6 +1345,7 @@ fn run_local_loop(
             input.sneak = m.2 & 2 != 0;
             input.sprint = m.2 & 4 != 0;
         }
+        if player_dead { input = PlayerInput::default(); }
         player.yaw = yaw;
         player.pitch = pitch;
         {
@@ -1362,7 +1381,24 @@ fn run_local_loop(
         }
         prev_pos = player.position;
         {
-            local_mobs.tick(dt, &world);
+            let attacks = local_mobs.tick_with_target(dt, &world, Some(player.position));
+            if !player_dead && !attacks.is_empty() {
+                local_health = (local_health - 3.0 * attacks.len() as f32).max(0.0);
+                let eye = player.eye_position();
+                play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                if local_health <= 0.0 {
+                    player_dead = true;
+                    respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                }
+            }
+            if let Some(deadline) = respawn_at {
+                if player_dead && Instant::now() >= deadline {
+                    player = xycl_game::Player::new(spawn, 0.0, 0.0);
+                    local_health = 20.0;
+                    player_dead = false;
+                    respawn_at = None;
+                }
+            }
             let entity_verts = xycl_render::entity::build_entity_mesh(
                 &local_mobs.entities,
                 &|kind| xycl_game::builtin::entity_type_name(kind as u32).map(String::from),
@@ -1467,7 +1503,18 @@ fn run_local_loop(
         } else {
             mining_timer = 0.0;
         }
-        status_with(|s| { s.blocks = 1; s.uses = uses; s.destroyed = destroyed; });
+        status_with(|s| {
+            s.blocks = 1;
+            s.uses = uses;
+            s.destroyed = destroyed;
+            s.health = local_health;
+            s.dead = player_dead;
+            if player_dead {
+                if s.death_message.is_empty() { s.death_message = "你被僵尸击杀了".to_string(); }
+            } else {
+                s.death_message.clear();
+            }
+        });
         let mut cracks: Vec<([i32; 3], u8)> = Vec::new();
         if mine && mining_timer > 0.0 {
             if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {

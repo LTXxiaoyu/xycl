@@ -5,6 +5,15 @@ use crate::world::World;
 use std::collections::HashMap;
 
 pub const MOB_IDS: &[&str] = &["minecraft:pig", "minecraft:cow", "minecraft:sheep", "minecraft:chicken"];
+pub const HOSTILE_IDS: &[&str] = &["minecraft:zombie"];
+
+/// True for locally simulated mob kinds that chase and hit the player at night.
+pub fn is_hostile_kind(kind: i32) -> bool {
+    matches!(
+        crate::builtin::entity_type_name(kind as u32),
+        Some("minecraft:zombie") | Some("minecraft:husk") | Some("minecraft:drowned") | Some("minecraft:skeleton") | Some("minecraft:spider") | Some("minecraft:creeper")
+    )
+}
 
 fn xorshift(state: &mut u64) -> u64 {
     let mut x = *state;
@@ -19,6 +28,7 @@ fn xorshift(state: &mut u64) -> u64 {
 pub struct LocalMobs {
     pub entities: HashMap<i32, Entity>,
     timers: HashMap<i32, f32>,
+    attack_timers: HashMap<i32, f32>,
     rng: u64,
     origin: [f64; 3],
 }
@@ -32,7 +42,7 @@ impl LocalMobs {
         let mut timers = HashMap::new();
         let mut spawned = 0usize;
         if kinds.is_empty() {
-            return Self { entities, timers, rng, origin };
+            return Self { entities, timers, attack_timers: HashMap::new(), rng, origin };
         }
         for _ in 0..count.saturating_mul(6) {
             if spawned >= count { break; }
@@ -51,15 +61,69 @@ impl LocalMobs {
             timers.insert(id, (xorshift(&mut rng) % 30) as f32 / 10.0);
             spawned += 1;
         }
-        Self { entities, timers, rng, origin }
+        Self { entities, timers, attack_timers: HashMap::new(), rng, origin }
+    }
+
+    /// Spawn hostile mobs (zombies by default) that chase the player at night.
+    pub fn spawn_hostile(origin: [f64; 3], kinds: &[i32], count: usize, seed: u64) -> Self {
+        let mut mobs = Self::spawn(origin, kinds, count, seed);
+        // Spawn slightly closer than animals so night encounters happen within sight.
+        for m in mobs.entities.values_mut() {
+            let dx = m.pos[0] - origin[0];
+            let dz = m.pos[2] - origin[2];
+            let dist = (dx * dx + dz * dz).sqrt().max(1e-6);
+            let want = 8.0 + (m.uuid[0] as f64 / 255.0) * 8.0;
+            let nx = origin[0] + dx / dist * want;
+            let nz = origin[2] + dz / dist * want;
+            let h = height_at(nx.floor() as i32, nz.floor() as i32);
+            if h > SEA_LEVEL && h <= 110 {
+                m.pos = [nx, h as f64 + 1.0, nz];
+                m.goal_pos = m.pos;
+            }
+        }
+        mobs
     }
 
     /// Advance steering and movement by `dt` seconds. Mobs turn around when the next step
     /// would enter water, climb/drop more than half a block, leave the 40-block area or hit blocks.
     pub fn tick(&mut self, dt: f64, world: &World) {
+        let _ = self.tick_with_target(dt, world, None);
+    }
+
+    /// Like `tick`, but hostile mobs steer toward `target` (player feet position) and return the
+    /// ids that landed an attack during this tick, at most once per second per mob.
+    pub fn tick_with_target(&mut self, dt: f64, world: &World, target: Option<[f64; 3]>) -> Vec<i32> {
+        let mut attacks: Vec<i32> = Vec::new();
         for (id, m) in self.entities.iter_mut() {
             let t = self.timers.entry(*id).or_insert(0.0);
             *t -= dt as f32;
+            let mut chasing = false;
+            if is_hostile_kind(m.kind) {
+                if let Some(tp) = target {
+                    let dx = tp[0] - m.pos[0];
+                    let dz = tp[2] - m.pos[2];
+                    let dist = (dx * dx + dz * dz).sqrt();
+                    if dist < 20.0 && dist > 1e-3 {
+                        if dist > 1.5 {
+                            m.velocity = [dx / dist * 1.9, 0.0, dz / dist * 1.9];
+                        } else {
+                            m.velocity = [0.0, 0.0, 0.0];
+                            let at = self.attack_timers.entry(*id).or_insert(0.0);
+                            *at -= dt as f32;
+                            if *at <= 0.0 {
+                                *at = 1.0;
+                                attacks.push(*id);
+                            }
+                            m.yaw = (dx as f32).atan2(dz as f32).to_degrees();
+                            m.goal_yaw = m.yaw;
+                            m.head_yaw = m.yaw;
+                            m.goal_head_yaw = m.yaw;
+                        }
+                        *t = 2.0;
+                        chasing = true;
+                    }
+                }
+            }
             if *t <= 0.0 {
                 *t = 2.0 + (xorshift(&mut self.rng) % 300) as f32 / 100.0;
                 let a = (xorshift(&mut self.rng) % 360) as f64 * std::f64::consts::PI / 180.0;
@@ -76,7 +140,12 @@ impl LocalMobs {
             let outside = (nx - self.origin[0]).abs() > 40.0 || (nz - self.origin[2]).abs() > 40.0;
             let blocked = world.block_state(bx, h + 1, bz) != 0 || world.block_state(bx, h + 2, bz) != 0;
             if h <= SEA_LEVEL || (h as f64 - cur_h).abs() > 0.6 || outside || blocked {
-                m.velocity = [-vx, 0.0, -vz];
+                if chasing {
+                    // Slide around obstacles while still closing in.
+                    m.velocity = [vx * 0.5 - vz * 0.8, 0.0, vx * 0.8 + vz * 0.5];
+                } else {
+                    m.velocity = [-vx, 0.0, -vz];
+                }
             } else {
                 m.pos = [nx, h as f64 + 1.0, nz];
                 m.yaw = (vx as f32).atan2(vz as f32).to_degrees();
@@ -86,6 +155,7 @@ impl LocalMobs {
                 m.goal_head_yaw = m.head_yaw;
             }
         }
+        attacks
     }
 }
 
@@ -93,6 +163,38 @@ impl LocalMobs {
 mod tests {
     use super::*;
     use crate::local::LocalWorld;
+
+    #[test]
+    fn hostile_zombie_chases_and_attacks_target() {
+        let ids = crate::local::TerrainIds {
+            stone: 1, dirt: 10, grass: 9, sand: 121, log: 140, leaves: 270, water: 89, snow: 8, gravel: 10,
+        };
+        let local = LocalWorld::new(ids, 2);
+        let spawn = local.spawn_point();
+        let zombie = crate::builtin::entity_type_id("minecraft:zombie").expect("zombie kind") as i32;
+        let mut mobs = LocalMobs::spawn_hostile(spawn, &[zombie], 1, 777);
+        let id = *mobs.entities.keys().next().unwrap();
+        let (tx, tz) = (spawn[0] + 3.0, spawn[2]);
+        let h = height_at(tx.floor() as i32, tz.floor() as i32) as f64 + 1.0;
+        {
+            let e = mobs.entities.get_mut(&id).unwrap();
+            e.pos = [tx, h, tz];
+            e.goal_pos = e.pos;
+        }
+        let mut attacked = 0usize;
+        for _ in 0..80 {
+            attacked += mobs.tick_with_target(0.05, &local.world, Some(spawn)).len();
+        }
+        let e = mobs.entities.get(&id).unwrap();
+        let dist = ((e.pos[0] - spawn[0]).powi(2) + (e.pos[2] - spawn[2]).powi(2)).sqrt();
+        assert!(dist < 2.0, "zombie should have closed in: dist={dist}");
+        assert!(attacked >= 2, "zombie should attack about once per second, got {attacked}");
+        let far = [spawn[0] + 100.0, spawn[1], spawn[2]];
+        let idle_before = mobs.entities.get(&id).unwrap().pos;
+        let hits = mobs.tick_with_target(0.05, &local.world, Some(far));
+        assert!(hits.is_empty());
+        assert_eq!(mobs.entities.get(&id).unwrap().pos[0], idle_before[0]);
+    }
 
     #[test]
     fn mobs_spawn_on_land_and_wander_within_bounds() {
