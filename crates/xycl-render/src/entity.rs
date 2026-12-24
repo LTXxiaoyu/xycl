@@ -295,6 +295,7 @@ const MODEL_KINDS: &[&str] = &[
     "minecraft:guardian", "minecraft:elder_guardian",
     "minecraft:rabbit", "minecraft:dolphin", "minecraft:hoglin", "minecraft:zoglin", "minecraft:phantom",
     "minecraft:cod", "minecraft:salmon", "minecraft:turtle",
+    "minecraft:frog", "minecraft:tadpole", "minecraft:pufferfish", "minecraft:tropical_fish",
 ];
 
 /// Blaze: floating head with twelve orbiting rods (static creation angles).
@@ -652,6 +653,102 @@ fn turtle_parts() -> Vec<Part> {
         posed_part(root_pose([3.5, 22.0, 11.0], [0.0; 3]), vec![vbox(1.0, 12.0, -2.0, 0.0, 0.0, 4.0, 1.0, 10.0)], Anim::None),
         posed_part(root_pose([-5.0, 21.0, -4.0], [0.0; 3]), vec![vbox(27.0, 30.0, -13.0, 0.0, -2.0, 13.0, 1.0, 5.0)], Anim::None),
         posed_part(root_pose([5.0, 21.0, -4.0], [0.0; 3]), vec![vbox(27.0, 24.0, 0.0, 0.0, -2.0, 13.0, 1.0, 5.0)], Anim::None),
+    ]
+}
+
+fn frog_parts() -> Vec<Part> {
+    let root = root_pose([0.0, 24.0, 0.0], [0.0; 3]);
+    let body = child_pose(root, [0.0, -2.0, 4.0], [0.0; 3]);
+    let head = child_pose(body, [0.0, -2.0, -1.0], [0.0; 3]);
+    let eyes = child_pose(head, [-0.5, 0.0, 2.0], [0.0; 3]);
+    let right_eye = child_pose(eyes, [-1.5, -3.0, -6.5], [0.0; 3]);
+    let left_eye = child_pose(eyes, [2.5, -3.0, -6.5], [0.0; 3]);
+    let left_arm = child_pose(body, [4.0, -1.0, -6.5], [0.0; 3]);
+    let left_hand = child_pose(left_arm, [0.0, 3.0, -1.0], [0.0; 3]);
+    let right_arm = child_pose(body, [-4.0, -1.0, -6.5], [0.0; 3]);
+    let right_hand = child_pose(right_arm, [0.0, 3.0, 0.0], [0.0; 3]);
+    let left_leg = child_pose(root, [3.5, -3.0, 4.0], [0.0; 3]);
+    let left_foot = child_pose(left_leg, [2.0, 3.0, 0.0], [0.0; 3]);
+    let right_leg = child_pose(root, [-3.5, -3.0, 4.0], [0.0; 3]);
+    let right_foot = child_pose(right_leg, [-2.0, 3.0, 0.0], [0.0; 3]);
+    vec![
+        posed_part(body, vec![vbox(3.0, 1.0, -3.5, -2.0, -8.0, 7.0, 3.0, 9.0), vbox(23.0, 22.0, -3.5, -1.0, -8.0, 7.0, 0.0, 9.0)], Anim::None),
+        posed_part(head, vec![vbox(23.0, 13.0, -3.5, -1.0, -7.0, 7.0, 0.0, 9.0), vbox(0.0, 13.0, -3.5, -2.0, -7.0, 7.0, 3.0, 9.0)], Anim::Head),
+        posed_part(right_eye, vec![vbox(0.0, 0.0, -1.5, -1.0, -1.5, 3.0, 2.0, 3.0)], Anim::None),
+        posed_part(left_eye, vec![vbox(0.0, 5.0, -1.5, -1.0, -1.5, 3.0, 2.0, 3.0)], Anim::None),
+        posed_part(left_arm, vec![vbox(0.0, 32.0, -1.0, 0.0, -1.0, 2.0, 3.0, 3.0)], Anim::None),
+        posed_part(left_hand, vec![vbox(18.0, 40.0, -4.0, 0.01, -4.0, 8.0, 0.0, 8.0)], Anim::None),
+        posed_part(right_arm, vec![vbox(0.0, 38.0, -1.0, 0.0, -1.0, 2.0, 3.0, 3.0)], Anim::None),
+        posed_part(right_hand, vec![vbox(2.0, 40.0, -4.0, 0.01, -5.0, 8.0, 0.0, 8.0)], Anim::None),
+        posed_part(left_leg, vec![vbox(14.0, 25.0, -1.0, 0.0, -2.0, 3.0, 3.0, 4.0)], Anim::None),
+        posed_part(left_foot, vec![vbox(2.0, 32.0, -4.0, 0.01, -4.0, 8.0, 0.0, 8.0)], Anim::None),
+        posed_part(right_leg, vec![vbox(0.0, 25.0, -2.0, 0.0, -2.0, 3.0, 3.0, 4.0)], Anim::None),
+        posed_part(right_foot, vec![vbox(18.0, 32.0, -4.0, 0.01, -4.0, 8.0, 0.0, 8.0)], Anim::None),
+    ]
+}
+
+fn tadpole_parts() -> Vec<Part> {
+    vec![
+        posed_part(root_pose([0.0, 22.0, -3.0], [0.0; 3]), vec![vbox(0.0, 0.0, -1.5, -1.0, 0.0, 3.0, 2.0, 3.0)], Anim::None),
+        posed_part(root_pose([0.0, 22.0, 0.0], [0.0; 3]), vec![vbox(0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 2.0, 7.0)], Anim::None),
+    ]
+}
+
+fn pufferfish_small_parts() -> Vec<Part> {
+    vec![
+        posed_part(root_pose([0.0, 23.0, 0.0], [0.0; 3]), vec![vbox(0.0, 27.0, -1.5, -2.0, -1.5, 3.0, 2.0, 3.0)], Anim::None),
+        posed_part(root_pose([0.0, 20.0, 0.0], [0.0; 3]), vec![vbox(24.0, 6.0, -1.5, 0.0, -1.5, 1.0, 1.0, 1.0)], Anim::None),
+        posed_part(root_pose([0.0, 20.0, 0.0], [0.0; 3]), vec![vbox(28.0, 6.0, 0.5, 0.0, -1.5, 1.0, 1.0, 1.0)], Anim::None),
+        posed_part(root_pose([0.0, 22.0, 1.5], [0.0; 3]), vec![vbox(-3.0, 0.0, -1.5, 0.0, 0.0, 3.0, 0.0, 3.0)], Anim::None),
+        posed_part(root_pose([-1.5, 22.0, -1.5], [0.0; 3]), vec![vbox(25.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 2.0)], Anim::None),
+        posed_part(root_pose([1.5, 22.0, -1.5], [0.0; 3]), vec![vbox(25.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0)], Anim::None),
+    ]
+}
+
+fn pufferfish_mid_parts() -> Vec<Part> {
+    vec![
+        posed_part(root_pose([0.0, 22.0, 0.0], [0.0; 3]), vec![vbox(12.0, 22.0, -2.5, -5.0, -2.5, 5.0, 5.0, 5.0)], Anim::None),
+        posed_part(root_pose([-2.5, 18.0, -1.5], [0.0; 3]), vec![vbox(24.0, 0.0, -2.0, 0.0, 0.0, 2.0, 0.0, 2.0)], Anim::None),
+        posed_part(root_pose([2.5, 18.0, -1.5], [0.0; 3]), vec![vbox(24.0, 3.0, 0.0, 0.0, 0.0, 2.0, 0.0, 2.0)], Anim::None),
+        posed_part(root_pose([0.0, 17.0, -2.5], [0.7853982, 0.0, 0.0]), vec![vbox(19.0, 17.0, -2.5, -1.0, 0.0, 5.0, 1.0, 0.0)], Anim::None),
+        posed_part(root_pose([0.0, 17.0, 2.5], [-0.7853982, 0.0, 0.0]), vec![vbox(11.0, 17.0, -2.5, -1.0, 0.0, 5.0, 1.0, 0.0)], Anim::None),
+        posed_part(root_pose([-2.5, 22.0, -2.5], [0.0, -0.7853982, 0.0]), vec![vbox(5.0, 17.0, -1.0, -5.0, 0.0, 1.0, 5.0, 0.0)], Anim::None),
+        posed_part(root_pose([-2.5, 22.0, 2.5], [0.0, 0.7853982, 0.0]), vec![vbox(9.0, 17.0, -1.0, -5.0, 0.0, 1.0, 5.0, 0.0)], Anim::None),
+        posed_part(root_pose([2.5, 22.0, 2.5], [0.0, -0.7853982, 0.0]), vec![vbox(1.0, 17.0, 0.0, -5.0, 0.0, 1.0, 5.0, 0.0)], Anim::None),
+        posed_part(root_pose([2.5, 22.0, -2.5], [0.0, 0.7853982, 0.0]), vec![vbox(1.0, 17.0, 0.0, -5.0, 0.0, 1.0, 5.0, 0.0)], Anim::None),
+        posed_part(root_pose([-2.5, 22.0, 2.5], [0.7853982, 0.0, 0.0]), vec![vbox(18.0, 20.0, 0.0, 0.0, 0.0, 5.0, 1.0, 0.0)], Anim::None),
+        posed_part(root_pose([0.0, 22.0, -2.5], [-0.7853982, 0.0, 0.0]), vec![vbox(17.0, 19.0, -2.5, 0.0, 0.0, 5.0, 1.0, 1.0)], Anim::None),
+    ]
+}
+
+fn pufferfish_big_parts() -> Vec<Part> {
+    let b = |p: [f32; 3], r: [f32; 3], vb: [f32; 8]| posed_part(root_pose(p, r), vec![vbox(vb[0], vb[1], vb[2], vb[3], vb[4], vb[5], vb[6], vb[7])], Anim::None);
+    vec![
+        b([0.0, 22.0, 0.0], [0.0; 3], [0.0, 0.0, -4.0, -8.0, -4.0, 8.0, 8.0, 8.0]),
+        b([-4.0, 15.0, -2.0], [0.0; 3], [24.0, 0.0, -2.0, 0.0, -1.0, 2.0, 1.0, 2.0]),
+        b([4.0, 15.0, -2.0], [0.0; 3], [24.0, 3.0, 0.0, 0.0, -1.0, 2.0, 1.0, 2.0]),
+        b([0.0, 14.0, -4.0], [0.7853982, 0.0, 0.0], [15.0, 17.0, -4.0, -1.0, 0.0, 8.0, 1.0, 0.0]),
+        b([0.0, 14.0, 0.0], [0.0; 3], [14.0, 16.0, -4.0, -1.0, 0.0, 8.0, 1.0, 1.0]),
+        b([0.0, 14.0, 4.0], [-0.7853982, 0.0, 0.0], [23.0, 18.0, -4.0, -1.0, 0.0, 8.0, 1.0, 0.0]),
+        b([-4.0, 22.0, -4.0], [0.0, -0.7853982, 0.0], [5.0, 17.0, -1.0, -8.0, 0.0, 1.0, 8.0, 0.0]),
+        b([4.0, 22.0, -4.0], [0.0, 0.7853982, 0.0], [1.0, 17.0, 0.0, -8.0, 0.0, 1.0, 8.0, 0.0]),
+        b([0.0, 22.0, -4.0], [-0.7853982, 0.0, 0.0], [15.0, 20.0, -4.0, 0.0, 0.0, 8.0, 1.0, 0.0]),
+        b([0.0, 22.0, 0.0], [0.0; 3], [15.0, 20.0, -4.0, 0.0, 0.0, 8.0, 1.0, 0.0]),
+        b([0.0, 22.0, 4.0], [0.7853982, 0.0, 0.0], [15.0, 20.0, -4.0, 0.0, 0.0, 8.0, 1.0, 0.0]),
+        b([-4.0, 22.0, 4.0], [0.0, 0.7853982, 0.0], [9.0, 17.0, -1.0, -8.0, 0.0, 1.0, 8.0, 0.0]),
+        b([4.0, 22.0, 4.0], [0.0, -0.7853982, 0.0], [9.0, 17.0, 0.0, -8.0, 0.0, 1.0, 8.0, 0.0]),
+    ]
+}
+
+fn tropical_fish_parts() -> Vec<Part> {
+    let b = |p: [f32; 3], r: [f32; 3], vb: [f32; 8]| posed_part(root_pose(p, r), vec![vbox(vb[0], vb[1], vb[2], vb[3], vb[4], vb[5], vb[6], vb[7])], Anim::None);
+    vec![
+        b([0.0, 19.0, 0.0], [0.0; 3], [0.0, 20.0, -1.0, -3.0, -3.0, 2.0, 6.0, 6.0]),
+        b([0.0, 19.0, 3.0], [0.0; 3], [21.0, 16.0, 0.0, -3.0, 0.0, 0.0, 6.0, 5.0]),
+        b([-1.0, 20.0, 0.0], [0.0, 0.7853982, 0.0], [2.0, 16.0, -2.0, 0.0, 0.0, 2.0, 2.0, 0.0]),
+        b([1.0, 20.0, 0.0], [0.0, -0.7853982, 0.0], [2.0, 12.0, 0.0, 0.0, 0.0, 2.0, 2.0, 0.0]),
+        b([0.0, 16.0, -3.0], [0.0; 3], [20.0, 11.0, 0.0, -4.0, 0.0, 0.0, 4.0, 6.0]),
+        b([0.0, 22.0, -3.0], [0.0; 3], [20.0, 21.0, 0.0, 0.0, 0.0, 0.0, 4.0, 6.0]),
     ]
 }
 
@@ -1143,6 +1240,10 @@ pub fn model_for(kind: &str) -> Option<ModelDef> {
         "minecraft:cod" => ("entity/fish/cod", cod_parts()),
         "minecraft:salmon" => ("entity/fish/salmon", salmon_parts()),
         "minecraft:turtle" => ("entity/turtle/turtle", turtle_parts()),
+        "minecraft:frog" => ("entity/frog/frog_temperate", frog_parts()),
+        "minecraft:tadpole" => ("entity/tadpole/tadpole", tadpole_parts()),
+        "minecraft:pufferfish" => ("entity/fish/pufferfish", pufferfish_mid_parts()),
+        "minecraft:tropical_fish" => ("entity/fish/tropical_a", tropical_fish_parts()),
         _ => return None,
     };
     Some(ModelDef { texture, parts })
@@ -2088,7 +2189,7 @@ mod tests {
 
     #[test]
     fn enderman_bee_wolf_and_fox_models_build() {
-        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11), ("minecraft:shulker", 3), ("minecraft:allay", 7), ("minecraft:axolotl", 11), ("minecraft:goat", 12), ("minecraft:panda", 9), ("minecraft:polar_bear", 10), ("minecraft:camel", 12), ("minecraft:armor_stand", 10), ("minecraft:strider", 9), ("minecraft:warden", 10), ("minecraft:breeze", 5), ("minecraft:ravager", 12), ("minecraft:rabbit", 9), ("minecraft:dolphin", 8), ("minecraft:hoglin", 11), ("minecraft:zoglin", 11), ("minecraft:phantom", 8), ("minecraft:cod", 7), ("minecraft:salmon", 8), ("minecraft:turtle", 8)] {
+        for (kind, boxes) in [("minecraft:enderman", 7), ("minecraft:bee", 9), ("minecraft:wolf", 11), ("minecraft:fox", 10), ("minecraft:endermite", 4), ("minecraft:silverfish", 10), ("minecraft:bat", 9), ("minecraft:vex", 7), ("minecraft:piglin", 11), ("minecraft:pillager", 12), ("minecraft:blaze", 13), ("minecraft:guardian", 22), ("minecraft:elder_guardian", 22), ("minecraft:zombified_piglin", 11), ("minecraft:piglin_brute", 11), ("minecraft:witch", 11), ("minecraft:shulker", 3), ("minecraft:allay", 7), ("minecraft:axolotl", 11), ("minecraft:goat", 12), ("minecraft:panda", 9), ("minecraft:polar_bear", 10), ("minecraft:camel", 12), ("minecraft:armor_stand", 10), ("minecraft:strider", 9), ("minecraft:warden", 10), ("minecraft:breeze", 5), ("minecraft:ravager", 12), ("minecraft:rabbit", 9), ("minecraft:dolphin", 8), ("minecraft:hoglin", 11), ("minecraft:zoglin", 11), ("minecraft:phantom", 8), ("minecraft:cod", 7), ("minecraft:salmon", 8), ("minecraft:turtle", 8), ("minecraft:frog", 14), ("minecraft:tadpole", 2), ("minecraft:pufferfish", 11), ("minecraft:tropical_fish", 6)] {
             let def = model_for(kind).unwrap_or_else(|| panic!("no model for {kind}"));
             let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
             assert_eq!(count, boxes, "{kind} box count");
