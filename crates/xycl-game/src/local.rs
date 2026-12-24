@@ -19,6 +19,18 @@ pub struct TerrainIds {
     pub gravel: u32,
 }
 
+/// Block state ids for ore veins placed inside generated terrain (0 disables that ore).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OreIds {
+    pub coal: u32,
+    pub iron: u32,
+    pub copper: u32,
+    pub gold: u32,
+    pub lapis: u32,
+    pub diamond: u32,
+    pub redstone: u32,
+}
+
 fn hash(a: i64, b: i64) -> u64 {
     let mut x = (a as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ (b as u64).wrapping_mul(0xC2B2AE3D27D4EB4F);
     x ^= x >> 33;
@@ -125,6 +137,16 @@ fn place_tree(vals: &mut [Vec<i32>], ids: &TerrainIds, tx: i32, tz: i32, wy: i32
 
 /// Generate one terrain chunk with noise-based terrain, biomes, water and trees.
 pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
+    generate_chunk_with_ores(cx, cz, ids, None)
+}
+
+/// Generate a chunk that additionally contains ore veins (coal, iron, copper, gold, lapis,
+/// diamond, redstone) replacing stone below the surface layers.
+pub fn generate_chunk_ores(cx: i32, cz: i32, ids: &TerrainIds, ores: &OreIds) -> Chunk {
+    generate_chunk_with_ores(cx, cz, ids, Some(ores))
+}
+
+fn generate_chunk_with_ores(cx: i32, cz: i32, ids: &TerrainIds, ores: Option<&OreIds>) -> Chunk {
     let air = 0i32;
     let mut values = vec![vec![air; 4096]; DEFAULT_SECTIONS];
     // Topmost non-air, non-leaf block per column: sky light reaches everything above it.
@@ -159,6 +181,52 @@ pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
                 let si = sy >> 4;
                 let ly = sy & 15;
                 values[si][(ly << 8) | ((lz as usize) << 4) | lx as usize] = ids.water as i32;
+            }
+        }
+    }
+    // Ore veins: deterministic blobs replacing stone below the surface layers.
+    if let Some(ores) = ores {
+        // (state id, tries per chunk, max blob size, highest vein y, deepest vein y)
+        let veins = [
+            (ores.coal, 14u64, 8u64, 96i32, -48i32),
+            (ores.iron, 12, 7, 64, -48),
+            (ores.copper, 9, 7, 64, -40),
+            (ores.gold, 4, 6, 32, -48),
+            (ores.lapis, 3, 6, 32, -40),
+            (ores.diamond, 2, 5, 16, -56),
+            (ores.redstone, 6, 6, 16, -56),
+        ];
+        for (slot, &(state, tries, size, top_y, bottom_y)) in veins.iter().enumerate() {
+            if state == 0 { continue; }
+            for attempt in 0..tries {
+                let mut seed = hash(cx as i64 * 131 + attempt as i64 * 17 + slot as i64 * 7919, cz as i64 * 71 + slot as i64 * 104729);
+                let ox = (seed & 15) as i32;
+                let oz = ((seed >> 4) & 15) as i32;
+                let mut vx = ox;
+                let mut vz = oz;
+                let col_h = height_at(cx * 16 + ox, cz * 16 + oz);
+                let hi = top_y.min(col_h - 5);
+                if hi <= bottom_y { continue; }
+                let span = (hi - bottom_y).max(1) as u64;
+                let mut vy = bottom_y + (((seed >> 8) % span) as i32);
+                let mut count = 1 + (((seed >> 20) % size) as i32);
+                while count > 0 {
+                    count -= 1;
+                    if (0..16).contains(&vx) && (0..16).contains(&vz) && vy > -60 && vy < hi {
+                        let sy = (vy + 64) as usize;
+                        let idx = ((sy & 15) << 8) | ((vz as usize) << 4) | vx as usize;
+                        if values[sy >> 4][idx] == ids.stone as i32 {
+                            values[sy >> 4][idx] = state as i32;
+                        }
+                    }
+                    seed = hash(seed as i64, 0x5EED_0000 + slot as i64);
+                    match seed & 3 {
+                        0 => vx += if seed & 4 != 0 { 1 } else { -1 },
+                        1 => vz += if seed & 4 != 0 { 1 } else { -1 },
+                        2 => vy += if seed & 4 != 0 { 1 } else { -1 },
+                        _ => {},
+                    }
+                }
             }
         }
     }
@@ -251,6 +319,11 @@ pub struct LocalWorld {
 
 impl LocalWorld {
     pub fn new(ids: TerrainIds, radius: i32) -> Self {
+        Self::new_with_ores(ids, OreIds::default(), radius)
+    }
+
+    /// Like `new`, but chunks also contain ore veins from `ores`.
+    pub fn new_with_ores(ids: TerrainIds, ores: OreIds, radius: i32) -> Self {
         let mut world = World::default();
         world.section_count = DEFAULT_SECTIONS;
         world.center = Some((0, 0));
@@ -258,7 +331,7 @@ impl LocalWorld {
         let mut local = Self { world, ids, radius };
         for cz in -radius..=radius {
             for cx in -radius..=radius {
-                local.world.chunks.insert((cx, cz), generate_chunk(cx, cz, &ids));
+                local.world.chunks.insert((cx, cz), generate_chunk_ores(cx, cz, &ids, &ores));
             }
         }
         local.world.dirty.extend(local.world.chunks.keys().copied());
@@ -274,11 +347,24 @@ impl LocalWorld {
 /// Generate missing chunks in a (2*radius+1)^2 window around the center chunk and
 /// drop chunks farther away. Returns true when the set of chunks changed.
 pub fn ensure_around(world: &mut World, ids: &TerrainIds, center: (i32, i32), radius: i32) -> bool {
+    ensure_around_inner(world, ids, None, center, radius)
+}
+
+/// Like `ensure_around`, but newly generated chunks include ore veins from `ores`.
+pub fn ensure_around_ores(world: &mut World, ids: &TerrainIds, ores: &OreIds, center: (i32, i32), radius: i32) -> bool {
+    ensure_around_inner(world, ids, Some(ores), center, radius)
+}
+
+fn ensure_around_inner(world: &mut World, ids: &TerrainIds, ores: Option<&OreIds>, center: (i32, i32), radius: i32) -> bool {
     let mut changed = false;
     for cz in (center.1 - radius)..=(center.1 + radius) {
         for cx in (center.0 - radius)..=(center.0 + radius) {
             if !world.chunks.contains_key(&(cx, cz)) {
-                world.chunks.insert((cx, cz), generate_chunk(cx, cz, ids));
+                let chunk = match ores {
+                    Some(ores) => generate_chunk_ores(cx, cz, ids, ores),
+                    None => generate_chunk(cx, cz, ids),
+                };
+                world.chunks.insert((cx, cz), chunk);
                 world.mark_chunk_dirty(cx, cz);
                 changed = true;
             }
@@ -354,6 +440,46 @@ mod tests {
         assert_eq!(above, 0);
         let below = world_block(&chunk, 3, h - 1, 5);
         assert_eq!(below, ids.dirt as i32);
+    }
+
+    #[test]
+    fn ore_veins_replace_stone_below_the_surface() {
+        let ids = test_ids();
+        let ores = OreIds { coal: 10, iron: 11, copper: 12, gold: 13, lapis: 14, diamond: 15, redstone: 16 };
+        let ore_ids = [10i32, 11, 12, 13, 14, 15, 16];
+        let mut counts = [0usize; 7];
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let chunk = generate_chunk_ores(cx, cz, &ids, &ores);
+                let plain = generate_chunk(cx, cz, &ids);
+                for y in -60..100 {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            let a = world_block(&chunk, x, y, z);
+                            let b = world_block(&plain, x, y, z);
+                            if a != b {
+                                assert_eq!(b, ids.stone as i32, "only stone may be replaced at ({x},{y},{z})");
+                                let pos = ore_ids.iter().position(|&id| id == a).unwrap_or_else(|| panic!("unexpected block {a}"));
+                                counts[pos] += 1;
+                            }
+                        }
+                    }
+                }
+                // Surface layers must stay untouched by ore placement.
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let wx = cx * 16 + x;
+                        let wz = cz * 16 + z;
+                        let h = height_at(wx, wz);
+                        assert_eq!(world_block(&chunk, x, h, z), world_block(&plain, x, h, z));
+                        assert_eq!(world_block(&chunk, x, h - 1, z), world_block(&plain, x, h - 1, z));
+                    }
+                }
+            }
+        }
+        for (i, n) in counts.iter().enumerate() {
+            assert!(*n > 0, "ore {i} never generated");
+        }
     }
 
     #[test]

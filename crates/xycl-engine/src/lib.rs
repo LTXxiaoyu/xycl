@@ -1142,7 +1142,7 @@ fn run_local_loop(
     solid_states: Vec<bool>,
     mut sound_registry: Option<sound::SoundRegistry>,
 ) -> Result<(), String> {
-    use xycl_game::local::{ensure_around, raycast, LocalWorld, TerrainIds};
+    use xycl_game::local::{ensure_around_ores, raycast, LocalWorld, OreIds, TerrainIds};
     use xycl_game::Player;
     use xycl_render::blockstate::BlockStateTable;
     log_line("starting single-player world");
@@ -1198,10 +1198,19 @@ fn run_local_loop(
         }
     }
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
+    let ores = OreIds {
+        coal: table.find_state("minecraft:coal_ore", &[]).unwrap_or(0),
+        iron: table.find_state("minecraft:iron_ore", &[]).unwrap_or(0),
+        copper: table.find_state("minecraft:copper_ore", &[]).unwrap_or(0),
+        gold: table.find_state("minecraft:gold_ore", &[]).unwrap_or(0),
+        lapis: table.find_state("minecraft:lapis_ore", &[]).unwrap_or(0),
+        diamond: table.find_state("minecraft:diamond_ore", &[]).unwrap_or(0),
+        redstone: table.find_state("minecraft:redstone_ore", &[]).unwrap_or(0),
+    };
     let (mut world, spawn) = match &java_save {
         Some(java) => (xycl_game::world::World::default(), java.spawn),
         None => {
-            let local = LocalWorld::new(ids, 2);
+            let local = LocalWorld::new_with_ores(ids, ores, 2);
             let spawn = local.spawn_point();
             (local.world, spawn)
         }
@@ -1227,7 +1236,7 @@ fn run_local_loop(
     if let Some(java) = &java_save {
         stream_java_world(&mut world, java, &table, start_center, 2)?;
     } else {
-        ensure_around(&mut world, &ids, start_center, 2);
+        ensure_around_ores(&mut world, &ids, &ores, start_center, 2);
     }
     apply_save_edits(&mut world, &edits);
     let chunks_total = world.chunks.len() as u64;
@@ -1278,7 +1287,7 @@ fn run_local_loop(
             let center = ((player.position[0].floor() as i32) >> 4, (player.position[2].floor() as i32) >> 4);
             let streamed = match &java_save {
                 Some(java) => stream_java_world(&mut world, java, &table, center, 2)?,
-                None => ensure_around(&mut world, &ids, center, 2),
+                None => ensure_around_ores(&mut world, &ids, &ores, center, 2),
             };
             if streamed {
                 apply_save_edits(&mut world, &edits);
