@@ -9,7 +9,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
  - `crates/xycl-game`：Minecraft 26.4（协议 778）网络协议客户端：登录、X25519 加密、压缩、配置阶段、区块/光照/调色板解析、日夜时间（`SetTime`）。
 - `crates/xycl-render`：区块网格构建、模型/图集烘焙与 wgpu 渲染（Windows 离屏验证 / iOS Metal 表面）。
 - `crates/xycl-engine`：游戏运行时（连接服务器、帧循环、触控视角、C ABI `xycl_game_*`）。
-- `ios/`：Objective-C + WKWebView 宿主，加载 `ui/xyweb` 界面，通过 C FFI 调用核心与引擎。
+- `ios/`：Objective-C + WKWebView 宿主，加载 `ui/xyweb` 界面，通过 C FFI 调用核心与引擎；除 `window.prompt('__xycl__...')` 同步桥外，界面的普通 `prompt` / `confirm` / `alert` 由宿主用原生 `UIAlertController` 弹窗实现（`prompt` 带文本框会拉起键盘并把输入返回网页，修复界面文本输入与确认框无法使用的问题）。
 
 ## 当前状态
 

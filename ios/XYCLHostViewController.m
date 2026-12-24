@@ -607,7 +607,8 @@ runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
 initiatedByFrame:(WKFrameInfo *)frame
 completionHandler:(void (^)(NSString * _Nullable))completionHandler {
     if (![prompt hasPrefix:@"__xycl__"]) {
-        completionHandler(defaultText);
+        // User-facing UI prompts (rename, add server, ...) need a real keyboard dialog.
+        [self presentTextPrompt:defaultText completionHandler:completionHandler];
         return;
     }
     NSData *data = [[prompt substringFromIndex:8] dataUsingEncoding:NSUTF8StringEncoding];
@@ -649,6 +650,55 @@ completionHandler:(void (^)(NSString * _Nullable))completionHandler {
     }
     NSString *raw = [self rustCallRaw:method args:args];
     completionHandler(raw.length ? raw : [self jsonReply:nil]);
+}
+
+#pragma mark - JavaScript dialogs
+
+- (UIViewController *)topPresenter {
+    UIViewController *vc = self;
+    while (vc.presentedViewController) { vc = vc.presentedViewController; }
+    return vc;
+}
+
+- (void)presentTextPrompt:(NSString *)defaultText completionHandler:(void (^)(NSString * _Nullable))completionHandler {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil message:nil preferredStyle:UIAlertControllerStyleAlert];
+        __block UITextField *field = nil;
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+            textField.text = defaultText;
+            field = textField;
+        }];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+            completionHandler(nil);
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            completionHandler(field.text);
+        }]];
+        [[self topPresenter] presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+- (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil message:message preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            completionHandler();
+        }]];
+        [[self topPresenter] presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+- (void)webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL result))completionHandler {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil message:message preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+            completionHandler(NO);
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            completionHandler(YES);
+        }]];
+        [[self topPresenter] presentViewController:alert animated:YES completion:nil];
+    });
 }
 
 #pragma mark - WKNavigationDelegate
