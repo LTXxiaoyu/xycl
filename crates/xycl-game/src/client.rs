@@ -53,6 +53,8 @@ const SB_CFG_ACCEPT_CODE_OF_CONDUCT: i32 = 9;
 
 // Play protocol (26.4).
 const CB_PLAY_ADD_ENTITY: i32 = 1;
+const CB_PLAY_EXPLODE: i32 = 37;
+const CB_PLAY_LEVEL_EVENT: i32 = 48;
 const CB_PLAY_ADD_ENTITY_MOTION: i32 = 2;
 const CB_PLAY_ENTITY_POSITION_SYNC: i32 = 36;
 const CB_PLAY_SET_ENTITY_MOTION: i32 = 104;
@@ -1143,6 +1145,34 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         Ok(())
     }
 
+    fn handle_level_event(&mut self, event: i32, pos: [i32; 3], data: i32) {
+        let center = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+        match event {
+            2000 => self.particles.spawn_burst(center, [0.55, 0.55, 0.55], 12, 0.6, crate::particles::particle_texture("smoke")),
+            2001 => {
+                // Block break: data is the block state id; color is a neutral gray debris burst.
+                self.particles.spawn_burst(center, [0.6, 0.6, 0.6], 18, 1.6, None);
+            }
+            2002 => self.particles.spawn_burst(center, [0.35, 0.55, 0.95], 16, 1.2, crate::particles::particle_texture("splash")),
+            1009 => {
+                self.sounds.push_back(SoundEvent {
+                    event: "minecraft:block.fire.extinguish".into(),
+                    source: 4,
+                    pos: center,
+                    entity: None,
+                    volume: 0.5,
+                    pitch: 1.0,
+                    seed: 0,
+                });
+                while self.sounds.len() > 64 { self.sounds.pop_front(); }
+            }
+            _ => {
+                let _ = data;
+                self.log(&format!("level event {event} at {pos:?}"));
+            }
+        }
+    }
+
     fn handle_play(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {
         match id {
             CB_PLAY_LEVEL_PARTICLES => {
@@ -1186,6 +1216,35 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 }
                 self.stop_sounds.push_back(stop);
                 while self.stop_sounds.len() > 16 { self.stop_sounds.pop_front(); }
+                Ok(())
+            }
+            CB_PLAY_EXPLODE => {
+                // ClientboundExplodePacket: center (3 doubles), power (f32), blockCount (i32), then
+                // optional particle/sound/weighted-list payloads that only affect visuals we imitate.
+                let x = r.read_f64()?;
+                let y = r.read_f64()?;
+                let z = r.read_f64()?;
+                let power = r.read_f32()?;
+                self.particles.spawn_explosion([x, y, z], power);
+                self.sounds.push_back(SoundEvent {
+                    event: "minecraft:entity.generic.explode".into(),
+                    source: 0,
+                    pos: [x, y, z],
+                    entity: None,
+                    volume: 4.0,
+                    pitch: 0.7 + (((x + y + z).sin() * 0.5 + 0.5) as f32) * 0.14,
+                    seed: 0,
+                });
+                while self.sounds.len() > 64 { self.sounds.pop_front(); }
+                Ok(())
+            }
+            CB_PLAY_LEVEL_EVENT => {
+                let event = r.read_i32()?;
+                let packed = r.read_i64()?;
+                let data = r.read_i32()?;
+                let _global = r.read_bool()?;
+                let p = unpack_block_pos(packed);
+                self.handle_level_event(event, p, data);
                 Ok(())
             }
             CB_PLAY_BLOCK_CHANGED_ACK => {

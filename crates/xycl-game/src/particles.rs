@@ -94,6 +94,32 @@ impl ParticleSystem {
         }
     }
 
+    /// Spawn the visual shockwave of a server explosion at `center` with the given power.
+    pub fn spawn_explosion(&mut self, center: [f64; 3], power: f32) {
+        let power = power.clamp(0.5, 8.0);
+        let flashes = 3usize;
+        for _ in 0..flashes {
+            let ox = (self.uniform() - 0.5) * 0.8;
+            let oy = (self.uniform() - 0.5) * 0.5;
+            let oz = (self.uniform() - 0.5) * 0.8;
+            self.spawn(center[0] + ox, center[1] + oy, center[2] + oz, 0.0, 0.0, 0.0, [0.98, 0.94, 0.86], power * 1.4, 0.5, particle_texture("explosion"));
+        }
+        let puffs = ((power * 8.0) as usize).clamp(8, 48);
+        for _ in 0..puffs {
+            let angle = self.uniform() * std::f64::consts::TAU;
+            let speed = power as f64 * (0.5 + self.uniform());
+            let vx = angle.cos() * speed;
+            let vz = angle.sin() * speed;
+            let vy = (self.uniform() - 0.15) * speed * 0.9;
+            let lifetime = (0.6 + self.uniform() * 0.8) as f32;
+            self.spawn(center[0] + vx * 0.2, center[1] + vy * 0.2, center[2] + vz * 0.2, vx, vy, vz, [0.42, 0.42, 0.42], 0.9 + power * 0.25, lifetime, particle_texture("smoke"));
+        }
+        if self.particles.len() > MAX_PARTICLES {
+            let drop = self.particles.len() - MAX_PARTICLES;
+            self.particles.drain(0..drop);
+        }
+    }
+
     /// Decode a ClientboundLevelParticlesPacket body and spawn particles.
     /// Unsupported particle payloads make the packet a no-op (no stream desync, since
     /// the whole packet body is already buffered).
@@ -384,6 +410,17 @@ mod tests {
         w.varint(4);
         w.varint(0);
         w.into_vec()
+    }
+
+    #[test]
+    fn explosion_spawns_flash_and_smoke() {
+        let mut ps = ParticleSystem::new();
+        let before = ps.particles.len();
+        ps.spawn_explosion([0.0, 64.0, 0.0], 4.0);
+        assert!(ps.particles.len() > before + 20, "expected explosion particles, got {}", ps.particles.len());
+        assert!(ps.particles.iter().any(|p| p.texture == Some("particle/explosion_0")));
+        assert!(ps.particles.iter().any(|p| p.texture == Some("particle/generic_0")));
+        assert!(ps.particles.len() <= MAX_PARTICLES);
     }
 
     #[test]
