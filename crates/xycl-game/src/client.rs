@@ -5,7 +5,7 @@ use crate::io::{Reader, Writer};
 use crate::java::iv_pair;
 use crate::entities::Entities;
 use crate::items::{read_item_stack, ItemStack};
-use crate::nbt::read_component;
+use crate::nbt::{read_component, read_nbt, Nbt};
 use crate::player::{Player, PlayerInput};
 use crate::registry::Registries;
 use crate::sounds::{read_sound_entity_packet, read_sound_packet, read_stop_sound_packet, SoundEvent, StopSound};
@@ -168,6 +168,20 @@ const CB_PLAY_RESET_SCORE: i32 = 81;
 const CB_PLAY_TAB_LIST: i32 = 126;
 const CB_PLAY_RESOURCE_PACK_POP: i32 = 82;
 const CB_PLAY_RESOURCE_PACK_PUSH: i32 = 83;
+const CB_PLAY_CUSTOM_PAYLOAD: i32 = 25;
+const CB_PLAY_DEBUG_SAMPLE: i32 = 31;
+const CB_PLAY_GAME_RULE_VALUES: i32 = 41;
+const CB_PLAY_GAME_TEST_HIGHLIGHT_POS: i32 = 42;
+const CB_PLAY_MOUNT_SCREEN_OPEN: i32 = 43;
+const CB_PLAY_LOW_DISK_SPACE_WARNING: i32 = 52;
+const CB_PLAY_RECIPE_BOOK_REMOVE: i32 = 77;
+const CB_PLAY_CUSTOM_CHAT_COMPLETIONS: i32 = 24;
+const CB_PLAY_SELECT_ADVANCEMENTS_TAB: i32 = 88;
+const CB_PLAY_STORE_COOKIE: i32 = 123;
+const CB_PLAY_TAG_QUERY: i32 = 127;
+const CB_PLAY_TEST_INSTANCE_BLOCK_STATUS: i32 = 130;
+const CB_PLAY_CUSTOM_REPORT_DETAILS: i32 = 140;
+const CB_PLAY_CLEAR_DIALOG: i32 = 143;
 const CB_PLAY_BLOCK_ENTITY_DATA: i32 = 7;
 const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
 const SB_PLAY_ATTACK: i32 = 1;
@@ -387,6 +401,32 @@ pub struct GameClient {
     world_border: WorldBorder,
     /// Server-requested transfer to another host (ClientboundTransferPacket).
     transfer: Option<TransferTarget>,
+    /// Server brand reported through the `minecraft:brand` custom payload.
+    server_brand: String,
+    /// Other custom payload channels seen recently: (channel, payload length), bounded.
+    custom_payloads: VecDeque<(String, usize)>,
+    /// Cookies stored by ClientboundStoreCookiePacket: key -> payload.
+    cookies: std::collections::HashMap<String, Vec<u8>>,
+    /// Game rule values sent by the server: name -> string value.
+    game_rules: std::collections::HashMap<String, String>,
+    /// Low disk space warning flag (unit packet, never cleared by the protocol).
+    low_disk_space: bool,
+    /// GameTest highlight positions (absolute, relative).
+    game_test_highlight: Option<([i32; 3], [i32; 3])>,
+    /// Latest debug sample: (sample type id, values).
+    debug_sample: Option<(i32, Vec<i64>)>,
+    /// Suggested chat/command completion entries from the server.
+    chat_completions: Vec<String>,
+    /// Selected advancements tab identifier.
+    selected_advancement_tab: Option<String>,
+    /// Last tag query response: (transaction id, optional NBT).
+    tag_query: Option<(i32, Option<Nbt>)>,
+    /// Test instance block status: (status text, optional size).
+    test_instance_status: Option<(String, Option<[i32; 3]>)>,
+    /// Custom report details sent by the server: key -> value.
+    custom_report_details: std::collections::HashMap<String, String>,
+    /// Whether a dialog is currently shown (CLEAR_DIALOG hides it).
+    dialog_visible: bool,
 }
 
 /// Where the server asked the client to reconnect (Transfer packet).
@@ -469,6 +509,71 @@ fn decode_transfer(r: &mut Reader<'_>) -> Result<TransferTarget> {
         properties.push((k, v));
     }
     Ok(TransferTarget { host, port, properties })
+}
+
+/// ClientboundStoreCookiePacket: Identifier key + byte array (max 5120).
+fn decode_store_cookie(r: &mut Reader<'_>) -> Result<(String, Vec<u8>)> {
+    let key = r.read_utf(32767)?;
+    let payload = r.read_byte_array(5120)?;
+    Ok((key, payload))
+}
+
+/// ClientboundGameRuleValuesPacket: map<ResourceKey<GameRule>, String>.
+fn decode_game_rules(r: &mut Reader<'_>) -> Result<Vec<(String, String)>> {
+    let count = r.read_varint()?;
+    if !(0..=1024).contains(&count) { return Err(Error::Protocol(format!("bad game rule count {count}"))); }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let name = r.read_utf(32767)?;
+        let value = r.read_utf(32767)?;
+        out.push((name, value));
+    }
+    Ok(out)
+}
+
+/// ClientboundMountScreenOpenPacket: container id (VarInt), inventory columns (VarInt), entity id (int).
+fn decode_mount_open(r: &mut Reader<'_>) -> Result<(i32, i32, i32)> {
+    Ok((r.read_varint()?, r.read_varint()?, r.read_i32()?))
+}
+
+/// ClientboundDebugSamplePacket: long array + RemoteDebugSampleType enum (VarInt).
+fn decode_debug_sample(r: &mut Reader<'_>) -> Result<(i32, Vec<i64>)> {
+    let count = r.read_varint()?;
+    if !(0..=2048).contains(&count) { return Err(Error::Protocol(format!("bad debug sample size {count}"))); }
+    let mut values = Vec::with_capacity(count as usize);
+    for _ in 0..count { values.push(r.read_i64()?); }
+    let kind = r.read_varint()?;
+    Ok((kind, values))
+}
+
+/// ClientboundCustomChatCompletionsPacket: action enum (VarInt) + list of strings.
+fn decode_chat_completions(r: &mut Reader<'_>) -> Result<(i32, Vec<String>)> {
+    let action = r.read_varint()?;
+    let count = r.read_varint()?;
+    if !(0..=8192).contains(&count) { return Err(Error::Protocol(format!("bad chat completion count {count}"))); }
+    let mut names = Vec::with_capacity(count as usize);
+    for _ in 0..count { names.push(r.read_utf(4096)?); }
+    Ok((action, names))
+}
+
+/// ClientboundTestInstanceBlockStatus: Component + optional Vec3i size.
+fn decode_test_instance_status(r: &mut Reader<'_>) -> Result<(String, Option<[i32; 3]>)> {
+    let status = read_component(r)?;
+    let size = if r.read_bool()? { Some([r.read_varint()?, r.read_varint()?, r.read_varint()?]) } else { None };
+    Ok((status, size))
+}
+
+/// ClientboundCustomReportDetailsPacket: map<string(128), string(4096)>, max 32 entries.
+fn decode_custom_report_details(r: &mut Reader<'_>) -> Result<Vec<(String, String)>> {
+    let count = r.read_varint()?;
+    if !(0..=32).contains(&count) { return Err(Error::Protocol(format!("bad report detail count {count}"))); }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let key = r.read_utf(128)?;
+        let value = r.read_utf(4096)?;
+        out.push((key, value));
+    }
+    Ok(out)
 }
 
 fn decode_waypoint(r: &mut Reader<'_>) -> Result<(u8, String, Waypoint)> {
@@ -622,6 +727,19 @@ impl GameClient {
             waypoints: std::collections::HashMap::new(),
             world_border: WorldBorder::default(),
         transfer: None,
+            server_brand: String::new(),
+            custom_payloads: VecDeque::new(),
+            cookies: std::collections::HashMap::new(),
+            game_rules: std::collections::HashMap::new(),
+            low_disk_space: false,
+            game_test_highlight: None,
+            debug_sample: None,
+            chat_completions: Vec::new(),
+            selected_advancement_tab: None,
+            tag_query: None,
+            test_instance_status: None,
+            custom_report_details: std::collections::HashMap::new(),
+            dialog_visible: false,
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -740,6 +858,19 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
 
     /// Take a pending server transfer request, if one arrived.
     pub fn take_transfer(&mut self) -> Option<TransferTarget> { self.transfer.take() }
+    pub fn server_brand(&self) -> &str { &self.server_brand }
+    pub fn custom_payloads(&self) -> &VecDeque<(String, usize)> { &self.custom_payloads }
+    pub fn cookies(&self) -> &std::collections::HashMap<String, Vec<u8>> { &self.cookies }
+    pub fn game_rules(&self) -> &std::collections::HashMap<String, String> { &self.game_rules }
+    pub fn low_disk_space(&self) -> bool { self.low_disk_space }
+    pub fn game_test_highlight(&self) -> Option<([i32; 3], [i32; 3])> { self.game_test_highlight }
+    pub fn debug_sample(&self) -> Option<&(i32, Vec<i64>)> { self.debug_sample.as_ref() }
+    pub fn chat_completions(&self) -> &[String] { &self.chat_completions }
+    pub fn selected_advancement_tab(&self) -> Option<&str> { self.selected_advancement_tab.as_deref() }
+    pub fn tag_query(&self) -> Option<&(i32, Option<Nbt>)> { self.tag_query.as_ref() }
+    pub fn test_instance_status(&self) -> Option<&(String, Option<[i32; 3]>)> { self.test_instance_status.as_ref() }
+    pub fn custom_report_details(&self) -> &std::collections::HashMap<String, String> { &self.custom_report_details }
+    pub fn dialog_visible(&self) -> bool { self.dialog_visible }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -2392,6 +2523,92 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
             CB_PLAY_RESET_SCORE => self.scoreboard.handle_reset_score(r),
             CB_PLAY_RESOURCE_PACK_PUSH => self.handle_resource_pack_push(r, SB_PLAY_RESOURCE_PACK),
             CB_PLAY_RESOURCE_PACK_POP => self.handle_resource_pack_pop(r),
+            CB_PLAY_CUSTOM_PAYLOAD => {
+                let channel = r.read_utf(32767)?;
+                if channel == "minecraft:brand" {
+                    let brand = r.read_utf(32767)?;
+                    self.server_brand = brand.clone();
+                    self.log(&format!("server brand: {brand}"));
+                } else {
+                    let len = r.remaining();
+                    self.log(&format!("custom payload {channel} ({len} bytes)"));
+                    self.custom_payloads.push_back((channel, len));
+                    while self.custom_payloads.len() > 16 { self.custom_payloads.pop_front(); }
+                }
+                Ok(())
+            }
+            CB_PLAY_STORE_COOKIE => {
+                let (key, payload) = decode_store_cookie(r)?;
+                self.cookies.insert(key, payload);
+                Ok(())
+            }
+            CB_PLAY_GAME_RULE_VALUES => {
+                for (name, value) in decode_game_rules(r)? { self.game_rules.insert(name, value); }
+                Ok(())
+            }
+            CB_PLAY_LOW_DISK_SPACE_WARNING => {
+                self.low_disk_space = true;
+                self.log("low disk space warning");
+                Ok(())
+            }
+            CB_PLAY_GAME_TEST_HIGHLIGHT_POS => {
+                let absolute = unpack_block_pos(r.read_i64()?);
+                let relative = unpack_block_pos(r.read_i64()?);
+                self.game_test_highlight = Some((absolute, relative));
+                Ok(())
+            }
+            CB_PLAY_MOUNT_SCREEN_OPEN => {
+                let (id, columns, entity) = decode_mount_open(r)?;
+                self.log(&format!("mount screen id={id} columns={columns} entity={entity}"));
+                self.open_container = Some(OpenContainer { id, menu_type: -1, title: "骑乘".to_string(), slots: Vec::new(), state_id: 0 });
+                Ok(())
+            }
+            CB_PLAY_DEBUG_SAMPLE => {
+                self.debug_sample = Some(decode_debug_sample(r)?);
+                Ok(())
+            }
+            CB_PLAY_CUSTOM_CHAT_COMPLETIONS => {
+                let (action, names) = decode_chat_completions(r)?;
+                match action {
+                    0 => { for name in names { if !self.chat_completions.contains(&name) { self.chat_completions.push(name); } } }
+                    1 => self.chat_completions.retain(|name| !names.contains(name)),
+                    2 => self.chat_completions = names,
+                    _ => {}
+                }
+                while self.chat_completions.len() > 4096 { self.chat_completions.remove(0); }
+                Ok(())
+            }
+            CB_PLAY_SELECT_ADVANCEMENTS_TAB => {
+                self.selected_advancement_tab = if r.read_bool()? { Some(r.read_utf(32767)?) } else { None };
+                Ok(())
+            }
+            CB_PLAY_RECIPE_BOOK_REMOVE => {
+                // list of RecipeDisplayId (VarInt)
+                let count = r.read_varint()?;
+                if !(0..=4096).contains(&count) { return Err(Error::Protocol(format!("bad recipe count {count}"))); }
+                for _ in 0..count { let _ = r.read_varint()?; }
+                self.log(&format!("recipe book removed entries: {count}"));
+                Ok(())
+            }
+            CB_PLAY_TAG_QUERY => {
+                let id = r.read_varint()?;
+                let tag = read_nbt(r)?;
+                let tag = if matches!(tag, Nbt::End) { None } else { Some(tag) };
+                self.tag_query = Some((id, tag));
+                Ok(())
+            }
+            CB_PLAY_TEST_INSTANCE_BLOCK_STATUS => {
+                self.test_instance_status = Some(decode_test_instance_status(r)?);
+                Ok(())
+            }
+            CB_PLAY_CUSTOM_REPORT_DETAILS => {
+                for (key, value) in decode_custom_report_details(r)? { self.custom_report_details.insert(key, value); }
+                Ok(())
+            }
+            CB_PLAY_CLEAR_DIALOG => {
+                self.dialog_visible = false;
+                Ok(())
+            }
             other => { self.log(&format!("ignoring play packet id {other} ({} bytes)", r.remaining())); Ok(()) }
         }
     }
@@ -2638,5 +2855,82 @@ mod ray_tests {
         let t = ray_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [-0.5, 0.0, 4.0], [0.5, 2.0, 5.0]).unwrap();
         assert!((t - 4.0).abs() < 1e-9);
         assert!(ray_aabb([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [-0.5, 0.0, 4.0], [0.5, 2.0, 5.0]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod packet_decoder_tests {
+    use super::*;
+
+    #[test]
+    fn store_cookie_decodes_key_and_payload() {
+        let mut w = Writer::new();
+        w.utf("minecraft:foo");
+        w.varint(3);
+        w.bytes(&[1, 2, 3]);
+        let buf = w.into_vec();
+        let (key, payload) = decode_store_cookie(&mut Reader::new(&buf)).unwrap();
+        assert_eq!(key, "minecraft:foo");
+        assert_eq!(payload, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn game_rules_decode_map_entries() {
+        let mut w = Writer::new();
+        w.varint(2);
+        w.utf("minecraft:do_daylight_cycle"); w.utf("false");
+        w.utf("minecraft:random_tick_speed"); w.utf("3");
+        let buf = w.into_vec();
+        let rules = decode_game_rules(&mut Reader::new(&buf)).unwrap();
+        assert_eq!(rules, vec![
+            ("minecraft:do_daylight_cycle".to_string(), "false".to_string()),
+            ("minecraft:random_tick_speed".to_string(), "3".to_string()),
+        ]);
+    }
+
+    #[test]
+    fn mount_screen_open_reads_container_columns_and_entity() {
+        let mut w = Writer::new();
+        w.varint(7); w.varint(5); w.i32(42);
+        let buf = w.into_vec();
+        assert_eq!(decode_mount_open(&mut Reader::new(&buf)).unwrap(), (7, 5, 42));
+    }
+
+    #[test]
+    fn debug_sample_reads_long_array_and_type() {
+        let mut w = Writer::new();
+        w.varint(3); w.i64(10); w.i64(20); w.i64(30); w.varint(1);
+        let buf = w.into_vec();
+        assert_eq!(decode_debug_sample(&mut Reader::new(&buf)).unwrap(), (1, vec![10, 20, 30]));
+    }
+
+    #[test]
+    fn chat_completions_decode_action_and_names() {
+        let mut w = Writer::new();
+        w.varint(2); w.varint(2); w.utf("Steve"); w.utf("Alex");
+        let buf = w.into_vec();
+        let (action, names) = decode_chat_completions(&mut Reader::new(&buf)).unwrap();
+        assert_eq!(action, 2);
+        assert_eq!(names, vec!["Steve".to_string(), "Alex".to_string()]);
+    }
+
+    #[test]
+    fn test_instance_status_reads_component_and_optional_size() {
+        let mut w = Writer::new();
+        // component NBT: compound { text: "ok" }
+        w.u8(10); w.u8(8); w.u16(4); w.bytes(b"text"); w.u16(2); w.bytes(b"ok"); w.u8(0);
+        w.bool(true); w.varint(4); w.varint(5); w.varint(6);
+        let buf = w.into_vec();
+        let (status, size) = decode_test_instance_status(&mut Reader::new(&buf)).unwrap();
+        assert_eq!(status, "ok");
+        assert_eq!(size, Some([4, 5, 6]));
+    }
+
+    #[test]
+    fn custom_report_details_decode_pairs() {
+        let mut w = Writer::new();
+        w.varint(1); w.utf("note"); w.utf("value");
+        let buf = w.into_vec();
+        assert_eq!(decode_custom_report_details(&mut Reader::new(&buf)).unwrap(), vec![("note".to_string(), "value".to_string())]);
     }
 }
