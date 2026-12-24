@@ -76,6 +76,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
 - 潜影盒：17 色潜影盒按 `ShulkerBoxModel` 几何（底座 16×8、盖子 16×12）与 `facing` 六向旋转渲染，使用 `textures/entity/shulker/shulker*.png`；开合沿用 `BlockEvent` 进度，盖子上升并绕 Y 轴旋转 270°×progress（`examples/shulker_test` 离屏验证）。
 - 头颅：骷髅、凋灵骷髅、僵尸、苦力怕、玩家、龙首、猪灵头按原版模型几何渲染（龙首 7 个组件含下颌、猪灵含耳朵与獠牙），地面 `rotation` 16 段与墙面 `facing` 四向按 `SkullBlockRenderer` 变换定位，玩家头颅叠加帽子层与默认 Steve 皮肤（`examples/skull_test` 离屏验证）。
 - 装饰陶罐：按 `DecoratedPotRenderer` 几何与朝向变换渲染陶罐（颈部两盒、上下 14×14 平面、四侧 16 像素平面），从方块实体 NBT `sherds` 的 front/back/left/right 读取 `*_pottery_sherd` 切换 23 种原版纹饰贴图，缺省用素面侧贴图（`examples/pot_test` 离屏验证）。
+- 潮涌核心（conduit）：按 `ConduitRenderer` 几何绘制（未激活时 6×6×6 外壳 `conduit:base`；周围 5×5 范围内有足够海晶石/海晶灯方块时显示 8×8×8 笼子 `cage`、16×16×16 双层风旋立方体 `wind/wind_vertical` 与面向的 8×8 眼睛平面，眼睛贴图 `open_eye/closed_eye`；风旋类动画贴图只取首帧；`examples/conduit_test` 离屏验证）。
 - 云层：读取原版 `textures/environment/clouds.png`（灰度遮罩转为白色+透明度）用重复采样绘于 y=192 的 6144×6144 跟随相机的四边形，随时间缓慢漂移并受天空明暗/雾影响（`examples/cloud_test` 离屏验证）。
 - 旗帜：地面与墙面旗帜按原版 `BannerModel`/`BannerFlagModel` 自建旗杆、横杆与 20×40 旗面模型，朝向由方块状态 rotation/facing 决定；从 `BannerBlockEntity` NBT `patterns` 逐层读取图案与颜色，用 `base.png` 与 `entity/banner/*.png` 图案贴图在实体图集里合成每面旗帜的 64×64 贴图（最多 256 种），支持边框、十字、骷髅、苦力怕、渐变、砖块、花朵、条纹等原版纹饰（`examples/banner_test` 离屏验证）。
 - 水下/岩浆雾：引擎每帧按相机眼睛所在方块的流体类型切换雾（水：0–18 格蓝色雾；岩浆：0–4 格橙色雾，`WorldRenderer::set_fog_color_override`），视线离开即恢复距离雾与天空色（`examples/underwater_test` 离屏验证）。

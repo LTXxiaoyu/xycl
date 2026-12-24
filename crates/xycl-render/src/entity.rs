@@ -147,9 +147,20 @@ impl EntityAtlas {
             ("skull:dragon", "entity/enderdragon/dragon.png"),
             ("skull:piglin", "entity/piglin/piglin.png"),
             ("banner:base", "entity/banner/banner_base.png"),
+            ("conduit:base", "entity/conduit/base.png"),
+            ("conduit:cage", "entity/conduit/cage.png"),
+            ("conduit:wind", "entity/conduit/wind.png"),
+            ("conduit:wind_vertical", "entity/conduit/wind_vertical.png"),
+            ("conduit:eye_open", "entity/conduit/open_eye.png"),
+            ("conduit:eye_closed", "entity/conduit/closed_eye.png"),
         ] {
             let Some(bytes) = assets.read(&format!("assets/minecraft/textures/{file}")) else { continue };
             let Some((w, h, rgba)) = decode_png(&bytes) else { continue };
+            // Animated wind strips: keep only the first frame (64x32) instead of squashing the strip.
+            let (w, h, rgba) = if file.starts_with("entity/conduit/wind") && h > w {
+                let frame_h = w / 2;
+                (w, frame_h, rgba[..(w * frame_h * 4) as usize].to_vec())
+            } else { (w, h, rgba) };
             if next_cell >= COLS * ROWS { break; }
             let cx = (next_cell % COLS) * CELL;
             let cy = (next_cell / COLS) * CELL;
@@ -1635,6 +1646,57 @@ pub fn build_block_entity_mesh(world: &World, atlas: &EntityAtlas, table: &crate
             push_box(&mut out, &flag, flag_key, atlas, color, light, &xf);
             continue;
         }
+        if block == "minecraft:conduit" {
+            // Active state comes from the surrounding prismarine/sea-lantern frame.
+            let mut frame = 0;
+            for dx in -2..=2 { for dy in -2..=2 { for dz in -2..=2 {
+                if dx == 0 && dy == 0 && dz == 0 { continue; }
+                if let Some(n) = table.block_name(world.block_state(x + dx, y + dy, z + dz)) {
+                    if n.contains("prismarine") || n.ends_with("sea_lantern") { frame += 1; }
+                }
+            }}}
+            let active = frame >= 16;
+            let hunting = frame >= 40;
+            let light = world_light(world, [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5]);
+            let color = [1.0, 1.0, 1.0];
+            let px = 1.0 / 16.0;
+            let (cx, cy, cz) = (x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
+            if !active {
+                let key = "conduit:base";
+                if !atlas.has(key) { continue; }
+                let xf = |q: [f32; 3]| [cx + q[0] * px, cy + q[1] * px, cz + q[2] * px];
+                push_box(&mut out, &PartBox { u: 0.0, v: 0.0, ox: -3.0, oy: -3.0, oz: -3.0, w: 6.0, h: 6.0, d: 6.0, mirror: false }, key, atlas, color, light, &xf);
+            } else {
+                // hh = sin(animTime * 0.1)/2 + 0.5 -> hh*hh + hh; static pose uses animTime = 0 (hh = 0.75).
+                let bob = 0.3 + 0.75 * 0.2;
+                let cage_key = "conduit:cage";
+                if atlas.has(cage_key) {
+                    let xf = |q: [f32; 3]| [cx + q[0] * px, y as f32 + bob + q[1] * px, cz + q[2] * px];
+                    push_box(&mut out, &PartBox { u: 0.0, v: 0.0, ox: -4.0, oy: -4.0, oz: -4.0, w: 8.0, h: 8.0, d: 8.0, mirror: false }, cage_key, atlas, color, light, &xf);
+                }
+                let wind_key = "conduit:wind";
+                if atlas.has(wind_key) {
+                    let cube = PartBox { u: 0.0, v: 0.0, ox: -8.0, oy: -8.0, oz: -8.0, w: 16.0, h: 16.0, d: 16.0, mirror: false };
+                    let xf = |q: [f32; 3]| [cx + q[0] * px, cy + q[1] * px, cz + q[2] * px];
+                    push_box(&mut out, &cube, wind_key, atlas, color, light, &xf);
+                    let xf2 = |q: [f32; 3]| {
+                        let r = rotate_joml([q[0] * 0.875, q[1] * 0.875, q[2] * 0.875], [PI, 0.0, PI]);
+                        [cx + r[0] * px, cy + r[1] * px, cz + r[2] * px]
+                    };
+                    push_box(&mut out, &cube, wind_key, atlas, color, light, &xf2);
+                }
+                let eye_key = if hunting { "conduit:eye_open" } else { "conduit:eye_closed" };
+                if atlas.has(eye_key) {
+                    let hs = 8.0 * 0.5 * 1.3333334 * px * 0.5;
+                    let yy = y as f32 + bob;
+                    let zf = cz - 0.02;
+                    let pts = [[cx + hs, yy + hs, zf], [cx - hs, yy + hs, zf], [cx - hs, yy - hs, zf], [cx + hs, yy - hs, zf]];
+                    let uvs = [[0.0, 0.0], [8.0, 0.0], [8.0, 8.0], [0.0, 8.0]];
+                    push_face_quad(&mut out, pts, uvs, eye_key, atlas, color, light, &|p| p);
+                }
+            }
+            continue;
+        }
         if let Some(base_key) = chest_texture(block) {
         let chest_type = props.get("type").copied().unwrap_or("single");
         let split_key = match chest_type {
@@ -2210,6 +2272,36 @@ mod tests {
         // Body vertices stay put, lid/lock vertices move when the lid opens.
         assert!(closed[..36].iter().zip(&opened[..36]).all(|(a, b)| a.pos == b.pos));
         assert!(closed[36..72].iter().zip(&opened[36..72]).any(|(a, b)| a.pos != b.pos));
+    }
+
+    #[test]
+    fn conduit_mesh_switches_between_shell_and_active() {
+        use xycl_game::world::{Chunk, ChunkSection, PalettedContainer};
+        let table = crate::blockstate::BlockStateTable::load();
+        let conduit = table.find_state("minecraft:conduit", &[("waterlogged", "false")]).expect("conduit state");
+        let prismarine = table.find_state("minecraft:prismarine", &[]).expect("prismarine state");
+        let mut world = World::default();
+        let mut sections = Vec::new();
+        for _ in 0..24 {
+            sections.push(ChunkSection { non_empty_blocks: 0, fluid_count: 0, states: PalettedContainer::from_values(&[0; 4096]), biomes: PalettedContainer::from_values(&[0]) });
+        }
+        world.insert_chunk(Chunk { x: 0, z: 0, heightmaps: HashMap::new(), sections, block_entities: Vec::new(), light: None, sky_light: vec![None; 24], block_light: vec![None; 24] });
+        assert!(world.set_block_state(8, 0, 8, conduit));
+        world.set_block_entity(8, 0, 8, 0, xycl_game::nbt::Nbt::Compound(vec![("id".into(), xycl_game::nbt::Nbt::String("minecraft:conduit".into()))]));
+        let mut cells = HashMap::new();
+        for (i, key) in ["conduit:base", "conduit:cage", "conduit:wind", "conduit:eye_open", "conduit:eye_closed"].iter().enumerate() {
+            cells.insert(key.to_string(), Cell { cx: i as u32 * 64, cy: 0, tw: 32, th: 16 });
+        }
+        let atlas = EntityAtlas { next_cell: 0, width: 320, height: 64, pixels: vec![0; 320 * 64 * 4], cells };
+        let inactive = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        assert_eq!(inactive.len(), 36);
+        for dx in -2..=2 { for dy in -2..=2 {
+            if dx == 0 && dy == 0 { continue; }
+            assert!(world.set_block_state(8 + dx, dy, 8, prismarine));
+        }}
+        let active = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
+        // Cage (36) + two wind cubes (72) + eye quad (6).
+        assert_eq!(active.len(), 36 + 72 + 6);
     }
 
     #[test]
