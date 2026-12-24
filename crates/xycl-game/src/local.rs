@@ -55,6 +55,36 @@ fn put_block(vals: &mut [Vec<i32>], x: i32, y: i32, z: i32, state: i32, only_air
     *slot = state;
 }
 
+/// Trilinear value noise in [0, 1) with smoothstep interpolation over integer lattice.
+fn value_noise(x: f64, y: f64, z: f64, seed: i64) -> f64 {
+    let (x0, y0, z0) = (x.floor() as i64, y.floor() as i64, z.floor() as i64);
+    let (fx, fy, fz) = (x - x0 as f64, y - y0 as f64, z - z0 as f64);
+    let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
+    let (sx, sy, sz) = (smooth(fx), smooth(fy), smooth(fz));
+    let corner = |dx: i64, dy: i64, dz: i64| -> f64 {
+        let a = (x0 + dx).wrapping_mul(374761393).wrapping_add(seed.wrapping_mul(668265263));
+        let b = (y0 + dy).wrapping_mul(1274126177).wrapping_add((z0 + dz).wrapping_mul(982451653));
+        (hash(a, b) >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    let c00 = lerp(corner(0, 0, 0), corner(1, 0, 0), sx);
+    let c10 = lerp(corner(0, 1, 0), corner(1, 1, 0), sx);
+    let c01 = lerp(corner(0, 0, 1), corner(1, 0, 1), sx);
+    let c11 = lerp(corner(0, 1, 1), corner(1, 1, 1), sx);
+    lerp(lerp(c00, c10, sy), lerp(c01, c11, sy), sz)
+}
+
+/// Deterministic worm-like cave test: carve stone where two smooth noise fields cross zero.
+pub fn is_cave(x: i32, y: i32, z: i32) -> bool {
+    if !(-48..=56).contains(&y) { return false; }
+    let fx = x as f64 * 0.045;
+    let fy = y as f64 * 0.075;
+    let fz = z as f64 * 0.045;
+    let n1 = value_noise(fx, fy, fz, 101) - 0.5;
+    let n2 = value_noise(fx + 37.1, fy + 11.3, fz + 5.7, 202) - 0.5;
+    n1 * n1 + n2 * n2 < 0.006
+}
+
 /// Place one tree whose trunk base sits on top of the block at (wy, tx, tz).
 fn place_tree(vals: &mut [Vec<i32>], ids: &TerrainIds, tx: i32, tz: i32, wy: i32, cold: bool, rnd: u64) {
     let log = ids.log as i32;
@@ -113,6 +143,8 @@ pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
                     top
                 } else if y >= h - 3 {
                     sub
+                } else if y <= h - 6 && is_cave(wx, y, wz) {
+                    air
                 } else {
                     ids.stone as i32
                 };
@@ -182,9 +214,12 @@ pub fn generate_chunk(cx: i32, cz: i32, ids: &TerrainIds) -> Chunk {
                 let wy = base_y + ly as i32;
                 for lz in 0..16usize {
                     for lx in 0..16usize {
+                        let idx = (ly << 8) | (lz << 4) | lx;
                         if wy > opaque_top[lz][lx] {
-                            let idx = (ly << 8) | (lz << 4) | lx;
                             data[idx >> 1] |= 0x0F << ((idx & 1) * 4);
+                        } else if values[si][idx] == 0 && is_cave(cx * 16 + lx as i32, wy, cz * 16 + lz as i32) {
+                            // Carved cave air stays faintly visible even without torches.
+                            data[idx >> 1] |= 0x04 << ((idx & 1) * 4);
                         }
                     }
                 }
@@ -388,5 +423,28 @@ mod tests {
         assert!(ensure_around(&mut local.world, &ids, (1, 0), 0));
         let dirty = local.world.take_dirty();
         assert!(dirty.contains(&(1, 0)), "new chunk should be dirty: {dirty:?}");
+    }
+
+    #[test]
+    fn generated_chunks_contain_caves_below_the_surface() {
+        let ids = test_ids();
+        let mut carved = 0usize;
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let chunk = generate_chunk(cx, cz, &ids);
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        let h = height_at(cx * 16 + lx, cz * 16 + lz);
+                        // Surface layers stay intact so trees, water and raycast tests are unaffected.
+                        assert_ne!(world_block(&chunk, lx, h, lz), 0);
+                        assert_ne!(world_block(&chunk, lx, h - 1, lz), 0);
+                        for y in -40..=(h - 8).min(40) {
+                            if world_block(&chunk, lx, y, lz) == 0 { carved += 1; }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(carved > 200, "expected caves in nearby chunks, carved={carved}");
     }
 }

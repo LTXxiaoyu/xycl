@@ -80,4 +80,27 @@ fn main() {
     };
     render_offscreen_png(&gpu, &renderer, &camera, xycl_render::gpu::sky_darken_for_time(6000), 1280, 720, &out).expect("render");
     println!("wrote {out}");
+
+    // Second view from inside a carved cave so the tunnel and dim cave light can be checked.
+    let mut cave = None;
+    'search: for y in (-30..40).rev() {
+        for z in -10..10 {
+            for x in -10..10 {
+                if local.world.block_state(x, y, z) == 0 && xycl_game::local::is_cave(x, y, z) && local.world.block_state(x, y, z + 1) == 0 {
+                    cave = Some((x, y, z));
+                    break 'search;
+                }
+            }
+        }
+    }
+    if let Some((x, y, z)) = cave {
+        renderer.upload_hand(&gpu, &[]);
+        renderer.upload_outline(&gpu, &[]);
+        let cave_cam = Camera { eye: [x as f32 + 0.5, y as f32 + 0.1, z as f32 + 0.5], yaw_deg: 0.0, pitch_deg: 0.0, fov_y_deg: 85.0, aspect: 1280.0 / 720.0 };
+        let cave_out = out.replace("tmp_local", "tmp_cave");
+        render_offscreen_png(&gpu, &renderer, &cave_cam, 0.25, 1280, 720, &cave_out).expect("render cave");
+        println!("cave at ({x},{y},{z}) wrote {cave_out}");
+    } else {
+        println!("no cave found near spawn");
+    }
 }

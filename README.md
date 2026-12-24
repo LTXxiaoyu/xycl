@@ -30,6 +30,7 @@ XYCL 是自研的 Minecraft 启动器与原生引擎：干净的 Rust 核心 + i
   背包内容随玩家位置/方块修改一起保存到单机存档并在下次启动恢复。
   单机生物：出生点附近生成 14 只被动生物（猪/牛/羊/鸡，`xycl-game/src/mobs.rs` 的 `LocalMobs`），
   随机转向在地形上漫步、遇水/陡坡/区块边界折返，按实体模型与行走动画渲染（`mobs.rs` 单测验证范围与落点）。
+  单机洞穴：用两路 3D 值噪声的零交叉雕刻蜿蜒隧道（`xycl-game/src/local.rs::is_cave`），只替换表层以下 6 格以外的石头、保留地表/水/树不变，洞穴空气带 4 级天光便于辨识（`local.rs` 单测 `generated_chunks_contain_caves_below_the_surface`，`examples/local_world` 额外输出洞内视角 `tmp_cave.png`）。
   联机“放置/使用”按钮优先对射线命中的方块面发送 `UseItemOn`（正确放置方块与使用物品），未命中时才发送 `UseItem`。
    光照：解码服务端区块天空光/方块光 nibble 数据（光照 section 比区块多 2 层，按位掩码顺序读取），
   区块网格生成逐顶点平滑光照（`sky`/`block` 两路写入顶点属性），wgpu 着色器按天空/方块光计算亮度；
