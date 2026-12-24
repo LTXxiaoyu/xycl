@@ -179,6 +179,7 @@ const CB_PLAY_CUSTOM_CHAT_COMPLETIONS: i32 = 24;
 const CB_PLAY_SELECT_ADVANCEMENTS_TAB: i32 = 88;
 const CB_PLAY_STORE_COOKIE: i32 = 123;
 const CB_PLAY_TAG_QUERY: i32 = 127;
+const CB_PLAY_COMMAND_SUGGESTIONS: i32 = 16;
 const CB_PLAY_TEST_INSTANCE_BLOCK_STATUS: i32 = 130;
 const CB_PLAY_CUSTOM_REPORT_DETAILS: i32 = 140;
 const CB_PLAY_CLEAR_DIALOG: i32 = 143;
@@ -427,6 +428,17 @@ pub struct GameClient {
     custom_report_details: std::collections::HashMap<String, String>,
     /// Whether a dialog is currently shown (CLEAR_DIALOG hides it).
     dialog_visible: bool,
+    /// Last command suggestions response from the server.
+    command_suggestions: Option<CommandSuggestions>,
+}
+
+/// ClientboundCommandSuggestionsPacket: transaction id, replaced range start/length and matches.
+#[derive(Clone, Debug, Default)]
+pub struct CommandSuggestions {
+    pub id: i32,
+    pub start: i32,
+    pub length: i32,
+    pub entries: Vec<(String, Option<String>)>,
 }
 
 /// Where the server asked the client to reconnect (Transfer packet).
@@ -554,6 +566,22 @@ fn decode_chat_completions(r: &mut Reader<'_>) -> Result<(i32, Vec<String>)> {
     let mut names = Vec::with_capacity(count as usize);
     for _ in 0..count { names.push(r.read_utf(4096)?); }
     Ok((action, names))
+}
+
+/// ClientboundCommandSuggestionsPacket: id, start, length, list<(utf text, optional Component tooltip)>.
+fn decode_command_suggestions(r: &mut Reader<'_>) -> Result<CommandSuggestions> {
+    let id = r.read_varint()?;
+    let start = r.read_varint()?;
+    let length = r.read_varint()?;
+    let count = r.read_varint()?;
+    if !(0..=4096).contains(&count) { return Err(Error::Protocol(format!("bad suggestion count {count}"))); }
+    let mut entries = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let text = r.read_utf(1024)?;
+        let tooltip = if r.read_bool()? { Some(read_component(r)?) } else { None };
+        entries.push((text, tooltip));
+    }
+    Ok(CommandSuggestions { id, start, length, entries })
 }
 
 /// ClientboundTestInstanceBlockStatus: Component + optional Vec3i size.
@@ -740,6 +768,7 @@ impl GameClient {
             test_instance_status: None,
             custom_report_details: std::collections::HashMap::new(),
             dialog_visible: false,
+    command_suggestions: None,
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -871,6 +900,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn test_instance_status(&self) -> Option<&(String, Option<[i32; 3]>)> { self.test_instance_status.as_ref() }
     pub fn custom_report_details(&self) -> &std::collections::HashMap<String, String> { &self.custom_report_details }
     pub fn dialog_visible(&self) -> bool { self.dialog_visible }
+    pub fn command_suggestions(&self) -> Option<&CommandSuggestions> { self.command_suggestions.as_ref() }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -2590,6 +2620,10 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 self.log(&format!("recipe book removed entries: {count}"));
                 Ok(())
             }
+            CB_PLAY_COMMAND_SUGGESTIONS => {
+                self.command_suggestions = Some(decode_command_suggestions(r)?);
+                Ok(())
+            }
             CB_PLAY_TAG_QUERY => {
                 let id = r.read_varint()?;
                 let tag = read_nbt(r)?;
@@ -2932,5 +2966,20 @@ mod packet_decoder_tests {
         w.varint(1); w.utf("note"); w.utf("value");
         let buf = w.into_vec();
         assert_eq!(decode_custom_report_details(&mut Reader::new(&buf)).unwrap(), vec![("note".to_string(), "value".to_string())]);
+    }
+
+    #[test]
+    fn command_suggestions_decode_entries() {
+        let mut w = Writer::new();
+        w.varint(7); w.varint(2); w.varint(3); w.varint(2);
+        w.utf("give"); w.bool(false);
+        w.utf("gamemode"); w.bool(false);
+        let buf = w.into_vec();
+        let s = decode_command_suggestions(&mut Reader::new(&buf)).unwrap();
+        assert_eq!((s.id, s.start, s.length), (7, 2, 3));
+        assert_eq!(s.entries.len(), 2);
+        assert_eq!(s.entries[0].0, "give");
+        assert_eq!(s.entries[1].0, "gamemode");
+        assert!(s.entries[0].1.is_none());
     }
 }
