@@ -520,10 +520,12 @@ fn apply_server_packs(
     entity_atlas: &mut xycl_render::entity::EntityAtlas,
     icon_atlas: &mut xycl_render::icons::IconAtlas,
     banner_atlas: &mut xycl_render::entity::BannerAtlas,
+    models: &mut BlockModels,
+    world: &mut xycl_game::world::World,
 ) -> Result<usize, String> {
     #[cfg(not(feature = "online"))]
     {
-        let _ = (game_dir, jar_path, packs, pack_paths, gpu, renderer, atlas, entity_atlas, icon_atlas, banner_atlas);
+        let _ = (game_dir, jar_path, packs, pack_paths, gpu, renderer, atlas, entity_atlas, icon_atlas, banner_atlas, models, world);
         return Err("this build has no TLS backend to download server resource packs".into());
     }
     #[cfg(feature = "online")]
@@ -556,6 +558,14 @@ fn apply_server_packs(
         renderer.set_icon_atlas(gpu, icon_atlas);
         let _ = icon_atlas.write_all(game_dir);
         *banner_atlas = xycl_render::entity::BannerAtlas::load(&pack_assets);
+        // Rebuild blockstate/model JSON overrides from the layered assets and remesh every chunk
+        // so pack-provided models and textures take effect immediately.
+        *models = BlockModels::new(pack_assets);
+        let keys: Vec<(i32, i32)> = world.chunks.keys().copied().collect();
+        for (cx, cz) in keys {
+            world.mark_chunk_dirty(cx, cz);
+        }
+        log_line(&format!("resource pack: rebuilt block models and flagged {} chunks for remesh", world.chunks.len()));
         Ok(added)
     }
 }
@@ -669,7 +679,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         }
         let pushed_packs = client.take_resource_packs();
         if !pushed_packs.is_empty() {
-            match apply_server_packs(&game_dir, &jar_path, &pushed_packs, &mut pack_paths, &gpu, &mut renderer, &mut atlas, &mut entity_atlas, &mut icon_atlas, &mut banner_atlas) {
+            match apply_server_packs(&game_dir, &jar_path, &pushed_packs, &mut pack_paths, &gpu, &mut renderer, &mut atlas, &mut entity_atlas, &mut icon_atlas, &mut banner_atlas, &mut models, client.world_mut()) {
                 Ok(n) if n > 0 => {
                     log_line(&format!("server resource packs applied: {n}"));
                     last_hand_state = None;

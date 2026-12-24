@@ -413,6 +413,9 @@ impl GameClient {
     pub fn position(&self) -> Option<[f64; 3]> { self.position }
     pub fn world(&self) -> &World { &self.world }
 
+    /// Mutable access to the world (used to flag chunks for remeshing, e.g. after an asset reload).
+    pub fn world_mut(&mut self) -> &mut World { &mut self.world }
+
     /// Take the set of chunks whose geometry needs to be rebuilt (block edits, new chunks, light).
     pub fn drain_dirty_chunks(&mut self) -> Vec<(i32, i32)> { self.world.take_dirty() }
 
