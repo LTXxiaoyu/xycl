@@ -80,6 +80,9 @@ const CB_PLAY_DAMAGE_EVENT: i32 = 26;
 const CB_PLAY_SET_PLAYER_TEAM: i32 = 112;
 const CB_PLAY_TAKE_ITEM_ENTITY: i32 = 128;
 const CB_PLAY_MERCHANT_OFFERS: i32 = 54;
+const CB_PLAY_POST_EFFECTS: i32 = 84;
+const CB_PLAY_TICKING_STATE: i32 = 131;
+const CB_PLAY_TICKING_STEP: i32 = 132;
 const CB_PLAY_HURT_ANIMATION: i32 = 44;
 const CB_PLAY_PLAYER_ROTATION: i32 = 75;
 const CB_PLAY_REMOVE_MOB_EFFECT: i32 = 80;
@@ -357,6 +360,13 @@ pub struct GameClient {
     transient_blocks: std::collections::HashMap<[i32; 3], u32>,
     /// Scoreboard teams by name (ClientboundSetPlayerTeamPacket).
     teams: std::collections::HashMap<String, TeamInfo>,
+    /// Post effect identifiers from ClientboundPostEffectsPacket.
+    post_effects: Vec<String>,
+    /// Server tick rate and frozen state (ClientboundTickingStatePacket).
+    tick_rate: f32,
+    tick_frozen: bool,
+    /// Pending tick steps from ClientboundTickingStepPacket.
+    tick_steps: i32,
 }
 
 /// A scoreboard team as sent by ClientboundSetPlayerTeamPacket method 0/2.
@@ -481,6 +491,10 @@ impl GameClient {
             spawn_position: None,
             transient_blocks: std::collections::HashMap::new(),
         teams: std::collections::HashMap::new(),
+        post_effects: Vec::new(),
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: 0,
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -589,6 +603,10 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn tab_list(&self) -> &crate::tablist::TabList { &self.tab }
     pub fn scoreboard(&self) -> &crate::scoreboard::Scoreboard { &self.scoreboard }
     pub fn teams(&self) -> &std::collections::HashMap<String, TeamInfo> { &self.teams }
+    pub fn post_effects(&self) -> &[String] { &self.post_effects }
+    pub fn tick_frozen(&self) -> bool { self.tick_frozen }
+    pub fn tick_rate(&self) -> f32 { self.tick_rate }
+    pub fn tick_steps(&self) -> i32 { self.tick_steps }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -1047,32 +1065,36 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 Some((id, body)) => self.handle_packet(id, &body)?,
                 None => {
                     if self.state == State::Play && self.last_tick.elapsed() >= TICK_INTERVAL {
-                        if !self.is_dead() {
-                            self.tick_player()?;
+                        // When the server freezes ticking, world animations pause; we still keep
+                        // the client tick-end handshake alive so the connection does not time out.
+                        if !self.tick_frozen {
+                            if !self.is_dead() {
+                                self.tick_player()?;
+                            }
+                            self.particles.tick(TICK_INTERVAL.as_secs_f32());
+                            self.entities.tick();
+                            let targets = std::mem::take(&mut self.chest_targets);
+                            for (pos, target) in &targets {
+                                let v = self.chest_open.entry(*pos).or_insert(0.0);
+                                if *target { *v = (*v + 0.1).min(1.0); } else { *v = (*v - 0.1).max(0.0); }
+                            }
+                            let chest_open = &mut self.chest_open;
+                            let targets_ref = &targets;
+                            chest_open.retain(|p, v| *v > 0.0 || targets_ref.get(p).copied().unwrap_or(false));
+                            self.chest_targets = targets;
+                            if self.title_ticks > 0 {
+                                self.title_ticks -= 1;
+                                if self.title_ticks == 0 { self.title = None; self.subtitle = None; }
+                            }
+                            if self.action_bar_ticks > 0 {
+                                self.action_bar_ticks -= 1;
+                                if self.action_bar_ticks == 0 { self.action_bar = None; }
+                            }
+                            for e in &mut self.effects { if e.2 > 0 { e.2 -= 1; } }
+                            self.effects.retain(|e| e.2 > 0);
+                            for c in &mut self.cooldowns { c.1 -= 1; }
+                            self.cooldowns.retain(|c| c.1 > 0);
                         }
-                        self.particles.tick(TICK_INTERVAL.as_secs_f32());
-                        self.entities.tick();
-                        let targets = std::mem::take(&mut self.chest_targets);
-                        for (pos, target) in &targets {
-                            let v = self.chest_open.entry(*pos).or_insert(0.0);
-                            if *target { *v = (*v + 0.1).min(1.0); } else { *v = (*v - 0.1).max(0.0); }
-                        }
-                        let chest_open = &mut self.chest_open;
-                        let targets_ref = &targets;
-                        chest_open.retain(|p, v| *v > 0.0 || targets_ref.get(p).copied().unwrap_or(false));
-                        self.chest_targets = targets;
-                        if self.title_ticks > 0 {
-                            self.title_ticks -= 1;
-                            if self.title_ticks == 0 { self.title = None; self.subtitle = None; }
-                        }
-                        if self.action_bar_ticks > 0 {
-                            self.action_bar_ticks -= 1;
-                            if self.action_bar_ticks == 0 { self.action_bar = None; }
-                        }
-                        for e in &mut self.effects { if e.2 > 0 { e.2 -= 1; } }
-                        self.effects.retain(|e| e.2 > 0);
-                        for c in &mut self.cooldowns { c.1 -= 1; }
-                        self.cooldowns.retain(|c| c.1 > 0);
                         self.conn.send_packet(SB_PLAY_CLIENT_TICK_END, &[])?;
                         self.last_tick = Instant::now();
                     }
@@ -1876,6 +1898,28 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                     4 => if let Some(team) = self.teams.get_mut(&name) { team.players.retain(|p| !players.contains(p)); },
                     _ => self.log(&format!("unknown team method {method} for {name}")),
                 }
+                Ok(())
+            }
+            CB_PLAY_POST_EFFECTS => {
+                let count = r.read_varint()?.clamp(0, 256) as usize;
+                let mut list = Vec::with_capacity(count);
+                for _ in 0..count { list.push(r.read_utf(32767)?); }
+                self.log(&format!("post effects: {list:?}"));
+                self.post_effects = list;
+                Ok(())
+            }
+            CB_PLAY_TICKING_STATE => {
+                let rate = r.read_f32()?;
+                let frozen = r.read_bool()?;
+                self.tick_rate = rate;
+                self.tick_frozen = frozen;
+                self.log(&format!("ticking state rate={rate} frozen={frozen}"));
+                Ok(())
+            }
+            CB_PLAY_TICKING_STEP => {
+                let steps = r.read_varint()?;
+                self.tick_steps = steps;
+                self.log(&format!("ticking step {steps}"));
                 Ok(())
             }
             CB_PLAY_MERCHANT_OFFERS => {
