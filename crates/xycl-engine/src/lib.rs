@@ -55,6 +55,10 @@ struct Status {
     tab_players: Vec<(String, i32)>,
     /// Sidebar objective: (display title, rows of (owner, score) high to low).
     sidebar: Option<(String, Vec<(String, i32)>)>,
+    /// Local player mob effects: (name, amplifier, duration ticks).
+    effects: Vec<(String, i32, i32)>,
+    /// Item cooldown groups: (group id, remaining ticks).
+    cooldowns: Vec<(String, i32)>,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -99,6 +103,8 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     tab_footer: String::new(),
     tab_players: Vec::new(),
     sidebar: None,
+    effects: Vec::new(),
+    cooldowns: Vec::new(),
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -869,6 +875,10 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.tab_footer != tab_footer { s.tab_footer = tab_footer; }
                 if s.tab_players != tab_players { s.tab_players = tab_players; }
                 if s.sidebar != sidebar { s.sidebar = sidebar; }
+                let effects: Vec<(String, i32, i32)> = client.effects().iter().map(|e| (e.0.clone(), e.1, e.2)).collect();
+                if s.effects != effects { s.effects = effects; }
+                let cooldowns = client.cooldowns().to_vec();
+                if s.cooldowns != cooldowns { s.cooldowns = cooldowns; }
             });
         }
         pending_dirty.extend(client.drain_dirty_chunks());
@@ -1865,6 +1875,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.sounds.clear();
         s.tab_header.clear(); s.tab_footer.clear();
         s.tab_players.clear(); s.sidebar = None;
+        s.effects.clear(); s.cooldowns.clear();
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -1923,6 +1934,9 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (title, subtitle, action_bar) = STATUS.lock().map(|s| (s.title.clone(), s.subtitle.clone(), s.action_bar.clone())).unwrap_or_default();
     let boss_bars: Vec<serde_json::Value> = STATUS.lock().map(|s| s.boss_bars.iter().map(|(name, progress, color)| serde_json::json!({"name": name, "progress": progress, "color": color})).collect()).unwrap_or_default();
     let (raining, rain_level, thunder_level) = STATUS.lock().map(|s| (s.raining, s.rain_level, s.thunder_level)).unwrap_or((false, 0.0, 0.0));
+    let (effects, cooldowns) = STATUS.lock().map(|s| (s.effects.clone(), s.cooldowns.clone())).unwrap_or_default();
+    let effects_json: Vec<serde_json::Value> = effects.iter().map(|(name, amplifier, duration)| serde_json::json!({"name": name, "amplifier": amplifier, "duration": duration})).collect();
+    let cooldowns_json: Vec<serde_json::Value> = cooldowns.iter().map(|(group, ticks)| serde_json::json!({"group": group, "ticks": ticks})).collect();
     let (tab_header, tab_footer, tab_players, sidebar) = STATUS.lock().map(|s| (s.tab_header.clone(), s.tab_footer.clone(), s.tab_players.clone(), s.sidebar.clone())).unwrap_or_default();
     let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency)| serde_json::json!({"name": name, "latency": latency})).collect();
     let sidebar_json: Option<serde_json::Value> = sidebar.map(|(title, rows)| {
@@ -1960,6 +1974,8 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "tabFooter": tab_footer,
         "tabPlayers": tab_json,
         "sidebar": sidebar_json,
+        "effects": effects_json,
+        "cooldowns": cooldowns_json,
     })
     .to_string())
 }

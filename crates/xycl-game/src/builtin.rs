@@ -19,3 +19,8 @@ pub fn entity_type_name(id: u32) -> Option<&'static str> { ENTITY_TYPE_NAMES.get
 pub fn entity_type_id(name: &str) -> Option<u32> { ENTITY_TYPE_NAMES.iter().position(|n| *n == name).map(|i| i as u32) }
 pub fn particle_type_name(id: u32) -> Option<&'static str> { PARTICLE_TYPE_NAMES.get(id as usize).copied() }
 pub fn sound_event_name(id: u32) -> Option<&'static str> { SOUND_EVENT_NAMES.get(id as usize).copied() }
+
+pub static MOB_EFFECT_NAMES: &[&str] = &["minecraft:speed", "minecraft:slowness", "minecraft:haste", "minecraft:mining_fatigue", "minecraft:strength", "minecraft:instant_health", "minecraft:instant_damage", "minecraft:jump_boost", "minecraft:nausea", "minecraft:regeneration", "minecraft:resistance", "minecraft:fire_resistance", "minecraft:water_breathing", "minecraft:invisibility", "minecraft:blindness", "minecraft:night_vision", "minecraft:hunger", "minecraft:weakness", "minecraft:poison", "minecraft:wither", "minecraft:health_boost", "minecraft:absorption", "minecraft:saturation", "minecraft:glowing", "minecraft:levitation", "minecraft:luck", "minecraft:unluck", "minecraft:slow_falling", "minecraft:conduit_power", "minecraft:dolphins_grace", "minecraft:bad_omen", "minecraft:hero_of_the_village", "minecraft:darkness", "minecraft:trial_omen", "minecraft:raid_omen", "minecraft:wind_charged", "minecraft:weaving", "minecraft:oozing", "minecraft:infested", "minecraft:breath_of_the_nautilus", "minecraft:freezing"];
+
+pub fn mob_effect_name(id: u32) -> Option<&'static str> { MOB_EFFECT_NAMES.get(id as usize).copied() }
+

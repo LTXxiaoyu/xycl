@@ -55,6 +55,12 @@ const SB_CFG_ACCEPT_CODE_OF_CONDUCT: i32 = 9;
 const CB_PLAY_ADD_ENTITY: i32 = 1;
 const CB_PLAY_EXPLODE: i32 = 37;
 const CB_PLAY_LEVEL_EVENT: i32 = 48;
+const CB_PLAY_COOLDOWN: i32 = 23;
+const CB_PLAY_HURT_ANIMATION: i32 = 44;
+const CB_PLAY_PLAYER_ROTATION: i32 = 75;
+const CB_PLAY_REMOVE_MOB_EFFECT: i32 = 80;
+const CB_PLAY_UPDATE_ATTRIBUTES: i32 = 135;
+const CB_PLAY_UPDATE_MOB_EFFECT: i32 = 136;
 const CB_PLAY_ADD_ENTITY_MOTION: i32 = 2;
 const CB_PLAY_ENTITY_POSITION_SYNC: i32 = 36;
 const CB_PLAY_SET_ENTITY_MOTION: i32 = 104;
@@ -284,6 +290,10 @@ pub struct GameClient {
     /// Sound events received from the server, in arrival order.
     sounds: VecDeque<SoundEvent>,
     stop_sounds: VecDeque<StopSound>,
+    /// Local player mob effects: (effect name, amplifier, duration ticks, flags).
+    effects: Vec<(String, i32, i32, u8)>,
+    /// Active item cooldown groups: (group id, remaining ticks).
+    cooldowns: Vec<(String, i32)>,
     death_message: Option<String>,
     abilities: Abilities,
     game_mode: i32,
@@ -400,6 +410,8 @@ impl GameClient {
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
+            effects: Vec::new(),
+            cooldowns: Vec::new(),
         };
         let (host, port) = split_host_port(addr);
         c.send_handshake(&host, port)?;
@@ -456,6 +468,10 @@ impl GameClient {
 
     /// Crack overlays to draw: server-reported block destruction plus our own mining.
     pub fn particles(&self) -> &crate::particles::ParticleSystem { &self.particles }
+    /// Local player mob effects: (name, amplifier, duration ticks, flags).
+    pub fn effects(&self) -> &[(String, i32, i32, u8)] { &self.effects }
+    /// Active item cooldown groups: (group id, remaining ticks).
+    pub fn cooldowns(&self) -> &[(String, i32)] { &self.cooldowns }
 
     /// Take the buffered sound events received since the last call.
     pub fn take_sounds(&mut self) -> Vec<SoundEvent> { self.sounds.drain(..).collect() }
@@ -944,6 +960,10 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                             self.action_bar_ticks -= 1;
                             if self.action_bar_ticks == 0 { self.action_bar = None; }
                         }
+                        for e in &mut self.effects { if e.2 > 0 { e.2 -= 1; } }
+                        self.effects.retain(|e| e.2 > 0);
+                        for c in &mut self.cooldowns { c.1 -= 1; }
+                        self.cooldowns.retain(|c| c.1 > 0);
                         self.conn.send_packet(SB_PLAY_CLIENT_TICK_END, &[])?;
                         self.last_tick = Instant::now();
                     }
@@ -1245,6 +1265,56 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 let _global = r.read_bool()?;
                 let p = unpack_block_pos(packed);
                 self.handle_level_event(event, p, data);
+                Ok(())
+            }
+            CB_PLAY_COOLDOWN => {
+                let group = r.read_utf(32767)?;
+                let duration = r.read_varint()?;
+                self.cooldowns.retain(|c| c.0 != group);
+                if duration > 0 { self.cooldowns.push((group, duration)); }
+                Ok(())
+            }
+            CB_PLAY_HURT_ANIMATION => {
+                let id = r.read_varint()?;
+                let _yaw = r.read_f32()?;
+                if let Some(e) = self.entities.map.get_mut(&id) { e.hurt_ticks = 10; }
+                Ok(())
+            }
+            CB_PLAY_PLAYER_ROTATION => {
+                let y_rot = r.read_f32()?;
+                let rel_y = r.read_bool()?;
+                let x_rot = r.read_f32()?;
+                let rel_x = r.read_bool()?;
+                self.player.yaw = wrap_degrees(if rel_y { self.player.yaw + y_rot } else { y_rot });
+                self.player.pitch = (if rel_x { self.player.pitch + x_rot } else { x_rot }).clamp(-90.0, 90.0);
+                Ok(())
+            }
+            CB_PLAY_REMOVE_MOB_EFFECT => {
+                let entity = r.read_varint()?;
+                let effect = r.read_varint()?;
+                let name = crate::builtin::mob_effect_name(effect.max(0) as u32).unwrap_or("minecraft:unknown");
+                if self.player_id == Some(entity) { self.effects.retain(|e| e.0 != name); }
+                Ok(())
+            }
+            CB_PLAY_UPDATE_ATTRIBUTES => {
+                let entity = r.read_varint()?;
+                self.log(&format!("attributes update for entity {entity} (ignored)"));
+                Ok(())
+            }
+            CB_PLAY_UPDATE_MOB_EFFECT => {
+                let entity = r.read_varint()?;
+                let effect = r.read_varint()?;
+                let amplifier = r.read_varint()?;
+                let duration = r.read_varint()?;
+                let flags = r.read_u8()?;
+                let name = crate::builtin::mob_effect_name(effect.max(0) as u32).unwrap_or("minecraft:unknown").to_string();
+                if self.player_id == Some(entity) {
+                    if let Some(e) = self.effects.iter_mut().find(|e| e.0 == name) {
+                        e.1 = amplifier; e.2 = duration; e.3 = flags;
+                    } else {
+                        self.effects.push((name, amplifier, duration, flags));
+                    }
+                }
                 Ok(())
             }
             CB_PLAY_BLOCK_CHANGED_ACK => {
@@ -1825,6 +1895,13 @@ fn split_host_port(addr: &str) -> (String, u16) {
         if let Ok(port) = port.parse::<u16>() { return (host.to_string(), port); }
     }
     (addr.to_string(), 25565)
+}
+
+fn wrap_degrees(angle: f32) -> f32 {
+    let mut a = angle;
+    while a > 180.0 { a -= 360.0; }
+    while a < -180.0 { a += 360.0; }
+    a
 }
 
 /// Minecraft's packed BlockPos: x in bits 38.., z in bits 12..37, y in bits 0..11 (signed).

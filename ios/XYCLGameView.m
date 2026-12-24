@@ -32,6 +32,7 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, copy) NSString *subtitleText;
 @property (nonatomic, copy) NSString *actionBarText;
 @property (nonatomic, copy) NSArray<NSDictionary *> *bossBars;
+@property (nonatomic, copy) NSArray<NSDictionary *> *effects;
 @property (nonatomic, copy) NSArray<NSDictionary *> *hotbar;
 @property (nonatomic, strong) UIImage *iconAtlas;
 @property (nonatomic, copy) NSDictionary *iconIndex;
@@ -294,6 +295,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         self.hud.sidebarTitle = @"";
         self.hud.sidebarRows = @[];
     }
+    v = status[@"effects"];
+    if ([v isKindOfClass:[NSArray class]]) self.hud.effects = v;
     v = status[@"tabHeader"];
     if ([v isKindOfClass:[NSString class]]) self.hud.tabHeader = v;
     v = status[@"tabFooter"];
@@ -712,6 +715,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 @synthesize subtitleText = _subtitleText;
 @synthesize actionBarText = _actionBarText;
 @synthesize bossBars = _bossBars;
+@synthesize effects = _effects;
 @synthesize hotbar = _hotbar;
 @synthesize iconAtlas = _iconAtlas;
 @synthesize iconIndex = _iconIndex;
@@ -746,6 +750,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         _subtitleText = @"";
         _actionBarText = @"";
         _bossBars = @[];
+    _effects = @[];
         _hotbar = @[];
         _iconCell = 32.0;
         _menuScreen = nil;
@@ -785,6 +790,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 - (void)setSubtitleText:(NSString *)subtitleText { _subtitleText = [subtitleText copy] ?: @""; [self setNeedsDisplay]; }
 - (void)setActionBarText:(NSString *)actionBarText { _actionBarText = [actionBarText copy] ?: @""; [self setNeedsDisplay]; }
 - (void)setBossBars:(NSArray<NSDictionary *> *)bossBars { _bossBars = [bossBars copy] ?: @[]; [self setNeedsDisplay]; }
+- (void)setEffects:(NSArray<NSDictionary *> *)effects { _effects = [effects copy] ?: @[]; [self setNeedsDisplay]; }
 - (void)setHotbar:(NSArray<NSDictionary *> *)hotbar { _hotbar = [hotbar copy] ?: @[]; [self setNeedsDisplay]; }
 - (void)setIconAtlas:(UIImage *)iconAtlas { if (_iconAtlas != iconAtlas) { _iconAtlas = iconAtlas; [self setNeedsDisplay]; } }
 - (void)setIconIndex:(NSDictionary *)iconIndex { if (_iconIndex != iconIndex) { _iconIndex = [iconIndex copy]; [self setNeedsDisplay]; } }
@@ -908,6 +914,28 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
             [score drawInRect:CGRectMake(sx + sw - ss.width - 5.0, ry, ss.width, lineH) withAttributes:scoreAttrs];
             [name drawInRect:CGRectMake(sx + 5.0, ry, sw - ss.width - 14.0, lineH) withAttributes:rowAttrs];
             ry += lineH;
+        }
+    }
+
+    // 状态效果
+    if (self.effects.count > 0) {
+        CGFloat lineH = MAX(13.0, MIN(18.0, h * 0.028));
+        CGFloat ey = h * 0.32;
+        CGFloat ex = safe.left + 8.0;
+        NSDictionary *attrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:lineH], NSForegroundColorAttributeName: [UIColor whiteColor] };
+        for (NSDictionary *fx in self.effects) {
+            if (![fx isKindOfClass:[NSDictionary class]]) continue;
+            NSString *name = [fx[@"name"] isKindOfClass:[NSString class]] ? fx[@"name"] : @"";
+            if ([name hasPrefix:@"minecraft:"]) name = [name substringFromIndex:10];
+            NSInteger amp = [fx[@"amplifier"] integerValue];
+            NSInteger secs = MAX(0, [fx[@"duration"] integerValue] / 20);
+            NSString *level = amp > 0 ? [NSString stringWithFormat:@" %ld", (long)(amp + 1)] : @"";
+            NSString *text = [NSString stringWithFormat:@"%@%@ %lds", name, level, (long)secs];
+            CGSize ts = [text sizeWithAttributes:attrs];
+            [[UIColor colorWithWhite:0.0 alpha:0.35] setFill];
+            UIRectFill(CGRectMake(ex - 3.0, ey - 1.0, ts.width + 6.0, lineH + 2.0));
+            [text drawAtPoint:CGPointMake(ex, ey) withAttributes:attrs];
+            ey += lineH + 4.0;
         }
     }
 
