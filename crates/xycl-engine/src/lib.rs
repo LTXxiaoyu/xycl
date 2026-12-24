@@ -1073,6 +1073,7 @@ fn play_local_sound(
     event: &str,
     pos: [f64; 3],
     listener: [f64; 3],
+    volume: f32,
     pitch: f32,
 ) {
     let Some(reg) = registry.as_mut() else { return };
@@ -1081,7 +1082,7 @@ fn play_local_sound(
         source: 4,
         pos,
         entity: None,
-        volume: 1.0,
+        volume,
         pitch,
         seed: 0,
     };
@@ -1210,6 +1211,9 @@ fn run_local_loop(
     let mut last_outline: Option<[i32; 3]> = None;
     let mut last_local_sky_bucket: i64 = i64::MIN;
     let mut last_hand_state: Option<(Option<u32>, Option<[u32; 2]>)> = None;
+    let mut step_distance = 0.0f64;
+    let mut step_count = 0u32;
+    let mut prev_pos = player.position;
     let anim_start = Instant::now();
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
@@ -1302,6 +1306,26 @@ fn run_local_loop(
             };
             player.tick_with_fluid(dt, &input, &solid, &fluid);
         }
+        if player.on_ground {
+            let moved = ((player.position[0] - prev_pos[0]).powi(2) + (player.position[2] - prev_pos[2]).powi(2)).sqrt();
+            step_distance += moved;
+            if step_distance > 1.9 {
+                step_distance = 0.0;
+                let fx = player.position[0].floor() as i32;
+                let fy = (player.position[1] - 0.2).floor() as i32;
+                let fz = player.position[2].floor() as i32;
+                if let Some(block) = table.block_name(world.block_state(fx, fy, fz)) {
+                    let event = format!("minecraft:block.{}.step", block_sound_kind(block));
+                    let eye = player.eye_position();
+                    let pitch_jitter = 0.85 + 0.3 * ((step_count % 4) as f32 / 3.0);
+                    play_local_sound(&mut sound_registry, &event, [fx as f64 + 0.5, fy as f64 + 0.5, fz as f64 + 0.5], eye, 0.35, pitch_jitter);
+                    step_count = step_count.wrapping_add(1);
+                }
+            }
+        } else {
+            step_distance = 0.0;
+        }
+        prev_pos = player.position;
         {
             local_mobs.tick(dt, &world);
             let entity_verts = xycl_render::entity::build_entity_mesh(
@@ -1348,7 +1372,7 @@ fn run_local_loop(
                             if let Some(block) = table.block_name(st.state) {
                                 let event = format!("minecraft:block.{}.place", block_sound_kind(block));
                                 let listener = [player.eye_position()[0], player.eye_position()[1], player.eye_position()[2]];
-                                play_local_sound(&mut sound_registry, &event, [tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], listener, 0.8 + 0.4 * ((uses % 5) as f32 / 4.0));
+                                play_local_sound(&mut sound_registry, &event, [tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], listener, 1.0, 0.8 + 0.4 * ((uses % 5) as f32 / 4.0));
                             }
                         }
                     }
@@ -1370,7 +1394,7 @@ fn run_local_loop(
                             }
                             let event = format!("minecraft:block.{}.break", block_sound_kind(name));
                             let listener = [player.eye_position()[0], player.eye_position()[1], player.eye_position()[2]];
-                            play_local_sound(&mut sound_registry, &event, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 0.8 + 0.4 * ((destroyed % 5) as f32 / 4.0));
+                            play_local_sound(&mut sound_registry, &event, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 0.8 + 0.4 * ((destroyed % 5) as f32 / 4.0));
                         }
                     }
                 }
