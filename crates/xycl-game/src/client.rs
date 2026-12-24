@@ -811,6 +811,12 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     /// Fluid-kind table indexed by block-state id (0 none, 1 water, 2 lava).
     pub fn set_fluid_states(&mut self, table: Vec<u8>) { self.fluid_states = table; }
 
+    /// Fluid kind at a block position according to the fluid table: 0 none, 1 water, 2 lava.
+    pub fn fluid_at(&self, x: i32, y: i32, z: i32) -> u8 {
+        let s = self.world.block_state(x, y, z);
+        self.fluid_states.get(s as usize).copied().unwrap_or(0)
+    }
+
     fn block_is_solid(&self, x: i32, y: i32, z: i32) -> bool {
         let state = self.world.block_state(x, y, z);
         match self.solid_states.get(state as usize) {

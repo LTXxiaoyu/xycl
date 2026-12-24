@@ -876,7 +876,22 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         let cloud_verts = xycl_render::mesh::build_cloud_mesh(camera.eye, anim_start.elapsed().as_secs_f32());
         renderer.upload_clouds(&gpu, &cloud_verts);
         let fog_end = client.world().radius.unwrap_or(4).max(2) as f32 * 16.0;
-        renderer.set_fog(fog_end * 0.75, fog_end);
+        let eye = camera.eye;
+        let eye_fluid = client.fluid_at(eye[0].floor() as i32, eye[1].floor() as i32, eye[2].floor() as i32);
+        match eye_fluid {
+            1 => {
+                renderer.set_fog(0.0, 18.0);
+                renderer.set_fog_color_override(Some([0.05, 0.18, 0.42]));
+            }
+            2 => {
+                renderer.set_fog(0.0, 4.0);
+                renderer.set_fog_color_override(Some([0.45, 0.14, 0.04]));
+            }
+            _ => {
+                renderer.set_fog(fog_end * 0.75, fog_end);
+                renderer.set_fog_color_override(None);
+            }
+        }
         renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera, (xycl_render::gpu::sky_darken_for_time(day) * weather_dim).max(0.12));
         gpu.queue.submit(Some(encoder.finish()));
         output.present();
@@ -1347,7 +1362,23 @@ fn run_local_loop(
         let cloud_verts = xycl_render::mesh::build_cloud_mesh(camera.eye, anim_start.elapsed().as_secs_f32());
         renderer.upload_clouds(gpu, &cloud_verts);
         let fog_end = world.radius.unwrap_or(2).max(2) as f32 * 16.0;
-        renderer.set_fog(fog_end * 0.75, fog_end);
+        let eye = camera.eye;
+        let eye_state = world.block_state(eye[0].floor() as i32, eye[1].floor() as i32, eye[2].floor() as i32);
+        let eye_fluid = fluid_states.get(eye_state as usize).copied().unwrap_or(0);
+        match eye_fluid {
+            1 => {
+                renderer.set_fog(0.0, 18.0);
+                renderer.set_fog_color_override(Some([0.05, 0.18, 0.42]));
+            }
+            2 => {
+                renderer.set_fog(0.0, 4.0);
+                renderer.set_fog_color_override(Some([0.45, 0.14, 0.04]));
+            }
+            _ => {
+                renderer.set_fog(fog_end * 0.75, fog_end);
+                renderer.set_fog_color_override(None);
+            }
+        }
         renderer.render(gpu, &mut encoder, &view, depth_view, &camera, xycl_render::gpu::sky_darken_for_time(day_time as i64));
         gpu.queue.submit(Some(encoder.finish()));
         output.present();

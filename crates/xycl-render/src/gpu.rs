@@ -202,6 +202,8 @@ pub struct WorldRenderer {
     /// Distance fog range in world blocks (start fully clear, end fully fogged).
     fog_start: f32,
     fog_end: f32,
+    /// Optional fog/clear color override (underwater or lava), otherwise derived from sky light.
+    fog_color_override: Option<[f32; 3]>,
     weather_pipeline: wgpu::RenderPipeline,
     weather: Option<(wgpu::Buffer, u32)>,
     cloud_bind_group: Option<wgpu::BindGroup>,
@@ -622,6 +624,7 @@ impl WorldRenderer {
             item_sprites: None,
             fog_start: 100.0,
             fog_end: 180.0,
+            fog_color_override: None,
             weather_pipeline,
             weather: None,
             cloud_bind_group: None,
@@ -937,6 +940,11 @@ impl WorldRenderer {
         self.fog_end = end;
     }
 
+    /// Override the fog/background color (e.g. blue underwater, orange in lava).
+    pub fn set_fog_color_override(&mut self, color: Option<[f32; 3]>) {
+        self.fog_color_override = color;
+    }
+
     pub fn render(
         &self,
         gpu: &Gpu,
@@ -955,7 +963,7 @@ impl WorldRenderer {
         uniform[22] = camera.eye[2];
         uniform[24] = self.fog_start.max(0.0);
         uniform[25] = self.fog_end.max(self.fog_start + 1.0);
-        let fog_rgb = sky_color_for_darken(sky_darken);
+        let fog_rgb = self.fog_color_override.unwrap_or_else(|| sky_color_for_darken(sky_darken));
         uniform[28] = fog_rgb[0];
         uniform[29] = fog_rgb[1];
         uniform[30] = fog_rgb[2];
