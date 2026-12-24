@@ -40,6 +40,12 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, copy) NSDictionary *cursor;
 @property (nonatomic, assign) BOOL inventoryOpen;
 @property (nonatomic, assign) NSInteger containerMode;
+@property (nonatomic, copy) NSString *sidebarTitle;
+@property (nonatomic, copy) NSArray<NSDictionary *> *sidebarRows;
+@property (nonatomic, copy) NSString *tabHeader;
+@property (nonatomic, copy) NSString *tabFooter;
+@property (nonatomic, copy) NSArray<NSDictionary *> *tabPlayers;
+@property (nonatomic, assign) BOOL tabListOpen;
 + (NSArray<NSDictionary *> *)slotLayoutForScreen:(NSDictionary *)screen bounds:(CGRect)bounds safeInsets:(UIEdgeInsets)safe;
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout;
 @end
@@ -192,6 +198,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 @property (nonatomic, assign) BOOL showInventory;
 @property (nonatomic, strong) UIView *bagButton;
 @property (nonatomic, strong) UIView *exitButton;
+@property (nonatomic, strong) UIView *tabButton;
+@property (nonatomic, assign) BOOL showTabList;
 @property (nonatomic, strong) NSMutableArray<AVAudioPlayer *> *audioPlayers;
 @end
 
@@ -277,6 +285,21 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     self.hud.cursor = [v isKindOfClass:[NSDictionary class]] ? (NSDictionary *)v : nil;
     v = status[@"sounds"];
     if ([v isKindOfClass:[NSArray class]]) [self playSounds:(NSArray *)v];
+    v = status[@"sidebar"];
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *sb = (NSDictionary *)v;
+        self.hud.sidebarTitle = [sb[@"title"] isKindOfClass:[NSString class]] ? sb[@"title"] : @"";
+        self.hud.sidebarRows = [sb[@"entries"] isKindOfClass:[NSArray class]] ? sb[@"entries"] : @[];
+    } else if (v == nil || v == (id)[NSNull null]) {
+        self.hud.sidebarTitle = @"";
+        self.hud.sidebarRows = @[];
+    }
+    v = status[@"tabHeader"];
+    if ([v isKindOfClass:[NSString class]]) self.hud.tabHeader = v;
+    v = status[@"tabFooter"];
+    if ([v isKindOfClass:[NSString class]]) self.hud.tabFooter = v;
+    v = status[@"tabPlayers"];
+    if ([v isKindOfClass:[NSArray class]]) self.hud.tabPlayers = v;
 }
 
 /// Plays sound events queued by the engine (pre-decoded WAV files, one AVAudioPlayer each).
@@ -360,6 +383,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     [self addSubview:self.chatButton];
     self.bagButton = [self makeRoundButton:@"包" size:kActionSize];
     [self addSubview:self.bagButton];
+    self.tabButton = [self makeRoundButton:@"表" size:kActionSize];
+    [self addSubview:self.tabButton];
     self.exitButton = [self makeRoundButton:@"退" size:kActionSize];
     [self addSubview:self.exitButton];
     self.sneakButton = [self makeRoundButton:@"潜" size:kActionSize];
@@ -408,6 +433,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     [self bringSubviewToFront:self.chatButton];
     self.bagButton.center = CGPointMake(self.chatButton.center.x - kActionSize - 8.0, self.chatButton.center.y);
     [self bringSubviewToFront:self.bagButton];
+    self.tabButton.center = CGPointMake(self.bagButton.center.x - kActionSize - 8.0, self.chatButton.center.y);
+    [self bringSubviewToFront:self.tabButton];
     self.exitButton.center = CGPointMake(safe.left + 24.0 + kActionSize / 2.0, safe.top + 24.0 + kActionSize / 2.0);
     [self bringSubviewToFront:self.exitButton];
     self.sneakButton.center = CGPointMake(self.joyBase.center.x + kJoystickSize / 2.0 + 14.0 + kActionSize / 2.0, self.joyBase.center.y - kActionSize / 2.0 - 6.0);
@@ -614,6 +641,9 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
                 self.showInventory = !self.showInventory;
                 self.hud.inventoryOpen = self.showInventory;
             }
+        } else if ([self inButton:self.tabButton point:p]) {
+            self.showTabList = !self.showTabList;
+            self.hud.tabListOpen = self.showTabList;
         } else if ([self hotbarSlotAtPoint:p] >= 0) {
             xycl_game_select_slot((int32_t)[self hotbarSlotAtPoint:p]);
         } else if (!self.lookTouch) {
@@ -690,6 +720,12 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 @synthesize cursor = _cursor;
 @synthesize inventoryOpen = _inventoryOpen;
 @synthesize containerMode = _containerMode;
+@synthesize sidebarTitle = _sidebarTitle;
+@synthesize sidebarRows = _sidebarRows;
+@synthesize tabHeader = _tabHeader;
+@synthesize tabFooter = _tabFooter;
+@synthesize tabPlayers = _tabPlayers;
+@synthesize tabListOpen = _tabListOpen;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -716,6 +752,12 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         _cursor = nil;
         _inventoryOpen = NO;
         _containerMode = 0;
+        _sidebarTitle = @"";
+        _sidebarRows = @[];
+        _tabHeader = @"";
+        _tabFooter = @"";
+        _tabPlayers = @[];
+        _tabListOpen = NO;
     }
     return self;
 }
@@ -750,6 +792,12 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 - (void)setCursor:(NSDictionary *)cursor { _cursor = [cursor copy]; [self setNeedsDisplay]; }
 - (void)setInventoryOpen:(BOOL)inventoryOpen { if (_inventoryOpen != inventoryOpen) { _inventoryOpen = inventoryOpen; [self setNeedsDisplay]; } }
 - (void)setContainerMode:(NSInteger)containerMode { if (_containerMode != containerMode) { _containerMode = containerMode; [self setNeedsDisplay]; } }
+ - (void)setSidebarTitle:(NSString *)sidebarTitle { _sidebarTitle = [sidebarTitle copy] ?: @""; [self setNeedsDisplay]; }
+ - (void)setSidebarRows:(NSArray<NSDictionary *> *)sidebarRows { _sidebarRows = [sidebarRows copy] ?: @[]; [self setNeedsDisplay]; }
+ - (void)setTabHeader:(NSString *)tabHeader { _tabHeader = [tabHeader copy] ?: @""; [self setNeedsDisplay]; }
+ - (void)setTabFooter:(NSString *)tabFooter { _tabFooter = [tabFooter copy] ?: @""; [self setNeedsDisplay]; }
+ - (void)setTabPlayers:(NSArray<NSDictionary *> *)tabPlayers { _tabPlayers = [tabPlayers copy] ?: @[]; [self setNeedsDisplay]; }
+ - (void)setTabListOpen:(BOOL)tabListOpen { if (_tabListOpen != tabListOpen) { _tabListOpen = tabListOpen; [self setNeedsDisplay]; } }
 
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -826,6 +874,40 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
             [[UIColor colorWithRed:cr green:cg blue:cb alpha:0.95] setFill];
             [[UIBezierPath bezierPathWithRoundedRect:fillRect cornerRadius:2.0] fill];
             by += 44.0;
+        }
+    }
+
+    // 快捷栏
+    // 计分板侧栏
+    if (self.sidebarTitle.length > 0 && self.sidebarRows.count > 0) {
+        CGFloat sw = MIN(MAX(w * 0.26, 150.0), 260.0);
+        CGFloat sx = w - safe.right - 8.0 - sw;
+        CGFloat sy = safe.top + 24.0 + kActionSize + 18.0;
+        NSInteger rowCount = MIN((NSInteger)self.sidebarRows.count, (NSInteger)15);
+        CGFloat lineH = MAX(14.0, MIN(19.0, h * 0.03));
+        CGFloat panelH = lineH * (rowCount + 1) + 10.0;
+        CGRect panel = CGRectMake(sx, sy, sw, panelH);
+        [[UIColor colorWithWhite:0.0 alpha:0.45] setFill];
+        UIRectFill(panel);
+        NSMutableParagraphStyle *center = [[NSMutableParagraphStyle alloc] init];
+        center.alignment = NSTextAlignmentCenter;
+        center.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSDictionary *titleAttrs = @{ NSFontAttributeName: [UIFont boldSystemFontOfSize:lineH], NSForegroundColorAttributeName: [UIColor whiteColor], NSParagraphStyleAttributeName: center };
+        [self.sidebarTitle drawInRect:CGRectMake(sx + 4.0, sy + 4.0, sw - 8.0, lineH) withAttributes:titleAttrs];
+        NSMutableParagraphStyle *left = [[NSMutableParagraphStyle alloc] init];
+        left.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSDictionary *rowAttrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:lineH], NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.95], NSParagraphStyleAttributeName: left };
+        NSDictionary *scoreAttrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:lineH], NSForegroundColorAttributeName: [UIColor colorWithRed:1.0 green:0.85 blue:0.3 alpha:0.95] };
+        CGFloat ry = sy + lineH + 6.0;
+        for (NSInteger i = 0; i < rowCount; i++) {
+            NSDictionary *row = self.sidebarRows[i];
+            if (![row isKindOfClass:[NSDictionary class]]) continue;
+            NSString *name = [row[@"name"] isKindOfClass:[NSString class]] ? row[@"name"] : @"";
+            NSString *score = [NSString stringWithFormat:@"%ld", (long)[row[@"score"] longValue]];
+            CGSize ss = [score sizeWithAttributes:scoreAttrs];
+            [score drawInRect:CGRectMake(sx + sw - ss.width - 5.0, ry, ss.width, lineH) withAttributes:scoreAttrs];
+            [name drawInRect:CGRectMake(sx + 5.0, ry, sw - ss.width - 14.0, lineH) withAttributes:rowAttrs];
+            ry += lineH;
         }
     }
 
@@ -1015,6 +1097,52 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
                 XYCLDrawPanelButton(XYCLCloseButtonRect(panel), @"关闭");
                 XYCLDrawPanelButton(XYCLModeButtonRect(panel), self.containerMode == 0 ? @"点击拿放" : @"快速移动");
             }
+        }
+    }
+
+    // 玩家列表（Tab）
+    if (self.tabListOpen) {
+        CGFloat pw = MIN(w * 0.62, 560.0);
+        CGFloat ph = MIN(h * 0.7, 420.0);
+        CGRect panel = CGRectMake((w - pw) * 0.5, (h - ph) * 0.5, pw, ph);
+        [[UIColor colorWithWhite:0.0 alpha:0.5] setFill];
+        UIRectFill(bounds);
+        UIBezierPath *pp = [UIBezierPath bezierPathWithRoundedRect:panel cornerRadius:10.0];
+        [[UIColor colorWithWhite:0.08 alpha:0.92] setFill];
+        [pp fill];
+        [[UIColor colorWithWhite:1.0 alpha:0.35] setStroke];
+        pp.lineWidth = 1.5;
+        [pp stroke];
+        NSInteger maxPlayers = (NSInteger)((ph - 90.0) / 20.0);
+        if (maxPlayers < 1) maxPlayers = 1;
+        NSMutableParagraphStyle *center = [[NSMutableParagraphStyle alloc] init];
+        center.alignment = NSTextAlignmentCenter;
+        center.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSDictionary *headAttrs = @{ NSFontAttributeName: [UIFont boldSystemFontOfSize:15.0], NSForegroundColorAttributeName: [UIColor whiteColor], NSParagraphStyleAttributeName: center };
+        NSString *head = [[self.tabHeader stringByReplacingOccurrencesOfString:@"\n" withString:@"  "] copy];
+        if (head.length == 0) head = [NSString stringWithFormat:@"玩家列表 (%lu)", (unsigned long)self.tabPlayers.count];
+        [head drawInRect:CGRectMake(panel.origin.x + 12.0, panel.origin.y + 10.0, pw - 24.0, 22.0) withAttributes:headAttrs];
+        NSMutableParagraphStyle *left = [[NSMutableParagraphStyle alloc] init];
+        left.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSDictionary *nameAttrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:14.0], NSForegroundColorAttributeName: [UIColor colorWithWhite:0.92 alpha:1.0], NSParagraphStyleAttributeName: left };
+        NSDictionary *pingAttrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:12.0], NSForegroundColorAttributeName: [UIColor colorWithWhite:0.7 alpha:1.0] };
+        CGFloat py = panel.origin.y + 40.0;
+        NSInteger shown = 0;
+        for (NSDictionary *p in self.tabPlayers) {
+            if (shown >= maxPlayers) break;
+            if (![p isKindOfClass:[NSDictionary class]]) continue;
+            NSString *name = [p[@"name"] isKindOfClass:[NSString class]] ? p[@"name"] : @"";
+            NSString *ping = [NSString stringWithFormat:@"%ld ms", (long)[p[@"latency"] longValue]];
+            CGSize ps = [ping sizeWithAttributes:pingAttrs];
+            [ping drawInRect:CGRectMake(panel.origin.x + pw - ps.width - 14.0, py + 2.0, ps.width, 18.0) withAttributes:pingAttrs];
+            [name drawInRect:CGRectMake(panel.origin.x + 16.0, py, pw - 90.0, 20.0) withAttributes:nameAttrs];
+            py += 20.0;
+            shown++;
+        }
+        NSString *foot = [[self.tabFooter stringByReplacingOccurrencesOfString:@"\n" withString:@"  "] copy];
+        if (foot.length > 0) {
+            NSDictionary *footAttrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:13.0], NSForegroundColorAttributeName: [UIColor colorWithWhite:0.85 alpha:0.9], NSParagraphStyleAttributeName: center };
+            [foot drawInRect:CGRectMake(panel.origin.x + 12.0, panel.origin.y + ph - 28.0, pw - 24.0, 20.0) withAttributes:footAttrs];
         }
     }
 

@@ -17,12 +17,16 @@ pub mod nbt;
 pub mod particles;
 pub mod player;
 pub mod registry;
+pub mod scoreboard;
 pub mod sounds;
+pub mod tablist;
 pub mod world;
 pub mod worldgen;
 pub mod entities;
 
 pub use client::{connect, offline_uuid_bytes, BossBar, GameClient, OpenContainer, RayHit};
+pub use scoreboard::{Objective, ScoreEntry, Scoreboard};
+pub use tablist::{PlayerListEntry, TabList};
 pub use entities::Entity;
 pub use nbt::{component_text, read_component};
 pub use particles::{Particle, ParticleSystem};

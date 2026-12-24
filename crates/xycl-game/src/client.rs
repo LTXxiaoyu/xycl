@@ -105,6 +105,13 @@ const CB_PLAY_SET_TIME: i32 = 116;
 const CB_PLAY_SET_CHUNK_CACHE_RADIUS: i32 = 98;
 const CB_PLAY_START_CONFIGURATION: i32 = 121;
 const CB_PLAY_SECTION_BLOCKS_UPDATE: i32 = 87;
+const CB_PLAY_PLAYER_INFO_REMOVE: i32 = 71;
+const CB_PLAY_PLAYER_INFO_UPDATE: i32 = 72;
+const CB_PLAY_SET_OBJECTIVE: i32 = 109;
+const CB_PLAY_SET_DISPLAY_OBJECTIVE: i32 = 101;
+const CB_PLAY_SET_SCORE: i32 = 113;
+const CB_PLAY_RESET_SCORE: i32 = 81;
+const CB_PLAY_TAB_LIST: i32 = 126;
 const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
 const SB_PLAY_ATTACK: i32 = 1;
 const SB_PLAY_SET_CARRIED_ITEM: i32 = 54;
@@ -271,6 +278,8 @@ pub struct GameClient {
     cursor_item: ItemStack,
     inventory_state_id: i32,
     open_container: Option<OpenContainer>,
+    tab: crate::tablist::TabList,
+    scoreboard: crate::scoreboard::Scoreboard,
 }
 
 impl GameClient {
@@ -363,6 +372,8 @@ impl GameClient {
             cursor_item: ItemStack::default(),
             inventory_state_id: 0,
             open_container: None,
+            tab: Default::default(),
+            scoreboard: Default::default(),
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -441,7 +452,9 @@ impl GameClient {
     }
     pub fn action_bar(&self) -> &str { self.action_bar.as_deref().unwrap_or("") }
     /// Active boss bars in insertion order (server-sent, max 4 kept).
-    pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
+pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
+    pub fn tab_list(&self) -> &crate::tablist::TabList { &self.tab }
+    pub fn scoreboard(&self) -> &crate::scoreboard::Scoreboard { &self.scoreboard }
     /// Death screen message, set by ClientboundPlayerCombatKillPacket and cleared on respawn.
     pub fn death_message(&self) -> Option<&str> { self.death_message.as_deref() }
     pub fn is_dead(&self) -> bool { self.death_message.is_some() }
@@ -1581,6 +1594,13 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 self.log("server started reconfiguration");
                 Ok(())
             }
+            CB_PLAY_PLAYER_INFO_UPDATE => self.tab.handle_update(r),
+            CB_PLAY_PLAYER_INFO_REMOVE => self.tab.handle_remove(r),
+            CB_PLAY_TAB_LIST => self.tab.handle_tab_list(r),
+            CB_PLAY_SET_OBJECTIVE => self.scoreboard.handle_set_objective(r),
+            CB_PLAY_SET_DISPLAY_OBJECTIVE => self.scoreboard.handle_display_objective(r),
+            CB_PLAY_SET_SCORE => self.scoreboard.handle_set_score(r),
+            CB_PLAY_RESET_SCORE => self.scoreboard.handle_reset_score(r),
             other => { self.log(&format!("ignoring play packet id {other} ({} bytes)", r.remaining())); Ok(()) }
         }
     }

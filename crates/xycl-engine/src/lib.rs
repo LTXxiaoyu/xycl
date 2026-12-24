@@ -48,6 +48,12 @@ struct Status {
     cursor: Option<(String, String, i32)>,
     /// Sound playbacks queued for the host audio player (drained by status polls).
     sounds: Vec<sound::Playback>,
+    tab_header: String,
+    tab_footer: String,
+    /// Listed tab-list players: (display name or name, latency ms).
+    tab_players: Vec<(String, i32)>,
+    /// Sidebar objective: (display title, rows of (owner, score) high to low).
+    sidebar: Option<(String, Vec<(String, i32)>)>,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -88,6 +94,10 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     screen: None,
     cursor: None,
     sounds: Vec::new(),
+    tab_header: String::new(),
+    tab_footer: String::new(),
+    tab_players: Vec::new(),
+    sidebar: None,
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -662,6 +672,16 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             let raining = client.is_raining();
             let rain_level = client.rain_level();
             let thunder_level = client.thunder_level();
+            let tab_header = client.tab_list().header.clone();
+            let tab_footer = client.tab_list().footer.clone();
+            let tab_players: Vec<(String, i32)> = client.tab_list().listed().iter().map(|e| (
+                if e.display_name.as_deref().unwrap_or("").is_empty() { e.name.clone() } else { e.display_name.clone().unwrap_or_default() },
+                e.latency,
+            )).collect();
+            let sidebar: Option<(String, Vec<(String, i32)>)> = client.scoreboard().sidebar_view().map(|(title, rows)| (
+                title,
+                rows.into_iter().map(|(owner, score)| (owner, score)).collect(),
+            ));
             status_with(|s| {
                 s.health = health; s.food = food; s.held_slot = held_slot;
                 s.exp_progress = exp_progress; s.exp_level = exp_level;
@@ -684,6 +704,10 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.raining != raining { s.raining = raining; }
                 if s.rain_level != rain_level { s.rain_level = rain_level; }
                 if s.thunder_level != thunder_level { s.thunder_level = thunder_level; }
+                if s.tab_header != tab_header { s.tab_header = tab_header; }
+                if s.tab_footer != tab_footer { s.tab_footer = tab_footer; }
+                if s.tab_players != tab_players { s.tab_players = tab_players; }
+                if s.sidebar != sidebar { s.sidebar = sidebar; }
             });
         }
         pending_dirty.extend(client.drain_dirty_chunks());
@@ -1374,6 +1398,8 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.hotbar.clear();
         s.screen = None; s.cursor = None;
         s.sounds.clear();
+        s.tab_header.clear(); s.tab_footer.clear();
+        s.tab_players.clear(); s.sidebar = None;
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -1432,6 +1458,12 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (title, subtitle, action_bar) = STATUS.lock().map(|s| (s.title.clone(), s.subtitle.clone(), s.action_bar.clone())).unwrap_or_default();
     let boss_bars: Vec<serde_json::Value> = STATUS.lock().map(|s| s.boss_bars.iter().map(|(name, progress, color)| serde_json::json!({"name": name, "progress": progress, "color": color})).collect()).unwrap_or_default();
     let (raining, rain_level, thunder_level) = STATUS.lock().map(|s| (s.raining, s.rain_level, s.thunder_level)).unwrap_or((false, 0.0, 0.0));
+    let (tab_header, tab_footer, tab_players, sidebar) = STATUS.lock().map(|s| (s.tab_header.clone(), s.tab_footer.clone(), s.tab_players.clone(), s.sidebar.clone())).unwrap_or_default();
+    let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency)| serde_json::json!({"name": name, "latency": latency})).collect();
+    let sidebar_json: Option<serde_json::Value> = sidebar.map(|(title, rows)| {
+        let entries: Vec<serde_json::Value> = rows.iter().map(|(name, score)| serde_json::json!({"name": name, "score": score})).collect();
+        serde_json::json!({"title": title, "entries": entries})
+    });
     cstring(serde_json::json!({
         "running": ACTIVE.load(Ordering::SeqCst),
         "error": error,
@@ -1459,6 +1491,10 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "dead": dead,
         "deathMessage": death_message,
         "weather": { "raining": raining, "rain": rain_level, "thunder": thunder_level },
+        "tabHeader": tab_header,
+        "tabFooter": tab_footer,
+        "tabPlayers": tab_json,
+        "sidebar": sidebar_json,
     })
     .to_string())
 }
