@@ -2633,6 +2633,15 @@ mod tests {
     }
 
     #[test]
+    fn single_player_spawn_lists_all_have_models() {
+        for name in xycl_game::mobs::MOB_IDS.iter().chain(xycl_game::mobs::HOSTILE_IDS.iter()) {
+            let def = model_for(name).unwrap_or_else(|| panic!("no model for {name}"));
+            let count: usize = def.parts.iter().map(|p| p.boxes.len()).sum();
+            assert!(count > 0, "{name} has no boxes");
+        }
+    }
+
+    #[test]
     fn banner_layers_compose_colors_and_patterns() {
         let white = vec![236u8; 64 * 64 * 3];
         let mut base = Vec::with_capacity(64 * 64 * 4);
