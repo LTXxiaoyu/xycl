@@ -72,6 +72,11 @@ struct Status {
     camera_entity: Option<i32>,
     server_motd: String,
     spawn_position: Option<([i32; 3], f32, f32)>,
+    /// Recipe book open/filter state for crafting, furnace, blast furnace and smoker.
+    recipe_book: [(bool, bool); 4],
+    /// Number of unlocked recipe entries and a revision counter for on-demand recipe list fetches.
+    recipe_count: usize,
+    recipe_revision: u64,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -128,6 +133,9 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     camera_entity: None,
     server_motd: String::new(),
     spawn_position: None,
+    recipe_book: [(false, false); 4],
+    recipe_count: 0,
+    recipe_revision: 0,
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -339,6 +347,16 @@ static SLOT_QUEUE: Mutex<Option<i32>> = Mutex::new(None);
 /// 待发送的容器点击：(slot, button, mode)。UI 线程写入，游戏线程发送。
 static CLICK_QUEUE: Mutex<Vec<(i32, i32, i32)>> = Mutex::new(Vec::new());
 
+/// 配方书操作请求（UI 线程写入，游戏线程发送）。
+enum RecipeAction {
+    Place { id: i32, make_all: bool },
+    Settings { book_type: i32, open: bool, filtering: bool },
+}
+static RECIPE_QUEUE: Mutex<Vec<RecipeAction>> = Mutex::new(Vec::new());
+
+/// 已解锁配方的 JSON 缓存；客户端配方版本变化时由游戏线程重建。
+static RECIPE_CACHE: Mutex<String> = Mutex::new(String::new());
+
 /// 请求关闭当前打开的服务器容器（UI 线程置位，游戏线程处理）。
 static CLOSE_SCREEN: AtomicBool = AtomicBool::new(false);
 
@@ -389,6 +407,60 @@ fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, 
         Some(ContainerScreen { id: 0, title: "container.inventory".into(), count: 46, slots })
     };
     (screen, cursor)
+}
+
+/// Resolve a slot display to the representative result item and count.
+fn recipe_slot_item(display: &xycl_game::recipe::SlotDisplay) -> Option<(i32, i32)> {
+    use xycl_game::recipe::{ItemHolderSet, SlotDisplay};
+    match display {
+        SlotDisplay::Item(id) => Some((*id, 1)),
+        SlotDisplay::ItemStack { item_id, count } => Some((*item_id, (*count).max(1))),
+        SlotDisplay::Tag(ItemHolderSet::Ids(ids)) => ids.first().map(|id| (*id, 1)),
+        SlotDisplay::WithAnyPotion(inner) | SlotDisplay::OnlyWithComponent { source: inner, .. } => recipe_slot_item(inner),
+        SlotDisplay::Dyed { target, .. } => recipe_slot_item(target),
+        SlotDisplay::SmithingTrim { base, .. } => recipe_slot_item(base),
+        SlotDisplay::WithRemainder { input, .. } => recipe_slot_item(input),
+        SlotDisplay::Composite(parts) => parts.iter().find_map(recipe_slot_item),
+        _ => None,
+    }
+}
+
+fn friendly_item_name(id: &str) -> String {
+    id.strip_prefix("minecraft:").unwrap_or(id).replace('_', " ")
+}
+
+/// Serialize unlocked recipe book entries for the host UI (sorted by result name then id).
+fn recipe_list_json(client: &GameClient) -> String {
+    use xycl_game::recipe::RecipeDisplay;
+    let mut recipes: Vec<serde_json::Value> = client.recipe_book_entries().values().filter_map(|entry| {
+        let (kind, result) = match &entry.display.display {
+            RecipeDisplay::Shapeless { result, .. } => ("shapeless", result),
+            RecipeDisplay::Shaped { result, .. } => ("shaped", result),
+            RecipeDisplay::Furnace { result, .. } => ("furnace", result),
+            RecipeDisplay::Stonecutter { result, .. } => ("stonecutter", result),
+            RecipeDisplay::Smithing { result, .. } => ("smithing", result),
+        };
+        let (item_id, count) = recipe_slot_item(result)?;
+        let identifier = client.item_name(item_id as u32).unwrap_or("minecraft:air");
+        Some(serde_json::json!({
+            "id": entry.display.id,
+            "flags": entry.flags,
+            "category": entry.display.category,
+            "group": entry.display.group,
+            "kind": kind,
+            "result": { "id": identifier, "name": friendly_item_name(identifier), "count": count },
+        }))
+    }).collect();
+    recipes.sort_by(|a, b| {
+        let left = (a["result"]["name"].as_str().unwrap_or(""), a["id"].as_i64().unwrap_or(0));
+        let right = (b["result"]["name"].as_str().unwrap_or(""), b["id"].as_i64().unwrap_or(0));
+        left.cmp(&right)
+    });
+    serde_json::json!({
+        "revision": client.recipe_book_revision(),
+        "total": recipes.len(),
+        "recipes": recipes,
+    }).to_string()
 }
 
 #[cfg_attr(not(any(target_os = "ios", target_os = "macos")), allow(dead_code))]
@@ -711,6 +783,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_outline: Option<[i32; 3]> = None;
     let mut last_sky_bucket: i64 = i64::MIN;
     let mut last_hand_state: Option<(Option<u32>, Option<[u32; 2]>)> = None;
+    let mut last_recipe_revision = u64::MAX;
     let mut dead_since: Option<Instant> = None;
     let mut respawn_sent = false;
     let mut pack_paths: Vec<std::path::PathBuf> = Vec::new();
@@ -833,6 +906,23 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 }
             }
         }
+        if let Ok(mut queue) = RECIPE_QUEUE.lock() {
+            for action in queue.drain(..) {
+                if !client.is_play() { continue; }
+                match action {
+                    RecipeAction::Place { id, make_all } => {
+                        if let Err(e) = client.seen_recipe(id).and_then(|_| client.place_recipe(id, make_all)) {
+                            log_line(&format!("recipe place failed: {e}"));
+                        }
+                    }
+                    RecipeAction::Settings { book_type, open, filtering } => {
+                        if let Err(e) = client.set_recipe_book_settings(book_type, open, filtering) {
+                            log_line(&format!("recipe book settings failed: {e}"));
+                        }
+                    }
+                }
+            }
+        }
         if CLOSE_SCREEN.swap(false, Ordering::SeqCst) && client.open_container().is_some() {
             if let Err(e) = client.close_container() {
                 return Err(format!("关闭容器失败: {e}"));
@@ -906,6 +996,14 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 title,
                 rows.into_iter().map(|(owner, score)| (owner, score)).collect(),
             ));
+            let recipe_book = client.recipe_book();
+            let recipe_revision = client.recipe_book_revision();
+            let recipe_count = client.recipe_book_entries().len();
+            if recipe_revision != last_recipe_revision {
+                last_recipe_revision = recipe_revision;
+                let json = recipe_list_json(&client);
+                if let Ok(mut cache) = RECIPE_CACHE.lock() { *cache = json; }
+            }
             status_with(|s| {
                 s.health = health; s.food = food; s.held_slot = held_slot;
                 s.exp_progress = exp_progress; s.exp_level = exp_level;
@@ -954,6 +1052,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 let spawn_position = client.spawn_position();
                 if s.spawn_position != spawn_position { s.spawn_position = spawn_position; }
                 if s.server_motd != client.server_motd() { s.server_motd = client.server_motd().to_string(); }
+                if s.recipe_book != recipe_book.categories { s.recipe_book = recipe_book.categories; }
+                if s.recipe_revision != recipe_revision { s.recipe_revision = recipe_revision; }
+                if s.recipe_count != recipe_count { s.recipe_count = recipe_count; }
             });
         }
         pending_dirty.extend(client.drain_dirty_chunks());
@@ -1952,6 +2053,8 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
     if let Ok(mut slot) = SLOT_QUEUE.lock() { *slot = None; }
     if let Ok(mut clicks) = CLICK_QUEUE.lock() { clicks.clear(); }
+    if let Ok(mut queue) = RECIPE_QUEUE.lock() { queue.clear(); }
+    if let Ok(mut cache) = RECIPE_CACHE.lock() { cache.clear(); }
     CLOSE_SCREEN.store(false, Ordering::SeqCst);
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
@@ -1967,6 +2070,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.tab_header.clear(); s.tab_footer.clear();
         s.tab_players.clear(); s.sidebar = None;
         s.effects.clear(); s.cooldowns.clear();
+        s.recipe_book = [(false, false); 4]; s.recipe_count = 0; s.recipe_revision = 0;
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -2052,6 +2156,9 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (sign_editor, open_book, difficulty, difficulty_locked, in_combat, simulation_distance, title_times, camera_entity, server_motd, spawn_position) = STATUS.lock().map(|s| (s.sign_editor, s.open_book, s.difficulty, s.difficulty_locked, s.in_combat, s.simulation_distance, s.title_times, s.camera_entity, s.server_motd.clone(), s.spawn_position)).unwrap_or((None, None, 2, false, false, 10, [20, 60, 20], None, String::new(), None));
     let sign_editor_json: Option<serde_json::Value> = sign_editor.map(|(pos, front)| serde_json::json!({"x": pos[0], "y": pos[1], "z": pos[2], "front": front}));
     let spawn_position_json: Option<serde_json::Value> = spawn_position.map(|(pos, yaw, pitch)| serde_json::json!({"x": pos[0], "y": pos[1], "z": pos[2], "yaw": yaw, "pitch": pitch}));
+    let (recipe_book, recipe_count, recipe_revision) = STATUS.lock().map(|s| (s.recipe_book, s.recipe_count, s.recipe_revision)).unwrap_or(([(false, false); 4], 0, 0));
+    let recipe_open: Vec<bool> = recipe_book.iter().map(|(open, _)| *open).collect();
+    let recipe_filtering: Vec<bool> = recipe_book.iter().map(|(_, filtering)| *filtering).collect();
     let (tab_header, tab_footer, tab_players, sidebar) = STATUS.lock().map(|s| (s.tab_header.clone(), s.tab_footer.clone(), s.tab_players.clone(), s.sidebar.clone())).unwrap_or_default();
     let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency, color)| serde_json::json!({"name": name, "latency": latency, "color": color})).collect();
     let sidebar_json: Option<serde_json::Value> = sidebar.map(|(title, rows)| {
@@ -2101,6 +2208,12 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "cameraEntity": camera_entity,
         "serverMotd": server_motd,
         "spawnPosition": spawn_position_json,
+        "recipeBook": {
+            "open": recipe_open,
+            "filtering": recipe_filtering,
+            "count": recipe_count,
+            "revision": recipe_revision,
+        },
     })
     .to_string())
 }
@@ -2177,6 +2290,39 @@ pub extern "C" fn xycl_game_click(slot: i32, button: i32, mode: i32) {
 #[no_mangle]
 pub extern "C" fn xycl_game_close_screen() {
     CLOSE_SCREEN.store(true, Ordering::SeqCst);
+}
+
+/// 设置配方书状态：book_type 0=合成 1=熔炉 2=高炉 3=烟熏炉；open/filtering 非 0 为真。
+#[no_mangle]
+pub extern "C" fn xycl_game_recipe_book_set(book_type: i32, open: i32, filtering: i32) {
+    if !(0..4).contains(&book_type) { return; }
+    if let Ok(mut queue) = RECIPE_QUEUE.lock() {
+        if queue.len() < 16 {
+            queue.push(RecipeAction::Settings { book_type, open: open != 0, filtering: filtering != 0 });
+        }
+    }
+}
+
+/// 将已解锁配方放入当前合成格（make_all 非 0 时按最大数量），同时标记该配方为已读。
+#[no_mangle]
+pub extern "C" fn xycl_game_recipe_place(recipe_id: i32, make_all: i32) {
+    if recipe_id < 0 { return; }
+    if let Ok(mut queue) = RECIPE_QUEUE.lock() {
+        if queue.len() < 16 {
+            queue.push(RecipeAction::Place { id: recipe_id, make_all: make_all != 0 });
+        }
+    }
+}
+
+/// 已解锁配方列表 JSON（按结果名排序）；调用方用 xycl_game_free_string 释放。
+#[no_mangle]
+pub extern "C" fn xycl_game_recipes() -> *mut c_char {
+    let json = RECIPE_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
+    if json.is_empty() {
+        cstring(serde_json::json!({"revision": 0, "total": 0, "recipes": []}).to_string())
+    } else {
+        cstring(json)
+    }
 }
 
 /// 设置移动输入：forward/strafe 取 -1..1（前正、右正）；flags 位 0 跳、1 潜行、2 冲刺。

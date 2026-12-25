@@ -14,6 +14,9 @@ extern void xycl_game_close_screen(void);
 extern void xycl_game_sign_update(const char *l0, const char *l1, const char *l2, const char *l3);
 extern void xycl_game_sign_cancel(void);
 extern void xycl_game_free_string(char *ptr);
+extern char *xycl_game_recipes(void);
+extern void xycl_game_recipe_place(int32_t recipeId, int32_t makeAll);
+extern void xycl_game_recipe_book_set(int32_t bookType, int32_t open, int32_t filtering);
 
 static const CGFloat kJoystickSize = 132.0;
 static const CGFloat kKnobSize = 56.0;
@@ -49,6 +52,10 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, copy) NSString *tabFooter;
 @property (nonatomic, copy) NSArray<NSDictionary *> *tabPlayers;
 @property (nonatomic, assign) BOOL tabListOpen;
+@property (nonatomic, copy) NSArray<NSDictionary *> *recipeEntries;
+@property (nonatomic, assign) NSInteger recipePage;
+@property (nonatomic, assign) BOOL recipeBookOpen;
+@property (nonatomic, assign) BOOL recipeFiltering;
 + (NSArray<NSDictionary *> *)slotLayoutForScreen:(NSDictionary *)screen bounds:(CGRect)bounds safeInsets:(UIEdgeInsets)safe;
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout;
 @end
@@ -171,6 +178,43 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     XYCLDrawCenteredText(title, r, attrs);
 }
 
+enum { XYCLRecipeCols = 6, XYCLRecipeRows = 4, XYCLRecipePerPage = XYCLRecipeCols * XYCLRecipeRows };
+
+static CGRect XYCLRecipePanelRect(CGSize size) {
+    CGFloat pw = MIN(size.width * 0.92, 760.0);
+    CGFloat ph = MIN(size.height * 0.86, 560.0);
+    return CGRectMake((size.width - pw) * 0.5, (size.height - ph) * 0.5, pw, ph);
+}
+
+static CGRect XYCLRecipeCloseRect(CGRect panel) {
+    return CGRectMake(CGRectGetMinX(panel) + 12.0, CGRectGetMinY(panel) + 8.0, 72.0, 30.0);
+}
+
+static CGRect XYCLRecipePrevRect(CGRect panel) {
+    return CGRectMake(CGRectGetMinX(panel) + 12.0, CGRectGetMaxY(panel) - 38.0, 72.0, 30.0);
+}
+
+static CGRect XYCLRecipeNextRect(CGRect panel) {
+    return CGRectMake(CGRectGetMaxX(panel) - 84.0, CGRectGetMaxY(panel) - 38.0, 72.0, 30.0);
+}
+
+static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
+    CGFloat pad = 12.0;
+    CGFloat gap = 6.0;
+    CGFloat top = CGRectGetMinY(panel) + 44.0;
+    CGFloat bottom = CGRectGetMaxY(panel) - 44.0;
+    if (bottom < top) bottom = top;
+    CGFloat cw = (CGRectGetWidth(panel) - pad * 2.0 - gap * (XYCLRecipeCols - 1)) / XYCLRecipeCols;
+    CGFloat ch = (bottom - top - gap * (XYCLRecipeRows - 1)) / XYCLRecipeRows;
+    if (cw < 1.0) cw = 1.0;
+    if (ch < 1.0) ch = 1.0;
+    for (NSInteger i = 0; i < XYCLRecipePerPage; i++) {
+        NSInteger row = i / XYCLRecipeCols;
+        NSInteger col = i % XYCLRecipeCols;
+        cells[i] = CGRectMake(CGRectGetMinX(panel) + pad + col * (cw + gap), top + row * (ch + gap), cw, ch);
+    }
+}
+
 @interface XYCLGameView ()
 @property (nonatomic, copy) NSString *requestPath;
 @property (nonatomic, strong) UITouch *lookTouch;
@@ -205,6 +249,13 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 @property (nonatomic, strong) UIView *tabButton;
 @property (nonatomic, assign) BOOL showTabList;
 @property (nonatomic, strong) NSMutableArray<AVAudioPlayer *> *audioPlayers;
+@property (nonatomic, strong) UIView *recipeButton;
+@property (nonatomic, assign) BOOL showRecipeBook;
+@property (nonatomic, copy) NSArray<NSDictionary *> *recipesList;
+@property (nonatomic, assign) NSInteger recipePage;
+@property (nonatomic, assign) NSInteger recipeServerRevision;
+@property (nonatomic, assign) NSInteger recipeLoadedRevision;
+@property (nonatomic, assign) BOOL recipeFiltering;
 @end
 
 @implementation XYCLGameView
@@ -220,6 +271,7 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         self.backgroundColor = [UIColor blackColor];
         self.opaque = YES;
         _requestPath = [requestPath copy];
+        _recipeLoadedRevision = -1;
         NSData *reqData = requestPath ? [NSData dataWithContentsOfFile:requestPath] : nil;
         if (reqData) {
             id req = [NSJSONSerialization JSONObjectWithData:reqData options:0 error:nil];
@@ -280,6 +332,10 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         self.showInventory = NO;
         self.containerMode = 0;
         self.hud.containerMode = 0;
+        if (self.showRecipeBook) {
+            self.showRecipeBook = NO;
+            self.hud.recipeBookOpen = NO;
+        }
     }
     if (newId != 0) self.showInventory = NO;
     self.containerScreen = screen;
@@ -314,6 +370,21 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         }
     } else if (v == nil || v == (id)[NSNull null]) {
         self.signPrompting = NO;
+    }
+    v = status[@"recipeBook"];
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *rb = (NSDictionary *)v;
+        if ([rb[@"revision"] isKindOfClass:[NSNumber class]]) {
+            self.recipeServerRevision = [rb[@"revision"] integerValue];
+        }
+        NSArray *filtering = [rb[@"filtering"] isKindOfClass:[NSArray class]] ? rb[@"filtering"] : nil;
+        if (filtering.count > 0 && [filtering[0] isKindOfClass:[NSNumber class]]) {
+            self.recipeFiltering = [filtering[0] boolValue];
+            self.hud.recipeFiltering = self.recipeFiltering;
+        }
+        if (self.showRecipeBook && self.recipeServerRevision != self.recipeLoadedRevision) {
+            [self refreshRecipes];
+        }
     }
 }
 
@@ -425,6 +496,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     [self addSubview:self.bagButton];
     self.tabButton = [self makeRoundButton:@"表" size:kActionSize];
     [self addSubview:self.tabButton];
+    self.recipeButton = [self makeRoundButton:@"谱" size:kActionSize];
+    [self addSubview:self.recipeButton];
     self.exitButton = [self makeRoundButton:@"退" size:kActionSize];
     [self addSubview:self.exitButton];
     self.sneakButton = [self makeRoundButton:@"潜" size:kActionSize];
@@ -475,6 +548,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     [self bringSubviewToFront:self.bagButton];
     self.tabButton.center = CGPointMake(self.bagButton.center.x - kActionSize - 8.0, self.chatButton.center.y);
     [self bringSubviewToFront:self.tabButton];
+    self.recipeButton.center = CGPointMake(self.tabButton.center.x - kActionSize - 8.0, self.chatButton.center.y);
+    [self bringSubviewToFront:self.recipeButton];
     self.exitButton.center = CGPointMake(safe.left + 24.0 + kActionSize / 2.0, safe.top + 24.0 + kActionSize / 2.0);
     [self bringSubviewToFront:self.exitButton];
     self.sneakButton.center = CGPointMake(self.joyBase.center.x + kJoystickSize / 2.0 + 14.0 + kActionSize / 2.0, self.joyBase.center.y - kActionSize / 2.0 - 6.0);
@@ -484,6 +559,14 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 }
 
 - (NSString *)start {
+    self.showRecipeBook = NO;
+    self.recipeLoadedRevision = -1;
+    self.recipeServerRevision = 0;
+    self.recipePage = 0;
+    self.recipesList = @[];
+    self.hud.recipeBookOpen = NO;
+    self.hud.recipeEntries = @[];
+    self.hud.recipePage = 0;
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
@@ -512,6 +595,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 }
 
 - (void)stop {
+    self.showRecipeBook = NO;
+    self.hud.recipeBookOpen = NO;
     self.lookTouch = nil;
     self.moveTouch = nil;
     self.jumpTouch = nil;
@@ -584,6 +669,95 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
     [controller presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)refreshRecipes {
+    char *reply = xycl_game_recipes();
+    if (!reply) return;
+    NSString *json = [NSString stringWithUTF8String:reply];
+    xycl_game_free_string(reply);
+    NSData *data = json ? [json dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (![parsed isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *obj = (NSDictionary *)parsed;
+    self.recipesList = [obj[@"recipes"] isKindOfClass:[NSArray class]] ? obj[@"recipes"] : @[];
+    self.recipeLoadedRevision = [obj[@"revision"] isKindOfClass:[NSNumber class]] ? [obj[@"revision"] integerValue] : self.recipeServerRevision;
+    [self syncRecipeHud];
+}
+
+- (void)syncRecipeHud {
+    NSInteger total = (NSInteger)self.recipesList.count;
+    NSInteger pages = (total + XYCLRecipePerPage - 1) / XYCLRecipePerPage;
+    if (pages < 1) pages = 1;
+    if (self.recipePage >= pages) self.recipePage = pages - 1;
+    if (self.recipePage < 0) self.recipePage = 0;
+    self.hud.recipeEntries = self.recipesList;
+    self.hud.recipePage = self.recipePage;
+    self.hud.recipeBookOpen = self.showRecipeBook;
+    self.hud.recipeFiltering = self.recipeFiltering;
+}
+
+- (void)toggleRecipeBook {
+    self.showRecipeBook = !self.showRecipeBook;
+    if (self.showRecipeBook) {
+        if (![self.containerScreen isKindOfClass:[NSDictionary class]] || [self.containerScreen[@"id"] integerValue] == 0) {
+            self.showInventory = YES;
+            self.hud.inventoryOpen = YES;
+        }
+        self.recipePage = 0;
+        xycl_game_recipe_book_set(0, 1, self.recipeFiltering ? 1 : 0);
+        if (self.recipeServerRevision != self.recipeLoadedRevision) [self refreshRecipes];
+    } else {
+        xycl_game_recipe_book_set(0, 0, self.recipeFiltering ? 1 : 0);
+    }
+    self.hud.recipeBookOpen = self.showRecipeBook;
+    self.hud.recipeEntries = self.recipesList;
+    self.hud.recipePage = self.recipePage;
+    self.hud.recipeFiltering = self.recipeFiltering;
+}
+
+- (void)closeRecipeBook {
+    if (!self.showRecipeBook) return;
+    self.showRecipeBook = NO;
+    xycl_game_recipe_book_set(0, 0, self.recipeFiltering ? 1 : 0);
+    self.hud.recipeBookOpen = NO;
+}
+
+- (void)handleRecipeTouch:(CGPoint)p {
+    CGRect panel = XYCLRecipePanelRect(self.bounds.size);
+    if (CGRectContainsPoint(XYCLRecipeCloseRect(panel), p)) {
+        [self closeRecipeBook];
+        return;
+    }
+    NSInteger total = (NSInteger)self.recipesList.count;
+    NSInteger pages = (total + XYCLRecipePerPage - 1) / XYCLRecipePerPage;
+    if (pages < 1) pages = 1;
+    if (CGRectContainsPoint(XYCLRecipePrevRect(panel), p)) {
+        if (self.recipePage > 0) {
+            self.recipePage -= 1;
+            [self syncRecipeHud];
+        }
+        return;
+    }
+    if (CGRectContainsPoint(XYCLRecipeNextRect(panel), p)) {
+        if (self.recipePage + 1 < pages) {
+            self.recipePage += 1;
+            [self syncRecipeHud];
+        }
+        return;
+    }
+    CGRect cells[XYCLRecipePerPage];
+    XYCLRecipeCells(panel, cells);
+    for (NSInteger i = 0; i < XYCLRecipePerPage; i++) {
+        if (!CGRectContainsPoint(cells[i], p)) continue;
+        NSInteger index = self.recipePage * XYCLRecipePerPage + i;
+        if (index < 0 || index >= total) return;
+        NSDictionary *entry = self.recipesList[index];
+        if (![entry isKindOfClass:[NSDictionary class]]) return;
+        NSNumber *rid = [entry[@"id"] isKindOfClass:[NSNumber class]] ? entry[@"id"] : nil;
+        if (rid) xycl_game_recipe_place((int32_t)[rid intValue], 0);
+        return;
+    }
+}
+
 - (BOOL)inJoystickZone:(CGPoint)p {
     return p.x < self.bounds.size.width * 0.45 && p.y > self.bounds.size.height * 0.55;
 }
@@ -642,6 +816,10 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *touch in touches) {
         CGPoint p = [touch locationInView:self];
+        if (self.showRecipeBook) {
+            [self handleRecipeTouch:p];
+            continue;
+        }
         if ([self inButton:self.exitButton point:p]) {
             [self stop];
             continue;
@@ -684,6 +862,8 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         } else if ([self inButton:self.tabButton point:p]) {
             self.showTabList = !self.showTabList;
             self.hud.tabListOpen = self.showTabList;
+        } else if ([self inButton:self.recipeButton point:p]) {
+            [self toggleRecipeBook];
         } else if ([self hotbarSlotAtPoint:p] >= 0) {
             xycl_game_select_slot((int32_t)[self hotbarSlotAtPoint:p]);
         } else if (!self.lookTouch) {
@@ -767,6 +947,10 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
 @synthesize tabFooter = _tabFooter;
 @synthesize tabPlayers = _tabPlayers;
 @synthesize tabListOpen = _tabListOpen;
+@synthesize recipeEntries = _recipeEntries;
+@synthesize recipePage = _recipePage;
+@synthesize recipeBookOpen = _recipeBookOpen;
+@synthesize recipeFiltering = _recipeFiltering;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -800,6 +984,10 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
         _tabFooter = @"";
         _tabPlayers = @[];
         _tabListOpen = NO;
+        _recipeEntries = @[];
+        _recipePage = 0;
+        _recipeBookOpen = NO;
+        _recipeFiltering = NO;
     }
     return self;
 }
@@ -841,6 +1029,10 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
  - (void)setTabFooter:(NSString *)tabFooter { _tabFooter = [tabFooter copy] ?: @""; [self setNeedsDisplay]; }
  - (void)setTabPlayers:(NSArray<NSDictionary *> *)tabPlayers { _tabPlayers = [tabPlayers copy] ?: @[]; [self setNeedsDisplay]; }
  - (void)setTabListOpen:(BOOL)tabListOpen { if (_tabListOpen != tabListOpen) { _tabListOpen = tabListOpen; [self setNeedsDisplay]; } }
+ - (void)setRecipeEntries:(NSArray<NSDictionary *> *)recipeEntries { _recipeEntries = [recipeEntries copy] ?: @[]; [self setNeedsDisplay]; }
+ - (void)setRecipePage:(NSInteger)recipePage { if (_recipePage != recipePage) { _recipePage = recipePage; [self setNeedsDisplay]; } }
+ - (void)setRecipeBookOpen:(BOOL)recipeBookOpen { if (_recipeBookOpen != recipeBookOpen) { _recipeBookOpen = recipeBookOpen; [self setNeedsDisplay]; } }
+ - (void)setRecipeFiltering:(BOOL)recipeFiltering { if (_recipeFiltering != recipeFiltering) { _recipeFiltering = recipeFiltering; [self setNeedsDisplay]; } }
 
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -1161,6 +1353,80 @@ static void XYCLDrawPanelButton(CGRect r, NSString *title) {
                 }
                 XYCLDrawPanelButton(XYCLCloseButtonRect(panel), @"关闭");
                 XYCLDrawPanelButton(XYCLModeButtonRect(panel), self.containerMode == 0 ? @"点击拿放" : @"快速移动");
+            }
+        }
+    }
+
+    // 配方书
+    if (self.recipeBookOpen) {
+        CGRect recipePanel = XYCLRecipePanelRect(bounds.size);
+        [[UIColor colorWithWhite:0.0 alpha:0.55] setFill];
+        UIRectFill(bounds);
+        UIBezierPath *recipePath = [UIBezierPath bezierPathWithRoundedRect:recipePanel cornerRadius:10.0];
+        [[UIColor colorWithWhite:0.08 alpha:0.95] setFill];
+        [recipePath fill];
+        [[UIColor colorWithWhite:1.0 alpha:0.35] setStroke];
+        recipePath.lineWidth = 1.5;
+        [recipePath stroke];
+        NSInteger recipeTotal = (NSInteger)self.recipeEntries.count;
+        NSInteger recipePages = (recipeTotal + XYCLRecipePerPage - 1) / XYCLRecipePerPage;
+        if (recipePages < 1) recipePages = 1;
+        NSInteger recipeCurrent = self.recipePage;
+        if (recipeCurrent < 0) recipeCurrent = 0;
+        if (recipeCurrent >= recipePages) recipeCurrent = recipePages - 1;
+        NSDictionary *recipeTitleAttrs = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:15.0],
+            NSForegroundColorAttributeName: [UIColor whiteColor]
+        };
+        NSString *recipeTitle = [NSString stringWithFormat:@"配方书 %ld 项%@", (long)recipeTotal, self.recipeFiltering ? @"（仅显示可合成）" : @""];
+        [recipeTitle drawInRect:CGRectMake(CGRectGetMinX(recipePanel) + 96.0, CGRectGetMinY(recipePanel) + 12.0, CGRectGetWidth(recipePanel) - 108.0, 22.0) withAttributes:recipeTitleAttrs];
+        XYCLDrawPanelButton(XYCLRecipeCloseRect(recipePanel), @"关闭");
+        XYCLDrawPanelButton(XYCLRecipePrevRect(recipePanel), @"上一页");
+        XYCLDrawPanelButton(XYCLRecipeNextRect(recipePanel), @"下一页");
+        NSString *recipePageText = [NSString stringWithFormat:@"%ld / %ld", (long)(recipeCurrent + 1), (long)recipePages];
+        XYCLDrawCenteredText(recipePageText, CGRectMake(CGRectGetMidX(recipePanel) - 60.0, CGRectGetMaxY(recipePanel) - 38.0, 120.0, 30.0), @{
+            NSFontAttributeName: [UIFont systemFontOfSize:14.0],
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.9 alpha:1.0]
+        });
+        if (recipeTotal == 0) {
+            XYCLDrawCenteredText(@"还没有已解锁的配方", recipePanel, @{
+                NSFontAttributeName: [UIFont systemFontOfSize:15.0],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.8 alpha:1.0]
+            });
+        } else {
+            CGRect recipeCells[XYCLRecipePerPage];
+            XYCLRecipeCells(recipePanel, recipeCells);
+            CGFloat recipeIconCell = self.iconCell > 0.0 ? self.iconCell : 32.0;
+            NSMutableParagraphStyle *recipeNameStyle = [[NSMutableParagraphStyle alloc] init];
+            recipeNameStyle.alignment = NSTextAlignmentCenter;
+            recipeNameStyle.lineBreakMode = NSLineBreakByTruncatingTail;
+            NSDictionary *recipeNameAttrs = @{
+                NSFontAttributeName: [UIFont systemFontOfSize:11.0],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.9 alpha:1.0],
+                NSParagraphStyleAttributeName: recipeNameStyle
+            };
+            for (NSInteger recipeIndex = 0; recipeIndex < XYCLRecipePerPage; recipeIndex++) {
+                NSInteger recipeEntryIndex = recipeCurrent * XYCLRecipePerPage + recipeIndex;
+                if (recipeEntryIndex >= recipeTotal) break;
+                NSDictionary *recipeEntry = self.recipeEntries[recipeEntryIndex];
+                if (![recipeEntry isKindOfClass:[NSDictionary class]]) continue;
+                CGRect recipeCell = recipeCells[recipeIndex];
+                UIBezierPath *recipeCellPath = [UIBezierPath bezierPathWithRoundedRect:recipeCell cornerRadius:6.0];
+                [[UIColor colorWithWhite:0.16 alpha:0.9] setFill];
+                [recipeCellPath fill];
+                [[UIColor colorWithWhite:1.0 alpha:0.22] setStroke];
+                recipeCellPath.lineWidth = 1.0;
+                [recipeCellPath stroke];
+                NSDictionary *recipeResult = [recipeEntry[@"result"] isKindOfClass:[NSDictionary class]] ? recipeEntry[@"result"] : nil;
+                NSString *recipeName = [recipeResult[@"name"] isKindOfClass:[NSString class]] ? recipeResult[@"name"] : @"?";
+                CGFloat recipeIconSide = MIN(recipeCell.size.height - 22.0, recipeCell.size.width - 10.0);
+                if (recipeIconSide > 34.0) recipeIconSide = 34.0;
+                if (recipeIconSide < 12.0) recipeIconSide = 12.0;
+                CGRect recipeIconRect = CGRectMake(CGRectGetMidX(recipeCell) - recipeIconSide * 0.5, CGRectGetMinY(recipeCell) + 4.0, recipeIconSide, recipeIconSide);
+                if (recipeResult) {
+                    XYCLDrawItemEntry(recipeResult, recipeIconRect, self.iconAtlas, self.iconIndex, recipeIconCell);
+                }
+                [recipeName drawInRect:CGRectMake(CGRectGetMinX(recipeCell) + 3.0, CGRectGetMaxY(recipeCell) - 18.0, CGRectGetWidth(recipeCell) - 6.0, 15.0) withAttributes:recipeNameAttrs];
             }
         }
     }

@@ -468,6 +468,8 @@ pub struct GameClient {
     stonecutter_recipes: Vec<crate::recipe::SingleInputEntry>,
     /// RECIPE_BOOK_ADD: recipe display id -> entry (flags + display).
     recipe_book_entries: std::collections::HashMap<i32, crate::recipe::RecipeBookEntry>,
+    /// Incremented whenever the unlocked recipe entry set changes (used by the UI to refresh).
+    recipe_book_revision: u64,
     /// PLACE_GHOST_RECIPE: container id and display to preview.
     ghost_recipe: Option<crate::recipe::PlaceGhostRecipe>,
     /// AWARD_STATS: (stat type id, value id) -> counter value.
@@ -880,8 +882,9 @@ impl GameClient {
             recipe_book: RecipeBookSettings::default(),
             recipe_property_sets: std::collections::HashMap::new(),
             stonecutter_recipes: Vec::new(),
-            recipe_book_entries: std::collections::HashMap::new(),
-            ghost_recipe: None,
+        recipe_book_entries: std::collections::HashMap::new(),
+        recipe_book_revision: 0,
+        ghost_recipe: None,
             stats: std::collections::HashMap::new(),
             maps: std::collections::HashMap::new(),
             dialog: None,
@@ -1038,6 +1041,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn recipe_book_entries(&self) -> &std::collections::HashMap<i32, crate::recipe::RecipeBookEntry> {
         &self.recipe_book_entries
     }
+    pub fn recipe_book_revision(&self) -> u64 { self.recipe_book_revision }
     pub fn ghost_recipe(&self) -> Option<&crate::recipe::PlaceGhostRecipe> { self.ghost_recipe.as_ref() }
     pub fn stats(&self) -> &std::collections::HashMap<(i32, i32), i32> { &self.stats }
     pub fn stat_value(&self, stat_type: i32, value_id: i32) -> Option<i32> {
@@ -2973,6 +2977,7 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                     let id = r.read_varint()?;
                     if self.recipe_book_entries.remove(&id).is_some() { removed += 1; }
                 }
+                if removed > 0 { self.recipe_book_revision = self.recipe_book_revision.wrapping_add(1); }
                 self.log(&format!("recipe book removed entries: {count} (dropped {removed})"));
                 Ok(())
             }
@@ -2983,6 +2988,7 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 for entry in entries {
                     self.recipe_book_entries.insert(entry.display.id, entry);
                 }
+                self.recipe_book_revision = self.recipe_book_revision.wrapping_add(1);
                 self.log(&format!("recipe book add entries={count} replace={replace} total={}", self.recipe_book_entries.len()));
                 Ok(())
             }
