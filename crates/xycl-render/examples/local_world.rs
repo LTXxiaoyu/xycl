@@ -110,7 +110,7 @@ fn main() {
         renderer.upload_hand(&gpu, &[]);
         renderer.upload_outline(&gpu, &[]);
         let cave_cam = Camera { eye: [x as f32 + 0.5, y as f32 + 0.1, z as f32 + 0.5], yaw_deg: 0.0, pitch_deg: 0.0, fov_y_deg: 85.0, aspect: 1280.0 / 720.0 };
-        let cave_out = out.replace("tmp_torch", "tmp_cave2");
+        let cave_out = out.replace("tmp_local", "tmp_cave");
         render_offscreen_png(&gpu, &renderer, &cave_cam, 0.25, 1280, 720, &cave_out).expect("render cave");
         println!("cave at ({x},{y},{z}) wrote {cave_out}");
     } else {

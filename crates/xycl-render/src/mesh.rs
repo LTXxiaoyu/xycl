@@ -57,6 +57,15 @@ pub fn light_sample(world: &World, x: i32, y: i32, z: i32) -> [f32; 2] {
     [sky as f32 / 15.0, block as f32 / 15.0]
 }
 
+/// Whether the block at a position is a full cube that hides its neighbours.
+fn is_occluder(world: &World, models: &mut BlockModels, cache: &mut HashMap<u32, Rc<StateGeometry>>, x: i32, y: i32, z: i32) -> bool {
+    let state = block_state_at(world, x, y, z);
+    if state == 0 {
+        return false;
+    }
+    cache.entry(state).or_insert_with(|| models.state_geometry(state)).occluder
+}
+
 pub fn block_state_at(world: &World, x: i32, y: i32, z: i32) -> u32 {
     let sy = y - MIN_Y;
     if sy < 0 {
@@ -135,6 +144,7 @@ pub fn build_chunk_mesh(
                         let tint = tint_color(q.tint);
                         // Smooth lighting: average the four blocks around each face corner.
                         let mut corner_light = [[1.0f32, 0.0f32]; 4];
+                        let mut corner_ao = [1.0f32; 4];
                         if let Some(c) = q.cull {
                             let (a1, a2) = if c[0] != 0 { (1usize, 2usize) } else if c[1] != 0 { (0usize, 2usize) } else { (0usize, 1usize) };
                             let base = [wx + c[0], wy + c[1], wz + c[2]];
@@ -152,6 +162,19 @@ pub fn build_chunk_mesh(
                                     sum[1] += l[1];
                                 }
                                 corner_light[i] = [sum[0] * 0.25, sum[1] * 0.25];
+                                // Ambient occlusion from the solid blocks touching this corner.
+                                let mut side1 = base;
+                                side1[a1] += s1;
+                                let mut side2 = base;
+                                side2[a2] += s2;
+                                let mut diag = base;
+                                diag[a1] += s1;
+                                diag[a2] += s2;
+                                let o1 = is_occluder(world, models, cache, side1[0], side1[1], side1[2]);
+                                let o2 = is_occluder(world, models, cache, side2[0], side2[1], side2[2]);
+                                let oc = is_occluder(world, models, cache, diag[0], diag[1], diag[2]);
+                                let level = if o1 && o2 { 0 } else { 3 - (o1 as usize + o2 as usize + oc as usize) };
+                                corner_ao[i] = [0.5f32, 0.68, 0.84, 1.0][level];
                             }
                         } else {
                             let b = light_sample(world, wx, wy, wz);
@@ -167,7 +190,7 @@ pub fn build_chunk_mesh(
                             vs[i] = Vertex {
                                 pos: [wx as f32 + p[0], wy as f32 + p[1], wz as f32 + p[2]],
                                 uv: [au, av],
-                                color: [tint[0] * sh, tint[1] * sh, tint[2] * sh],
+                                color: [tint[0] * sh * corner_ao[i], tint[1] * sh * corner_ao[i], tint[2] * sh * corner_ao[i]],
                                 light: corner_light[i],
                             };
                         }
