@@ -82,11 +82,11 @@ struct Status {
     trade_container: i32,
     trade_count: usize,
     trade_revision: u64,
-    /// Advancement summary: visible entry count, completed count, revision, screen request flag and tab.
+    /// Advancement summary: visible entry count, completed count, revision, toast flag and selected tab.
     advancement_count: usize,
     advancement_completed: usize,
     advancement_revision: u64,
-    advancement_show: bool,
+    advancement_toasts: bool,
     advancement_tab: Option<String>,
 }
 
@@ -154,7 +154,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     advancement_count: 0,
     advancement_completed: 0,
     advancement_revision: 0,
-    advancement_show: false,
+            advancement_toasts: false,
     advancement_tab: None,
 });
 
@@ -1177,7 +1177,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 advancement_completed = completed;
                 if let Ok(mut cache) = ADVANCEMENT_CACHE.lock() { *cache = json; }
             }
-            let advancement_show = client.show_advancements();
+            let advancement_toasts = client.show_advancements();
             let advancement_tab = client.selected_advancement_tab().map(|tab| tab.to_string());
             status_with(|s| {
                 s.health = health; s.food = food; s.held_slot = held_slot;
@@ -1237,7 +1237,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.advancement_count != advancement_count { s.advancement_count = advancement_count; }
                 if s.advancement_completed != advancement_completed { s.advancement_completed = advancement_completed; }
                 if s.advancement_revision != advancement_revision { s.advancement_revision = advancement_revision; }
-                if s.advancement_show != advancement_show { s.advancement_show = advancement_show; }
+                if s.advancement_toasts != advancement_toasts { s.advancement_toasts = advancement_toasts; }
                 if s.advancement_tab != advancement_tab { s.advancement_tab = advancement_tab; }
             });
         }
@@ -2280,7 +2280,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.recipe_book = [(false, false); 4]; s.recipe_count = 0; s.recipe_revision = 0;
         s.trades_available = false; s.trade_container = -1; s.trade_count = 0; s.trade_revision = 0;
         s.advancement_count = 0; s.advancement_completed = 0; s.advancement_revision = 0;
-        s.advancement_show = false; s.advancement_tab = None;
+        s.advancement_toasts = false; s.advancement_tab = None;
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -2370,7 +2370,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let recipe_open: Vec<bool> = recipe_book.iter().map(|(open, _)| *open).collect();
     let recipe_filtering: Vec<bool> = recipe_book.iter().map(|(_, filtering)| *filtering).collect();
     let (trades_available, trade_container, trade_count, trade_revision) = STATUS.lock().map(|s| (s.trades_available, s.trade_container, s.trade_count, s.trade_revision)).unwrap_or((false, -1, 0, 0));
-    let (advancement_count, advancement_completed, advancement_revision, advancement_show, advancement_tab) = STATUS.lock().map(|s| (s.advancement_count, s.advancement_completed, s.advancement_revision, s.advancement_show, s.advancement_tab.clone())).unwrap_or((0, 0, 0, false, None));
+    let (advancement_count, advancement_completed, advancement_revision, advancement_toasts, advancement_tab) = STATUS.lock().map(|s| (s.advancement_count, s.advancement_completed, s.advancement_revision, s.advancement_toasts, s.advancement_tab.clone())).unwrap_or((0, 0, 0, false, None));
     let (tab_header, tab_footer, tab_players, sidebar) = STATUS.lock().map(|s| (s.tab_header.clone(), s.tab_footer.clone(), s.tab_players.clone(), s.sidebar.clone())).unwrap_or_default();
     let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency, color)| serde_json::json!({"name": name, "latency": latency, "color": color})).collect();
     let sidebar_json: Option<serde_json::Value> = sidebar.map(|(title, rows)| {
@@ -2436,7 +2436,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
             "count": advancement_count,
             "completed": advancement_completed,
             "revision": advancement_revision,
-            "show": advancement_show,
+            "toasts": advancement_toasts,
             "tab": advancement_tab,
         },
     })

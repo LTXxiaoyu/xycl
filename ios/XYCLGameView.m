@@ -301,7 +301,6 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
 @property (nonatomic, assign) NSInteger advancementLoadedRevision;
 @property (nonatomic, assign) NSInteger advancementSelection;
 @property (nonatomic, assign) BOOL advancementDetailOpen;
-@property (nonatomic, assign) BOOL advancementServerShow;
 @end
 
 @implementation XYCLGameView
@@ -469,12 +468,7 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
         if ([adv[@"revision"] isKindOfClass:[NSNumber class]]) {
             self.advancementServerRevision = [adv[@"revision"] integerValue];
         }
-        BOOL show = [adv[@"show"] isKindOfClass:[NSNumber class]] ? [adv[@"show"] boolValue] : NO;
-        BOOL wasShow = self.advancementServerShow;
-        self.advancementServerShow = show;
-        if (show && !wasShow && !self.showAdvancementBook) {
-            [self openAdvancementBookFromServer];
-        } else if (self.showAdvancementBook && self.advancementServerRevision != self.advancementLoadedRevision) {
+        if (self.showAdvancementBook && self.advancementServerRevision != self.advancementLoadedRevision) {
             [self refreshAdvancements];
         }
     }
@@ -679,7 +673,6 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     self.showAdvancementBook = NO;
     self.advancementLoadedRevision = -1;
     self.advancementServerRevision = 0;
-    self.advancementServerShow = NO;
     self.advancementPage = 0;
     self.advancementsList = @[];
     self.advancementSelection = -1;
@@ -928,7 +921,7 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     self.hud.advancementDetailOpen = (detail != nil);
 }
 
-- (void)openAdvancementBookFromServer {
+- (void)openAdvancementBook {
     if (self.showRecipeBook) [self closeRecipeBook];
     if (self.showTradeBook) [self closeTradeBook];
     self.showAdvancementBook = YES;
@@ -944,7 +937,7 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
         [self closeAdvancementBook];
         return;
     }
-    [self openAdvancementBookFromServer];
+    [self openAdvancementBook];
     if (self.showAdvancementBook) xycl_game_advancement_tab("minecraft:story/root");
 }
 

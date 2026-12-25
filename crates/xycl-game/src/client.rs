@@ -513,7 +513,7 @@ pub struct GameClient {
     advancements: std::collections::HashMap<String, crate::advancements::PositionedAdvancement>,
     /// UPDATE_ADVANCEMENTS: advancement id -> per-criterion progress.
     advancement_progress: std::collections::HashMap<String, crate::advancements::AdvancementProgress>,
-    /// UPDATE_ADVANCEMENTS: whether the advancement screen should be shown.
+    /// UPDATE_ADVANCEMENTS: true when the server asked for advancement completion toasts.
     show_advancements: bool,
     /// Incremented whenever the advancement definitions or progress change.
     advancement_revision: u64,
@@ -1095,6 +1095,8 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn advancement_progress_for(&self, id: &str) -> Option<&crate::advancements::AdvancementProgress> {
         self.advancement_progress.get(id)
     }
+    /// True when the last UPDATE_ADVANCEMENTS packet enabled advancement toasts.
+    /// This flag does not open the advancement screen (26.4 client only uses it for toasts).
     pub fn show_advancements(&self) -> bool { self.show_advancements }
     pub fn advancement_revision(&self) -> u64 { self.advancement_revision }
     /// Finds the team a player name belongs to (teams list player names directly).
@@ -1271,7 +1273,6 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         w.varint(0); // Action.OPENED_TAB
         w.utf(tab_id);
         self.selected_advancement_tab = Some(tab_id.to_string());
-        self.show_advancements = true;
         self.log(&format!("send seen advancements open tab={tab_id}"));
         self.conn.send_packet(SB_PLAY_SEEN_ADVANCEMENTS, &w.into_vec())
     }
@@ -1284,7 +1285,6 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         let mut w = Writer::new();
         w.varint(1); // Action.CLOSED_SCREEN
         self.selected_advancement_tab = None;
-        self.show_advancements = false;
         self.conn.send_packet(SB_PLAY_SEEN_ADVANCEMENTS, &w.into_vec())
     }
 
