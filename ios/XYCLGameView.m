@@ -19,6 +19,8 @@ extern void xycl_game_recipe_place(int32_t recipeId, int32_t makeAll);
 extern void xycl_game_recipe_book_set(int32_t bookType, int32_t open, int32_t filtering);
 extern char *xycl_game_trades(void);
 extern void xycl_game_trade_select(int32_t offerIndex);
+extern char *xycl_game_advancements(void);
+extern void xycl_game_advancement_tab(const char *tab);
 
 static const CGFloat kJoystickSize = 132.0;
 static const CGFloat kKnobSize = 56.0;
@@ -61,6 +63,12 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, copy) NSArray<NSDictionary *> *tradeEntries;
 @property (nonatomic, assign) NSInteger tradePage;
 @property (nonatomic, assign) BOOL tradeBookOpen;
+@property (nonatomic, copy) NSArray<NSDictionary *> *advancementEntries;
+@property (nonatomic, assign) NSInteger advancementPage;
+@property (nonatomic, assign) BOOL advancementBookOpen;
+@property (nonatomic, assign) NSInteger advancementCompleted;
+@property (nonatomic, copy) NSDictionary *advancementDetail;
+@property (nonatomic, assign) BOOL advancementDetailOpen;
 + (NSArray<NSDictionary *> *)slotLayoutForScreen:(NSDictionary *)screen bounds:(CGRect)bounds safeInsets:(UIEdgeInsets)safe;
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout;
 @end
@@ -285,6 +293,15 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
 @property (nonatomic, assign) NSInteger tradeServerRevision;
 @property (nonatomic, assign) NSInteger tradeLoadedRevision;
 @property (nonatomic, assign) BOOL tradeServerAvailable;
+@property (nonatomic, strong) UIView *advancementButton;
+@property (nonatomic, assign) BOOL showAdvancementBook;
+@property (nonatomic, copy) NSArray<NSDictionary *> *advancementsList;
+@property (nonatomic, assign) NSInteger advancementPage;
+@property (nonatomic, assign) NSInteger advancementServerRevision;
+@property (nonatomic, assign) NSInteger advancementLoadedRevision;
+@property (nonatomic, assign) NSInteger advancementSelection;
+@property (nonatomic, assign) BOOL advancementDetailOpen;
+@property (nonatomic, assign) BOOL advancementServerShow;
 @end
 
 @implementation XYCLGameView
@@ -301,6 +318,8 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
         self.opaque = YES;
         _requestPath = [requestPath copy];
         _recipeLoadedRevision = -1;
+        _advancementLoadedRevision = -1;
+        _advancementSelection = -1;
         NSData *reqData = requestPath ? [NSData dataWithContentsOfFile:requestPath] : nil;
         if (reqData) {
             id req = [NSJSONSerialization JSONObjectWithData:reqData options:0 error:nil];
@@ -368,6 +387,11 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
         if (self.showTradeBook) {
             self.showTradeBook = NO;
             self.hud.tradeBookOpen = NO;
+        }
+        if (self.showAdvancementBook) {
+            self.showAdvancementBook = NO;
+            self.hud.advancementBookOpen = NO;
+            self.hud.advancementDetailOpen = NO;
         }
     }
     if (newId != 0) self.showInventory = NO;
@@ -437,6 +461,21 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
         } else if (self.showTradeBook) {
             self.showTradeBook = NO;
             self.hud.tradeBookOpen = NO;
+        }
+    }
+    v = status[@"advancements"];
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *adv = (NSDictionary *)v;
+        if ([adv[@"revision"] isKindOfClass:[NSNumber class]]) {
+            self.advancementServerRevision = [adv[@"revision"] integerValue];
+        }
+        BOOL show = [adv[@"show"] isKindOfClass:[NSNumber class]] ? [adv[@"show"] boolValue] : NO;
+        BOOL wasShow = self.advancementServerShow;
+        self.advancementServerShow = show;
+        if (show && !wasShow && !self.showAdvancementBook) {
+            [self openAdvancementBookFromServer];
+        } else if (self.showAdvancementBook && self.advancementServerRevision != self.advancementLoadedRevision) {
+            [self refreshAdvancements];
         }
     }
 }
@@ -553,6 +592,8 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     [self addSubview:self.recipeButton];
     self.tradeButton = [self makeRoundButton:@"易" size:kActionSize];
     [self addSubview:self.tradeButton];
+    self.advancementButton = [self makeRoundButton:@"成" size:kActionSize];
+    [self addSubview:self.advancementButton];
     self.exitButton = [self makeRoundButton:@"退" size:kActionSize];
     [self addSubview:self.exitButton];
     self.sneakButton = [self makeRoundButton:@"潜" size:kActionSize];
@@ -609,6 +650,8 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     [self bringSubviewToFront:self.tradeButton];
     self.exitButton.center = CGPointMake(safe.left + 24.0 + kActionSize / 2.0, safe.top + 24.0 + kActionSize / 2.0);
     [self bringSubviewToFront:self.exitButton];
+    self.advancementButton.center = CGPointMake(self.exitButton.center.x, self.exitButton.center.y + kActionSize + 8.0);
+    [self bringSubviewToFront:self.advancementButton];
     self.sneakButton.center = CGPointMake(self.joyBase.center.x + kJoystickSize / 2.0 + 14.0 + kActionSize / 2.0, self.joyBase.center.y - kActionSize / 2.0 - 6.0);
     [self bringSubviewToFront:self.sneakButton];
     self.sprintButton.center = CGPointMake(self.sneakButton.center.x, self.joyBase.center.y + kActionSize / 2.0 + 6.0);
@@ -633,6 +676,20 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     self.hud.tradeBookOpen = NO;
     self.hud.tradeEntries = @[];
     self.hud.tradePage = 0;
+    self.showAdvancementBook = NO;
+    self.advancementLoadedRevision = -1;
+    self.advancementServerRevision = 0;
+    self.advancementServerShow = NO;
+    self.advancementPage = 0;
+    self.advancementsList = @[];
+    self.advancementSelection = -1;
+    self.advancementDetailOpen = NO;
+    self.hud.advancementBookOpen = NO;
+    self.hud.advancementEntries = @[];
+    self.hud.advancementPage = 0;
+    self.hud.advancementCompleted = 0;
+    self.hud.advancementDetail = nil;
+    self.hud.advancementDetailOpen = NO;
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
@@ -666,6 +723,10 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     self.showTradeBook = NO;
     self.tradeServerAvailable = NO;
     self.hud.tradeBookOpen = NO;
+    self.showAdvancementBook = NO;
+    self.advancementDetailOpen = NO;
+    self.hud.advancementBookOpen = NO;
+    self.hud.advancementDetailOpen = NO;
     self.lookTouch = nil;
     self.moveTouch = nil;
     self.jumpTouch = nil;
@@ -828,6 +889,121 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     }
 }
 
+/// 拉取引擎缓存的进度（成就）条目列表。
+- (void)refreshAdvancements {
+    char *reply = xycl_game_advancements();
+    if (!reply) return;
+    NSString *json = [NSString stringWithUTF8String:reply];
+    xycl_game_free_string(reply);
+    NSData *data = json ? [json dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (![parsed isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *obj = (NSDictionary *)parsed;
+    self.advancementsList = [obj[@"entries"] isKindOfClass:[NSArray class]] ? obj[@"entries"] : @[];
+    self.advancementLoadedRevision = [obj[@"revision"] isKindOfClass:[NSNumber class]] ? [obj[@"revision"] integerValue] : self.advancementServerRevision;
+    [self syncAdvancementHud];
+}
+
+- (void)syncAdvancementHud {
+    NSInteger total = (NSInteger)self.advancementsList.count;
+    NSInteger pages = (total + XYCLRecipePerPage - 1) / XYCLRecipePerPage;
+    if (pages < 1) pages = 1;
+    if (self.advancementPage >= pages) self.advancementPage = pages - 1;
+    if (self.advancementPage < 0) self.advancementPage = 0;
+    NSInteger completed = 0;
+    for (NSDictionary *entry in self.advancementsList) {
+        if ([entry isKindOfClass:[NSDictionary class]] && [entry[@"completed"] isKindOfClass:[NSNumber class]] && [entry[@"completed"] boolValue]) completed += 1;
+    }
+    NSDictionary *detail = nil;
+    if (self.showAdvancementBook && self.advancementDetailOpen && self.advancementSelection >= 0 && self.advancementSelection < total) {
+        id candidate = self.advancementsList[self.advancementSelection];
+        if ([candidate isKindOfClass:[NSDictionary class]]) detail = (NSDictionary *)candidate;
+    }
+    if (!detail) self.advancementDetailOpen = NO;
+    self.hud.advancementEntries = self.advancementsList;
+    self.hud.advancementPage = self.advancementPage;
+    self.hud.advancementBookOpen = self.showAdvancementBook;
+    self.hud.advancementCompleted = completed;
+    self.hud.advancementDetail = detail;
+    self.hud.advancementDetailOpen = (detail != nil);
+}
+
+- (void)openAdvancementBookFromServer {
+    if (self.showRecipeBook) [self closeRecipeBook];
+    if (self.showTradeBook) [self closeTradeBook];
+    self.showAdvancementBook = YES;
+    self.advancementPage = 0;
+    self.advancementSelection = -1;
+    self.advancementDetailOpen = NO;
+    if (self.advancementServerRevision != self.advancementLoadedRevision) [self refreshAdvancements];
+    [self syncAdvancementHud];
+}
+
+- (void)toggleAdvancementBook {
+    if (self.showAdvancementBook) {
+        [self closeAdvancementBook];
+        return;
+    }
+    [self openAdvancementBookFromServer];
+    if (self.showAdvancementBook) xycl_game_advancement_tab("minecraft:story/root");
+}
+
+- (void)closeAdvancementBook {
+    if (!self.showAdvancementBook) return;
+    self.showAdvancementBook = NO;
+    self.advancementDetailOpen = NO;
+    self.advancementSelection = -1;
+    self.hud.advancementBookOpen = NO;
+    self.hud.advancementDetailOpen = NO;
+    self.hud.advancementDetail = nil;
+    xycl_game_advancement_tab("");
+}
+
+- (void)handleAdvancementTouch:(CGPoint)p {
+    CGRect panel = XYCLRecipePanelRect(self.bounds.size);
+    if (CGRectContainsPoint(XYCLRecipeCloseRect(panel), p)) {
+        [self closeAdvancementBook];
+        return;
+    }
+    if (self.advancementDetailOpen) {
+        if (CGRectContainsPoint(XYCLRecipePrevRect(panel), p)) {
+            self.advancementDetailOpen = NO;
+            [self syncAdvancementHud];
+        }
+        return;
+    }
+    NSInteger total = (NSInteger)self.advancementsList.count;
+    NSInteger pages = (total + XYCLRecipePerPage - 1) / XYCLRecipePerPage;
+    if (pages < 1) pages = 1;
+    if (CGRectContainsPoint(XYCLRecipePrevRect(panel), p)) {
+        if (self.advancementPage > 0) {
+            self.advancementPage -= 1;
+            [self syncAdvancementHud];
+        }
+        return;
+    }
+    if (CGRectContainsPoint(XYCLRecipeNextRect(panel), p)) {
+        if (self.advancementPage + 1 < pages) {
+            self.advancementPage += 1;
+            [self syncAdvancementHud];
+        }
+        return;
+    }
+    CGRect cells[XYCLRecipePerPage];
+    XYCLRecipeCells(panel, cells);
+    for (NSInteger i = 0; i < XYCLRecipePerPage; i++) {
+        if (!CGRectContainsPoint(cells[i], p)) continue;
+        NSInteger index = self.advancementPage * XYCLRecipePerPage + i;
+        if (index < 0 || index >= total) return;
+        NSDictionary *entry = self.advancementsList[index];
+        if (![entry isKindOfClass:[NSDictionary class]]) return;
+        self.advancementSelection = index;
+        self.advancementDetailOpen = YES;
+        [self syncAdvancementHud];
+        return;
+    }
+}
+
 /// 拉取引擎缓存的商人交易报价列表。
 - (void)refreshTrades {
     char *reply = xycl_game_trades();
@@ -978,6 +1154,10 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
             [self handleRecipeTouch:p];
             continue;
         }
+        if (self.showAdvancementBook) {
+            [self handleAdvancementTouch:p];
+            continue;
+        }
         if ([self inButton:self.exitButton point:p]) {
             [self stop];
             continue;
@@ -996,6 +1176,10 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
         }
         if (self.tradeServerAvailable && [self inButton:self.tradeButton point:p]) {
             [self toggleTradeBook];
+            continue;
+        }
+        if ([self inButton:self.advancementButton point:p]) {
+            [self toggleAdvancementBook];
             continue;
         }
         if ([self containerVisible]) {
@@ -1116,6 +1300,12 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
 @synthesize tradeEntries = _tradeEntries;
 @synthesize tradePage = _tradePage;
 @synthesize tradeBookOpen = _tradeBookOpen;
+@synthesize advancementEntries = _advancementEntries;
+@synthesize advancementPage = _advancementPage;
+@synthesize advancementBookOpen = _advancementBookOpen;
+@synthesize advancementCompleted = _advancementCompleted;
+@synthesize advancementDetail = _advancementDetail;
+@synthesize advancementDetailOpen = _advancementDetailOpen;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -1156,6 +1346,12 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
         _tradeEntries = @[];
         _tradePage = 0;
         _tradeBookOpen = NO;
+        _advancementEntries = @[];
+        _advancementPage = 0;
+        _advancementBookOpen = NO;
+        _advancementCompleted = 0;
+        _advancementDetail = nil;
+        _advancementDetailOpen = NO;
     }
     return self;
 }
@@ -1204,6 +1400,12 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
  - (void)setTradeEntries:(NSArray<NSDictionary *> *)tradeEntries { _tradeEntries = [tradeEntries copy] ?: @[]; [self setNeedsDisplay]; }
  - (void)setTradePage:(NSInteger)tradePage { if (_tradePage != tradePage) { _tradePage = tradePage; [self setNeedsDisplay]; } }
  - (void)setTradeBookOpen:(BOOL)tradeBookOpen { if (_tradeBookOpen != tradeBookOpen) { _tradeBookOpen = tradeBookOpen; [self setNeedsDisplay]; } }
+ - (void)setAdvancementEntries:(NSArray<NSDictionary *> *)advancementEntries { _advancementEntries = [advancementEntries copy] ?: @[]; [self setNeedsDisplay]; }
+ - (void)setAdvancementPage:(NSInteger)advancementPage { if (_advancementPage != advancementPage) { _advancementPage = advancementPage; [self setNeedsDisplay]; } }
+ - (void)setAdvancementBookOpen:(BOOL)advancementBookOpen { if (_advancementBookOpen != advancementBookOpen) { _advancementBookOpen = advancementBookOpen; [self setNeedsDisplay]; } }
+ - (void)setAdvancementCompleted:(NSInteger)advancementCompleted { if (_advancementCompleted != advancementCompleted) { _advancementCompleted = advancementCompleted; [self setNeedsDisplay]; } }
+ - (void)setAdvancementDetail:(NSDictionary *)advancementDetail { _advancementDetail = [advancementDetail copy]; [self setNeedsDisplay]; }
+ - (void)setAdvancementDetailOpen:(BOOL)advancementDetailOpen { if (_advancementDetailOpen != advancementDetailOpen) { _advancementDetailOpen = advancementDetailOpen; [self setNeedsDisplay]; } }
 
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -1701,6 +1903,133 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
                         NSParagraphStyleAttributeName: tradeNameStyle
                     };
                     [line drawInRect:CGRectMake(x, midY - 9.0, rightLimit - x, 18.0) withAttributes:tradeNameAttrs];
+                }
+            }
+        }
+    }
+
+    // 进度（成就）
+    if (self.advancementBookOpen) {
+        CGRect advPanel = XYCLRecipePanelRect(bounds.size);
+        [[UIColor colorWithWhite:0.0 alpha:0.55] setFill];
+        UIRectFill(bounds);
+        UIBezierPath *advPath = [UIBezierPath bezierPathWithRoundedRect:advPanel cornerRadius:10.0];
+        [[UIColor colorWithWhite:0.08 alpha:0.95] setFill];
+        [advPath fill];
+        [[UIColor colorWithWhite:1.0 alpha:0.35] setStroke];
+        advPath.lineWidth = 1.5;
+        [advPath stroke];
+        XYCLDrawPanelButton(XYCLRecipeCloseRect(advPanel), @"关闭");
+        NSDictionary *advTitleAttrs = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:15.0],
+            NSForegroundColorAttributeName: [UIColor whiteColor]
+        };
+        if (self.advancementDetailOpen && self.advancementDetail) {
+            NSDictionary *detail = self.advancementDetail;
+            XYCLDrawPanelButton(XYCLRecipePrevRect(advPanel), @"返回");
+            NSDictionary *detailIcon = [detail[@"icon"] isKindOfClass:[NSDictionary class]] ? detail[@"icon"] : nil;
+            CGFloat advIconCell = self.iconCell > 0.0 ? self.iconCell : 32.0;
+            CGRect detailIconRect = CGRectMake(CGRectGetMinX(advPanel) + 16.0, CGRectGetMinY(advPanel) + 50.0, 46.0, 46.0);
+            if (detailIcon) XYCLDrawItemEntry(detailIcon, detailIconRect, self.iconAtlas, self.iconIndex, advIconCell);
+            BOOL detailDone = [detail[@"completed"] isKindOfClass:[NSNumber class]] && [detail[@"completed"] boolValue];
+            NSString *detailTitle = [detail[@"title"] isKindOfClass:[NSString class]] ? detail[@"title"] : @"?";
+            [detailTitle drawInRect:CGRectMake(CGRectGetMinX(advPanel) + 72.0, CGRectGetMinY(advPanel) + 50.0, CGRectGetWidth(advPanel) - 88.0, 26.0) withAttributes:@{
+                NSFontAttributeName: [UIFont boldSystemFontOfSize:19.0],
+                NSForegroundColorAttributeName: [UIColor whiteColor]
+            }];
+            NSString *frameName = @"任务";
+            NSString *frame = [detail[@"frame"] isKindOfClass:[NSString class]] ? detail[@"frame"] : @"";
+            if ([frame isEqualToString:@"challenge"]) frameName = @"挑战";
+            else if ([frame isEqualToString:@"goal"]) frameName = @"目标";
+            long long detailProgress = [detail[@"progress"] isKindOfClass:[NSNumber class]] ? [detail[@"progress"] longLongValue] : 0;
+            long long detailRequirements = [detail[@"requirements"] isKindOfClass:[NSNumber class]] ? [detail[@"requirements"] longLongValue] : 0;
+            NSString *detailMeta = [NSString stringWithFormat:@"%@ · %@（%lld/%lld）", frameName, detailDone ? @"已完成" : @"进行中", detailProgress, detailRequirements];
+            [detailMeta drawInRect:CGRectMake(CGRectGetMinX(advPanel) + 72.0, CGRectGetMinY(advPanel) + 80.0, CGRectGetWidth(advPanel) - 88.0, 20.0) withAttributes:@{
+                NSFontAttributeName: [UIFont systemFontOfSize:13.0],
+                NSForegroundColorAttributeName: detailDone ? [UIColor colorWithRed:0.45 green:0.9 blue:0.45 alpha:1.0] : [UIColor colorWithWhite:0.78 alpha:1.0]
+            }];
+            NSMutableParagraphStyle *advDescStyle = [[NSMutableParagraphStyle alloc] init];
+            advDescStyle.lineBreakMode = NSLineBreakByWordWrapping;
+            NSString *detailDesc = [detail[@"description"] isKindOfClass:[NSString class]] ? detail[@"description"] : @"";
+            CGFloat descTop = CGRectGetMinY(advPanel) + 112.0;
+            CGFloat descHeight = CGRectGetMaxY(advPanel) - 58.0 - descTop;
+            if (descHeight < 20.0) descHeight = 20.0;
+            [detailDesc drawInRect:CGRectMake(CGRectGetMinX(advPanel) + 16.0, descTop, CGRectGetWidth(advPanel) - 32.0, descHeight) withAttributes:@{
+                NSFontAttributeName: [UIFont systemFontOfSize:15.0],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.92 alpha:1.0],
+                NSParagraphStyleAttributeName: advDescStyle
+            }];
+            NSString *detailId = [detail[@"id"] isKindOfClass:[NSString class]] ? detail[@"id"] : @"";
+            NSMutableParagraphStyle *advIdStyle = [[NSMutableParagraphStyle alloc] init];
+            advIdStyle.lineBreakMode = NSLineBreakByTruncatingTail;
+            [detailId drawInRect:CGRectMake(CGRectGetMinX(advPanel) + 96.0, CGRectGetMaxY(advPanel) - 36.0, CGRectGetWidth(advPanel) - 108.0, 18.0) withAttributes:@{
+                NSFontAttributeName: [UIFont systemFontOfSize:12.0],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.62 alpha:1.0],
+                NSParagraphStyleAttributeName: advIdStyle
+            }];
+        } else {
+            NSInteger advTotal = (NSInteger)self.advancementEntries.count;
+            NSInteger advPages = (advTotal + XYCLRecipePerPage - 1) / XYCLRecipePerPage;
+            if (advPages < 1) advPages = 1;
+            NSInteger advCurrent = self.advancementPage;
+            if (advCurrent < 0) advCurrent = 0;
+            if (advCurrent >= advPages) advCurrent = advPages - 1;
+            NSString *advTitle = [NSString stringWithFormat:@"进度 %ld 项 · 已完成 %ld", (long)advTotal, (long)self.advancementCompleted];
+            [advTitle drawInRect:CGRectMake(CGRectGetMinX(advPanel) + 96.0, CGRectGetMinY(advPanel) + 12.0, CGRectGetWidth(advPanel) - 108.0, 22.0) withAttributes:advTitleAttrs];
+            XYCLDrawPanelButton(XYCLRecipePrevRect(advPanel), @"上一页");
+            XYCLDrawPanelButton(XYCLRecipeNextRect(advPanel), @"下一页");
+            NSString *advPageText = [NSString stringWithFormat:@"%ld / %ld", (long)(advCurrent + 1), (long)advPages];
+            XYCLDrawCenteredText(advPageText, CGRectMake(CGRectGetMidX(advPanel) - 60.0, CGRectGetMaxY(advPanel) - 38.0, 120.0, 30.0), @{
+                NSFontAttributeName: [UIFont systemFontOfSize:14.0],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.9 alpha:1.0]
+            });
+            if (advTotal == 0) {
+                XYCLDrawCenteredText(@"服务器还没有下发进度数据", advPanel, @{
+                    NSFontAttributeName: [UIFont systemFontOfSize:15.0],
+                    NSForegroundColorAttributeName: [UIColor colorWithWhite:0.8 alpha:1.0]
+                });
+            } else {
+                CGRect advCells[XYCLRecipePerPage];
+                XYCLRecipeCells(advPanel, advCells);
+                CGFloat advIconCell = self.iconCell > 0.0 ? self.iconCell : 32.0;
+                NSMutableParagraphStyle *advNameStyle = [[NSMutableParagraphStyle alloc] init];
+                advNameStyle.alignment = NSTextAlignmentCenter;
+                advNameStyle.lineBreakMode = NSLineBreakByTruncatingTail;
+                for (NSInteger advIndex = 0; advIndex < XYCLRecipePerPage; advIndex++) {
+                    NSInteger advEntryIndex = advCurrent * XYCLRecipePerPage + advIndex;
+                    if (advEntryIndex >= advTotal) break;
+                    NSDictionary *advEntry = self.advancementEntries[advEntryIndex];
+                    if (![advEntry isKindOfClass:[NSDictionary class]]) continue;
+                    CGRect cell = advCells[advIndex];
+                    UIBezierPath *cellPath = [UIBezierPath bezierPathWithRoundedRect:cell cornerRadius:6.0];
+                    [[UIColor colorWithWhite:0.16 alpha:0.9] setFill];
+                    [cellPath fill];
+                    [[UIColor colorWithWhite:1.0 alpha:0.22] setStroke];
+                    cellPath.lineWidth = 1.0;
+                    [cellPath stroke];
+                    BOOL advDone = [advEntry[@"completed"] isKindOfClass:[NSNumber class]] && [advEntry[@"completed"] boolValue];
+                    BOOL advHidden = [advEntry[@"hidden"] isKindOfClass:[NSNumber class]] && [advEntry[@"hidden"] boolValue];
+                    NSDictionary *advIcon = [advEntry[@"icon"] isKindOfClass:[NSDictionary class]] ? advEntry[@"icon"] : nil;
+                    NSString *advName = [advEntry[@"title"] isKindOfClass:[NSString class]] ? advEntry[@"title"] : @"?";
+                    if (advHidden && !advDone) advName = @"???";
+                    CGFloat advIconSide = MIN(cell.size.height - 22.0, cell.size.width - 10.0);
+                    if (advIconSide > 34.0) advIconSide = 34.0;
+                    if (advIconSide < 12.0) advIconSide = 12.0;
+                    CGRect advIconRect = CGRectMake(CGRectGetMidX(cell) - advIconSide * 0.5, CGRectGetMinY(cell) + 4.0, advIconSide, advIconSide);
+                    if (advIcon && !(advHidden && !advDone)) {
+                        XYCLDrawItemEntry(advIcon, advIconRect, self.iconAtlas, self.iconIndex, advIconCell);
+                    }
+                    if (advDone) {
+                        [@"✓" drawInRect:CGRectMake(CGRectGetMaxX(cell) - 17.0, CGRectGetMinY(cell) + 2.0, 15.0, 16.0) withAttributes:@{
+                            NSFontAttributeName: [UIFont boldSystemFontOfSize:13.0],
+                            NSForegroundColorAttributeName: [UIColor colorWithRed:0.42 green:0.92 blue:0.45 alpha:1.0]
+                        }];
+                    }
+                    [advName drawInRect:CGRectMake(CGRectGetMinX(cell) + 3.0, CGRectGetMaxY(cell) - 18.0, CGRectGetWidth(cell) - 6.0, 15.0) withAttributes:@{
+                        NSFontAttributeName: [UIFont systemFontOfSize:11.0],
+                        NSForegroundColorAttributeName: advDone ? [UIColor colorWithWhite:0.95 alpha:1.0] : [UIColor colorWithWhite:0.66 alpha:1.0],
+                        NSParagraphStyleAttributeName: advNameStyle
+                    }];
                 }
             }
         }

@@ -82,6 +82,12 @@ struct Status {
     trade_container: i32,
     trade_count: usize,
     trade_revision: u64,
+    /// Advancement summary: visible entry count, completed count, revision, screen request flag and tab.
+    advancement_count: usize,
+    advancement_completed: usize,
+    advancement_revision: u64,
+    advancement_show: bool,
+    advancement_tab: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -145,6 +151,11 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     trade_container: -1,
     trade_count: 0,
     trade_revision: 0,
+    advancement_count: 0,
+    advancement_completed: 0,
+    advancement_revision: 0,
+    advancement_show: false,
+    advancement_tab: None,
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -372,6 +383,16 @@ static TRADE_QUEUE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 /// 当前村民交易列表的 JSON 缓存；客户端交易版本变化时由游戏线程重建。
 static TRADE_CACHE: Mutex<String> = Mutex::new(String::new());
 
+/// Advancement screen requests from the host UI: open on a tab or close the screen.
+enum AdvancementAction {
+    Open(String),
+    Close,
+}
+static ADVANCEMENT_QUEUE: Mutex<Vec<AdvancementAction>> = Mutex::new(Vec::new());
+
+/// Advancement definitions and progress JSON cache; rebuilt when the client revision changes.
+static ADVANCEMENT_CACHE: Mutex<String> = Mutex::new(String::new());
+
 /// 请求关闭当前打开的服务器容器（UI 线程置位，游戏线程处理）。
 static CLOSE_SCREEN: AtomicBool = AtomicBool::new(false);
 
@@ -526,6 +547,47 @@ fn trade_list_json(client: &GameClient) -> String {
         "canRestock": offers.can_restock,
         "offers": list,
     }).to_string()
+}
+
+/// Serialize the advancement list for the host UI: entries with display info only, sorted by title.
+/// Returns (json, total, completed).
+fn advancement_list_json(client: &GameClient) -> (String, usize, usize) {
+    use xycl_game::advancements::AdvancementProgress;
+    let empty = AdvancementProgress::default();
+    let mut entries: Vec<serde_json::Value> = client.advancements().values().filter_map(|pos| {
+        let display = pos.advancement.display.as_ref()?;
+        let progress = client.advancement_progress_for(&pos.id).unwrap_or(&empty);
+        let identifier = client.item_name(display.icon_item as u32).unwrap_or("minecraft:air");
+        Some(serde_json::json!({
+            "id": pos.id,
+            "title": display.title,
+            "description": display.description,
+            "frame": display.frame.name(),
+            "parent": pos.advancement.parent,
+            "background": display.background,
+            "hidden": display.hidden,
+            "icon": { "id": identifier, "name": friendly_item_name(identifier), "count": display.icon_count.max(1) },
+            "x": pos.x,
+            "y": pos.y,
+            "completed": progress.is_complete(&pos.advancement),
+            "progress": progress.count_completed(&pos.advancement),
+            "requirements": pos.advancement.requirements.len(),
+        }))
+    }).collect();
+    entries.sort_by(|a, b| {
+        let left = (a["title"].as_str().unwrap_or(""), a["id"].as_str().unwrap_or(""));
+        let right = (b["title"].as_str().unwrap_or(""), b["id"].as_str().unwrap_or(""));
+        left.cmp(&right)
+    });
+    let total = entries.len();
+    let completed = entries.iter().filter(|e| e["completed"].as_bool().unwrap_or(false)).count();
+    let json = serde_json::json!({
+        "revision": client.advancement_revision(),
+        "total": total,
+        "completed": completed,
+        "entries": entries,
+    }).to_string();
+    (json, total, completed)
 }
 
 #[cfg_attr(not(any(target_os = "ios", target_os = "macos")), allow(dead_code))]
@@ -850,6 +912,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_hand_state: Option<(Option<u32>, Option<[u32; 2]>)> = None;
     let mut last_recipe_revision = u64::MAX;
     let mut last_trade_revision = u64::MAX;
+    let mut last_advancement_revision = u64::MAX;
+    let mut advancement_count = 0usize;
+    let mut advancement_completed = 0usize;
     let mut dead_since: Option<Instant> = None;
     let mut respawn_sent = false;
     let mut pack_paths: Vec<std::path::PathBuf> = Vec::new();
@@ -997,6 +1062,23 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 }
             }
         }
+        if let Ok(mut queue) = ADVANCEMENT_QUEUE.lock() {
+            for action in queue.drain(..) {
+                if !client.is_play() { continue; }
+                match action {
+                    AdvancementAction::Open(tab) => {
+                        if let Err(e) = client.seen_advancements_open(&tab) {
+                            log_line(&format!("open advancement tab failed: {e}"));
+                        }
+                    }
+                    AdvancementAction::Close => {
+                        if let Err(e) = client.seen_advancements_closed() {
+                            log_line(&format!("close advancement screen failed: {e}"));
+                        }
+                    }
+                }
+            }
+        }
         if CLOSE_SCREEN.swap(false, Ordering::SeqCst) && client.open_container().is_some() {
             if let Err(e) = client.close_container() {
                 return Err(format!("关闭容器失败: {e}"));
@@ -1087,6 +1169,16 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 let json = recipe_list_json(&client);
                 if let Ok(mut cache) = RECIPE_CACHE.lock() { *cache = json; }
             }
+            let advancement_revision = client.advancement_revision();
+            if advancement_revision != last_advancement_revision {
+                last_advancement_revision = advancement_revision;
+                let (json, total, completed) = advancement_list_json(&client);
+                advancement_count = total;
+                advancement_completed = completed;
+                if let Ok(mut cache) = ADVANCEMENT_CACHE.lock() { *cache = json; }
+            }
+            let advancement_show = client.show_advancements();
+            let advancement_tab = client.selected_advancement_tab().map(|tab| tab.to_string());
             status_with(|s| {
                 s.health = health; s.food = food; s.held_slot = held_slot;
                 s.exp_progress = exp_progress; s.exp_level = exp_level;
@@ -1142,6 +1234,11 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.trade_container != trade_container { s.trade_container = trade_container; }
                 if s.trade_count != trade_count { s.trade_count = trade_count; }
                 if s.trade_revision != trade_revision { s.trade_revision = trade_revision; }
+                if s.advancement_count != advancement_count { s.advancement_count = advancement_count; }
+                if s.advancement_completed != advancement_completed { s.advancement_completed = advancement_completed; }
+                if s.advancement_revision != advancement_revision { s.advancement_revision = advancement_revision; }
+                if s.advancement_show != advancement_show { s.advancement_show = advancement_show; }
+                if s.advancement_tab != advancement_tab { s.advancement_tab = advancement_tab; }
             });
         }
         pending_dirty.extend(client.drain_dirty_chunks());
@@ -2163,6 +2260,8 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if let Ok(mut cache) = RECIPE_CACHE.lock() { cache.clear(); }
     if let Ok(mut queue) = TRADE_QUEUE.lock() { queue.clear(); }
     if let Ok(mut cache) = TRADE_CACHE.lock() { cache.clear(); }
+    if let Ok(mut queue) = ADVANCEMENT_QUEUE.lock() { queue.clear(); }
+    if let Ok(mut cache) = ADVANCEMENT_CACHE.lock() { cache.clear(); }
     CLOSE_SCREEN.store(false, Ordering::SeqCst);
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
@@ -2180,6 +2279,8 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.effects.clear(); s.cooldowns.clear();
         s.recipe_book = [(false, false); 4]; s.recipe_count = 0; s.recipe_revision = 0;
         s.trades_available = false; s.trade_container = -1; s.trade_count = 0; s.trade_revision = 0;
+        s.advancement_count = 0; s.advancement_completed = 0; s.advancement_revision = 0;
+        s.advancement_show = false; s.advancement_tab = None;
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -2269,6 +2370,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let recipe_open: Vec<bool> = recipe_book.iter().map(|(open, _)| *open).collect();
     let recipe_filtering: Vec<bool> = recipe_book.iter().map(|(_, filtering)| *filtering).collect();
     let (trades_available, trade_container, trade_count, trade_revision) = STATUS.lock().map(|s| (s.trades_available, s.trade_container, s.trade_count, s.trade_revision)).unwrap_or((false, -1, 0, 0));
+    let (advancement_count, advancement_completed, advancement_revision, advancement_show, advancement_tab) = STATUS.lock().map(|s| (s.advancement_count, s.advancement_completed, s.advancement_revision, s.advancement_show, s.advancement_tab.clone())).unwrap_or((0, 0, 0, false, None));
     let (tab_header, tab_footer, tab_players, sidebar) = STATUS.lock().map(|s| (s.tab_header.clone(), s.tab_footer.clone(), s.tab_players.clone(), s.sidebar.clone())).unwrap_or_default();
     let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency, color)| serde_json::json!({"name": name, "latency": latency, "color": color})).collect();
     let sidebar_json: Option<serde_json::Value> = sidebar.map(|(title, rows)| {
@@ -2329,6 +2431,13 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
             "container": trade_container,
             "count": trade_count,
             "revision": trade_revision,
+        },
+        "advancements": {
+            "count": advancement_count,
+            "completed": advancement_completed,
+            "revision": advancement_revision,
+            "show": advancement_show,
+            "tab": advancement_tab,
         },
     })
     .to_string())
@@ -2458,6 +2567,32 @@ pub extern "C" fn xycl_game_trades() -> *mut c_char {
     let json = TRADE_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
     if json.is_empty() {
         cstring(serde_json::json!({"revision": 0, "total": 0, "container": -1, "offers": []}).to_string())
+    } else {
+        cstring(json)
+    }
+}
+
+/// 进度界面打开/关闭：tab 非空时发送 SeenAdvancements(OPENED_TAB)，空指针或空串发送 CLOSED_SCREEN。
+#[no_mangle]
+pub extern "C" fn xycl_game_advancement_tab(tab: *const c_char) {
+    let tab = if tab.is_null() { String::new() } else { unsafe { CStr::from_ptr(tab) }.to_string_lossy().to_string() };
+    if let Ok(mut queue) = ADVANCEMENT_QUEUE.lock() {
+        if queue.len() < 16 {
+            if tab.is_empty() {
+                queue.push(AdvancementAction::Close);
+            } else {
+                queue.push(AdvancementAction::Open(tab));
+            }
+        }
+    }
+}
+
+/// 进度列表 JSON（revision、total、completed 与 entries）；调用方用 xycl_game_free_string 释放。
+#[no_mangle]
+pub extern "C" fn xycl_game_advancements() -> *mut c_char {
+    let json = ADVANCEMENT_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
+    if json.is_empty() {
+        cstring(serde_json::json!({"revision": 0, "total": 0, "completed": 0, "entries": []}).to_string())
     } else {
         cstring(json)
     }

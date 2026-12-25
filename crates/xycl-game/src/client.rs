@@ -515,6 +515,8 @@ pub struct GameClient {
     advancement_progress: std::collections::HashMap<String, crate::advancements::AdvancementProgress>,
     /// UPDATE_ADVANCEMENTS: whether the advancement screen should be shown.
     show_advancements: bool,
+    /// Incremented whenever the advancement definitions or progress change.
+    advancement_revision: u64,
 }
 
 /// RecipeBookSettings packet: (open, filtering) for crafting, furnace, blast furnace and smoker.
@@ -924,6 +926,7 @@ impl GameClient {
             advancements: std::collections::HashMap::new(),
             advancement_progress: std::collections::HashMap::new(),
             show_advancements: false,
+            advancement_revision: 0,
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -1093,6 +1096,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         self.advancement_progress.get(id)
     }
     pub fn show_advancements(&self) -> bool { self.show_advancements }
+    pub fn advancement_revision(&self) -> u64 { self.advancement_revision }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -1267,6 +1271,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         w.varint(0); // Action.OPENED_TAB
         w.utf(tab_id);
         self.selected_advancement_tab = Some(tab_id.to_string());
+        self.show_advancements = true;
         self.log(&format!("send seen advancements open tab={tab_id}"));
         self.conn.send_packet(SB_PLAY_SEEN_ADVANCEMENTS, &w.into_vec())
     }
@@ -1279,6 +1284,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         let mut w = Writer::new();
         w.varint(1); // Action.CLOSED_SCREEN
         self.selected_advancement_tab = None;
+        self.show_advancements = false;
         self.conn.send_packet(SB_PLAY_SEEN_ADVANCEMENTS, &w.into_vec())
     }
 
@@ -3182,6 +3188,7 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                     self.advancement_progress.insert(id, entry);
                 }
                 self.show_advancements = show;
+                self.advancement_revision = self.advancement_revision.wrapping_add(1);
                 self.log(&format!("advancements reset={reset} added={added} removed={removed} progress={progress} total={} show={show}", self.advancements.len()));
                 Ok(())
             }
