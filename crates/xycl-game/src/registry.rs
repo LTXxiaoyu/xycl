@@ -43,8 +43,14 @@ impl Registries {
         self.entries.get(registry).and_then(|v| v.iter().position(|s| s == name)).map(|i| i as u32)
     }
 
-    pub fn item_name(&self, id: u32) -> Option<&str> { self.name_of("minecraft:item", id) }
-    pub fn entity_type_name(&self, id: u32) -> Option<&str> { self.name_of("minecraft:entity_type", id) }
+    /// Item and entity type registries are static on both sides (not synced during
+    /// configuration), so fall back to the built-in tables generated from the 26.4 jar.
+    pub fn item_name(&self, id: u32) -> Option<&str> {
+        self.name_of("minecraft:item", id).or_else(|| crate::builtin::item_name(id))
+    }
+    pub fn entity_type_name(&self, id: u32) -> Option<&str> {
+        self.name_of("minecraft:entity_type", id).or_else(|| crate::builtin::entity_type_name(id))
+    }
     pub fn block_name(&self, id: u32) -> Option<&str> { self.name_of("minecraft:block", id) }
     pub fn registry_names(&self) -> Vec<&str> { self.entries.keys().map(|s| s.as_str()).collect() }
 }

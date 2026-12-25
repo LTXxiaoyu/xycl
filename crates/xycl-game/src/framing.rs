@@ -90,7 +90,7 @@ impl Connection {
                     self.inbuf.extend_from_slice(&tmp[..n]);
                     if let Some(p) = self.parse_buffered()? { return Ok(Some(p)); }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
+                Err(e) if read_retryable(&e) => return Ok(None),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -145,6 +145,15 @@ fn decompress_frame(frame: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A blocking socket with SO_RCVTIMEO reports a read timeout as WouldBlock/TimedOut on
+/// Unix and usually WSAETIMEDOUT on Windows, but Windows may also surface
+/// ERROR_IO_PENDING (997) or WSAEINPROGRESS (10036) while the overlapped read is still
+/// pending. None of these are fatal; the next poll picks up whatever arrived.
+fn read_retryable(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        || matches!(e.raw_os_error(), Some(997) | Some(10036))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +162,13 @@ mod tests {
         let mut b = Writer::new(); b.varint(300); let bytes = b.into_vec();
         assert_eq!(varint_prefix(&bytes[..1], 3).unwrap(), None);
         assert_eq!(varint_prefix(&bytes, 3).unwrap(), Some((300, bytes.len())));
+    }
+
+    #[test]
+    fn pending_overlapped_read_is_retryable() {
+        assert!(read_retryable(&std::io::Error::from_raw_os_error(997)));
+        assert!(read_retryable(&std::io::Error::from_raw_os_error(10036)));
+        assert!(read_retryable(&std::io::Error::from(std::io::ErrorKind::WouldBlock)));
+        assert!(!read_retryable(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)));
     }
 }

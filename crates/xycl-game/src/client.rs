@@ -216,6 +216,18 @@ const SB_PLAY_PLAYER_LOADED: i32 = 44;
 const SB_PLAY_PONG: i32 = 45;
 const SB_PLAY_CONFIGURATION_ACKNOWLEDGED: i32 = 16;
 const SB_PLAY_SIGN_UPDATE: i32 = 62;
+const SB_PLAY_COMMAND_SUGGESTION: i32 = 15;
+const SB_PLAY_CONTAINER_BUTTON_CLICK: i32 = 17;
+const SB_PLAY_CONTAINER_SLOT_STATE_CHANGED: i32 = 20;
+const SB_PLAY_PICK_ITEM_FROM_BLOCK: i32 = 36;
+const SB_PLAY_PICK_ITEM_FROM_ENTITY: i32 = 37;
+const SB_PLAY_PLACE_RECIPE: i32 = 39;
+const SB_PLAY_RECIPE_BOOK_CHANGE_SETTINGS: i32 = 47;
+const SB_PLAY_RECIPE_BOOK_SEEN_RECIPE: i32 = 48;
+const SB_PLAY_RENAME_ITEM: i32 = 49;
+const SB_PLAY_SEEN_ADVANCEMENTS: i32 = 51;
+const SB_PLAY_SELECT_TRADE: i32 = 52;
+const SB_PLAY_SET_BEACON: i32 = 53;
 
 pub const TICK_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -1147,12 +1159,191 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         self.conn.send_packet(SB_PLAY_SIGN_UPDATE, &w.into_vec())
     }
 
-    /// Select a hotbar slot (0..=8) by sending `ServerboundSetCarriedItem`.
+    /// Ask the server to fill the open crafting grid from a recipe book entry.
+    pub fn place_recipe(&mut self, recipe_display_id: i32, make_all: bool) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("place recipe can only be sent in play state".into()));
+        }
+        if recipe_display_id < 0 {
+            return Err(Error::Protocol(format!("recipe display id out of range: {recipe_display_id}")));
+        }
+        let container_id = self.open_container.as_ref().map(|c| c.id).unwrap_or(0);
+        let mut w = Writer::new();
+        w.varint(container_id);
+        w.varint(recipe_display_id);
+        w.bool(make_all);
+        self.log(&format!("send place recipe container={container_id} recipe={recipe_display_id} make_all={make_all}"));
+        self.conn.send_packet(SB_PLAY_PLACE_RECIPE, &w.into_vec())
+    }
+
+    /// Change recipe book state (book_type: 0 crafting, 1 furnace, 2 blast furnace, 3 smoker).
+    pub fn set_recipe_book_settings(&mut self, book_type: i32, open: bool, filtering: bool) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("recipe book settings can only be sent in play state".into()));
+        }
+        if !(0..4).contains(&book_type) {
+            return Err(Error::Protocol(format!("recipe book type out of range: {book_type}")));
+        }
+        let mut w = Writer::new();
+        w.varint(book_type);
+        w.bool(open);
+        w.bool(filtering);
+        self.recipe_book.categories[book_type as usize] = (open, filtering);
+        self.log(&format!("send recipe book settings type={book_type} open={open} filtering={filtering}"));
+        self.conn.send_packet(SB_PLAY_RECIPE_BOOK_CHANGE_SETTINGS, &w.into_vec())
+    }
+
+    /// Mark a recipe book entry as seen (clears its notification highlight locally).
+    pub fn seen_recipe(&mut self, recipe_display_id: i32) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("seen recipe can only be sent in play state".into()));
+        }
+        if recipe_display_id < 0 {
+            return Err(Error::Protocol(format!("recipe display id out of range: {recipe_display_id}")));
+        }
+        let mut w = Writer::new();
+        w.varint(recipe_display_id);
+        if let Some(entry) = self.recipe_book_entries.get_mut(&recipe_display_id) {
+            entry.flags &= !crate::recipe::RecipeBookEntry::FLAG_NOTIFICATION;
+        }
+        self.conn.send_packet(SB_PLAY_RECIPE_BOOK_SEEN_RECIPE, &w.into_vec())
+    }
+
+    /// Tell the server the advancement tab with this id is open (server replies with progress).
+    pub fn seen_advancements_open(&mut self, tab_id: &str) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("seen advancements can only be sent in play state".into()));
+        }
+        let mut w = Writer::new();
+        w.varint(0); // Action.OPENED_TAB
+        w.utf(tab_id);
+        self.selected_advancement_tab = Some(tab_id.to_string());
+        self.log(&format!("send seen advancements open tab={tab_id}"));
+        self.conn.send_packet(SB_PLAY_SEEN_ADVANCEMENTS, &w.into_vec())
+    }
+
+    /// Tell the server the advancement screen was closed.
+    pub fn seen_advancements_closed(&mut self) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("seen advancements can only be sent in play state".into()));
+        }
+        let mut w = Writer::new();
+        w.varint(1); // Action.CLOSED_SCREEN
+        self.selected_advancement_tab = None;
+        self.conn.send_packet(SB_PLAY_SEEN_ADVANCEMENTS, &w.into_vec())
+    }
+
+    /// Request Brigadier command suggestions for the text after "/".
+    pub fn request_command_suggestions(&mut self, id: i32, command: &str) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("command suggestions can only be sent in play state".into()));
+        }
+        if command.len() > 32500 {
+            return Err(Error::Protocol("command text is longer than 32500 bytes".into()));
+        }
+        let mut w = Writer::new();
+        w.varint(id);
+        w.utf(command);
+        self.log(&format!("send command suggestions id={id} text={command}"));
+        self.conn.send_packet(SB_PLAY_COMMAND_SUGGESTION, &w.into_vec())
+    }
+
+    /// Select a villager trade offer by index (ServerboundSelectTrade).
+    pub fn select_trade(&mut self, offer_index: i32) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("select trade can only be sent in play state".into()));
+        }
+        if offer_index < 0 {
+            return Err(Error::Protocol(format!("trade index out of range: {offer_index}")));
+        }
+        let mut w = Writer::new();
+        w.varint(offer_index);
+        self.log(&format!("send select trade {offer_index}"));
+        self.conn.send_packet(SB_PLAY_SELECT_TRADE, &w.into_vec())
+    }
+
+    /// Click a container button (e.g. enchantment offers, stonecutter recipe buttons, lectern page).
+    pub fn container_button_click(&mut self, container_id: i32, button_id: i32) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("container button click can only be sent in play state".into()));
+        }
+        let mut w = Writer::new();
+        w.varint(container_id);
+        w.varint(button_id);
+        self.log(&format!("send container button click container={container_id} button={button_id}"));
+        self.conn.send_packet(SB_PLAY_CONTAINER_BUTTON_CLICK, &w.into_vec())
+    }
+
+    /// Report a container slot state toggle (e.g. recipe book visibility placeholder).
+    pub fn container_slot_state_changed(&mut self, slot_id: i32, container_id: i32, new_state: bool) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("container slot state can only be sent in play state".into()));
+        }
+        let mut w = Writer::new();
+        w.varint(slot_id);
+        w.varint(container_id);
+        w.bool(new_state);
+        self.conn.send_packet(SB_PLAY_CONTAINER_SLOT_STATE_CHANGED, &w.into_vec())
+    }
+
+    /// Rename the item in an anvil menu.
+    pub fn rename_item(&mut self, name: &str) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("rename item can only be sent in play state".into()));
+        }
+        if name.chars().count() > 50 {
+            return Err(Error::Protocol("item name is longer than 50 characters".into()));
+        }
+        let mut w = Writer::new();
+        w.utf(name);
+        self.log(&format!("send rename item \"{name}\""));
+        self.conn.send_packet(SB_PLAY_RENAME_ITEM, &w.into_vec())
+    }
+
+    /// Pick block from the world (middle click / creative pick).
+    pub fn pick_item_from_block(&mut self, pos: [i32; 3], include_data: bool) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("pick item can only be sent in play state".into()));
+        }
+        let mut w = Writer::new();
+        w.i64(block_pos_long(pos));
+        w.bool(include_data);
+        self.conn.send_packet(SB_PLAY_PICK_ITEM_FROM_BLOCK, &w.into_vec())
+    }
+
+    /// Pick block from a tracked entity.
+    pub fn pick_item_from_entity(&mut self, entity_id: i32, include_data: bool) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("pick item can only be sent in play state".into()));
+        }
+        let mut w = Writer::new();
+        w.varint(entity_id);
+        w.bool(include_data);
+        self.conn.send_packet(SB_PLAY_PICK_ITEM_FROM_ENTITY, &w.into_vec())
+    }
+
+    /// Set beacon effects (mob effect holder ids) in an open beacon menu.
+    pub fn set_beacon_effects(&mut self, primary: Option<i32>, secondary: Option<i32>) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("set beacon can only be sent in play state".into()));
+        }
+        let mut w = Writer::new();
+        for effect in [primary, secondary] {
+            match effect {
+                Some(id) if id >= 0 => { w.bool(true); w.varint(id); }
+                Some(id) => return Err(Error::Protocol(format!("mob effect id out of range: {id}"))),
+                None => w.bool(false),
+            }
+        }
+        self.conn.send_packet(SB_PLAY_SET_BEACON, &w.into_vec())
+    }
+
     /// Take server resource pack pushes received since the last call.
     pub fn take_resource_packs(&mut self) -> Vec<([u8; 16], String, String)> {
         std::mem::take(&mut self.pending_resource_packs)
     }
 
+    /// Select a hotbar slot (0..=8) by sending `ServerboundSetCarriedItem`.
     pub fn select_hotbar(&mut self, slot: i32) -> Result<()> {
         if self.state != State::Play {
             return Err(Error::Protocol("hotbar selection can only be sent in play state".into()));
@@ -1548,7 +1739,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
             State::Configuration => self.handle_configuration(id, &mut r),
             State::Play => self.handle_play(id, &mut r),
         }
-        .map_err(|e| { if std::env::var("XYCL_DEBUG_HEX").is_ok() { eprintln!("PKT id={id} hex={}", body.iter().map(|b| format!("{b:02x}")).collect::<String>()); } Error::Protocol(format!("state={:?} id={id} len={}: {e}", self.state, body.len())) })
+        .map_err(|e| Error::Protocol(format!("state={:?} id={id} len={}: {e}", self.state, body.len())))
     }
 
     fn handle_login(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {

@@ -202,6 +202,7 @@ pub fn decode_recipe_display(r: &mut Reader<'_>) -> Result<RecipeDisplay> {
 }
 
 /// RecipeDisplayEntry: id, display, OptionalInt group, category id, Optional<list<Ingredient>>.
+/// OPTIONAL_VAR_INT is a single VarInt: 0 means empty, otherwise the value is stored as value + 1.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecipeDisplayEntry {
     pub id: i32,
@@ -214,7 +215,10 @@ pub struct RecipeDisplayEntry {
 pub fn decode_recipe_display_entry(r: &mut Reader<'_>) -> Result<RecipeDisplayEntry> {
     let id = r.read_varint()?;
     let display = decode_recipe_display(r)?;
-    let group = if r.read_bool()? { Some(r.read_varint()?) } else { None };
+    let group = match r.read_varint()? {
+        0 => None,
+        g => Some(g - 1),
+    };
     let category = r.read_varint()?;
     let crafting_requirements = if r.read_bool()? {
         let n = read_len(r, "crafting requirement", 64)?;
@@ -447,11 +451,11 @@ mod tests {
         let mut w = Writer::new();
         w.varint(2);
         w.varint(100); shapeless(&mut w);
-        w.bool(false); w.varint(1);
+        w.varint(0); w.varint(1);
         w.bool(true); w.varint(1); holder_named(&mut w, "minecraft:planks");
         w.u8(3);
         w.varint(101); stonecutter(&mut w);
-        w.bool(true); w.varint(7); w.varint(0);
+        w.varint(8); w.varint(0);
         w.bool(false); w.u8(0);
         w.bool(true);
         let buf = w.into_vec();
