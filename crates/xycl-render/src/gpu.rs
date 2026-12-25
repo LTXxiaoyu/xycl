@@ -1,7 +1,8 @@
 //! wgpu world renderer (Metal on iOS, DX12 on Windows for headless tests).
-use crate::atlas::{Atlas, ATLAS_SIZE};
+use crate::atlas::{cell_pixels, Atlas, ATLAS_SIZE, CELL, GRID};
 use crate::math::Camera;
 use crate::mesh::{ChunkMesh, Vertex, MIN_Y};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const SHADER: &str = r#"
@@ -211,6 +212,8 @@ pub struct WorldRenderer {
     border: Option<(wgpu::Buffer, u32)>,
     cloud_bind_group: Option<wgpu::BindGroup>,
     clouds: Option<(wgpu::Buffer, u32)>,
+    /// Last uploaded frame index per animated atlas cell.
+    anim_frame: HashMap<u16, usize>,
 }
 
 struct ChunkBuffers {
@@ -666,6 +669,7 @@ impl WorldRenderer {
             border: None,
             cloud_bind_group: None,
             clouds: None,
+            anim_frame: HashMap::new(),
         }
     }
 
@@ -787,6 +791,40 @@ impl WorldRenderer {
             },
             wgpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_SIZE, depth_or_array_layers: 1 },
         );
+        self.anim_frame.clear();
+    }
+
+    /// Advance `.png.mcmeta` animated textures (water, lava, fire, portal, ...) to `tick`.
+    /// Only cells whose frame changed are re-uploaded; call once per frame or every 50 ms.
+    pub fn update_animated_atlas(&mut self, gpu: &Gpu, atlas: &Atlas, tick: u32) {
+        for anim in &atlas.animations {
+            if anim.frames.is_empty() {
+                continue;
+            }
+            let idx = anim.frame_at(tick).min(anim.frames.len() - 1);
+            if self.anim_frame.get(&anim.cell) == Some(&idx) {
+                continue;
+            }
+            let pixels = cell_pixels(&anim.frames[idx]);
+            let col = anim.cell as u32 % GRID;
+            let row = anim.cell as u32 / GRID;
+            gpu.queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: &self.atlas_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: col * CELL, y: row * CELL, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &pixels,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(CELL * 4),
+                    rows_per_image: Some(CELL),
+                },
+                wgpu::Extent3d { width: CELL, height: CELL, depth_or_array_layers: 1 },
+            );
+            self.anim_frame.insert(anim.cell, idx);
+        }
     }
 
     pub fn set_entity_atlas(&mut self, gpu: &Gpu, atlas: &crate::entity::EntityAtlas) {

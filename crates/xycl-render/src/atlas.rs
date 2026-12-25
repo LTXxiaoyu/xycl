@@ -8,8 +8,37 @@ pub const CELL: u32 = 32;
 pub const GRID: u32 = ATLAS_SIZE / CELL;
 pub const TILE: u32 = 16;
 
+/// One `.png.mcmeta`-animated texture placed in a single atlas cell.
+pub struct AnimatedTile {
+    pub cell: u16,
+    /// 16x16 RGBA tiles for each animation frame, in playback order.
+    pub frames: Vec<Vec<u8>>,
+    /// Ticks this frame stays on screen (JSON `time`/`frametime`).
+    pub times: Vec<u32>,
+    pub total_ticks: u32,
+}
+
+impl AnimatedTile {
+    /// Frame displayed at `tick` (in game ticks); wraps around the animation loop.
+    pub fn frame_at(&self, tick: u32) -> usize {
+        if self.frames.is_empty() || self.total_ticks == 0 {
+            return 0;
+        }
+        let mut t = tick % self.total_ticks;
+        for (i, time) in self.times.iter().enumerate() {
+            if t < *time {
+                return i;
+            }
+            t -= *time;
+        }
+        self.frames.len() - 1
+    }
+}
+
 pub struct Atlas {
     pub pixels: Vec<u8>,
+    /// Every animated texture in the atlas (water, lava, fire, portal, ...).
+    pub animations: Vec<AnimatedTile>,
     cells: HashMap<String, u16>,
     missing: u16,
 }
@@ -28,6 +57,7 @@ impl Atlas {
 
         let mut atlas = Atlas {
             pixels: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
+            animations: Vec::new(),
             cells: HashMap::new(),
             missing: 0,
         };
@@ -44,6 +74,12 @@ impl Atlas {
             let tile = tile_16(&rgba, w, h);
             atlas.put_cell(next, &tile);
             atlas.cells.insert(key.clone(), next as u16);
+            let meta_file = format!("assets/{ns}/textures/{path}.png.mcmeta");
+            if let Some(anim) = assets.read(&meta_file).and_then(|b| parse_animation(&b, w, h, &rgba)) {
+                if anim.frames.len() > 1 {
+                    atlas.animations.push(AnimatedTile { cell: next as u16, ..anim });
+                }
+            }
             next += 1;
         }
         atlas
@@ -107,6 +143,79 @@ pub fn missing_texture() -> Vec<u8> {
         }
     }
     out
+}
+
+/// Expand a 16x16 RGBA tile (2x nearest) into a 32x32 atlas cell pixel block.
+pub fn cell_pixels(tile16: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; (CELL * CELL * 4) as usize];
+    for ty in 0..16usize {
+        for tx in 0..16usize {
+            let si = (ty * 16 + tx) * 4;
+            if si + 4 > tile16.len() {
+                continue;
+            }
+            let rgba = &tile16[si..si + 4];
+            if rgba[3] == 0 {
+                continue;
+            }
+            for dy in 0..2usize {
+                for dx in 0..2usize {
+                    let px = tx * 2 + dx;
+                    let py = ty * 2 + dy;
+                    let di = (py * CELL as usize + px) * 4;
+                    out[di..di + 4].copy_from_slice(rgba);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse a `.png.mcmeta` file into animation frames. Frames are stacked vertically in the PNG
+/// (each `width` pixels tall); `frames`/`frametime` follow the Minecraft animation format.
+fn parse_animation(meta: &[u8], w: u32, h: u32, rgba: &[u8]) -> Option<AnimatedTile> {
+    let json: serde_json::Value = serde_json::from_slice(meta).ok()?;
+    let anim = json.get("animation")?;
+    if w == 0 || h < w || h % w != 0 {
+        return None;
+    }
+    let frame_count = (h / w) as usize;
+    let default_time = anim.get("frametime").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
+    let mut specs: Vec<(usize, u32)> = Vec::new();
+    if let Some(list) = anim.get("frames").and_then(|v| v.as_array()) {
+        for item in list {
+            match item {
+                serde_json::Value::Number(n) => {
+                    specs.push((n.as_u64().unwrap_or(0) as usize, default_time));
+                }
+                serde_json::Value::Object(o) => {
+                    let idx = o.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let t = o.get("time").and_then(|v| v.as_u64()).unwrap_or(default_time as u64).max(1) as u32;
+                    specs.push((idx, t));
+                }
+                _ => {}
+            }
+        }
+    } else {
+        for f in 0..frame_count {
+            specs.push((f, default_time));
+        }
+    }
+    specs.retain(|(idx, _)| *idx < frame_count);
+    if specs.is_empty() {
+        return None;
+    }
+    let frame_bytes = (w * w * 4) as usize;
+    let mut frames = Vec::with_capacity(specs.len());
+    let mut times = Vec::with_capacity(specs.len());
+    for (idx, time) in specs {
+        let start = idx * frame_bytes;
+        let frame = rgba.get(start..start + frame_bytes)?;
+        frames.push(tile_16(frame, w, w));
+        times.push(time);
+    }
+    let total_ticks = times.iter().sum();
+    Some(AnimatedTile { cell: 0, frames, times, total_ticks })
 }
 
 pub fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
@@ -187,4 +296,59 @@ pub fn tile_16(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stacked_rgba(frames: &[[u8; 4]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for f in frames {
+            for _ in 0..256 {
+                out.extend_from_slice(f);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mcmeta_frametime_drives_frame_selection() {
+        let rgba = stacked_rgba(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        let anim = parse_animation(br#"{"animation":{"frametime":2}}"#, 16, 32, &rgba).expect("animation");
+        assert_eq!(anim.frames.len(), 2);
+        assert_eq!(anim.total_ticks, 4);
+        assert_eq!(anim.frame_at(0), 0);
+        assert_eq!(anim.frame_at(1), 0);
+        assert_eq!(anim.frame_at(2), 1);
+        assert_eq!(anim.frame_at(4), 0);
+        assert_eq!(&anim.frames[0][..4], &[255, 0, 0, 255]);
+        assert_eq!(&anim.frames[1][..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn mcmeta_explicit_frames_override_order_and_time() {
+        let rgba = stacked_rgba(&[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]);
+        let meta = br#"{"animation":{"frametime":5,"frames":[{"index":2,"time":3},1]}}"#;
+        let anim = parse_animation(meta, 16, 48, &rgba).expect("animation");
+        assert_eq!(anim.frames.len(), 2);
+        assert_eq!(anim.times, vec![3, 5]);
+        assert_eq!(anim.frame_at(2), 0);
+        assert_eq!(anim.frame_at(3), 1);
+        assert_eq!(&anim.frames[0][..4], &[0, 0, 255, 255]);
+        assert_eq!(&anim.frames[1][..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn cell_pixels_upscales_2x_nearest() {
+        let mut tile = vec![0u8; 16 * 16 * 4];
+        for i in 0..256 { tile[i * 4 + 3] = 255; }
+        tile[0] = 200;
+        let px = cell_pixels(&tile);
+        assert_eq!(px.len(), 32 * 32 * 4);
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(px[(dy * 32 + dx) * 4], 200);
+        }
+        assert_eq!(px[(2 * 4)], 0);
+    }
 }
