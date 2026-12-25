@@ -29,6 +29,10 @@ extern void xycl_game_dialog_cancel(void);
 extern int32_t xycl_game_dialog_input(const char *key, const char *value);
 extern void xycl_game_command_request(const char *text);
 extern char *xycl_game_command_suggestions(void);
+extern void xycl_game_container_button(int32_t buttonId);
+extern void xycl_game_rename_item(const char *name);
+extern void xycl_game_beacon_effects(int32_t primary, int32_t secondary);
+extern char *xycl_game_beacon_choices(void);
 
 static const CGFloat kJoystickSize = 132.0;
 static const CGFloat kKnobSize = 56.0;
@@ -159,6 +163,50 @@ static CGRect XYCLModeButtonRect(CGRect panel) {
 
 static CGRect XYCLCursorRect(CGRect panel) {
     return CGRectMake(CGRectGetMidX(panel) - 17.0, CGRectGetMinY(panel) - 42.0, 34.0, 34.0);
+}
+
+/// 带底部操作栏的站台类菜单（9 铁砧、10 信标、14 附魔台、18 讲台）。
+static NSArray<NSString *> *XYCLStationButtonTitles(NSInteger menuType) {
+    switch (menuType) {
+        case 9: return @[@"改名"];
+        case 10: return @[@"效果"];
+        case 14: return @[@"附魔1", @"附魔2", @"附魔3"];
+        case 18: return @[@"上页", @"下页", @"取书"];
+        default: return @[];
+    }
+}
+
+static NSInteger XYCLScreenMenuType(NSDictionary *screen) {
+    NSNumber *menu = [screen[@"menu"] isKindOfClass:[NSNumber class]] ? screen[@"menu"] : nil;
+    return menu ? [menu integerValue] : -1;
+}
+
+/// 站台菜单在槽位面板下方留出高 42 的按钮带，顶部与槽位位置保持不变。
+static CGRect XYCLContainerPanelRect(NSArray<NSDictionary *> *layout, NSInteger menuType) {
+    CGRect panel = XYCLPanelRectForLayout(layout);
+    if (XYCLStationButtonTitles(menuType).count > 0) panel.size.height += 42.0;
+    return panel;
+}
+
+static void XYCLStationButtonRects(CGRect panel, NSInteger count, CGRect *rects) {
+    if (count > 6) count = 6;
+    if (count <= 0) return;
+    CGFloat width = 68.0, gap = 6.0;
+    CGFloat total = count * width + (count - 1) * gap;
+    CGFloat x = CGRectGetMidX(panel) - total * 0.5;
+    CGFloat y = CGRectGetMaxY(panel) - 36.0;
+    for (NSInteger i = 0; i < count; i++) {
+        rects[i] = CGRectMake(x + i * (width + gap), y, width, 30.0);
+    }
+}
+
+static NSString *XYCLBeaconEffectLabel(NSString *name) {
+    NSString *key = ([name isKindOfClass:[NSString class]] && [name hasPrefix:@"minecraft:"]) ? [name substringFromIndex:10] : (name ?: @"");
+    NSDictionary<NSString *, NSString *> *names = @{
+        @"speed": @"速度", @"haste": @"急迫", @"resistance": @"抗性提升",
+        @"jump_boost": @"跳跃提升", @"strength": @"力量", @"regeneration": @"生命恢复"
+    };
+    return names[key] ?: key;
 }
 
 static void XYCLDrawCenteredText(NSString *text, CGRect r, NSDictionary *attrs) {
@@ -1059,7 +1107,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     NSDictionary *screen = self.containerScreen;
     if (![screen isKindOfClass:[NSDictionary class]]) return;
     NSArray<NSDictionary *> *layout = [XYCLHUDView slotLayoutForScreen:screen bounds:self.bounds safeInsets:self.safeAreaInsets];
-    CGRect panel = [XYCLHUDView panelRectForLayout:layout];
+    NSInteger menu = XYCLScreenMenuType(screen);
+    CGRect panel = XYCLContainerPanelRect(layout, menu);
     if (CGRectContainsPoint(XYCLCloseButtonRect(panel), p)) {
         self.showInventory = NO;
         self.hud.inventoryOpen = NO;
@@ -1071,12 +1120,127 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         self.hud.containerMode = self.containerMode;
         return;
     }
+    NSArray<NSString *> *stationTitles = XYCLStationButtonTitles(menu);
+    if (stationTitles.count > 0) {
+        CGRect stationCells[6];
+        XYCLStationButtonRects(panel, (NSInteger)stationTitles.count, stationCells);
+        for (NSInteger i = 0; i < (NSInteger)stationTitles.count && i < 6; i++) {
+            if (!CGRectContainsPoint(stationCells[i], p)) continue;
+            if (menu == 9) {
+                [self promptRenameItemAtPoint:p];
+            } else if (menu == 10) {
+                [self promptBeaconEffectsAtPoint:p];
+            } else if (menu == 14) {
+                xycl_game_container_button((int32_t)i);
+            } else if (menu == 18) {
+                xycl_game_container_button(i == 0 ? 1 : (i == 1 ? 2 : 3));
+            }
+            return;
+        }
+    }
     for (NSDictionary *e in layout) {
         if (CGRectContainsPoint([e[@"rect"] CGRectValue], p)) {
             xycl_game_click((int32_t)[e[@"slot"] integerValue], 0, (int32_t)self.containerMode);
             return;
         }
     }
+}
+
+/// 宿主 UIViewController（用于弹出对话框/操作表）。
+- (UIViewController *)hostController {
+    UIResponder *responder = self.nextResponder;
+    while (responder && ![responder isKindOfClass:[UIViewController class]]) responder = responder.nextResponder;
+    return (UIViewController *)responder;
+}
+
+- (void)promptRenameItemAtPoint:(CGPoint)p {
+    UIViewController *controller = [self hostController];
+    if (!controller || controller.presentedViewController) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"铁砧改名" message:@"输入新名称，留空恢复默认" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        UITextField *field = weakAlert.textFields.firstObject;
+        xycl_game_rename_item(field.text ? field.text.UTF8String : "");
+    }]];
+    [controller presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)promptBeaconSecondary:(NSArray *)choices primary:(int32_t)primary point:(CGPoint)p {
+    UIViewController *controller = [self hostController];
+    if (!controller) { xycl_game_beacon_effects(primary, -1); return; }
+    if (controller.presentedViewController) {
+        if ([controller.presentedViewController isKindOfClass:[UIAlertController class]]) {
+            __weak XYCLGameView *weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf promptBeaconSecondary:choices primary:primary point:p];
+            });
+        } else {
+            xycl_game_beacon_effects(primary, -1);
+        }
+        return;
+    }
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"信标次要效果" message:@"次要效果需要信标等级 4" preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"无" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        xycl_game_beacon_effects(primary, -1);
+    }]];
+    for (id opt in choices) {
+        if (![opt isKindOfClass:[NSDictionary class]]) continue;
+        NSNumber *effectNumber = [opt[@"id"] isKindOfClass:[NSNumber class]] ? opt[@"id"] : nil;
+        if (!effectNumber) continue;
+        NSInteger effectId = [effectNumber integerValue];
+        if (effectId == primary) continue;
+        NSString *name = [opt[@"name"] isKindOfClass:[NSString class]] ? opt[@"name"] : @"";
+        [sheet addAction:[UIAlertAction actionWithTitle:XYCLBeaconEffectLabel(name) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            xycl_game_beacon_effects(primary, (int32_t)effectId);
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(p.x, p.y, 1.0, 1.0);
+    [controller presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)promptBeaconEffectsAtPoint:(CGPoint)p {
+    UIViewController *controller = [self hostController];
+    if (!controller || controller.presentedViewController) return;
+    NSArray *primary = @[];
+    NSArray *secondary = @[];
+    char *reply = xycl_game_beacon_choices();
+    if (reply) {
+        NSData *data = [NSData dataWithBytes:reply length:strlen(reply)];
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+        xycl_game_free_string(reply);
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            primary = [parsed[@"primary"] isKindOfClass:[NSArray class]] ? parsed[@"primary"] : @[];
+            secondary = [parsed[@"secondary"] isKindOfClass:[NSArray class]] ? parsed[@"secondary"] : @[];
+        }
+    }
+    NSDictionary *props = [self.containerScreen[@"properties"] isKindOfClass:[NSDictionary class]] ? self.containerScreen[@"properties"] : nil;
+    NSInteger levels = (props && [props[@"0"] isKindOfClass:[NSNumber class]]) ? [props[@"0"] integerValue] : 0;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"信标主效果" message:@"信标槽位需有铁锭、金锭、钻石、绿宝石或下界合金锭" preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak XYCLGameView *weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"无" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        xycl_game_beacon_effects(-1, -1);
+    }]];
+    for (id opt in primary) {
+        if (![opt isKindOfClass:[NSDictionary class]]) continue;
+        NSNumber *effectNumber = [opt[@"id"] isKindOfClass:[NSNumber class]] ? opt[@"id"] : nil;
+        if (!effectNumber) continue;
+        int32_t effectId = (int32_t)[effectNumber intValue];
+        NSString *name = [opt[@"name"] isKindOfClass:[NSString class]] ? opt[@"name"] : @"";
+        [sheet addAction:[UIAlertAction actionWithTitle:XYCLBeaconEffectLabel(name) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            if (levels >= 4) [weakSelf promptBeaconSecondary:secondary primary:effectId point:p];
+            else xycl_game_beacon_effects(effectId, -1);
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(p.x, p.y, 1.0, 1.0);
+    [controller presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)promptChat {
@@ -1806,6 +1970,10 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
             [self toggleMapPanel];
             continue;
         }
+        if ([self inButton:self.recipeButton point:p]) {
+            [self toggleRecipeBook];
+            continue;
+        }
         if ([self containerVisible]) {
             [self handleContainerTouch:p];
             continue;
@@ -1832,8 +2000,6 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         } else if ([self inButton:self.tabButton point:p]) {
             self.showTabList = !self.showTabList;
             self.hud.tabListOpen = self.showTabList;
-        } else if ([self inButton:self.recipeButton point:p]) {
-            [self toggleRecipeBook];
         } else if ([self hotbarSlotAtPoint:p] >= 0) {
             xycl_game_select_slot((int32_t)[self hotbarSlotAtPoint:p]);
         } else if (!self.lookTouch) {
@@ -2333,11 +2499,12 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if ([screen isKindOfClass:[NSDictionary class]]) {
         NSInteger screenId = [screen[@"id"] integerValue];
         if (screenId != 0 || self.inventoryOpen) {
-            NSArray<NSDictionary *> *layout = XYCLSlotLayout([screen[@"count"] integerValue], screenId != 0, bounds, safe);
+            NSArray<NSDictionary *> *layout = [XYCLHUDView slotLayoutForScreen:screen bounds:bounds safeInsets:safe];
             if (layout.count > 0) {
                 [[UIColor colorWithWhite:0.0 alpha:0.45] setFill];
                 UIRectFill(bounds);
-                CGRect panel = XYCLPanelRectForLayout(layout);
+                NSInteger menu = XYCLScreenMenuType(screen);
+                CGRect panel = XYCLContainerPanelRect(layout, menu);
                 UIBezierPath *panelPath = [UIBezierPath bezierPathWithRoundedRect:panel cornerRadius:10.0];
                 [[UIColor colorWithWhite:0.1 alpha:0.9] setFill];
                 [panelPath fill];
@@ -2374,6 +2541,37 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                 }
                 XYCLDrawPanelButton(XYCLCloseButtonRect(panel), @"关闭");
                 XYCLDrawPanelButton(XYCLModeButtonRect(panel), self.containerMode == 0 ? @"点击拿放" : @"快速移动");
+                NSArray<NSString *> *stationTitles = XYCLStationButtonTitles(menu);
+                if (stationTitles.count > 0) {
+                    CGRect stations[6];
+                    XYCLStationButtonRects(panel, (NSInteger)stationTitles.count, stations);
+                    for (NSInteger i = 0; i < (NSInteger)stationTitles.count && i < 6; i++) {
+                        XYCLDrawPanelButton(stations[i], stationTitles[i]);
+                    }
+                    NSDictionary *props = [screen[@"properties"] isKindOfClass:[NSDictionary class]] ? screen[@"properties"] : nil;
+                    NSInteger data0 = (props && [props[@"0"] isKindOfClass:[NSNumber class]]) ? [props[@"0"] integerValue] : 0;
+                    NSString *footer = nil;
+                    if (menu == 18) {
+                        footer = [NSString stringWithFormat:@"第 %ld 页", (long)data0 + 1];
+                    } else if (menu == 10) {
+                        footer = [NSString stringWithFormat:@"等级 %ld", (long)data0];
+                    } else if (menu == 14) {
+                        NSInteger c1 = (props && [props[@"1"] isKindOfClass:[NSNumber class]]) ? [props[@"1"] integerValue] : 0;
+                        NSInteger c2 = (props && [props[@"2"] isKindOfClass:[NSNumber class]]) ? [props[@"2"] integerValue] : 0;
+                        footer = [NSString stringWithFormat:@"花费 %ld/%ld/%ld", (long)data0, (long)c1, (long)c2];
+                    }
+                    if (footer.length > 0) {
+                        CGFloat lx = CGRectGetMinX(panel) + 12.0;
+                        CGFloat lw = stations[0].origin.x - 6.0 - lx;
+                        if (lw >= 24.0) {
+                            NSDictionary *attrs = @{
+                                NSFontAttributeName: [UIFont systemFontOfSize:12.0],
+                                NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.8]
+                            };
+                            [footer drawInRect:CGRectMake(lx, stations[0].origin.y, lw, stations[0].size.height) withAttributes:attrs];
+                        }
+                    }
+                }
             }
         }
     }

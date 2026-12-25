@@ -110,6 +110,10 @@ struct ContainerScreen {
     count: usize,
     /// Menu slot index, item id, display name, count for non-empty slots.
     slots: Vec<(i32, String, String, i32)>,
+    /// Menu type id from ClientboundOpenScreen (-1 for the local inventory).
+    menu: i32,
+    /// Container property values (ClientboundContainerSetData), sorted by property id.
+    properties: Vec<(i16, i16)>,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -370,7 +374,7 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
         }
     }
     (
-        Some(ContainerScreen { id: 0, title: "container.inventory".to_string(), count: inv.slots.len(), slots }),
+        Some(ContainerScreen { id: 0, title: "container.inventory".to_string(), count: inv.slots.len(), slots, menu: -1, properties: Vec::new() }),
         inv.cursor.as_ref().map(|c| (c.item.clone(), c.item.clone(), c.count)),
     )
 }
@@ -387,6 +391,14 @@ static SLOT_QUEUE: Mutex<Option<i32>> = Mutex::new(None);
 
 /// 待发送的容器点击：(slot, button, mode)。UI 线程写入，游戏线程发送。
 static CLICK_QUEUE: Mutex<Vec<(i32, i32, i32)>> = Mutex::new(Vec::new());
+
+/// 容器站台操作请求（铁砧改名、附魔/讲台按钮、信标效果）。
+enum ContainerAction {
+    Button(i32),
+    Rename(String),
+    Beacon { primary: Option<i32>, secondary: Option<i32> },
+}
+static CONTAINER_QUEUE: Mutex<Vec<ContainerAction>> = Mutex::new(Vec::new());
 
 /// 配方书操作请求（UI 线程写入，游戏线程发送）。
 enum RecipeAction {
@@ -472,7 +484,9 @@ fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, 
     };
     let screen = if let Some(open) = client.open_container() {
         let slots = open.slots.iter().enumerate().filter(|(_, st)| !st.is_empty()).map(|(i, st)| stack_entry(i as i32, st)).collect();
-        Some(ContainerScreen { id: open.id, title: open.title.clone(), count: open.slots.len(), slots })
+        let mut properties: Vec<(i16, i16)> = open.properties.iter().map(|(k, v)| (*k, *v)).collect();
+        properties.sort_unstable();
+        Some(ContainerScreen { id: open.id, title: open.title.clone(), count: open.slots.len(), slots, menu: open.menu_type, properties })
     } else {
         let mut slots = Vec::new();
         for inv in 0..=40 {
@@ -484,7 +498,7 @@ fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, 
                 }
             }
         }
-        Some(ContainerScreen { id: 0, title: "container.inventory".into(), count: 46, slots })
+        Some(ContainerScreen { id: 0, title: "container.inventory".into(), count: 46, slots, menu: -1, properties: Vec::new() })
     };
     (screen, cursor)
 }
@@ -1230,6 +1244,32 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if client.open_container().is_none() && slot < 0 { continue; }
                 if let Err(e) = client.container_click(slot, button, mode) {
                     return Err(format!("容器操作失败: {e}"));
+                }
+            }
+        }
+        if let Ok(mut queue) = CONTAINER_QUEUE.lock() {
+            for action in queue.drain(..) {
+                if !client.is_play() { continue; }
+                let Some(open_id) = client.open_container().map(|c| c.id) else {
+                    log_line("container action ignored: no open container");
+                    continue;
+                };
+                match action {
+                    ContainerAction::Button(button) => {
+                        if let Err(e) = client.container_button_click(open_id, button) {
+                            log_line(&format!("container button click failed: {e}"));
+                        }
+                    }
+                    ContainerAction::Rename(name) => {
+                        if let Err(e) = client.rename_item(&name) {
+                            log_line(&format!("container rename failed: {e}"));
+                        }
+                    }
+                    ContainerAction::Beacon { primary, secondary } => {
+                        if let Err(e) = client.set_beacon_effects(primary, secondary) {
+                            log_line(&format!("beacon effects failed: {e}"));
+                        }
+                    }
                 }
             }
         }
@@ -2557,6 +2597,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
     if let Ok(mut slot) = SLOT_QUEUE.lock() { *slot = None; }
     if let Ok(mut clicks) = CLICK_QUEUE.lock() { clicks.clear(); }
+    if let Ok(mut queue) = CONTAINER_QUEUE.lock() { queue.clear(); }
     if let Ok(mut queue) = RECIPE_QUEUE.lock() { queue.clear(); }
     if let Ok(mut cache) = RECIPE_CACHE.lock() { cache.clear(); }
     if let Ok(mut queue) = TRADE_QUEUE.lock() { queue.clear(); }
@@ -2662,7 +2703,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (screen, cursor) = STATUS.lock().map(|s| (s.screen.clone(), s.cursor.clone())).unwrap_or((None, None));
     let screen_json: Option<serde_json::Value> = screen.map(|sc| {
         let slots: Vec<serde_json::Value> = sc.slots.iter().map(|(slot, id, name, count)| serde_json::json!({"slot": slot, "id": id, "name": name, "count": count})).collect();
-        serde_json::json!({"id": sc.id, "title": sc.title, "count": sc.count, "slots": slots})
+        container_screen_json(&sc, slots)
     });
     let cursor_json: Option<serde_json::Value> = cursor.map(|(id, name, count)| serde_json::json!({"id": id, "name": name, "count": count}));
     let sounds: Vec<serde_json::Value> = STATUS.lock().map(|mut s| s.sounds.drain(..).map(|pb| serde_json::json!({
@@ -2949,6 +2990,19 @@ pub extern "C" fn xycl_game_dialog() -> *mut c_char {
     }
 }
 
+/// 屏幕 JSON：id、标题、槽位总数、菜单类型 id、容器属性（属性 id 字符串作键）与物品槽。
+fn container_screen_json(sc: &ContainerScreen, slots: Vec<serde_json::Value>) -> serde_json::Value {
+    let properties: serde_json::Map<String, serde_json::Value> = sc.properties.iter().map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect();
+    serde_json::json!({
+        "id": sc.id,
+        "title": sc.title,
+        "count": sc.count,
+        "menu": sc.menu,
+        "properties": properties,
+        "slots": slots,
+    })
+}
+
 /// 点击当前对话框的第 index 个按钮（顺序同 xycl_game_dialog 的 buttons）。
 #[no_mangle]
 pub extern "C" fn xycl_game_dialog_click(index: i32) {
@@ -3004,6 +3058,57 @@ pub extern "C" fn xycl_game_command_suggestions() -> *mut c_char {
     } else {
         cstring(json)
     }
+}
+
+/// 点击当前打开容器/玩家背包的菜单按钮（附魔台 0..2、讲台翻页/取书、切石机配方序号）。
+#[no_mangle]
+pub extern "C" fn xycl_game_container_button(button_id: i32) {
+    if button_id < 0 { return; }
+    if let Ok(mut queue) = CONTAINER_QUEUE.lock() {
+        if queue.len() < 32 {
+            queue.push(ContainerAction::Button(button_id));
+        }
+    }
+}
+
+/// 铁砧改名：发送 ServerboundRenameItem（超过 50 个字符的部分截断）。
+#[no_mangle]
+pub extern "C" fn xycl_game_rename_item(name: *const c_char) {
+    if name.is_null() { return; }
+    let name: String = unsafe { CStr::from_ptr(name) }.to_string_lossy().chars().take(50).collect();
+    if let Ok(mut queue) = CONTAINER_QUEUE.lock() {
+        if queue.len() < 32 {
+            queue.push(ContainerAction::Rename(name));
+        }
+    }
+}
+
+/// 设置信标效果：参数为 mob effect holder id，负数表示不选。
+#[no_mangle]
+pub extern "C" fn xycl_game_beacon_effects(primary: i32, secondary: i32) {
+    let effect = |id: i32| if id < 0 || id > 4096 { None } else { Some(id) };
+    if let Ok(mut queue) = CONTAINER_QUEUE.lock() {
+        if queue.len() < 32 {
+            queue.push(ContainerAction::Beacon { primary: effect(primary), secondary: effect(secondary) });
+        }
+    }
+}
+
+/// 26.4 BeaconBlockEntity.BEACON_EFFECTS 的主效果列表（次要效果只允许 regeneration）。
+/// 主效果要求等级 < 4，而 regeneration 的 requiredLevels 为 4，故只能作为次要效果。
+const BEACON_EFFECT_NAMES: [&str; 5] = [
+    "minecraft:speed", "minecraft:haste", "minecraft:resistance",
+    "minecraft:jump_boost", "minecraft:strength",
+];
+
+/// 信标可选主效果 JSON（id 与效果名）；调用方用 xycl_game_free_string 释放。
+#[no_mangle]
+pub extern "C" fn xycl_game_beacon_choices() -> *mut c_char {
+    let entries: Vec<serde_json::Value> = xycl_game::builtin::MOB_EFFECT_NAMES.iter().enumerate()
+        .filter(|(_, name)| BEACON_EFFECT_NAMES.contains(name))
+        .map(|(id, name)| serde_json::json!({"id": id, "name": name}))
+        .collect();
+    cstring(serde_json::json!({"primary": entries, "secondary": [{"id": xycl_game::builtin::MOB_EFFECT_NAMES.iter().position(|n| *n == "minecraft:regeneration").unwrap_or(0), "name": "minecraft:regeneration"}]}).to_string())
 }
 
 /// 设置移动输入：forward/strafe 取 -1..1（前正、右正）；flags 位 0 跳、1 潜行、2 冲刺。
@@ -3295,5 +3400,37 @@ mod tests {
         assert!(value["entries"][1]["tooltip"].is_null());
         let empty: serde_json::Value = serde_json::from_str(&command_suggestions_json(None, 0)).unwrap();
         assert_eq!(empty["entries"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn container_screen_json_encodes_menu_and_properties() {
+        let sc = ContainerScreen {
+            id: 3,
+            title: "Beacon".to_string(),
+            count: 37,
+            slots: vec![(0, "minecraft:iron_ingot".to_string(), "Iron Ingot".to_string(), 5)],
+            menu: 10,
+            properties: vec![(0, 4), (1, 0), (2, -1)],
+        };
+        let value = container_screen_json(&sc, vec![serde_json::json!({"slot": 0, "id": "minecraft:iron_ingot", "name": "Iron Ingot", "count": 5})]);
+        assert_eq!(value["id"], 3);
+        assert_eq!(value["menu"], 10);
+        assert_eq!(value["count"], 37);
+        assert_eq!(value["properties"]["0"], 4);
+        assert_eq!(value["properties"]["2"], -1);
+        assert_eq!(value["slots"][0]["name"], "Iron Ingot");
+    }
+
+    #[test]
+    fn beacon_choices_list_vanilla_effects() {
+        let ptr = xycl_game_beacon_choices();
+        let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().to_string();
+        unsafe { xycl_game_free_string(ptr) };
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let names: Vec<&str> = value["primary"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), 5);
+        assert!(names.contains(&"minecraft:speed"));
+        assert!(!names.contains(&"minecraft:regeneration"));
+        assert_eq!(value["secondary"][0]["name"], "minecraft:regeneration");
     }
 }
