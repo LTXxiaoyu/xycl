@@ -95,7 +95,14 @@ static const CGFloat kJoyRadius = 46.0;
 
 static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOOL local, NSInteger craft, NSInteger menu, CGRect bounds, UIEdgeInsets safe) {
     NSMutableArray<NSNumber *> *order = [NSMutableArray array];
-    if (server) {
+    if (local && menu == 2) {
+        // 本地箱子：0..=26 容器，27..=53 主背包（槽 9..=35），54..=62 快捷栏（槽 36..=44）。
+        for (NSInteger s = 0; s <= 26; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 27; s <= 53; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 54; s <= 62; s++) [order addObject:@(s)];
+    } else if (server) {
         NSInteger containerSlots = count - 36;
         if (containerSlots < 0) containerSlots = 0;
         NSInteger i = 0;
@@ -2213,7 +2220,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     BOOL local = [screen[@"local"] boolValue];
     NSInteger craft = screen[@"craft"] ? [screen[@"craft"] integerValue] : 0;
     NSInteger menu = screen[@"menu"] ? [screen[@"menu"] integerValue] : -1;
-    BOOL server = [screen[@"id"] integerValue] != 0 || (local && menu == 2);
+    BOOL server = [screen[@"id"] integerValue] != 0;
     return XYCLSlotLayout(count, server, local, craft, menu, bounds, safe);
 }
 
