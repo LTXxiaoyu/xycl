@@ -252,6 +252,12 @@ struct LocalInventory {
     cursor: Option<LocalStack>,
     /// 打开的 3x3 合成台：槽 0 结果、1..=9 输入格（背包仍使用 slots 9..=44）。
     table: Option<Vec<Option<LocalStack>>>,
+    /// 打开的熔炉：槽 0 输入、1 燃料、2 结果；另存燃烧/烹饪进度（tick）。
+    furnace: Option<Vec<Option<LocalStack>>>,
+    furnace_burn: i32,
+    furnace_burn_total: i32,
+    furnace_cook: i32,
+    furnace_cook_total: i32,
 }
 
 impl LocalInventory {
@@ -260,7 +266,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64 });
         }
-        Self { slots, cursor: None, table: None }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0 }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -439,6 +445,8 @@ impl LocalInventory {
     /// 打开 3x3 合成台（先退回 2x2 合成格里的物品）。
     fn open_table(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
         if self.table.is_some() { return; }
+        self.return_furnace();
+        if self.furnace.is_some() { return; }
         self.return_craft(recipes, state_of);
         self.table = Some(vec![None; 10]);
         self.recompute_table(recipes, state_of);
@@ -544,6 +552,169 @@ impl LocalInventory {
         }
     }
 
+    fn furnace_open(&self) -> bool { self.furnace.is_some() }
+
+    /// 打开熔炉（先退回当前合成格/工作台里的物品，退回失败则保持原界面）。
+    fn open_furnace(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.furnace.is_some() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        self.furnace = Some(vec![None; 3]);
+        self.furnace_burn = 0;
+        self.furnace_burn_total = 0;
+        self.furnace_cook = 0;
+        self.furnace_cook_total = 0;
+    }
+
+    /// 熔炉界面槽位：0 输入、1 燃料、2 结果、3..=38 映射到背包 9..=44。
+    fn click_furnace(&mut self, slot: i32, mode: i32) {
+        if (3..=38).contains(&slot) {
+            self.click(slot + 6, mode);
+            return;
+        }
+        if !(0..=2).contains(&slot) { return; }
+        let Some(mut furnace) = self.furnace.take() else { return; };
+        match slot {
+            0 | 1 => {
+                let idx = slot as usize;
+                match mode {
+                    0 => Self::stack_click(&mut self.cursor, &mut furnace[idx]),
+                    1 => {
+                        if let Some(stack) = furnace[idx].take() {
+                            if self.can_fit(&stack.item, stack.state, stack.count) {
+                                self.add(&stack.item, stack.state, stack.count);
+                            } else {
+                                furnace[idx] = Some(stack);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            2 => match mode {
+                0 => {
+                    if let Some(result) = furnace[2].take() {
+                        let take = match &mut self.cursor {
+                            None => { self.cursor = Some(result.clone()); true }
+                            Some(c) => {
+                                if c.item == result.item && c.state == result.state && c.count + result.count <= 64 {
+                                    c.count += result.count;
+                                    true
+                                } else { false }
+                            }
+                        };
+                        if !take { furnace[2] = Some(result); }
+                    }
+                }
+                1 => {
+                    if let Some(result) = furnace[2].take() {
+                        if self.can_fit(&result.item, result.state, result.count) {
+                            self.add(&result.item, result.state, result.count);
+                        } else {
+                            furnace[2] = Some(result);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        self.furnace = Some(furnace);
+    }
+
+    /// 关闭熔炉：输入/燃料/结果放回背包（放不下的留下并保持界面）；全部放回后清空进度。
+    fn return_furnace(&mut self) {
+        let Some(mut furnace) = self.furnace.take() else { return; };
+        for slot in furnace.iter_mut() {
+            if let Some(stack) = slot.take() {
+                if self.can_fit(&stack.item, stack.state, stack.count) {
+                    self.add(&stack.item, stack.state, stack.count);
+                } else {
+                    *slot = Some(stack);
+                }
+            }
+        }
+        if furnace.iter().all(|c| c.is_none()) {
+            self.furnace_burn = 0;
+            self.furnace_burn_total = 0;
+            self.furnace_cook = 0;
+            self.furnace_cook_total = 0;
+        } else {
+            self.furnace = Some(furnace);
+        }
+    }
+
+    /// 推进熔炉一 tick：燃烧燃料、累计烹饪进度并在完成时产出结果。
+    fn tick_furnace(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut furnace) = self.furnace.take() else { return; };
+        let lit = if self.furnace_burn > 0 {
+            self.furnace_burn -= 1;
+            true
+        } else { false };
+        let input_item = furnace[0].as_ref().map(|s| s.item.clone());
+        let recipe_result = input_item.as_deref().and_then(|name| recipes.smelt(name))
+            .map(|r| (r.result.clone(), r.count, r.cooking_time));
+        let can_cook = match &recipe_result {
+            Some((item, count, _)) => match &furnace[2] {
+                None => true,
+                Some(out) => out.item == *item && out.count + count <= 64,
+            },
+            None => false,
+        };
+        let fuel_ticks = furnace[1].as_ref().map(|s| craft::cooking_fuel_ticks(&s.item)).unwrap_or(0);
+        let mut burning = lit;
+        if (lit || (fuel_ticks > 0 && input_item.is_some())) && can_cook {
+            if !lit && fuel_ticks > 0 && input_item.is_some() {
+                let remainder = match furnace[1].as_ref().map(|s| s.item.as_str()) {
+                    Some("minecraft:lava_bucket") => Some("minecraft:bucket".to_string()),
+                    _ => None,
+                };
+                if let Some(f) = furnace[1].as_mut() {
+                    f.count -= 1;
+                    if f.count <= 0 {
+                        furnace[1] = remainder.map(|item| LocalStack { state: state_of(&item), item, count: 1 });
+                    }
+                }
+                self.furnace_burn = fuel_ticks;
+                self.furnace_burn_total = fuel_ticks;
+                burning = true;
+            }
+            if burning {
+                self.furnace_cook_total = recipe_result.as_ref().map(|r| r.2).unwrap_or(self.furnace_cook_total);
+                self.furnace_cook += 1;
+                if let Some((item, count, time)) = &recipe_result {
+                    if self.furnace_cook >= *time {
+                        self.furnace_cook = 0;
+                        match furnace[2].as_mut() {
+                            Some(out) => out.count += *count,
+                            None => furnace[2] = Some(LocalStack { state: state_of(item), item: item.clone(), count: *count }),
+                        }
+                        if input_item.as_deref() == Some("minecraft:wet_sponge")
+                            && furnace[1].as_ref().map(|s| s.item.as_str()) == Some("minecraft:bucket")
+                        {
+                            furnace[1] = Some(LocalStack { state: state_of("minecraft:water_bucket"), item: "minecraft:water_bucket".to_string(), count: 1 });
+                        }
+                        if let Some(inp) = furnace[0].as_mut() {
+                            inp.count -= 1;
+                            if inp.count <= 0 { furnace[0] = None; }
+                        }
+                    }
+                }
+            } else {
+                self.furnace_cook = 0;
+            }
+        } else if self.furnace_burn <= 0 {
+            self.furnace_cook = (self.furnace_cook - 2).max(0);
+        } else {
+            self.furnace_cook = 0;
+        }
+        self.furnace = Some(furnace);
+    }
+
     /// 关闭界面时把光标物品放回背包（放不下的留在光标上）。
     fn return_cursor(&mut self) {
         let Some(mut c) = self.cursor.take() else { return; };
@@ -592,7 +763,28 @@ impl LocalInventory {
 
 fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Option<(String, String, i32)>) {
     let mut slots = Vec::new();
-    let (title, count, craft_width) = if let Some(table) = &inv.table {
+    let mut menu = -1;
+    let mut properties = Vec::new();
+    let (title, count, craft_width) = if let Some(furnace) = &inv.furnace {
+        for (i, s) in furnace.iter().enumerate() {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
+            if let Some(st) = s {
+                slots.push(((i - 6) as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        menu = 15;
+        properties = vec![
+            (0, inv.furnace_burn as i16),
+            (1, inv.furnace_burn_total as i16),
+            (2, inv.furnace_cook as i16),
+            (3, inv.furnace_cook_total as i16),
+        ];
+        ("container.furnace", furnace.len() + 36, 0)
+    } else if let Some(table) = &inv.table {
         for (i, s) in table.iter().enumerate() {
             if let Some(st) = s {
                 slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
@@ -613,7 +805,7 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
         ("container.inventory", inv.slots.len(), 2)
     };
     (
-        Some(ContainerScreen { id: 0, title: title.to_string(), count, slots, menu: -1, properties: Vec::new(), local: true, craft_width }),
+        Some(ContainerScreen { id: 0, title: title.to_string(), count, slots, menu, properties, local: true, craft_width }),
         inv.cursor.as_ref().map(|c| (c.item.clone(), c.item.clone(), c.count)),
     )
 }
@@ -2303,7 +2495,7 @@ fn run_local_loop(
     ]);
     let recipes = match craft::load_from_jar(jar_path) {
         Ok(r) => {
-            log_line(&format!("crafting recipes loaded shaped={} shapeless={}", r.shaped_count(), r.shapeless_count()));
+            log_line(&format!("crafting recipes loaded shaped={} shapeless={} smelting={}", r.shaped_count(), r.shapeless_count(), r.smelting_count()));
             r
         }
         Err(e) => {
@@ -2408,6 +2600,7 @@ fn run_local_loop(
     let mut step_distance = 0.0f64;
     let mut step_count = 0u32;
     let mut prev_pos = player.position;
+    let mut local_fuel_ticks = 0.0f64;
     let anim_start = Instant::now();
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
@@ -2451,6 +2644,8 @@ fn run_local_loop(
             for (slot, _button, mode) in clicks {
                 if inventory.table_open() {
                     inventory.click_table(slot, mode, &recipes, &item_state);
+                } else if inventory.furnace_open() {
+                    inventory.click_furnace(slot, mode);
                 } else {
                     inventory.click_craft(slot, mode, &recipes, &item_state);
                 }
@@ -2460,8 +2655,19 @@ fn run_local_loop(
             inventory.return_cursor();
             if inventory.table_open() {
                 inventory.return_table(&recipes, &item_state);
+            } else if inventory.furnace_open() {
+                inventory.return_furnace();
             } else {
                 inventory.return_craft(&recipes, &item_state);
+            }
+        }
+        local_fuel_ticks += dt * 20.0;
+        let mut furnace_steps = local_fuel_ticks.floor() as i32;
+        local_fuel_ticks -= furnace_steps as f64;
+        furnace_steps = furnace_steps.min(4);
+        if furnace_steps > 0 && inventory.furnace_open() {
+            for _ in 0..furnace_steps {
+                inventory.tick_furnace(&recipes, &item_state);
             }
         }
         {
@@ -2592,7 +2798,9 @@ fn run_local_loop(
         };
         if place {
             if let Some((hx, hy, hz, face)) = raycast(&world, eye, dir, 5.0) {
-                let is_crafting_table = table.block_name(world.block_state(hx, hy, hz)) == Some("minecraft:crafting_table");
+                let hit_name = table.block_name(world.block_state(hx, hy, hz));
+                let is_crafting_table = hit_name == Some("minecraft:crafting_table");
+                let is_furnace = hit_name == Some("minecraft:furnace");
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
                 let px = player.position[0];
@@ -2602,7 +2810,7 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !is_crafting_table && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !is_crafting_table && !is_furnace && !inventory.table_open() && !inventory.furnace_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -2620,6 +2828,9 @@ fn run_local_loop(
                 }
                 if is_crafting_table && !inventory.table_open() {
                     inventory.open_table(&recipes, &item_state);
+                }
+                if is_furnace && !inventory.furnace_open() {
+                    inventory.open_furnace(&recipes, &item_state);
                 }
             }
         }
@@ -2812,6 +3023,7 @@ fn run_local_loop(
     }
     {
         inventory.return_table(&recipes, &item_state);
+        inventory.return_furnace();
         inventory.return_cursor();
         let inv_save: Vec<LocalSaveStack> = inventory.slots.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64 })
@@ -3633,6 +3845,64 @@ mod tests {
         inv.slots[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
         inv.recompute_craft(&recipes, &state_of);
         assert!(inv.slots[0].is_none());
+    }
+
+    #[test]
+    fn local_furnace_smelts_with_fuel_and_maps_screen_slots() {
+        let recipes = craft::Recipes::from_json(&[
+            ("s".to_string(), r##"{"type":"minecraft:smelting","ingredient":"minecraft:raw_iron","result":{"id":"minecraft:iron_ingot"},"cookingtime":2,"experience":0.7}"##.to_string()),
+        ], &[]);
+        let state_of = |item: &str| match item {
+            "minecraft:raw_iron" => 5,
+            "minecraft:coal" => 6,
+            "minecraft:iron_ingot" => 7,
+            _ => 0,
+        };
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[9] = Some(LocalStack { item: "minecraft:raw_iron".into(), state: 5, count: 5 });
+        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 6, count: 6 });
+        inv.open_furnace(&recipes, &state_of);
+        assert!(inv.furnace_open());
+        // 屏幕槽 3..=38 映射到背包 9..=44：拿起矿铁放入输入槽。
+        inv.click_furnace(3, 0);
+        inv.click_furnace(0, 0);
+        // 拿起煤放入燃料槽。
+        inv.click_furnace(4, 0);
+        inv.click_furnace(1, 0);
+        assert_eq!(inv.furnace.as_ref().unwrap()[0].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:raw_iron", 5)));
+        assert_eq!(inv.furnace.as_ref().unwrap()[1].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:coal", 6)));
+        inv.tick_furnace(&recipes, &state_of);
+        assert_eq!(inv.furnace_burn, 1600);
+        assert_eq!(inv.furnace_burn_total, 1600);
+        assert_eq!(inv.furnace_cook_total, 2);
+        assert_eq!(inv.furnace_cook, 1);
+        assert_eq!(inv.furnace.as_ref().unwrap()[1].as_ref().map(|s| s.count), Some(5));
+        inv.tick_furnace(&recipes, &state_of);
+        let furnace = inv.furnace.as_ref().unwrap();
+        assert_eq!(furnace[2].as_ref().map(|s| (s.item.as_str(), s.state, s.count)), Some(("minecraft:iron_ingot", 7, 1)));
+        assert_eq!(furnace[0].as_ref().map(|s| s.count), Some(4));
+        assert_eq!(inv.furnace_cook, 0);
+        // 结果槽取到光标，再放到屏幕槽 3（背包槽 9）。
+        inv.click_furnace(2, 0);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:iron_ingot", 1)));
+        inv.click_furnace(3, 0);
+        assert!(inv.cursor.is_none());
+        assert_eq!(inv.slots[9].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:iron_ingot", 1)));
+        // 状态快照：menu 15、39 槽、燃烧/烹饪进度写入 properties。
+        let (screen, _) = local_screen_snapshot(&inv);
+        let screen = screen.unwrap();
+        assert_eq!(screen.menu, 15);
+        assert_eq!(screen.count, 39);
+        assert_eq!(screen.title, "container.furnace");
+        assert_eq!(screen.properties[0], (0, inv.furnace_burn as i16));
+        assert_eq!(screen.properties[2], (2, 0));
+        assert!(screen.slots.iter().all(|(slot, ..)| (0..=38).contains(slot)));
+        // 关闭熔炉退回物品并清空进度。
+        inv.return_furnace();
+        assert!(!inv.furnace_open());
+        assert_eq!(inv.furnace_burn, 0);
+        assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:raw_iron" && s.count == 4)));
+        assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:coal" && s.count == 5)));
     }
 
     #[test]

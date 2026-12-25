@@ -38,17 +38,34 @@ struct ShapelessRecipe {
     count: i32,
 }
 
-/// 已加载的合成配方集合。
+/// 熔炼配方（熔炉）。
+#[derive(Clone, Debug)]
+pub struct SmeltingRecipe {
+    pub ingredient: Ingredient,
+    pub result: String,
+    pub count: i32,
+    pub cooking_time: i32,
+    pub experience: f32,
+}
+
+/// 已加载的合成/熔炼配方集合。
 #[derive(Default)]
 pub struct Recipes {
     shaped: Vec<ShapedRecipe>,
     shapeless: Vec<ShapelessRecipe>,
+    smelting: Vec<SmeltingRecipe>,
     tags: HashMap<String, HashSet<String>>,
 }
 
 impl Recipes {
     pub fn shaped_count(&self) -> usize { self.shaped.len() }
     pub fn shapeless_count(&self) -> usize { self.shapeless.len() }
+    pub fn smelting_count(&self) -> usize { self.smelting.len() }
+
+    /// 按输入物品寻找第一条匹配的熔炼配方。
+    pub fn smelt(&self, item: &str) -> Option<&SmeltingRecipe> {
+        self.smelting.iter().find(|r| r.ingredient.matches(item, &self.tags))
+    }
 
     /// 在工作台网格（行优先，`width * height` 个格）中匹配第一个配方，返回 (物品 id, 数量)。
     pub fn match_grid(&self, grid: &[Option<String>], width: usize, height: usize) -> Option<(String, i32)> {
@@ -121,16 +138,378 @@ impl Recipes {
         let item_tags = parse_tags(tags);
         let mut shaped = Vec::new();
         let mut shapeless = Vec::new();
+        let mut smelting = Vec::new();
         for (_, text) in recipes {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { continue };
             let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("").rsplit(':').next().unwrap_or("");
             match kind {
                 "crafting_shaped" => { if let Some(r) = parse_shaped(&v) { shaped.push(r); } }
                 "crafting_shapeless" => { if let Some(r) = parse_shapeless(&v) { shapeless.push(r); } }
+                "smelting" => { if let Some(r) = parse_smelting(&v) { smelting.push(r); } }
                 _ => {}
             }
         }
-        Recipes { shaped, shapeless, tags: item_tags }
+        Recipes { shaped, shapeless, smelting, tags: item_tags }
+    }
+}
+
+fn parse_smelting(v: &serde_json::Value) -> Option<SmeltingRecipe> {
+    let ingredient = ingredient_from_value(v.get("ingredient")?)?;
+    let (result, count) = parse_result(v)?;
+    let cooking_time = v.get("cookingtime").and_then(|c| c.as_i64()).unwrap_or(200).max(1) as i32;
+    let experience = v.get("experience").and_then(|e| e.as_f64()).unwrap_or(0.0) as f32;
+    Some(SmeltingRecipe { ingredient, result, count, cooking_time, experience })
+}
+
+/// 26.4 燃料燃烧时长（物品 cooking_fuel 组件解析后的值；普通熔炉速度倍率为 1）。
+pub fn cooking_fuel_ticks(item: &str) -> i32 {
+    match item {
+        "minecraft:acacia_boat" => 1200,
+        "minecraft:acacia_button" => 100,
+        "minecraft:acacia_chest_boat" => 1200,
+        "minecraft:acacia_door" => 200,
+        "minecraft:acacia_fence" => 300,
+        "minecraft:acacia_fence_gate" => 300,
+        "minecraft:acacia_hanging_sign" => 800,
+        "minecraft:acacia_log" => 300,
+        "minecraft:acacia_planks" => 300,
+        "minecraft:acacia_pressure_plate" => 300,
+        "minecraft:acacia_sapling" => 100,
+        "minecraft:acacia_shelf" => 300,
+        "minecraft:acacia_sign" => 200,
+        "minecraft:acacia_slab" => 150,
+        "minecraft:acacia_stairs" => 300,
+        "minecraft:acacia_trapdoor" => 300,
+        "minecraft:acacia_wood" => 300,
+        "minecraft:azalea" => 100,
+        "minecraft:bamboo" => 50,
+        "minecraft:bamboo_block" => 300,
+        "minecraft:bamboo_button" => 100,
+        "minecraft:bamboo_door" => 200,
+        "minecraft:bamboo_fence" => 300,
+        "minecraft:bamboo_fence_gate" => 300,
+        "minecraft:bamboo_hanging_sign" => 800,
+        "minecraft:bamboo_mosaic" => 300,
+        "minecraft:bamboo_mosaic_slab" => 150,
+        "minecraft:bamboo_mosaic_stairs" => 300,
+        "minecraft:bamboo_planks" => 300,
+        "minecraft:bamboo_pressure_plate" => 300,
+        "minecraft:bamboo_shelf" => 300,
+        "minecraft:bamboo_sign" => 200,
+        "minecraft:bamboo_slab" => 150,
+        "minecraft:bamboo_stairs" => 300,
+        "minecraft:bamboo_trapdoor" => 300,
+        "minecraft:barrel" => 300,
+        "minecraft:birch_boat" => 1200,
+        "minecraft:birch_button" => 100,
+        "minecraft:birch_chest_boat" => 1200,
+        "minecraft:birch_door" => 200,
+        "minecraft:birch_fence" => 300,
+        "minecraft:birch_fence_gate" => 300,
+        "minecraft:birch_hanging_sign" => 800,
+        "minecraft:birch_log" => 300,
+        "minecraft:birch_planks" => 300,
+        "minecraft:birch_pressure_plate" => 300,
+        "minecraft:birch_sapling" => 100,
+        "minecraft:birch_shelf" => 300,
+        "minecraft:birch_sign" => 200,
+        "minecraft:birch_slab" => 150,
+        "minecraft:birch_stairs" => 300,
+        "minecraft:birch_trapdoor" => 300,
+        "minecraft:birch_wood" => 300,
+        "minecraft:black_banner" => 300,
+        "minecraft:black_carpet" => 67,
+        "minecraft:black_cushion" => 50,
+        "minecraft:black_wool" => 100,
+        "minecraft:black_wool_slab" => 50,
+        "minecraft:black_wool_stairs" => 100,
+        "minecraft:blaze_rod" => 2400,
+        "minecraft:blue_banner" => 300,
+        "minecraft:blue_carpet" => 67,
+        "minecraft:blue_cushion" => 50,
+        "minecraft:blue_wool" => 100,
+        "minecraft:blue_wool_slab" => 50,
+        "minecraft:blue_wool_stairs" => 100,
+        "minecraft:bookshelf" => 300,
+        "minecraft:bow" => 300,
+        "minecraft:bowl" => 100,
+        "minecraft:brown_banner" => 300,
+        "minecraft:brown_carpet" => 67,
+        "minecraft:brown_cushion" => 50,
+        "minecraft:brown_wool" => 100,
+        "minecraft:brown_wool_slab" => 50,
+        "minecraft:brown_wool_stairs" => 100,
+        "minecraft:cartography_table" => 300,
+        "minecraft:charcoal" => 1600,
+        "minecraft:cherry_boat" => 1200,
+        "minecraft:cherry_button" => 100,
+        "minecraft:cherry_chest_boat" => 1200,
+        "minecraft:cherry_door" => 200,
+        "minecraft:cherry_fence" => 300,
+        "minecraft:cherry_fence_gate" => 300,
+        "minecraft:cherry_hanging_sign" => 800,
+        "minecraft:cherry_log" => 300,
+        "minecraft:cherry_planks" => 300,
+        "minecraft:cherry_pressure_plate" => 300,
+        "minecraft:cherry_sapling" => 100,
+        "minecraft:cherry_shelf" => 300,
+        "minecraft:cherry_sign" => 200,
+        "minecraft:cherry_slab" => 150,
+        "minecraft:cherry_stairs" => 300,
+        "minecraft:cherry_trapdoor" => 300,
+        "minecraft:cherry_wood" => 300,
+        "minecraft:chest" => 300,
+        "minecraft:chiseled_bookshelf" => 300,
+        "minecraft:coal" => 1600,
+        "minecraft:coal_block" => 16000,
+        "minecraft:composter" => 300,
+        "minecraft:crafting_table" => 300,
+        "minecraft:crossbow" => 300,
+        "minecraft:cyan_banner" => 300,
+        "minecraft:cyan_carpet" => 67,
+        "minecraft:cyan_cushion" => 50,
+        "minecraft:cyan_wool" => 100,
+        "minecraft:cyan_wool_slab" => 50,
+        "minecraft:cyan_wool_stairs" => 100,
+        "minecraft:dark_oak_boat" => 1200,
+        "minecraft:dark_oak_button" => 100,
+        "minecraft:dark_oak_chest_boat" => 1200,
+        "minecraft:dark_oak_door" => 200,
+        "minecraft:dark_oak_fence" => 300,
+        "minecraft:dark_oak_fence_gate" => 300,
+        "minecraft:dark_oak_hanging_sign" => 800,
+        "minecraft:dark_oak_log" => 300,
+        "minecraft:dark_oak_planks" => 300,
+        "minecraft:dark_oak_pressure_plate" => 300,
+        "minecraft:dark_oak_sapling" => 100,
+        "minecraft:dark_oak_shelf" => 300,
+        "minecraft:dark_oak_sign" => 200,
+        "minecraft:dark_oak_slab" => 150,
+        "minecraft:dark_oak_stairs" => 300,
+        "minecraft:dark_oak_trapdoor" => 300,
+        "minecraft:dark_oak_wood" => 300,
+        "minecraft:daylight_detector" => 300,
+        "minecraft:dead_bush" => 100,
+        "minecraft:dried_kelp_block" => 4001,
+        "minecraft:fishing_rod" => 300,
+        "minecraft:fletching_table" => 300,
+        "minecraft:flowering_azalea" => 100,
+        "minecraft:gray_banner" => 300,
+        "minecraft:gray_carpet" => 67,
+        "minecraft:gray_cushion" => 50,
+        "minecraft:gray_wool" => 100,
+        "minecraft:gray_wool_slab" => 50,
+        "minecraft:gray_wool_stairs" => 100,
+        "minecraft:green_banner" => 300,
+        "minecraft:green_carpet" => 67,
+        "minecraft:green_cushion" => 50,
+        "minecraft:green_wool" => 100,
+        "minecraft:green_wool_slab" => 50,
+        "minecraft:green_wool_stairs" => 100,
+        "minecraft:jukebox" => 300,
+        "minecraft:jungle_boat" => 1200,
+        "minecraft:jungle_button" => 100,
+        "minecraft:jungle_chest_boat" => 1200,
+        "minecraft:jungle_door" => 200,
+        "minecraft:jungle_fence" => 300,
+        "minecraft:jungle_fence_gate" => 300,
+        "minecraft:jungle_hanging_sign" => 800,
+        "minecraft:jungle_log" => 300,
+        "minecraft:jungle_planks" => 300,
+        "minecraft:jungle_pressure_plate" => 300,
+        "minecraft:jungle_sapling" => 100,
+        "minecraft:jungle_shelf" => 300,
+        "minecraft:jungle_sign" => 200,
+        "minecraft:jungle_slab" => 150,
+        "minecraft:jungle_stairs" => 300,
+        "minecraft:jungle_trapdoor" => 300,
+        "minecraft:jungle_wood" => 300,
+        "minecraft:ladder" => 300,
+        "minecraft:lava_bucket" => 20000,
+        "minecraft:leaf_litter" => 100,
+        "minecraft:lectern" => 300,
+        "minecraft:light_blue_banner" => 300,
+        "minecraft:light_blue_carpet" => 67,
+        "minecraft:light_blue_cushion" => 50,
+        "minecraft:light_blue_wool" => 100,
+        "minecraft:light_blue_wool_slab" => 50,
+        "minecraft:light_blue_wool_stairs" => 100,
+        "minecraft:light_gray_banner" => 300,
+        "minecraft:light_gray_carpet" => 67,
+        "minecraft:light_gray_cushion" => 50,
+        "minecraft:light_gray_wool" => 100,
+        "minecraft:light_gray_wool_slab" => 50,
+        "minecraft:light_gray_wool_stairs" => 100,
+        "minecraft:lime_banner" => 300,
+        "minecraft:lime_carpet" => 67,
+        "minecraft:lime_cushion" => 50,
+        "minecraft:lime_wool" => 100,
+        "minecraft:lime_wool_slab" => 50,
+        "minecraft:lime_wool_stairs" => 100,
+        "minecraft:loom" => 300,
+        "minecraft:magenta_banner" => 300,
+        "minecraft:magenta_carpet" => 67,
+        "minecraft:magenta_cushion" => 50,
+        "minecraft:magenta_wool" => 100,
+        "minecraft:magenta_wool_slab" => 50,
+        "minecraft:magenta_wool_stairs" => 100,
+        "minecraft:mangrove_boat" => 1200,
+        "minecraft:mangrove_button" => 100,
+        "minecraft:mangrove_chest_boat" => 1200,
+        "minecraft:mangrove_door" => 200,
+        "minecraft:mangrove_fence" => 300,
+        "minecraft:mangrove_fence_gate" => 300,
+        "minecraft:mangrove_hanging_sign" => 800,
+        "minecraft:mangrove_log" => 300,
+        "minecraft:mangrove_planks" => 300,
+        "minecraft:mangrove_pressure_plate" => 300,
+        "minecraft:mangrove_propagule" => 100,
+        "minecraft:mangrove_roots" => 300,
+        "minecraft:mangrove_shelf" => 300,
+        "minecraft:mangrove_sign" => 200,
+        "minecraft:mangrove_slab" => 150,
+        "minecraft:mangrove_stairs" => 300,
+        "minecraft:mangrove_trapdoor" => 300,
+        "minecraft:mangrove_wood" => 300,
+        "minecraft:note_block" => 300,
+        "minecraft:oak_boat" => 1200,
+        "minecraft:oak_button" => 100,
+        "minecraft:oak_chest_boat" => 1200,
+        "minecraft:oak_door" => 200,
+        "minecraft:oak_fence" => 300,
+        "minecraft:oak_fence_gate" => 300,
+        "minecraft:oak_hanging_sign" => 800,
+        "minecraft:oak_log" => 300,
+        "minecraft:oak_planks" => 300,
+        "minecraft:oak_pressure_plate" => 300,
+        "minecraft:oak_sapling" => 100,
+        "minecraft:oak_shelf" => 300,
+        "minecraft:oak_sign" => 200,
+        "minecraft:oak_slab" => 150,
+        "minecraft:oak_stairs" => 300,
+        "minecraft:oak_trapdoor" => 300,
+        "minecraft:oak_wood" => 300,
+        "minecraft:orange_banner" => 300,
+        "minecraft:orange_carpet" => 67,
+        "minecraft:orange_cushion" => 50,
+        "minecraft:orange_wool" => 100,
+        "minecraft:orange_wool_slab" => 50,
+        "minecraft:orange_wool_stairs" => 100,
+        "minecraft:pale_oak_boat" => 1200,
+        "minecraft:pale_oak_button" => 100,
+        "minecraft:pale_oak_chest_boat" => 1200,
+        "minecraft:pale_oak_door" => 200,
+        "minecraft:pale_oak_fence" => 300,
+        "minecraft:pale_oak_fence_gate" => 300,
+        "minecraft:pale_oak_hanging_sign" => 800,
+        "minecraft:pale_oak_log" => 300,
+        "minecraft:pale_oak_planks" => 300,
+        "minecraft:pale_oak_pressure_plate" => 300,
+        "minecraft:pale_oak_sapling" => 100,
+        "minecraft:pale_oak_shelf" => 300,
+        "minecraft:pale_oak_sign" => 200,
+        "minecraft:pale_oak_slab" => 150,
+        "minecraft:pale_oak_stairs" => 300,
+        "minecraft:pale_oak_trapdoor" => 300,
+        "minecraft:pale_oak_wood" => 300,
+        "minecraft:pink_banner" => 300,
+        "minecraft:pink_carpet" => 67,
+        "minecraft:pink_cushion" => 50,
+        "minecraft:pink_wool" => 100,
+        "minecraft:pink_wool_slab" => 50,
+        "minecraft:pink_wool_stairs" => 100,
+        "minecraft:poplar_boat" => 1200,
+        "minecraft:poplar_button" => 100,
+        "minecraft:poplar_chest_boat" => 1200,
+        "minecraft:poplar_door" => 200,
+        "minecraft:poplar_fence" => 300,
+        "minecraft:poplar_fence_gate" => 300,
+        "minecraft:poplar_hanging_sign" => 800,
+        "minecraft:poplar_log" => 300,
+        "minecraft:poplar_planks" => 300,
+        "minecraft:poplar_pressure_plate" => 300,
+        "minecraft:poplar_sapling" => 100,
+        "minecraft:poplar_shelf" => 300,
+        "minecraft:poplar_sign" => 200,
+        "minecraft:poplar_slab" => 150,
+        "minecraft:poplar_stairs" => 300,
+        "minecraft:poplar_trapdoor" => 300,
+        "minecraft:poplar_wood" => 300,
+        "minecraft:purple_banner" => 300,
+        "minecraft:purple_carpet" => 67,
+        "minecraft:purple_cushion" => 50,
+        "minecraft:purple_wool" => 100,
+        "minecraft:purple_wool_slab" => 50,
+        "minecraft:purple_wool_stairs" => 100,
+        "minecraft:red_banner" => 300,
+        "minecraft:red_carpet" => 67,
+        "minecraft:red_cushion" => 50,
+        "minecraft:red_wool" => 100,
+        "minecraft:red_wool_slab" => 50,
+        "minecraft:red_wool_stairs" => 100,
+        "minecraft:scaffolding" => 50,
+        "minecraft:short_dry_grass" => 100,
+        "minecraft:smithing_table" => 300,
+        "minecraft:spruce_boat" => 1200,
+        "minecraft:spruce_button" => 100,
+        "minecraft:spruce_chest_boat" => 1200,
+        "minecraft:spruce_door" => 200,
+        "minecraft:spruce_fence" => 300,
+        "minecraft:spruce_fence_gate" => 300,
+        "minecraft:spruce_hanging_sign" => 800,
+        "minecraft:spruce_log" => 300,
+        "minecraft:spruce_planks" => 300,
+        "minecraft:spruce_pressure_plate" => 300,
+        "minecraft:spruce_sapling" => 100,
+        "minecraft:spruce_shelf" => 300,
+        "minecraft:spruce_sign" => 200,
+        "minecraft:spruce_slab" => 150,
+        "minecraft:spruce_stairs" => 300,
+        "minecraft:spruce_trapdoor" => 300,
+        "minecraft:spruce_wood" => 300,
+        "minecraft:stick" => 100,
+        "minecraft:stripped_acacia_log" => 300,
+        "minecraft:stripped_acacia_wood" => 300,
+        "minecraft:stripped_bamboo_block" => 300,
+        "minecraft:stripped_birch_log" => 300,
+        "minecraft:stripped_birch_wood" => 300,
+        "minecraft:stripped_cherry_log" => 300,
+        "minecraft:stripped_cherry_wood" => 300,
+        "minecraft:stripped_dark_oak_log" => 300,
+        "minecraft:stripped_dark_oak_wood" => 300,
+        "minecraft:stripped_jungle_log" => 300,
+        "minecraft:stripped_jungle_wood" => 300,
+        "minecraft:stripped_mangrove_log" => 300,
+        "minecraft:stripped_mangrove_wood" => 300,
+        "minecraft:stripped_oak_log" => 300,
+        "minecraft:stripped_oak_wood" => 300,
+        "minecraft:stripped_pale_oak_log" => 300,
+        "minecraft:stripped_pale_oak_wood" => 300,
+        "minecraft:stripped_poplar_log" => 300,
+        "minecraft:stripped_poplar_wood" => 300,
+        "minecraft:stripped_spruce_log" => 300,
+        "minecraft:stripped_spruce_wood" => 300,
+        "minecraft:tall_dry_grass" => 100,
+        "minecraft:trapped_chest" => 300,
+        "minecraft:white_banner" => 300,
+        "minecraft:white_carpet" => 67,
+        "minecraft:white_cushion" => 50,
+        "minecraft:white_wool" => 100,
+        "minecraft:white_wool_slab" => 50,
+        "minecraft:white_wool_stairs" => 100,
+        "minecraft:wooden_axe" => 200,
+        "minecraft:wooden_hoe" => 200,
+        "minecraft:wooden_pickaxe" => 200,
+        "minecraft:wooden_shovel" => 200,
+        "minecraft:wooden_spear" => 200,
+        "minecraft:wooden_sword" => 200,
+        "minecraft:yellow_banner" => 300,
+        "minecraft:yellow_carpet" => 67,
+        "minecraft:yellow_cushion" => 50,
+        "minecraft:yellow_wool" => 100,
+        "minecraft:yellow_wool_slab" => 50,
+        "minecraft:yellow_wool_stairs" => 100,
+        _ => 0,
     }
 }
 
@@ -339,5 +718,40 @@ mod tests {
         assert_eq!(planks(grid(2, &[Some("minecraft:oak_planks"), None, Some("minecraft:oak_planks"), None])), Some(("minecraft:stick".to_string(), 4)));
         assert_eq!(planks(grid(2, &[Some("minecraft:oak_planks"); 4])), Some(("minecraft:crafting_table".to_string(), 1)));
         assert_eq!(planks(grid(2, &[Some("minecraft:coal"), None, Some("minecraft:stick"), None])), Some(("minecraft:torch".to_string(), 4)));
+        assert!(r.smelting_count() > 70, "smelting={}", r.smelting_count());
+        let iron = r.smelt("minecraft:raw_iron").expect("smelt raw iron");
+        assert_eq!(iron.result, "minecraft:iron_ingot");
+        assert_eq!(iron.count, 1);
+        assert_eq!(iron.cooking_time, 200);
+        assert!((iron.experience - 0.7).abs() < 1e-4);
+        assert_eq!(r.smelt("minecraft:oak_log").map(|s| s.result.as_str()), Some("minecraft:charcoal"));
+        assert_eq!(r.smelt("minecraft:stone").map(|s| s.result.as_str()), Some("minecraft:smooth_stone"));
+        assert!(r.smelt("minecraft:diamond").is_none());
+        assert_eq!(cooking_fuel_ticks("minecraft:coal"), 1600);
+        assert_eq!(cooking_fuel_ticks("minecraft:coal_block"), 16000);
+        assert_eq!(cooking_fuel_ticks("minecraft:oak_planks"), 300);
+        assert_eq!(cooking_fuel_ticks("minecraft:bamboo"), 50);
+        assert_eq!(cooking_fuel_ticks("minecraft:lava_bucket"), 20000);
+        assert_eq!(cooking_fuel_ticks("minecraft:white_wool"), 100);
+        assert_eq!(cooking_fuel_ticks("minecraft:white_carpet"), 67);
+        assert_eq!(cooking_fuel_ticks("minecraft:white_banner"), 300);
+        assert_eq!(cooking_fuel_ticks("minecraft:oak_boat"), 1200);
+        assert_eq!(cooking_fuel_ticks("minecraft:stone"), 0);
+    }
+
+    #[test]
+    fn smelting_matches_ingredients_and_tags() {
+        let recipes = vec![
+            ("a.json".to_string(), r##"{"type":"minecraft:smelting","ingredient":"minecraft:iron_ore","result":{"id":"minecraft:iron_ingot"},"cookingtime":100,"experience":0.5}"##.to_string()),
+            ("b.json".to_string(), r##"{"type":"minecraft:smelting","ingredient":"#minecraft:oak_logs","result":{"id":"minecraft:charcoal","count":2}}"##.to_string()),
+        ];
+        let tags = vec![("data/minecraft/tags/item/oak_logs.json".to_string(), r##"{"values":["minecraft:oak_log"]}"##.to_string())];
+        let r = Recipes::from_json(&recipes, &tags);
+        assert_eq!(r.smelting_count(), 2);
+        let a = r.smelt("minecraft:iron_ore").unwrap();
+        assert_eq!((a.result.as_str(), a.count, a.cooking_time), ("minecraft:iron_ingot", 1, 100));
+        let b = r.smelt("minecraft:oak_log").unwrap();
+        assert_eq!((b.result.as_str(), b.count, b.cooking_time), ("minecraft:charcoal", 2, 200));
+        assert!(r.smelt("minecraft:stone").is_none());
     }
 }

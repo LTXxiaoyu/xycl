@@ -93,7 +93,7 @@ static const CGFloat kJoyRadius = 46.0;
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout;
 @end
 
-static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOOL local, NSInteger craft, CGRect bounds, UIEdgeInsets safe) {
+static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOOL local, NSInteger craft, NSInteger menu, CGRect bounds, UIEdgeInsets safe) {
     NSMutableArray<NSNumber *> *order = [NSMutableArray array];
     if (server) {
         NSInteger containerSlots = count - 36;
@@ -107,6 +107,13 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         }
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = containerSlots; s < count; s++) [order addObject:@(s)];
+    } else if (local && menu == 15) {
+        // 本地熔炉：槽 0 输入、1 燃料、2 结果，背包映射到屏幕槽 3..=38
+        [order addObjectsFromArray:@[@0, @1, @2, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 3; s <= 29; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 30; s <= 38; s++) [order addObject:@(s)];
     } else if (local && craft == 3) {
         // 本地 3x3 合成台：槽 0 结果、槽 1..=9 输入格，背包映射到屏幕槽 10..=45
         [order addObjectsFromArray:@[@0, @(-1), @1, @2, @3, @(-1), @(-1), @(-1), @(-1)]];
@@ -198,10 +205,10 @@ static NSInteger XYCLScreenMenuType(NSDictionary *screen) {
     return menu ? [menu integerValue] : -1;
 }
 
-/// 站台菜单在槽位面板下方留出高 42 的按钮带，顶部与槽位位置保持不变。
+/// 站台/熔炉菜单在槽位面板下方留出高 42 的按钮/信息带，顶部与槽位位置保持不变。
 static CGRect XYCLContainerPanelRect(NSArray<NSDictionary *> *layout, NSInteger menuType) {
     CGRect panel = XYCLPanelRectForLayout(layout);
-    if (XYCLStationButtonTitles(menuType).count > 0) panel.size.height += 42.0;
+    if (XYCLStationButtonTitles(menuType).count > 0 || menuType == 15) panel.size.height += 42.0;
     return panel;
 }
 
@@ -465,6 +472,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, assign) NSInteger containerMode;
 @property (nonatomic, assign) BOOL showInventory;
 @property (nonatomic, assign) NSInteger containerCraft;
+@property (nonatomic, assign) BOOL containerFurnace;
 @property (nonatomic, assign) BOOL signPrompting;
 @property (nonatomic, strong) UIView *bagButton;
 @property (nonatomic, strong) UIView *exitButton;
@@ -624,6 +632,10 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if (craft == 3 && self.containerCraft != 3) self.showInventory = YES;
     if (craft != 3 && self.containerCraft == 3) self.showInventory = NO;
     self.containerCraft = craft;
+    BOOL localFurnace = screen && [screen[@"local"] boolValue] && [screen[@"menu"] integerValue] == 15;
+    if (localFurnace && !self.containerFurnace) self.showInventory = YES;
+    if (!localFurnace && self.containerFurnace) self.showInventory = NO;
+    self.containerFurnace = localFurnace;
     self.containerScreen = screen;
     self.hud.menuScreen = screen;
     self.hud.inventoryOpen = self.showInventory;
@@ -1047,6 +1059,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     [self rebuildChatSuggestions:@[]];
     self.commandServerRevision = 0;
     self.commandLoadedRevision = -1;
+    self.containerCraft = 0;
+    self.containerFurnace = NO;
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
@@ -1099,6 +1113,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     [self rebuildChatSuggestions:@[]];
     self.commandServerRevision = 0;
     self.commandLoadedRevision = -1;
+    self.containerCraft = 0;
+    self.containerFurnace = NO;
     self.lookTouch = nil;
     self.moveTouch = nil;
     self.jumpTouch = nil;
@@ -2190,7 +2206,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     BOOL server = [screen[@"id"] integerValue] != 0;
     BOOL local = [screen[@"local"] boolValue];
     NSInteger craft = screen[@"craft"] ? [screen[@"craft"] integerValue] : 0;
-    return XYCLSlotLayout(count, server, local, craft, bounds, safe);
+    NSInteger menu = screen[@"menu"] ? [screen[@"menu"] integerValue] : -1;
+    return XYCLSlotLayout(count, server, local, craft, menu, bounds, safe);
 }
 
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout {
@@ -2595,6 +2612,21 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                             [footer drawInRect:CGRectMake(lx, stations[0].origin.y, lw, stations[0].size.height) withAttributes:attrs];
                         }
                     }
+                }
+                if (menu == 15) {
+                    NSDictionary *props = [screen[@"properties"] isKindOfClass:[NSDictionary class]] ? screen[@"properties"] : nil;
+                    NSInteger burn = (props && [props[@"0"] isKindOfClass:[NSNumber class]]) ? [props[@"0"] integerValue] : 0;
+                    NSInteger burnTotal = (props && [props[@"1"] isKindOfClass:[NSNumber class]]) ? [props[@"1"] integerValue] : 0;
+                    NSInteger cook = (props && [props[@"2"] isKindOfClass:[NSNumber class]]) ? [props[@"2"] integerValue] : 0;
+                    NSInteger cookTotal = (props && [props[@"3"] isKindOfClass:[NSNumber class]]) ? [props[@"3"] integerValue] : 0;
+                    CGFloat pct = burnTotal > 0 ? MIN(1.0, MAX(0.0, (double)burn / (double)(burnTotal > 1 ? burnTotal - 1 : 1))) : 0.0;
+                    CGFloat cookPct = cookTotal > 0 ? MIN(1.0, MAX(0.0, (double)cook / (double)cookTotal)) : 0.0;
+                    NSString *footer = [NSString stringWithFormat:@"燃烧 %ld%% · 烹饪 %ld%%", (long)(pct * 100.0), (long)(cookPct * 100.0)];
+                    NSDictionary *attrs = @{
+                        NSFontAttributeName: [UIFont systemFontOfSize:13.0],
+                        NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85]
+                    };
+                    XYCLDrawCenteredText(footer, CGRectMake(CGRectGetMinX(panel) + 8.0, CGRectGetMaxY(panel) - 38.0, CGRectGetWidth(panel) - 16.0, 30.0), attrs);
                 }
             }
         }
