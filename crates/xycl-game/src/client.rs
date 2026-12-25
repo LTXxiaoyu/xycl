@@ -507,6 +507,8 @@ pub struct GameClient {
     stats: std::collections::HashMap<(i32, i32), i32>,
     /// MAP_ITEM_DATA: tracked filled maps by map id.
     maps: std::collections::HashMap<i32, crate::map::TrackedMap>,
+    /// Incremented whenever a tracked map receives an update.
+    map_revision: u64,
     /// SHOW_DIALOG: the dialog currently shown, if any.
     dialog: Option<crate::dialog::DialogRef>,
     /// UPDATE_ADVANCEMENTS: advancement id -> positioned definition.
@@ -921,7 +923,8 @@ impl GameClient {
         recipe_book_revision: 0,
         ghost_recipe: None,
             stats: std::collections::HashMap::new(),
-            maps: std::collections::HashMap::new(),
+        maps: std::collections::HashMap::new(),
+        map_revision: 0,
             dialog: None,
             advancements: std::collections::HashMap::new(),
             advancement_progress: std::collections::HashMap::new(),
@@ -1085,6 +1088,8 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     }
     pub fn maps(&self) -> &std::collections::HashMap<i32, crate::map::TrackedMap> { &self.maps }
     pub fn map(&self, map_id: i32) -> Option<&crate::map::TrackedMap> { self.maps.get(&map_id) }
+    /// Revision bumped on every MAP_ITEM_DATA update, used by UIs to refresh held map images.
+    pub fn map_revision(&self) -> u64 { self.map_revision }
     pub fn dialog(&self) -> Option<&crate::dialog::DialogRef> { self.dialog.as_ref() }
     pub fn advancements(&self) -> &std::collections::HashMap<String, crate::advancements::PositionedAdvancement> {
         &self.advancements
@@ -3159,6 +3164,7 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 let data = crate::map::decode_map_item_data(r)?;
                 let map_id = data.map_id;
                 self.maps.entry(map_id).or_default().apply(&data);
+                self.map_revision = self.map_revision.wrapping_add(1);
                 Ok(())
             }
             CB_PLAY_SHOW_DIALOG => {

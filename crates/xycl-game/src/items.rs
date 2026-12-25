@@ -23,6 +23,8 @@ pub struct ItemStack {
     pub max_damage: Option<i32>,
     pub item_model: Option<String>,
     pub glint: Option<bool>,
+    /// Held map id from the `map_id` component (type 49).
+    pub map_id: Option<i32>,
 }
 
 impl ItemStack {
@@ -308,6 +310,7 @@ fn read_component_value(r: &mut Reader<'_>, type_id: i32, stack: &mut ItemStack,
             match type_id {
                 2 => stack.max_damage = Some(v),
                 3 => stack.damage = Some(v),
+                49 => stack.map_id = Some(v),
                 _ => {}
             }
         }
@@ -660,6 +663,18 @@ mod tests {
     }
 
     #[test]
+    fn map_id_component_is_stored_on_stack() {
+        let mut w = Writer::new();
+        w.varint(1); w.varint(1); w.varint(1); w.varint(0);
+        w.varint(49); w.varint(42);
+        let bytes = w.into_vec();
+        let mut r = Reader::new(&bytes);
+        let s = read_item_stack(&mut r).unwrap();
+        assert_eq!(s.map_id, Some(42));
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
     fn custom_name_component_is_decoded() {
         let mut w = Writer::new();
         w.varint(1); w.varint(1); w.varint(1); w.varint(0);
@@ -852,6 +867,7 @@ mod tests {
 
     #[test]
     fn map_lodestone_profile_and_sign_components_decode() {
+        stack_with(49, &|w| { w.varint(42); });
         stack_with(70, &|w| { w.bool(true); w.utf("minecraft:overworld"); w.i64(12345); w.bool(true); });
         stack_with(71, &|w| {
             w.varint(1); w.varint(1); w.i32(0xFF0000); w.varint(0); w.bool(true); w.bool(false);

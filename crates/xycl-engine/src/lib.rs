@@ -88,6 +88,9 @@ struct Status {
     advancement_revision: u64,
     advancement_toasts: bool,
     advancement_tab: Option<String>,
+    /// Held map id (-1 when not holding a tracked filled map) and map data revision.
+    held_map: i32,
+    map_revision: u64,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -156,6 +159,8 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     advancement_revision: 0,
             advancement_toasts: false,
     advancement_tab: None,
+    held_map: -1,
+    map_revision: 0,
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -393,6 +398,9 @@ static ADVANCEMENT_QUEUE: Mutex<Vec<AdvancementAction>> = Mutex::new(Vec::new())
 /// Advancement definitions and progress JSON cache; rebuilt when the client revision changes.
 static ADVANCEMENT_CACHE: Mutex<String> = Mutex::new(String::new());
 
+/// JSON cache for the filled map held in the main hand.
+static MAP_CACHE: Mutex<String> = Mutex::new(String::new());
+
 /// 请求关闭当前打开的服务器容器（UI 线程置位，游戏线程处理）。
 static CLOSE_SCREEN: AtomicBool = AtomicBool::new(false);
 
@@ -605,6 +613,43 @@ unsafe fn create_metal_surface(instance: &wgpu::Instance, layer: Layer) -> Resul
 #[cfg(not(any(target_os = "ios", target_os = "macos")))]
 unsafe fn create_metal_surface(_instance: &wgpu::Instance, _layer: Layer) -> Result<wgpu::Surface<'_>, String> {
     Err("Metal 表面仅支持 Apple 平台".into())
+}
+
+/// Encode bytes with the standard base64 alphabet (with padding).
+fn encode_base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// JSON payload for the filled map held in the main hand.
+fn held_map_json(map_id: i32, revision: u64, map: &xycl_game::map::TrackedMap) -> String {
+    let decorations: Vec<serde_json::Value> = map.decorations.iter().map(|d| serde_json::json!({
+        "type": d.type_id,
+        "x": d.x,
+        "y": d.y,
+        "rotation": d.rotation,
+        "name": d.name,
+    })).collect();
+    serde_json::json!({
+        "available": true,
+        "id": map_id,
+        "scale": map.scale,
+        "locked": map.locked,
+        "revision": revision,
+        "colors": encode_base64(&map.colors),
+        "decorations": decorations,
+    }).to_string()
 }
 
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
@@ -913,6 +958,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_recipe_revision = u64::MAX;
     let mut last_trade_revision = u64::MAX;
     let mut last_advancement_revision = u64::MAX;
+    let mut last_held_map: Option<(i32, u64)> = None;
     let mut advancement_count = 0usize;
     let mut advancement_completed = 0usize;
     let mut dead_since: Option<Instant> = None;
@@ -1179,6 +1225,17 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             }
             let advancement_toasts = client.show_advancements();
             let advancement_tab = client.selected_advancement_tab().map(|tab| tab.to_string());
+            let held_map = client.held_item().and_then(|s| s.map_id).filter(|id| client.map(*id).is_some()).unwrap_or(-1);
+            let map_revision = client.map_revision();
+            let held_map_key = if held_map >= 0 { Some((held_map, map_revision)) } else { None };
+            if held_map_key != last_held_map {
+                last_held_map = held_map_key;
+                let json = match held_map_key {
+                    Some((id, _)) => client.map(id).map(|m| held_map_json(id, map_revision, m)).unwrap_or_else(|| "{\"available\":false}".to_string()),
+                    None => "{\"available\":false}".to_string(),
+                };
+                if let Ok(mut cache) = MAP_CACHE.lock() { *cache = json; }
+            }
             status_with(|s| {
                 s.health = health; s.food = food; s.held_slot = held_slot;
                 s.exp_progress = exp_progress; s.exp_level = exp_level;
@@ -1239,6 +1296,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.advancement_revision != advancement_revision { s.advancement_revision = advancement_revision; }
                 if s.advancement_toasts != advancement_toasts { s.advancement_toasts = advancement_toasts; }
                 if s.advancement_tab != advancement_tab { s.advancement_tab = advancement_tab; }
+                if s.held_map != held_map { s.held_map = held_map; }
+                if s.map_revision != map_revision { s.map_revision = map_revision; }
             });
         }
         pending_dirty.extend(client.drain_dirty_chunks());
@@ -2262,6 +2321,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if let Ok(mut cache) = TRADE_CACHE.lock() { cache.clear(); }
     if let Ok(mut queue) = ADVANCEMENT_QUEUE.lock() { queue.clear(); }
     if let Ok(mut cache) = ADVANCEMENT_CACHE.lock() { cache.clear(); }
+    if let Ok(mut cache) = MAP_CACHE.lock() { cache.clear(); }
     CLOSE_SCREEN.store(false, Ordering::SeqCst);
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
@@ -2281,6 +2341,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.trades_available = false; s.trade_container = -1; s.trade_count = 0; s.trade_revision = 0;
         s.advancement_count = 0; s.advancement_completed = 0; s.advancement_revision = 0;
         s.advancement_toasts = false; s.advancement_tab = None;
+        s.held_map = -1; s.map_revision = 0;
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -2371,6 +2432,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let recipe_filtering: Vec<bool> = recipe_book.iter().map(|(_, filtering)| *filtering).collect();
     let (trades_available, trade_container, trade_count, trade_revision) = STATUS.lock().map(|s| (s.trades_available, s.trade_container, s.trade_count, s.trade_revision)).unwrap_or((false, -1, 0, 0));
     let (advancement_count, advancement_completed, advancement_revision, advancement_toasts, advancement_tab) = STATUS.lock().map(|s| (s.advancement_count, s.advancement_completed, s.advancement_revision, s.advancement_toasts, s.advancement_tab.clone())).unwrap_or((0, 0, 0, false, None));
+    let (held_map, map_revision) = STATUS.lock().map(|s| (s.held_map, s.map_revision)).unwrap_or((-1, 0));
     let (tab_header, tab_footer, tab_players, sidebar) = STATUS.lock().map(|s| (s.tab_header.clone(), s.tab_footer.clone(), s.tab_players.clone(), s.sidebar.clone())).unwrap_or_default();
     let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency, color)| serde_json::json!({"name": name, "latency": latency, "color": color})).collect();
     let sidebar_json: Option<serde_json::Value> = sidebar.map(|(title, rows)| {
@@ -2438,6 +2500,10 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
             "revision": advancement_revision,
             "toasts": advancement_toasts,
             "tab": advancement_tab,
+        },
+        "map": {
+            "id": held_map,
+            "revision": map_revision,
         },
     })
     .to_string())
@@ -2593,6 +2659,17 @@ pub extern "C" fn xycl_game_advancements() -> *mut c_char {
     let json = ADVANCEMENT_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
     if json.is_empty() {
         cstring(serde_json::json!({"revision": 0, "total": 0, "completed": 0, "entries": []}).to_string())
+    } else {
+        cstring(json)
+    }
+}
+
+/// 当前手持地图 JSON（颜色以 base64 编码并附装饰标记）；调用方用 xycl_game_free_string 释放。
+#[no_mangle]
+pub extern "C" fn xycl_game_held_map() -> *mut c_char {
+    let json = MAP_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
+    if json.is_empty() {
+        cstring(serde_json::json!({"available": false}).to_string())
     } else {
         cstring(json)
     }
@@ -2776,5 +2853,36 @@ mod tests {
         assert_eq!(block_sound_kind("minecraft:deepslate"), "deepslate");
         assert_eq!(block_sound_kind("minecraft:copper_block"), "copper");
         assert_eq!(block_sound_kind("minecraft:iron_block"), "metal");
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn held_map_json_encodes_colors_and_decorations() {
+        let mut map = xycl_game::map::TrackedMap::default();
+        map.scale = 2;
+        map.locked = true;
+        map.colors[0] = 0x25;
+        map.decorations.push(xycl_game::map::MapDecoration { type_id: 3, x: -12, y: 34, rotation: 1, name: Some("Home".to_string()) });
+        let value: serde_json::Value = serde_json::from_str(&held_map_json(7, 9, &map)).unwrap();
+        assert_eq!(value["available"], true);
+        assert_eq!(value["id"], 7);
+        assert_eq!(value["scale"], 2);
+        assert_eq!(value["locked"], true);
+        assert_eq!(value["revision"], 9);
+        let colors = value["colors"].as_str().unwrap();
+        assert_eq!(colors.len(), 21848);
+        assert!(colors.starts_with("JQAAAA"), "{}", &colors[..16]);
+        assert_eq!(value["decorations"][0]["type"], 3);
+        assert_eq!(value["decorations"][0]["x"], -12);
+        assert_eq!(value["decorations"][0]["y"], 34);
+        assert_eq!(value["decorations"][0]["name"], "Home");
     }
 }

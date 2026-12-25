@@ -1,6 +1,7 @@
 #import "XYCLGameView.h"
 #import <QuartzCore/CAMetalLayer.h>
 #import <AVFoundation/AVFoundation.h>
+#include <stdlib.h>
 
 extern char *xycl_game_start(void *layer, uint32_t width, uint32_t height, const char *request_path);
 extern void xycl_game_stop(void);
@@ -21,6 +22,7 @@ extern char *xycl_game_trades(void);
 extern void xycl_game_trade_select(int32_t offerIndex);
 extern char *xycl_game_advancements(void);
 extern void xycl_game_advancement_tab(const char *tab);
+extern char *xycl_game_held_map(void);
 
 static const CGFloat kJoystickSize = 132.0;
 static const CGFloat kKnobSize = 56.0;
@@ -69,6 +71,11 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, assign) NSInteger advancementCompleted;
 @property (nonatomic, copy) NSDictionary *advancementDetail;
 @property (nonatomic, assign) BOOL advancementDetailOpen;
+@property (nonatomic, strong) UIImage *heldMapImage;
+@property (nonatomic, copy) NSArray<NSDictionary *> *heldMapDecorations;
+@property (nonatomic, assign) NSInteger heldMapScale;
+@property (nonatomic, assign) BOOL heldMapLocked;
+@property (nonatomic, assign) BOOL mapPanelOpen;
 + (NSArray<NSDictionary *> *)slotLayoutForScreen:(NSDictionary *)screen bounds:(CGRect)bounds safeInsets:(UIEdgeInsets)safe;
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout;
 @end
@@ -245,6 +252,54 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     }
 }
 
+/// 26.4 地图调色板（MapColor.MATERIAL_COLORS 0..61，62/63 未定义按 NONE 处理）。
+static const uint32_t XYCLMapPalette[64] = {
+    0x000000u, 8368696u, 16247203u, 0xC7C7C7u, 0xFF0000u, 0xA0A0FFu, 0xA7A7A7u, 31744u,
+    0xFFFFFFu, 10791096u, 9923917u, 0x707070u, 0x4040FFu, 9402184u, 0xFFFCF5u, 14188339u,
+    11685080u, 6724056u, 0xE5E533u, 8375321u, 15892389u, 0x4C4C4Cu, 0x999999u, 5013401u,
+    8339378u, 3361970u, 6704179u, 6717235u, 0x993333u, 0x191919u, 16445005u, 6085589u,
+    4882687u, 55610u, 8476209u, 0x700200u, 13742497u, 10441252u, 9787244u, 7367818u,
+    12223780u, 6780213u, 10505550u, 0x392923u, 8874850u, 0x575C5Cu, 8014168u, 4996700u,
+    4993571u, 5001770u, 9321518u, 2430480u, 12398641u, 9715553u, 6035741u, 1474182u,
+    3837580u, 5647422u, 1356933u, 0x646464u, 14200723u, 8365974u, 0u, 0u
+};
+
+/// 把协议里的 16384 个打包颜色字节（base<<2 | brightness）画成 128x128 的 UIImage。
+static UIImage *XYCLMapImageFromPacked(NSData *packed) {
+    if (packed.length < 16384) return nil;
+    static const uint32_t brightness[4] = { 180u, 220u, 255u, 135u };
+    const uint8_t *src = (const uint8_t *)packed.bytes;
+    const size_t side = 128;
+    const size_t count = side * side;
+    uint8_t *pixels = (uint8_t *)calloc(count, 4);
+    if (!pixels) return nil;
+    for (size_t i = 0; i < count; i++) {
+        uint8_t val = src[i];
+        uint32_t base = (uint32_t)(val >> 2);
+        uint32_t color = base < 64u ? XYCLMapPalette[base] : 0u;
+        if (color == 0u) continue;
+        uint32_t mod = brightness[val & 3u];
+        pixels[i * 4 + 0] = (uint8_t)((((color >> 16) & 0xFFu) * mod) / 255u);
+        pixels[i * 4 + 1] = (uint8_t)((((color >> 8) & 0xFFu) * mod) / 255u);
+        pixels[i * 4 + 2] = (uint8_t)(((color & 0xFFu) * mod) / 255u);
+        pixels[i * 4 + 3] = 255u;
+    }
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(pixels, side, side, 8, side * 4, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    UIImage *image = nil;
+    if (ctx) {
+        CGImageRef cg = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (cg) {
+            image = [UIImage imageWithCGImage:cg];
+            CGImageRelease(cg);
+        }
+    }
+    free(pixels);
+    return image;
+}
+
 @interface XYCLGameView ()
 @property (nonatomic, copy) NSString *requestPath;
 @property (nonatomic, strong) UITouch *lookTouch;
@@ -301,6 +356,11 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
 @property (nonatomic, assign) NSInteger advancementLoadedRevision;
 @property (nonatomic, assign) NSInteger advancementSelection;
 @property (nonatomic, assign) BOOL advancementDetailOpen;
+@property (nonatomic, strong) UIView *mapButton;
+@property (nonatomic, assign) BOOL showMapPanel;
+@property (nonatomic, assign) NSInteger mapServerId;
+@property (nonatomic, assign) NSInteger mapServerRevision;
+@property (nonatomic, assign) NSInteger mapLoadedRevision;
 @end
 
 @implementation XYCLGameView
@@ -319,6 +379,9 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
         _recipeLoadedRevision = -1;
         _advancementLoadedRevision = -1;
         _advancementSelection = -1;
+        _mapServerId = -1;
+        _mapServerRevision = 0;
+        _mapLoadedRevision = -1;
         NSData *reqData = requestPath ? [NSData dataWithContentsOfFile:requestPath] : nil;
         if (reqData) {
             id req = [NSJSONSerialization JSONObjectWithData:reqData options:0 error:nil];
@@ -391,6 +454,10 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
             self.showAdvancementBook = NO;
             self.hud.advancementBookOpen = NO;
             self.hud.advancementDetailOpen = NO;
+        }
+        if (self.showMapPanel) {
+            self.showMapPanel = NO;
+            self.hud.mapPanelOpen = NO;
         }
     }
     if (newId != 0) self.showInventory = NO;
@@ -470,6 +537,22 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
         }
         if (self.showAdvancementBook && self.advancementServerRevision != self.advancementLoadedRevision) {
             [self refreshAdvancements];
+        }
+    }
+    v = status[@"map"];
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *mp = (NSDictionary *)v;
+        NSInteger mapId = [mp[@"id"] isKindOfClass:[NSNumber class]] ? [mp[@"id"] integerValue] : -1;
+        NSInteger mapRevision = [mp[@"revision"] isKindOfClass:[NSNumber class]] ? [mp[@"revision"] integerValue] : 0;
+        BOOL changed = (mapId != self.mapServerId) || (mapRevision != self.mapServerRevision);
+        self.mapServerId = mapId;
+        self.mapServerRevision = mapRevision;
+        if (changed) {
+            if (mapId < 0) {
+                [self clearHeldMap];
+            } else {
+                [self refreshHeldMap];
+            }
         }
     }
 }
@@ -588,6 +671,8 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     [self addSubview:self.tradeButton];
     self.advancementButton = [self makeRoundButton:@"成" size:kActionSize];
     [self addSubview:self.advancementButton];
+    self.mapButton = [self makeRoundButton:@"图" size:kActionSize];
+    [self addSubview:self.mapButton];
     self.exitButton = [self makeRoundButton:@"退" size:kActionSize];
     [self addSubview:self.exitButton];
     self.sneakButton = [self makeRoundButton:@"潜" size:kActionSize];
@@ -646,6 +731,8 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     [self bringSubviewToFront:self.exitButton];
     self.advancementButton.center = CGPointMake(self.exitButton.center.x, self.exitButton.center.y + kActionSize + 8.0);
     [self bringSubviewToFront:self.advancementButton];
+    self.mapButton.center = CGPointMake(self.advancementButton.center.x, self.advancementButton.center.y + kActionSize + 8.0);
+    [self bringSubviewToFront:self.mapButton];
     self.sneakButton.center = CGPointMake(self.joyBase.center.x + kJoystickSize / 2.0 + 14.0 + kActionSize / 2.0, self.joyBase.center.y - kActionSize / 2.0 - 6.0);
     [self bringSubviewToFront:self.sneakButton];
     self.sprintButton.center = CGPointMake(self.sneakButton.center.x, self.joyBase.center.y + kActionSize / 2.0 + 6.0);
@@ -683,6 +770,15 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     self.hud.advancementCompleted = 0;
     self.hud.advancementDetail = nil;
     self.hud.advancementDetailOpen = NO;
+    self.showMapPanel = NO;
+    self.mapServerId = -1;
+    self.mapServerRevision = 0;
+    self.mapLoadedRevision = -1;
+    self.hud.mapPanelOpen = NO;
+    self.hud.heldMapImage = nil;
+    self.hud.heldMapDecorations = @[];
+    self.hud.heldMapScale = 0;
+    self.hud.heldMapLocked = NO;
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
@@ -720,6 +816,8 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     self.advancementDetailOpen = NO;
     self.hud.advancementBookOpen = NO;
     self.hud.advancementDetailOpen = NO;
+    self.showMapPanel = NO;
+    self.hud.mapPanelOpen = NO;
     self.lookTouch = nil;
     self.moveTouch = nil;
     self.jumpTouch = nil;
@@ -941,6 +1039,68 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     if (self.showAdvancementBook) xycl_game_advancement_tab("minecraft:story/root");
 }
 
+/// 拉取引擎缓存的手持地图（颜色 base64 + 装饰）；没有地图时清空 HUD 状态。
+- (void)refreshHeldMap {
+    char *reply = xycl_game_held_map();
+    if (!reply) return;
+    NSString *json = [NSString stringWithUTF8String:reply];
+    xycl_game_free_string(reply);
+    NSData *data = json ? [json dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (![parsed isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *obj = (NSDictionary *)parsed;
+    BOOL available = [obj[@"available"] isKindOfClass:[NSNumber class]] && [obj[@"available"] boolValue];
+    if (!available) {
+        [self clearHeldMap];
+        return;
+    }
+    self.mapLoadedRevision = [obj[@"revision"] isKindOfClass:[NSNumber class]] ? [obj[@"revision"] integerValue] : self.mapServerRevision;
+    NSString *colors = [obj[@"colors"] isKindOfClass:[NSString class]] ? (NSString *)obj[@"colors"] : nil;
+    NSData *packed = colors ? [[NSData alloc] initWithBase64EncodedString:colors options:0] : nil;
+    self.hud.heldMapImage = (packed.length == 16384) ? XYCLMapImageFromPacked(packed) : nil;
+    self.hud.heldMapDecorations = [obj[@"decorations"] isKindOfClass:[NSArray class]] ? obj[@"decorations"] : @[];
+    self.hud.heldMapScale = [obj[@"scale"] isKindOfClass:[NSNumber class]] ? [obj[@"scale"] integerValue] : 0;
+    self.hud.heldMapLocked = [obj[@"locked"] isKindOfClass:[NSNumber class]] && [obj[@"locked"] boolValue];
+}
+
+- (void)clearHeldMap {
+    self.mapLoadedRevision = -1;
+    self.hud.heldMapImage = nil;
+    self.hud.heldMapDecorations = @[];
+    self.hud.heldMapScale = 0;
+    self.hud.heldMapLocked = NO;
+}
+
+- (void)openMapPanel {
+    if (self.showRecipeBook) [self closeRecipeBook];
+    if (self.showTradeBook) [self closeTradeBook];
+    if (self.showAdvancementBook) [self closeAdvancementBook];
+    self.showMapPanel = YES;
+    self.hud.mapPanelOpen = YES;
+    if (self.mapLoadedRevision != self.mapServerRevision) [self refreshHeldMap];
+}
+
+- (void)closeMapPanel {
+    if (!self.showMapPanel) return;
+    self.showMapPanel = NO;
+    self.hud.mapPanelOpen = NO;
+}
+
+- (void)toggleMapPanel {
+    if (self.showMapPanel) {
+        [self closeMapPanel];
+    } else {
+        [self openMapPanel];
+    }
+}
+
+- (void)handleMapTouch:(CGPoint)p {
+    CGRect panel = XYCLRecipePanelRect(self.bounds.size);
+    if (CGRectContainsPoint(XYCLRecipeCloseRect(panel), p)) {
+        [self closeMapPanel];
+    }
+}
+
 - (void)closeAdvancementBook {
     if (!self.showAdvancementBook) return;
     self.showAdvancementBook = NO;
@@ -1026,6 +1186,7 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
 - (void)openTradeBook {
     if (!self.tradeServerAvailable) return;
     if (self.showRecipeBook) [self closeRecipeBook];
+    if (self.showMapPanel) [self closeMapPanel];
     self.showTradeBook = YES;
     self.tradePage = 0;
     if (self.tradeServerRevision != self.tradeLoadedRevision) [self refreshTrades];
@@ -1151,6 +1312,10 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
             [self handleAdvancementTouch:p];
             continue;
         }
+        if (self.showMapPanel) {
+            [self handleMapTouch:p];
+            continue;
+        }
         if ([self inButton:self.exitButton point:p]) {
             [self stop];
             continue;
@@ -1173,6 +1338,10 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
         }
         if ([self inButton:self.advancementButton point:p]) {
             [self toggleAdvancementBook];
+            continue;
+        }
+        if ([self inButton:self.mapButton point:p]) {
+            [self toggleMapPanel];
             continue;
         }
         if ([self containerVisible]) {
@@ -1299,6 +1468,11 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
 @synthesize advancementCompleted = _advancementCompleted;
 @synthesize advancementDetail = _advancementDetail;
 @synthesize advancementDetailOpen = _advancementDetailOpen;
+@synthesize heldMapImage = _heldMapImage;
+@synthesize heldMapDecorations = _heldMapDecorations;
+@synthesize heldMapScale = _heldMapScale;
+@synthesize heldMapLocked = _heldMapLocked;
+@synthesize mapPanelOpen = _mapPanelOpen;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -1345,6 +1519,11 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
         _advancementCompleted = 0;
         _advancementDetail = nil;
         _advancementDetailOpen = NO;
+        _heldMapImage = nil;
+        _heldMapDecorations = @[];
+        _heldMapScale = 0;
+        _heldMapLocked = NO;
+        _mapPanelOpen = NO;
     }
     return self;
 }
@@ -1399,6 +1578,11 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
  - (void)setAdvancementCompleted:(NSInteger)advancementCompleted { if (_advancementCompleted != advancementCompleted) { _advancementCompleted = advancementCompleted; [self setNeedsDisplay]; } }
  - (void)setAdvancementDetail:(NSDictionary *)advancementDetail { _advancementDetail = [advancementDetail copy]; [self setNeedsDisplay]; }
  - (void)setAdvancementDetailOpen:(BOOL)advancementDetailOpen { if (_advancementDetailOpen != advancementDetailOpen) { _advancementDetailOpen = advancementDetailOpen; [self setNeedsDisplay]; } }
+ - (void)setHeldMapImage:(UIImage *)heldMapImage { if (_heldMapImage != heldMapImage) { _heldMapImage = heldMapImage; [self setNeedsDisplay]; } }
+ - (void)setHeldMapDecorations:(NSArray<NSDictionary *> *)heldMapDecorations { _heldMapDecorations = [heldMapDecorations copy] ?: @[]; [self setNeedsDisplay]; }
+ - (void)setHeldMapScale:(NSInteger)heldMapScale { if (_heldMapScale != heldMapScale) { _heldMapScale = heldMapScale; [self setNeedsDisplay]; } }
+ - (void)setHeldMapLocked:(BOOL)heldMapLocked { if (_heldMapLocked != heldMapLocked) { _heldMapLocked = heldMapLocked; [self setNeedsDisplay]; } }
+ - (void)setMapPanelOpen:(BOOL)mapPanelOpen { if (_mapPanelOpen != mapPanelOpen) { _mapPanelOpen = mapPanelOpen; [self setNeedsDisplay]; } }
 
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -2024,6 +2208,58 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
                         NSParagraphStyleAttributeName: advNameStyle
                     }];
                 }
+            }
+        }
+    }
+
+    // 手持地图
+    if (self.mapPanelOpen) {
+        CGRect mapPanel = XYCLRecipePanelRect(bounds.size);
+        [[UIColor colorWithWhite:0.0 alpha:0.55] setFill];
+        UIRectFill(bounds);
+        UIBezierPath *mapPanelPath = [UIBezierPath bezierPathWithRoundedRect:mapPanel cornerRadius:10.0];
+        [[UIColor colorWithWhite:0.08 alpha:0.95] setFill];
+        [mapPanelPath fill];
+        [[UIColor colorWithWhite:1.0 alpha:0.35] setStroke];
+        mapPanelPath.lineWidth = 1.5;
+        [mapPanelPath stroke];
+        NSString *mapTitle = [NSString stringWithFormat:@"手持地图 · 缩放 %ld%@", (long)self.heldMapScale, self.heldMapLocked ? @" · 已锁定" : @""];
+        [mapTitle drawInRect:CGRectMake(CGRectGetMinX(mapPanel) + 96.0, CGRectGetMinY(mapPanel) + 12.0, CGRectGetWidth(mapPanel) - 108.0, 22.0) withAttributes:@{ NSFontAttributeName: [UIFont boldSystemFontOfSize:15.0], NSForegroundColorAttributeName: [UIColor whiteColor] }];
+        XYCLDrawPanelButton(XYCLRecipeCloseRect(mapPanel), @"关闭");
+        UIImage *mapImage = self.heldMapImage;
+        if (!mapImage) {
+            XYCLDrawCenteredText(@"未手持已绘制的地图", mapPanel, @{ NSFontAttributeName: [UIFont systemFontOfSize:15.0], NSForegroundColorAttributeName: [UIColor colorWithWhite:0.8 alpha:1.0] });
+        } else {
+            CGFloat mapTop = CGRectGetMinY(mapPanel) + 48.0;
+            CGFloat mapBottom = CGRectGetMaxY(mapPanel) - 12.0;
+            CGFloat mapSide = MIN(CGRectGetWidth(mapPanel) - 24.0, mapBottom - mapTop);
+            if (mapSide < 32.0) mapSide = 32.0;
+            CGRect mapRect = CGRectMake(CGRectGetMidX(mapPanel) - mapSide * 0.5, mapTop + (mapBottom - mapTop - mapSide) * 0.5, mapSide, mapSide);
+            CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+            [mapImage drawInRect:mapRect];
+            CGContextSetInterpolationQuality(ctx, kCGInterpolationDefault);
+            for (NSDictionary *decoration in self.heldMapDecorations) {
+                if (![decoration isKindOfClass:[NSDictionary class]]) continue;
+                if (![decoration[@"x"] isKindOfClass:[NSNumber class]] || ![decoration[@"y"] isKindOfClass:[NSNumber class]]) continue;
+                CGFloat dx = [decoration[@"x"] doubleValue] * 0.5 + 64.0;
+                CGFloat dy = [decoration[@"y"] doubleValue] * 0.5 + 64.0;
+                if (dx < 0.0 || dx > 128.0 || dy < 0.0 || dy > 128.0) continue;
+                CGFloat px = CGRectGetMinX(mapRect) + dx / 128.0 * mapRect.size.width;
+                CGFloat py = CGRectGetMinY(mapRect) + dy / 128.0 * mapRect.size.height;
+                CGFloat rot = [decoration[@"rotation"] isKindOfClass:[NSNumber class]] ? [decoration[@"rotation"] doubleValue] : 0.0;
+                NSInteger dtype = [decoration[@"type"] isKindOfClass:[NSNumber class]] ? [decoration[@"type"] integerValue] : -1;
+                CGFloat r = MAX(3.0, mapRect.size.width / 128.0 * 1.6);
+                CGContextSaveGState(ctx);
+                CGContextTranslateCTM(ctx, px, py);
+                CGContextRotateCTM(ctx, (CGFloat)(rot * M_PI / 8.0));
+                UIColor *markerColor = (dtype == 0) ? [UIColor colorWithWhite:1.0 alpha:0.95] : [UIColor colorWithRed:1.0 green:0.75 blue:0.25 alpha:0.95];
+                CGContextSetFillColorWithColor(ctx, markerColor.CGColor);
+                CGContextMoveToPoint(ctx, 0.0, -r * 1.5);
+                CGContextAddLineToPoint(ctx, -r, r);
+                CGContextAddLineToPoint(ctx, r, r);
+                CGContextClosePath(ctx);
+                CGContextFillPath(ctx);
+                CGContextRestoreGState(ctx);
             }
         }
     }
