@@ -178,6 +178,9 @@ const CB_PLAY_MOUNT_SCREEN_OPEN: i32 = 43;
 const CB_PLAY_LOW_DISK_SPACE_WARNING: i32 = 52;
 const CB_PLAY_RECIPE_BOOK_REMOVE: i32 = 77;
 const CB_PLAY_RECIPE_BOOK_SETTINGS: i32 = 78;
+const CB_PLAY_PLACE_GHOST_RECIPE: i32 = 65;
+const CB_PLAY_RECIPE_BOOK_ADD: i32 = 76;
+const CB_PLAY_UPDATE_RECIPES: i32 = 137;
 const CB_PLAY_UPDATE_TAGS: i32 = 138;
 const CB_PLAY_CUSTOM_CHAT_COMPLETIONS: i32 = 24;
 const CB_PLAY_SELECT_ADVANCEMENTS_TAB: i32 = 88;
@@ -440,6 +443,14 @@ pub struct GameClient {
     tags: std::collections::HashMap<String, std::collections::HashMap<String, Vec<i32>>>,
     /// Recipe book UI state for crafting/furnace/blast furnace/smoker (open, filtering).
     recipe_book: RecipeBookSettings,
+    /// UPDATE_RECIPES: recipe property set key -> item holder ids.
+    recipe_property_sets: std::collections::HashMap<String, Vec<i32>>,
+    /// UPDATE_RECIPES: stonecutter selectable single-input entries.
+    stonecutter_recipes: Vec<crate::recipe::SingleInputEntry>,
+    /// RECIPE_BOOK_ADD: recipe display id -> entry (flags + display).
+    recipe_book_entries: std::collections::HashMap<i32, crate::recipe::RecipeBookEntry>,
+    /// PLACE_GHOST_RECIPE: container id and display to preview.
+    ghost_recipe: Option<crate::recipe::PlaceGhostRecipe>,
 }
 
 /// RecipeBookSettings packet: (open, filtering) for crafting, furnace, blast furnace and smoker.
@@ -835,6 +846,10 @@ impl GameClient {
             command_suggestions: None,
             tags: std::collections::HashMap::new(),
             recipe_book: RecipeBookSettings::default(),
+            recipe_property_sets: std::collections::HashMap::new(),
+            stonecutter_recipes: Vec::new(),
+            recipe_book_entries: std::collections::HashMap::new(),
+            ghost_recipe: None,
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -975,6 +990,16 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         self.tag_ids(registry, tag).is_some_and(|ids| ids.contains(&id))
     }
     pub fn recipe_book(&self) -> RecipeBookSettings { self.recipe_book }
+    pub fn recipe_property_sets(&self) -> &std::collections::HashMap<String, Vec<i32>> {
+        &self.recipe_property_sets
+    }
+    pub fn stonecutter_recipes(&self) -> &[crate::recipe::SingleInputEntry] {
+        &self.stonecutter_recipes
+    }
+    pub fn recipe_book_entries(&self) -> &std::collections::HashMap<i32, crate::recipe::RecipeBookEntry> {
+        &self.recipe_book_entries
+    }
+    pub fn ghost_recipe(&self) -> Option<&crate::recipe::PlaceGhostRecipe> { self.ghost_recipe.as_ref() }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -2708,8 +2733,35 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 // list of RecipeDisplayId (VarInt)
                 let count = r.read_varint()?;
                 if !(0..=4096).contains(&count) { return Err(Error::Protocol(format!("bad recipe count {count}"))); }
-                for _ in 0..count { let _ = r.read_varint()?; }
-                self.log(&format!("recipe book removed entries: {count}"));
+                let mut removed = 0;
+                for _ in 0..count {
+                    let id = r.read_varint()?;
+                    if self.recipe_book_entries.remove(&id).is_some() { removed += 1; }
+                }
+                self.log(&format!("recipe book removed entries: {count} (dropped {removed})"));
+                Ok(())
+            }
+            CB_PLAY_RECIPE_BOOK_ADD => {
+                let (entries, replace) = crate::recipe::decode_recipe_book_add(r)?;
+                let count = entries.len();
+                if replace { self.recipe_book_entries.clear(); }
+                for entry in entries {
+                    self.recipe_book_entries.insert(entry.display.id, entry);
+                }
+                self.log(&format!("recipe book add entries={count} replace={replace} total={}", self.recipe_book_entries.len()));
+                Ok(())
+            }
+            CB_PLAY_UPDATE_RECIPES => {
+                let update = crate::recipe::decode_update_recipes(r)?;
+                let set_count = update.item_sets.len();
+                let cutter_count = update.stonecutter_recipes.len();
+                self.recipe_property_sets = update.item_sets.into_iter().collect();
+                self.stonecutter_recipes = update.stonecutter_recipes;
+                self.log(&format!("recipes updated property sets={set_count} stonecutter={cutter_count}"));
+                Ok(())
+            }
+            CB_PLAY_PLACE_GHOST_RECIPE => {
+                self.ghost_recipe = Some(crate::recipe::decode_place_ghost_recipe(r)?);
                 Ok(())
             }
             CB_PLAY_COMMAND_SUGGESTIONS => {

@@ -77,10 +77,16 @@ fn read_component_patch(r: &mut Reader<'_>, stack: &mut ItemStack, depth: u32) -
 
 /// ItemStackTemplate: item id, count, component patch (no leading count gate).
 pub(crate) fn read_stack_template(r: &mut Reader<'_>, depth: u32) -> Result<()> {
-    let _item = r.read_varint()?;
-    let _count = r.read_varint()?;
+    read_stack_template_parts(r, depth).map(|_| ())
+}
+
+/// ItemStackTemplate returning its item id and count; skips the component patch.
+pub(crate) fn read_stack_template_parts(r: &mut Reader<'_>, depth: u32) -> Result<(i32, i32)> {
+    let item = r.read_varint()?;
+    let count = r.read_varint()?;
     let mut dummy = ItemStack::default();
-    read_component_patch(r, &mut dummy, depth + 1)
+    read_component_patch(r, &mut dummy, depth + 1)?;
+    Ok((item, count))
 }
 
 fn read_effect_details(r: &mut Reader<'_>, depth: u32) -> Result<()> {

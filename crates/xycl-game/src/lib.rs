@@ -17,6 +17,7 @@ pub mod mobs;
 pub mod nbt;
 pub mod particles;
 pub mod player;
+pub mod recipe;
 pub mod registry;
 pub mod scoreboard;
 pub mod sounds;
