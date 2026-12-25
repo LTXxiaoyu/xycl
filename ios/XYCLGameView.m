@@ -17,6 +17,8 @@ extern void xycl_game_free_string(char *ptr);
 extern char *xycl_game_recipes(void);
 extern void xycl_game_recipe_place(int32_t recipeId, int32_t makeAll);
 extern void xycl_game_recipe_book_set(int32_t bookType, int32_t open, int32_t filtering);
+extern char *xycl_game_trades(void);
+extern void xycl_game_trade_select(int32_t offerIndex);
 
 static const CGFloat kJoystickSize = 132.0;
 static const CGFloat kKnobSize = 56.0;
@@ -56,6 +58,9 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, assign) NSInteger recipePage;
 @property (nonatomic, assign) BOOL recipeBookOpen;
 @property (nonatomic, assign) BOOL recipeFiltering;
+@property (nonatomic, copy) NSArray<NSDictionary *> *tradeEntries;
+@property (nonatomic, assign) NSInteger tradePage;
+@property (nonatomic, assign) BOOL tradeBookOpen;
 + (NSArray<NSDictionary *> *)slotLayoutForScreen:(NSDictionary *)screen bounds:(CGRect)bounds safeInsets:(UIEdgeInsets)safe;
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout;
 @end
@@ -215,6 +220,23 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
     }
 }
 
+enum { XYCLTradeRows = 5 };
+
+static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
+    CGFloat pad = 12.0;
+    CGFloat gap = 6.0;
+    CGFloat top = CGRectGetMinY(panel) + 44.0;
+    CGFloat bottom = CGRectGetMaxY(panel) - 44.0;
+    if (bottom < top) bottom = top;
+    CGFloat cw = CGRectGetWidth(panel) - pad * 2.0;
+    CGFloat ch = (bottom - top - gap * (XYCLTradeRows - 1)) / XYCLTradeRows;
+    if (cw < 1.0) cw = 1.0;
+    if (ch < 1.0) ch = 1.0;
+    for (NSInteger i = 0; i < XYCLTradeRows; i++) {
+        cells[i] = CGRectMake(CGRectGetMinX(panel) + pad, top + i * (ch + gap), cw, ch);
+    }
+}
+
 @interface XYCLGameView ()
 @property (nonatomic, copy) NSString *requestPath;
 @property (nonatomic, strong) UITouch *lookTouch;
@@ -256,6 +278,13 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
 @property (nonatomic, assign) NSInteger recipeServerRevision;
 @property (nonatomic, assign) NSInteger recipeLoadedRevision;
 @property (nonatomic, assign) BOOL recipeFiltering;
+@property (nonatomic, strong) UIView *tradeButton;
+@property (nonatomic, assign) BOOL showTradeBook;
+@property (nonatomic, copy) NSArray<NSDictionary *> *tradesList;
+@property (nonatomic, assign) NSInteger tradePage;
+@property (nonatomic, assign) NSInteger tradeServerRevision;
+@property (nonatomic, assign) NSInteger tradeLoadedRevision;
+@property (nonatomic, assign) BOOL tradeServerAvailable;
 @end
 
 @implementation XYCLGameView
@@ -336,6 +365,10 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
             self.showRecipeBook = NO;
             self.hud.recipeBookOpen = NO;
         }
+        if (self.showTradeBook) {
+            self.showTradeBook = NO;
+            self.hud.tradeBookOpen = NO;
+        }
     }
     if (newId != 0) self.showInventory = NO;
     self.containerScreen = screen;
@@ -384,6 +417,26 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
         }
         if (self.showRecipeBook && self.recipeServerRevision != self.recipeLoadedRevision) {
             [self refreshRecipes];
+        }
+    }
+    v = status[@"trades"];
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *tr = (NSDictionary *)v;
+        BOOL available = [tr[@"available"] isKindOfClass:[NSNumber class]] ? [tr[@"available"] boolValue] : NO;
+        if ([tr[@"revision"] isKindOfClass:[NSNumber class]]) {
+            self.tradeServerRevision = [tr[@"revision"] integerValue];
+        }
+        BOOL wasAvailable = self.tradeServerAvailable;
+        self.tradeServerAvailable = available;
+        if (available) {
+            if (!wasAvailable) {
+                [self openTradeBook];
+            } else if (self.showTradeBook && self.tradeServerRevision != self.tradeLoadedRevision) {
+                [self refreshTrades];
+            }
+        } else if (self.showTradeBook) {
+            self.showTradeBook = NO;
+            self.hud.tradeBookOpen = NO;
         }
     }
 }
@@ -498,6 +551,8 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
     [self addSubview:self.tabButton];
     self.recipeButton = [self makeRoundButton:@"谱" size:kActionSize];
     [self addSubview:self.recipeButton];
+    self.tradeButton = [self makeRoundButton:@"易" size:kActionSize];
+    [self addSubview:self.tradeButton];
     self.exitButton = [self makeRoundButton:@"退" size:kActionSize];
     [self addSubview:self.exitButton];
     self.sneakButton = [self makeRoundButton:@"潜" size:kActionSize];
@@ -550,6 +605,8 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
     [self bringSubviewToFront:self.tabButton];
     self.recipeButton.center = CGPointMake(self.tabButton.center.x - kActionSize - 8.0, self.chatButton.center.y);
     [self bringSubviewToFront:self.recipeButton];
+    self.tradeButton.center = CGPointMake(self.recipeButton.center.x - kActionSize - 8.0, self.chatButton.center.y);
+    [self bringSubviewToFront:self.tradeButton];
     self.exitButton.center = CGPointMake(safe.left + 24.0 + kActionSize / 2.0, safe.top + 24.0 + kActionSize / 2.0);
     [self bringSubviewToFront:self.exitButton];
     self.sneakButton.center = CGPointMake(self.joyBase.center.x + kJoystickSize / 2.0 + 14.0 + kActionSize / 2.0, self.joyBase.center.y - kActionSize / 2.0 - 6.0);
@@ -567,6 +624,15 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
     self.hud.recipeBookOpen = NO;
     self.hud.recipeEntries = @[];
     self.hud.recipePage = 0;
+    self.showTradeBook = NO;
+    self.tradeServerAvailable = NO;
+    self.tradeLoadedRevision = -1;
+    self.tradeServerRevision = 0;
+    self.tradePage = 0;
+    self.tradesList = @[];
+    self.hud.tradeBookOpen = NO;
+    self.hud.tradeEntries = @[];
+    self.hud.tradePage = 0;
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
@@ -597,6 +663,9 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
 - (void)stop {
     self.showRecipeBook = NO;
     self.hud.recipeBookOpen = NO;
+    self.showTradeBook = NO;
+    self.tradeServerAvailable = NO;
+    self.hud.tradeBookOpen = NO;
     self.lookTouch = nil;
     self.moveTouch = nil;
     self.jumpTouch = nil;
@@ -698,6 +767,7 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
 - (void)toggleRecipeBook {
     self.showRecipeBook = !self.showRecipeBook;
     if (self.showRecipeBook) {
+        if (self.showTradeBook) [self closeTradeBook];
         if (![self.containerScreen isKindOfClass:[NSDictionary class]] || [self.containerScreen[@"id"] integerValue] == 0) {
             self.showInventory = YES;
             self.hud.inventoryOpen = YES;
@@ -754,6 +824,90 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
         if (![entry isKindOfClass:[NSDictionary class]]) return;
         NSNumber *rid = [entry[@"id"] isKindOfClass:[NSNumber class]] ? entry[@"id"] : nil;
         if (rid) xycl_game_recipe_place((int32_t)[rid intValue], 0);
+        return;
+    }
+}
+
+/// 拉取引擎缓存的商人交易报价列表。
+- (void)refreshTrades {
+    char *reply = xycl_game_trades();
+    if (!reply) return;
+    NSString *json = [NSString stringWithUTF8String:reply];
+    xycl_game_free_string(reply);
+    NSData *data = json ? [json dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (![parsed isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *obj = (NSDictionary *)parsed;
+    self.tradesList = [obj[@"offers"] isKindOfClass:[NSArray class]] ? obj[@"offers"] : @[];
+    self.tradeLoadedRevision = [obj[@"revision"] isKindOfClass:[NSNumber class]] ? [obj[@"revision"] integerValue] : self.tradeServerRevision;
+    [self syncTradeHud];
+}
+
+- (void)syncTradeHud {
+    NSInteger total = (NSInteger)self.tradesList.count;
+    NSInteger pages = (total + XYCLTradeRows - 1) / XYCLTradeRows;
+    if (pages < 1) pages = 1;
+    if (self.tradePage >= pages) self.tradePage = pages - 1;
+    if (self.tradePage < 0) self.tradePage = 0;
+    self.hud.tradeEntries = self.tradesList;
+    self.hud.tradePage = self.tradePage;
+    self.hud.tradeBookOpen = self.showTradeBook;
+}
+
+- (void)openTradeBook {
+    if (!self.tradeServerAvailable) return;
+    if (self.showRecipeBook) [self closeRecipeBook];
+    self.showTradeBook = YES;
+    self.tradePage = 0;
+    if (self.tradeServerRevision != self.tradeLoadedRevision) [self refreshTrades];
+    [self syncTradeHud];
+}
+
+- (void)closeTradeBook {
+    if (!self.showTradeBook) return;
+    self.showTradeBook = NO;
+    self.hud.tradeBookOpen = NO;
+}
+
+- (void)toggleTradeBook {
+    if (self.showTradeBook) {
+        [self closeTradeBook];
+    } else {
+        [self openTradeBook];
+    }
+}
+
+- (void)handleTradeTouch:(CGPoint)p {
+    CGRect panel = XYCLRecipePanelRect(self.bounds.size);
+    if (CGRectContainsPoint(XYCLRecipeCloseRect(panel), p)) {
+        [self closeTradeBook];
+        return;
+    }
+    NSInteger total = (NSInteger)self.tradesList.count;
+    NSInteger pages = (total + XYCLTradeRows - 1) / XYCLTradeRows;
+    if (pages < 1) pages = 1;
+    if (CGRectContainsPoint(XYCLRecipePrevRect(panel), p)) {
+        if (self.tradePage > 0) {
+            self.tradePage -= 1;
+            [self syncTradeHud];
+        }
+        return;
+    }
+    if (CGRectContainsPoint(XYCLRecipeNextRect(panel), p)) {
+        if (self.tradePage + 1 < pages) {
+            self.tradePage += 1;
+            [self syncTradeHud];
+        }
+        return;
+    }
+    CGRect cells[XYCLTradeRows];
+    XYCLTradeRowCells(panel, cells);
+    for (NSInteger i = 0; i < XYCLTradeRows; i++) {
+        if (!CGRectContainsPoint(cells[i], p)) continue;
+        NSInteger index = self.tradePage * XYCLTradeRows + i;
+        if (index < 0 || index >= total) return;
+        xycl_game_trade_select((int32_t)index);
+        [self closeTradeBook];
         return;
     }
 }
@@ -816,6 +970,10 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *touch in touches) {
         CGPoint p = [touch locationInView:self];
+        if (self.showTradeBook) {
+            [self handleTradeTouch:p];
+            continue;
+        }
         if (self.showRecipeBook) {
             [self handleRecipeTouch:p];
             continue;
@@ -834,6 +992,10 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
             self.sprinting = !self.sprinting;
             self.sprintButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:self.sprinting ? 0.45 : 0.18];
             [self pushMove];
+            continue;
+        }
+        if (self.tradeServerAvailable && [self inButton:self.tradeButton point:p]) {
+            [self toggleTradeBook];
             continue;
         }
         if ([self containerVisible]) {
@@ -951,6 +1113,9 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
 @synthesize recipePage = _recipePage;
 @synthesize recipeBookOpen = _recipeBookOpen;
 @synthesize recipeFiltering = _recipeFiltering;
+@synthesize tradeEntries = _tradeEntries;
+@synthesize tradePage = _tradePage;
+@synthesize tradeBookOpen = _tradeBookOpen;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -988,6 +1153,9 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
         _recipePage = 0;
         _recipeBookOpen = NO;
         _recipeFiltering = NO;
+        _tradeEntries = @[];
+        _tradePage = 0;
+        _tradeBookOpen = NO;
     }
     return self;
 }
@@ -1033,6 +1201,9 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
  - (void)setRecipePage:(NSInteger)recipePage { if (_recipePage != recipePage) { _recipePage = recipePage; [self setNeedsDisplay]; } }
  - (void)setRecipeBookOpen:(BOOL)recipeBookOpen { if (_recipeBookOpen != recipeBookOpen) { _recipeBookOpen = recipeBookOpen; [self setNeedsDisplay]; } }
  - (void)setRecipeFiltering:(BOOL)recipeFiltering { if (_recipeFiltering != recipeFiltering) { _recipeFiltering = recipeFiltering; [self setNeedsDisplay]; } }
+ - (void)setTradeEntries:(NSArray<NSDictionary *> *)tradeEntries { _tradeEntries = [tradeEntries copy] ?: @[]; [self setNeedsDisplay]; }
+ - (void)setTradePage:(NSInteger)tradePage { if (_tradePage != tradePage) { _tradePage = tradePage; [self setNeedsDisplay]; } }
+ - (void)setTradeBookOpen:(BOOL)tradeBookOpen { if (_tradeBookOpen != tradeBookOpen) { _tradeBookOpen = tradeBookOpen; [self setNeedsDisplay]; } }
 
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -1427,6 +1598,110 @@ static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
                     XYCLDrawItemEntry(recipeResult, recipeIconRect, self.iconAtlas, self.iconIndex, recipeIconCell);
                 }
                 [recipeName drawInRect:CGRectMake(CGRectGetMinX(recipeCell) + 3.0, CGRectGetMaxY(recipeCell) - 18.0, CGRectGetWidth(recipeCell) - 6.0, 15.0) withAttributes:recipeNameAttrs];
+            }
+        }
+    }
+
+    // 商人交易
+    if (self.tradeBookOpen) {
+        CGRect tradePanel = XYCLRecipePanelRect(bounds.size);
+        [[UIColor colorWithWhite:0.0 alpha:0.55] setFill];
+        UIRectFill(bounds);
+        UIBezierPath *tradePath = [UIBezierPath bezierPathWithRoundedRect:tradePanel cornerRadius:10.0];
+        [[UIColor colorWithWhite:0.08 alpha:0.95] setFill];
+        [tradePath fill];
+        [[UIColor colorWithWhite:1.0 alpha:0.35] setStroke];
+        tradePath.lineWidth = 1.5;
+        [tradePath stroke];
+        NSInteger tradeTotal = (NSInteger)self.tradeEntries.count;
+        NSInteger tradePages = (tradeTotal + XYCLTradeRows - 1) / XYCLTradeRows;
+        if (tradePages < 1) tradePages = 1;
+        NSInteger tradeCurrent = self.tradePage;
+        if (tradeCurrent < 0) tradeCurrent = 0;
+        if (tradeCurrent >= tradePages) tradeCurrent = tradePages - 1;
+        NSDictionary *tradeTitleAttrs = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:15.0],
+            NSForegroundColorAttributeName: [UIColor whiteColor]
+        };
+        NSString *tradeTitle = [NSString stringWithFormat:@"商人交易 %ld 项", (long)tradeTotal];
+        [tradeTitle drawInRect:CGRectMake(CGRectGetMinX(tradePanel) + 96.0, CGRectGetMinY(tradePanel) + 12.0, CGRectGetWidth(tradePanel) - 108.0, 22.0) withAttributes:tradeTitleAttrs];
+        XYCLDrawPanelButton(XYCLRecipeCloseRect(tradePanel), @"关闭");
+        XYCLDrawPanelButton(XYCLRecipePrevRect(tradePanel), @"上一页");
+        XYCLDrawPanelButton(XYCLRecipeNextRect(tradePanel), @"下一页");
+        NSString *tradePageText = [NSString stringWithFormat:@"%ld / %ld", (long)(tradeCurrent + 1), (long)tradePages];
+        XYCLDrawCenteredText(tradePageText, CGRectMake(CGRectGetMidX(tradePanel) - 60.0, CGRectGetMaxY(tradePanel) - 38.0, 120.0, 30.0), @{
+            NSFontAttributeName: [UIFont systemFontOfSize:14.0],
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.9 alpha:1.0]
+        });
+        if (tradeTotal == 0) {
+            XYCLDrawCenteredText(@"当前没有可交易的内容", tradePanel, @{
+                NSFontAttributeName: [UIFont systemFontOfSize:15.0],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.8 alpha:1.0]
+            });
+        } else {
+            CGRect tradeRows[XYCLTradeRows];
+            XYCLTradeRowCells(tradePanel, tradeRows);
+            CGFloat tradeIconCell = self.iconCell > 0.0 ? self.iconCell : 32.0;
+            NSDictionary *tradeNumAttrs = @{
+                NSFontAttributeName: [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.92 alpha:1.0]
+            };
+            NSMutableParagraphStyle *tradeNameStyle = [[NSMutableParagraphStyle alloc] init];
+            tradeNameStyle.lineBreakMode = NSLineBreakByTruncatingTail;
+            for (NSInteger rowIndex = 0; rowIndex < XYCLTradeRows; rowIndex++) {
+                NSInteger offerIndex = tradeCurrent * XYCLTradeRows + rowIndex;
+                if (offerIndex >= tradeTotal) break;
+                NSDictionary *offer = self.tradeEntries[offerIndex];
+                if (![offer isKindOfClass:[NSDictionary class]]) continue;
+                CGRect row = tradeRows[rowIndex];
+                UIBezierPath *rowPath = [UIBezierPath bezierPathWithRoundedRect:row cornerRadius:6.0];
+                [[UIColor colorWithWhite:0.16 alpha:0.9] setFill];
+                [rowPath fill];
+                [[UIColor colorWithWhite:1.0 alpha:0.22] setStroke];
+                rowPath.lineWidth = 1.0;
+                [rowPath stroke];
+                CGFloat iconSide = MIN(row.size.height - 10.0, 34.0);
+                if (iconSide < 16.0) iconSide = 16.0;
+                CGFloat x = CGRectGetMinX(row) + 8.0;
+                CGFloat midY = CGRectGetMidY(row);
+                NSDictionary *costA = [offer[@"costA"] isKindOfClass:[NSDictionary class]] ? offer[@"costA"] : nil;
+                NSDictionary *costB = [offer[@"costB"] isKindOfClass:[NSDictionary class]] ? offer[@"costB"] : nil;
+                NSDictionary *result = [offer[@"result"] isKindOfClass:[NSDictionary class]] ? offer[@"result"] : nil;
+                if (costA) {
+                    XYCLDrawItemEntry(costA, CGRectMake(x, midY - iconSide * 0.5, iconSide, iconSide), self.iconAtlas, self.iconIndex, tradeIconCell);
+                    x += iconSide + 2.0;
+                    NSString *costAText = [NSString stringWithFormat:@"×%ld", (long)[costA[@"count"] integerValue]];
+                    [costAText drawInRect:CGRectMake(x, midY - 9.0, 42.0, 18.0) withAttributes:tradeNumAttrs];
+                    x += 42.0;
+                }
+                if (costB) {
+                    [@"+" drawInRect:CGRectMake(x, midY - 9.0, 16.0, 18.0) withAttributes:tradeNumAttrs];
+                    x += 16.0;
+                    XYCLDrawItemEntry(costB, CGRectMake(x, midY - iconSide * 0.5, iconSide, iconSide), self.iconAtlas, self.iconIndex, tradeIconCell);
+                    x += iconSide + 2.0;
+                    NSString *costBText = [NSString stringWithFormat:@"×%ld", (long)[costB[@"count"] integerValue]];
+                    [costBText drawInRect:CGRectMake(x, midY - 9.0, 42.0, 18.0) withAttributes:tradeNumAttrs];
+                    x += 42.0;
+                }
+                [@"→" drawInRect:CGRectMake(x, midY - 9.0, 20.0, 18.0) withAttributes:tradeNumAttrs];
+                x += 22.0;
+                if (result) {
+                    XYCLDrawItemEntry(result, CGRectMake(x, midY - iconSide * 0.5, iconSide, iconSide), self.iconAtlas, self.iconIndex, tradeIconCell);
+                    x += iconSide + 6.0;
+                }
+                BOOL outOfStock = [offer[@"outOfStock"] isKindOfClass:[NSNumber class]] && [offer[@"outOfStock"] boolValue];
+                NSString *resultName = [result[@"name"] isKindOfClass:[NSString class]] ? result[@"name"] : @"?";
+                NSString *left = [NSString stringWithFormat:@"%@ ×%ld", resultName, (long)[result[@"count"] integerValue]];
+                NSString *line = outOfStock ? [left stringByAppendingString:@"（售罄）"] : left;
+                CGFloat rightLimit = CGRectGetMaxX(row) - 8.0;
+                if (rightLimit > x) {
+                    NSDictionary *tradeNameAttrs = @{
+                        NSFontAttributeName: [UIFont systemFontOfSize:13.0],
+                        NSForegroundColorAttributeName: outOfStock ? [UIColor colorWithWhite:0.55 alpha:1.0] : [UIColor colorWithWhite:0.95 alpha:1.0],
+                        NSParagraphStyleAttributeName: tradeNameStyle
+                    };
+                    [line drawInRect:CGRectMake(x, midY - 9.0, rightLimit - x, 18.0) withAttributes:tradeNameAttrs];
+                }
             }
         }
     }

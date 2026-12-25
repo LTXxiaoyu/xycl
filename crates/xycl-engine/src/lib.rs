@@ -77,6 +77,11 @@ struct Status {
     /// Number of unlocked recipe entries and a revision counter for on-demand recipe list fetches.
     recipe_count: usize,
     recipe_revision: u64,
+    /// Villager trade list summary: available, container id, offer count, revision.
+    trades_available: bool,
+    trade_container: i32,
+    trade_count: usize,
+    trade_revision: u64,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -136,6 +141,10 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     recipe_book: [(false, false); 4],
     recipe_count: 0,
     recipe_revision: 0,
+    trades_available: false,
+    trade_container: -1,
+    trade_count: 0,
+    trade_revision: 0,
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -357,6 +366,12 @@ static RECIPE_QUEUE: Mutex<Vec<RecipeAction>> = Mutex::new(Vec::new());
 /// 已解锁配方的 JSON 缓存；客户端配方版本变化时由游戏线程重建。
 static RECIPE_CACHE: Mutex<String> = Mutex::new(String::new());
 
+/// 商人交易操作请求：UI 线程写入交易序号，游戏线程发送 SelectTrade。
+static TRADE_QUEUE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// 当前村民交易列表的 JSON 缓存；客户端交易版本变化时由游戏线程重建。
+static TRADE_CACHE: Mutex<String> = Mutex::new(String::new());
+
 /// 请求关闭当前打开的服务器容器（UI 线程置位，游戏线程处理）。
 static CLOSE_SCREEN: AtomicBool = AtomicBool::new(false);
 
@@ -460,6 +475,56 @@ fn recipe_list_json(client: &GameClient) -> String {
         "revision": client.recipe_book_revision(),
         "total": recipes.len(),
         "recipes": recipes,
+    }).to_string()
+}
+
+/// Serialize the current villager trade list for the host UI.
+fn trade_list_json(client: &GameClient) -> String {
+    let Some(offers) = client.merchant_offers() else {
+        return serde_json::json!({
+            "revision": client.merchant_revision(),
+            "total": 0,
+            "container": -1,
+            "offers": [],
+        }).to_string();
+    };
+    let cost = |c: &xycl_game::trading::ItemCost| {
+        let identifier = client.item_name(c.item_id as u32).unwrap_or("minecraft:air");
+        serde_json::json!({
+            "id": identifier,
+            "name": friendly_item_name(identifier),
+            "count": c.count,
+        })
+    };
+    let list: Vec<serde_json::Value> = offers.offers.iter().map(|o| {
+        let result_id = o.result.item_id_name().unwrap_or("minecraft:air");
+        serde_json::json!({
+            "costA": cost(&o.cost_a),
+            "costB": o.cost_b.as_ref().map(&cost),
+            "result": {
+                "id": result_id,
+                "name": friendly_item_name(result_id),
+                "count": o.result.count,
+            },
+            "outOfStock": o.out_of_stock,
+            "uses": o.uses,
+            "maxUses": o.max_uses,
+            "xp": o.xp,
+            "demand": o.demand,
+            "specialPriceDiff": o.special_price_diff,
+            "priceMultiplier": o.price_multiplier,
+            "adjustedCostA": o.cost_a_with_discount(),
+        })
+    }).collect();
+    serde_json::json!({
+        "revision": client.merchant_revision(),
+        "total": list.len(),
+        "container": offers.container_id,
+        "level": offers.villager_level,
+        "villagerXp": offers.villager_xp,
+        "showProgress": offers.show_progress,
+        "canRestock": offers.can_restock,
+        "offers": list,
     }).to_string()
 }
 
@@ -784,6 +849,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_sky_bucket: i64 = i64::MIN;
     let mut last_hand_state: Option<(Option<u32>, Option<[u32; 2]>)> = None;
     let mut last_recipe_revision = u64::MAX;
+    let mut last_trade_revision = u64::MAX;
     let mut dead_since: Option<Instant> = None;
     let mut respawn_sent = false;
     let mut pack_paths: Vec<std::path::PathBuf> = Vec::new();
@@ -923,6 +989,14 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 }
             }
         }
+        if let Ok(mut queue) = TRADE_QUEUE.lock() {
+            for index in queue.drain(..) {
+                if !client.is_play() { continue; }
+                if let Err(e) = client.select_trade(index) {
+                    log_line(&format!("select trade failed: {e}"));
+                }
+            }
+        }
         if CLOSE_SCREEN.swap(false, Ordering::SeqCst) && client.open_container().is_some() {
             if let Err(e) = client.close_container() {
                 return Err(format!("关闭容器失败: {e}"));
@@ -999,6 +1073,15 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             let recipe_book = client.recipe_book();
             let recipe_revision = client.recipe_book_revision();
             let recipe_count = client.recipe_book_entries().len();
+            let trade_revision = client.merchant_revision();
+            let trades_available = client.merchant_offers().is_some();
+            let trade_container = client.merchant_offers().map(|m| m.container_id).unwrap_or(-1);
+            let trade_count = client.merchant_offers().map(|m| m.offers.len()).unwrap_or(0);
+            if trade_revision != last_trade_revision {
+                last_trade_revision = trade_revision;
+                let json = trade_list_json(&client);
+                if let Ok(mut cache) = TRADE_CACHE.lock() { *cache = json; }
+            }
             if recipe_revision != last_recipe_revision {
                 last_recipe_revision = recipe_revision;
                 let json = recipe_list_json(&client);
@@ -1055,6 +1138,10 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.recipe_book != recipe_book.categories { s.recipe_book = recipe_book.categories; }
                 if s.recipe_revision != recipe_revision { s.recipe_revision = recipe_revision; }
                 if s.recipe_count != recipe_count { s.recipe_count = recipe_count; }
+                if s.trades_available != trades_available { s.trades_available = trades_available; }
+                if s.trade_container != trade_container { s.trade_container = trade_container; }
+                if s.trade_count != trade_count { s.trade_count = trade_count; }
+                if s.trade_revision != trade_revision { s.trade_revision = trade_revision; }
             });
         }
         pending_dirty.extend(client.drain_dirty_chunks());
@@ -1126,11 +1213,30 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         }
         mining_was = want_mine;
         if want_place {
-            // Right-click on the targeted block face places blocks / uses items on blocks;
-            // fall back to right-clicking air when nothing is in reach.
-            match client.raycast(4.5) {
-                Some(hit) => { let _ = client.use_item_on(hit.pos, hit.face); }
-                None => { let _ = client.use_item(); }
+            // Right-click a targeted entity (villager trade, animal breeding) when it is
+            // closer than the targeted block; otherwise place/use against the block or air.
+            let eye = {
+                let p = client.position().unwrap_or([0.0, 0.0, 0.0]);
+                [p[0], p[1] + xycl_game::player::EYE_HEIGHT, p[2]]
+            };
+            let block_hit = client.raycast(4.5);
+            let block_distance = block_hit.map(|h| {
+                let dx = h.location[0] as f64 - eye[0];
+                let dy = h.location[1] as f64 - eye[1];
+                let dz = h.location[2] as f64 - eye[2];
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            });
+            let entity_hit = client.entity_target_with_distance(3.0);
+            if let Some((id, _)) = entity_hit.filter(|(_, d)| block_distance.is_none_or(|b| *d <= b)) {
+                let sneak = MOVE_INPUT.lock().ok().map(|m| m.2 & 2 != 0).unwrap_or(false);
+                if let Err(e) = client.interact_entity(id, 0, [0.0, 0.0, 0.0], sneak) {
+                    log_line(&format!("interact failed: {e}"));
+                }
+            } else {
+                match block_hit {
+                    Some(hit) => { let _ = client.use_item_on(hit.pos, hit.face); }
+                    None => { let _ = client.use_item(); }
+                }
             }
             status_with(|s| s.uses = client.uses());
         }
@@ -2055,6 +2161,8 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if let Ok(mut clicks) = CLICK_QUEUE.lock() { clicks.clear(); }
     if let Ok(mut queue) = RECIPE_QUEUE.lock() { queue.clear(); }
     if let Ok(mut cache) = RECIPE_CACHE.lock() { cache.clear(); }
+    if let Ok(mut queue) = TRADE_QUEUE.lock() { queue.clear(); }
+    if let Ok(mut cache) = TRADE_CACHE.lock() { cache.clear(); }
     CLOSE_SCREEN.store(false, Ordering::SeqCst);
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
@@ -2071,6 +2179,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.tab_players.clear(); s.sidebar = None;
         s.effects.clear(); s.cooldowns.clear();
         s.recipe_book = [(false, false); 4]; s.recipe_count = 0; s.recipe_revision = 0;
+        s.trades_available = false; s.trade_container = -1; s.trade_count = 0; s.trade_revision = 0;
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -2159,6 +2268,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (recipe_book, recipe_count, recipe_revision) = STATUS.lock().map(|s| (s.recipe_book, s.recipe_count, s.recipe_revision)).unwrap_or(([(false, false); 4], 0, 0));
     let recipe_open: Vec<bool> = recipe_book.iter().map(|(open, _)| *open).collect();
     let recipe_filtering: Vec<bool> = recipe_book.iter().map(|(_, filtering)| *filtering).collect();
+    let (trades_available, trade_container, trade_count, trade_revision) = STATUS.lock().map(|s| (s.trades_available, s.trade_container, s.trade_count, s.trade_revision)).unwrap_or((false, -1, 0, 0));
     let (tab_header, tab_footer, tab_players, sidebar) = STATUS.lock().map(|s| (s.tab_header.clone(), s.tab_footer.clone(), s.tab_players.clone(), s.sidebar.clone())).unwrap_or_default();
     let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency, color)| serde_json::json!({"name": name, "latency": latency, "color": color})).collect();
     let sidebar_json: Option<serde_json::Value> = sidebar.map(|(title, rows)| {
@@ -2213,6 +2323,12 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
             "filtering": recipe_filtering,
             "count": recipe_count,
             "revision": recipe_revision,
+        },
+        "trades": {
+            "available": trades_available,
+            "container": trade_container,
+            "count": trade_count,
+            "revision": trade_revision,
         },
     })
     .to_string())
@@ -2320,6 +2436,28 @@ pub extern "C" fn xycl_game_recipes() -> *mut c_char {
     let json = RECIPE_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
     if json.is_empty() {
         cstring(serde_json::json!({"revision": 0, "total": 0, "recipes": []}).to_string())
+    } else {
+        cstring(json)
+    }
+}
+
+/// 选择当前村民交易列表中的报价（0 起），由游戏线程发送 SelectTrade。
+#[no_mangle]
+pub extern "C" fn xycl_game_trade_select(offer_index: i32) {
+    if offer_index < 0 { return; }
+    if let Ok(mut queue) = TRADE_QUEUE.lock() {
+        if queue.len() < 16 {
+            queue.push(offer_index);
+        }
+    }
+}
+
+/// 当前村民交易列表 JSON（revision、level、villagerXp、canRestock 与 offers）；调用方用 xycl_game_free_string 释放。
+#[no_mangle]
+pub extern "C" fn xycl_game_trades() -> *mut c_char {
+    let json = TRADE_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
+    if json.is_empty() {
+        cstring(serde_json::json!({"revision": 0, "total": 0, "container": -1, "offers": []}).to_string())
     } else {
         cstring(json)
     }

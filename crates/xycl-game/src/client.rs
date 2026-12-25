@@ -417,6 +417,8 @@ pub struct GameClient {
     open_container: Option<OpenContainer>,
     /// Latest villager trade list from ClientboundMerchantOffersPacket.
     merchant_offers: Option<crate::trading::MerchantOffers>,
+    /// Incremented whenever the trade list (or the container it belongs to) changes.
+    merchant_revision: u64,
     tab: crate::tablist::TabList,
     scoreboard: crate::scoreboard::Scoreboard,
     /// Open sign editor from the server: (block position, front side).
@@ -871,6 +873,7 @@ impl GameClient {
             inventory_state_id: 0,
             open_container: None,
             merchant_offers: None,
+            merchant_revision: 0,
             tab: Default::default(),
             scoreboard: Default::default(),
             sign_editor: None,
@@ -1115,6 +1118,14 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     /// Menu currently opened by the server, if any.
     pub fn open_container(&self) -> Option<&OpenContainer> { self.open_container.as_ref() }
     pub fn merchant_offers(&self) -> Option<&crate::trading::MerchantOffers> { self.merchant_offers.as_ref() }
+    /// Revision counter for `merchant_offers`; changes when the offer list or its container changes.
+    pub fn merchant_revision(&self) -> u64 { self.merchant_revision }
+    fn set_merchant_offers(&mut self, offers: Option<crate::trading::MerchantOffers>) {
+        if self.merchant_offers != offers {
+            self.merchant_offers = offers;
+            self.merchant_revision = self.merchant_revision.wrapping_add(1);
+        }
+    }
     /// Raw container-0 (player inventory) slot for a normalized inventory slot.
     pub fn inventory_to_container_slot(inv_slot: i32) -> Option<i32> {
         match inv_slot {
@@ -1158,7 +1169,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         let Some(open) = self.open_container.take() else { return Ok(()); };
         sync_player_inventory_from_menu(&mut self.inventory, open.menu_type, &open.slots);
         // The server does not echo a close packet for a client-initiated close.
-        self.merchant_offers = None;
+        self.set_merchant_offers(None);
         self.cursor_item = ItemStack::default();
         let mut w = Writer::new();
         w.varint(open.id);
@@ -1432,6 +1443,11 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
 
     /// Nearest tracked entity hit by the crosshair ray within `reach` blocks.
     pub fn entity_target(&self, reach: f64) -> Option<i32> {
+        self.entity_target_with_distance(reach).map(|(id, _)| id)
+    }
+
+    /// Nearest tracked entity hit by the crosshair ray, with the ray distance.
+    pub fn entity_target_with_distance(&self, reach: f64) -> Option<(i32, f64)> {
         let pos = self.player.position;
         let origin = [pos[0], pos[1] + crate::player::EYE_HEIGHT, pos[2]];
         let yaw = (self.player.yaw as f64).to_radians();
@@ -1447,7 +1463,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 }
             }
         }
-        best.map(|(_, id)| id)
+        best.map(|(t, id)| (id, t))
     }
 
     /// Left click on an entity: ServerboundAttackPacket (VarInt id) plus a swing.
@@ -2659,7 +2675,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                     "merchant offers container={} offers={} level={} xp={} restock={}",
                     offers.container_id, offers.offers.len(), offers.villager_level, offers.villager_xp, offers.can_restock
                 ));
-                self.merchant_offers = Some(offers);
+                self.set_merchant_offers(Some(offers));
                 Ok(())
             }
             CB_PLAY_ADD_ENTITY => self.entities.add(r),
@@ -2799,7 +2815,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 let menu_type = r.read_varint()?;
                 let title = read_component(r)?;
                 self.log(&format!("open screen id={id} type={menu_type} title={title}"));
-                self.merchant_offers = None;
+                self.set_merchant_offers(None);
                 self.open_container = if id == 0 {
                     None
                 } else {
@@ -2810,7 +2826,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
             CB_PLAY_CONTAINER_CLOSE => {
                 let id = r.read_varint()?;
                 if self.merchant_offers.as_ref().map(|m| m.container_id) == Some(id) {
-                    self.merchant_offers = None;
+                    self.set_merchant_offers(None);
                 }
                 if self.open_container.as_ref().map(|c| c.id) == Some(id) {
                     if let Some(open) = &self.open_container {
