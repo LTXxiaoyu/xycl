@@ -33,6 +33,7 @@ extern void xycl_game_container_button(int32_t buttonId);
 extern void xycl_game_rename_item(const char *name);
 extern void xycl_game_beacon_effects(int32_t primary, int32_t secondary);
 extern char *xycl_game_beacon_choices(void);
+extern char *xycl_game_stonecutter_recipes(void);
 
 static const CGFloat kJoystickSize = 132.0;
 static const CGFloat kKnobSize = 56.0;
@@ -196,13 +197,14 @@ static CGRect XYCLCursorRect(CGRect panel) {
     return CGRectMake(CGRectGetMidX(panel) - 17.0, CGRectGetMinY(panel) - 42.0, 34.0, 34.0);
 }
 
-/// 带底部操作栏的站台类菜单（9 铁砧、10 信标、14 附魔台、18 讲台）。
+/// 带底部操作栏的站台类菜单（9 铁砧、10 信标、14 附魔台、18 讲台、25 切石机）。
 static NSArray<NSString *> *XYCLStationButtonTitles(NSInteger menuType) {
     switch (menuType) {
         case 9: return @[@"改名"];
         case 10: return @[@"效果"];
         case 14: return @[@"附魔1", @"附魔2", @"附魔3"];
         case 18: return @[@"上页", @"下页", @"取书"];
+        case 25: return @[@"配方"];
         default: return @[];
     }
 }
@@ -1186,6 +1188,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                 xycl_game_container_button((int32_t)i);
             } else if (menu == 18) {
                 xycl_game_container_button(i == 0 ? 1 : (i == 1 ? 2 : 3));
+            } else if (menu == 25) {
+                [self promptStonecutterRecipesAtPoint:p];
             }
             return;
         }
@@ -1248,6 +1252,55 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         NSString *name = [opt[@"name"] isKindOfClass:[NSString class]] ? opt[@"name"] : @"";
         [sheet addAction:[UIAlertAction actionWithTitle:XYCLBeaconEffectLabel(name) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             xycl_game_beacon_effects(primary, (int32_t)effectId);
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(p.x, p.y, 1.0, 1.0);
+    [controller presentViewController:sheet animated:YES completion:nil];
+}
+
+/// 切石机：列出按输入物品过滤后的配方，点选后以过滤后索引作为菜单按钮发送。
+- (void)promptStonecutterRecipesAtPoint:(CGPoint)p {
+    UIViewController *controller = [self hostController];
+    if (!controller || controller.presentedViewController) return;
+    NSArray *recipes = @[];
+    NSString *message = @"请先放入要切石的物品";
+    NSInteger selected = -1;
+    char *reply = xycl_game_stonecutter_recipes();
+    if (reply) {
+        NSData *data = [NSData dataWithBytes:reply length:strlen(reply)];
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+        xycl_game_free_string(reply);
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *root = parsed;
+            recipes = [root[@"recipes"] isKindOfClass:[NSArray class]] ? root[@"recipes"] : @[];
+            selected = [root[@"selected"] isKindOfClass:[NSNumber class]] ? [root[@"selected"] integerValue] : -1;
+            if (recipes.count > 0) {
+                NSString *name = [root[@"inputName"] isKindOfClass:[NSString class]] ? root[@"inputName"] : @"";
+                message = name.length > 0 ? [NSString stringWithFormat:@"输入：%@", name] : @"";
+            }
+        }
+    }
+    if (recipes.count == 0) {
+        UIAlertController *empty = [UIAlertController alertControllerWithTitle:@"切石配方" message:message preferredStyle:UIAlertControllerStyleAlert];
+        [empty addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+        [controller presentViewController:empty animated:YES completion:nil];
+        return;
+    }
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"切石配方" message:message preferredStyle:UIAlertControllerStyleActionSheet];
+    for (id item in recipes) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSNumber *buttonNumber = [item[@"button"] isKindOfClass:[NSNumber class]] ? item[@"button"] : nil;
+        NSDictionary *result = [item[@"result"] isKindOfClass:[NSDictionary class]] ? item[@"result"] : nil;
+        if (!buttonNumber || !result) continue;
+        NSString *name = [result[@"name"] isKindOfClass:[NSString class]] ? result[@"name"] : @"";
+        NSInteger count = [result[@"count"] isKindOfClass:[NSNumber class]] ? [result[@"count"] integerValue] : 1;
+        int32_t button = (int32_t)[buttonNumber intValue];
+        NSString *title = [NSString stringWithFormat:@"%@ ×%ld", name, (long)count];
+        if (button == selected) title = [@"✓ " stringByAppendingString:title];
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            xycl_game_container_button(button);
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];

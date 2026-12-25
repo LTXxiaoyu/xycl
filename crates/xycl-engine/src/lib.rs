@@ -951,6 +951,10 @@ static COMMAND_QUEUE: Mutex<Option<String>> = Mutex::new(None);
 /// JSON cache for the latest command suggestions; rebuilt when the client revision changes.
 static COMMAND_CACHE: Mutex<String> = Mutex::new(String::new());
 
+/// JSON cache for the open stonecutter menu (filtered recipe list); rebuilt when the
+/// screen, input item, selected recipe or recipe tables change.
+static STONECUTTER_CACHE: Mutex<String> = Mutex::new(String::new());
+
 /// Transaction id for ServerboundCommandSuggestionPacket.
 static COMMAND_REQUEST_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 
@@ -1059,6 +1063,61 @@ fn recipe_list_json(client: &GameClient) -> String {
         "revision": client.recipe_book_revision(),
         "total": recipes.len(),
         "recipes": recipes,
+    }).to_string()
+}
+
+/// Filter stonecutter entries by the input item, preserving wire order; the
+/// "button" index is the index into the filtered list expected by StonecutterMenu.
+fn stonecutter_recipes_json(
+    entries: &[xycl_game::recipe::SingleInputEntry],
+    item_id: Option<i32>,
+    item_name: &dyn Fn(i32) -> Option<String>,
+    in_tag: &dyn Fn(&str, i32) -> bool,
+) -> Vec<serde_json::Value> {
+    use xycl_game::recipe::ItemHolderSet;
+    let mut recipes: Vec<serde_json::Value> = Vec::new();
+    if let Some(id) = item_id {
+        for entry in entries {
+            let accepts = match &entry.input {
+                ItemHolderSet::Tag(tag) => in_tag(tag, id),
+                ItemHolderSet::Ids(ids) => ids.contains(&id),
+            };
+            if !accepts { continue; }
+            let Some((result_id, count)) = recipe_slot_item(&entry.result) else { continue };
+            let identifier = item_name(result_id).unwrap_or_else(|| "minecraft:air".to_string());
+            let button = recipes.len();
+            recipes.push(serde_json::json!({
+                "button": button,
+                "result": { "id": identifier, "name": friendly_item_name(&identifier), "count": count },
+            }));
+        }
+    }
+    recipes
+}
+
+/// Serialize the selectable recipes of the open stonecutter menu (menu type 25).
+/// Only recipes accepting the item in input slot 0 are listed, in wire order; the
+/// "button" index matches the index the server's StonecutterMenu expects.
+fn stonecutter_list_json(client: &GameClient) -> String {
+    let Some(open) = client.open_container().filter(|c| c.menu_type == 25) else {
+        return serde_json::json!({
+            "container": -1, "menu": 25, "input": "", "inputName": "",
+            "selected": -1, "revision": client.stonecutter_revision(), "recipes": [],
+        }).to_string();
+    };
+    let item_id = open.slots.first().filter(|s| !s.is_empty()).map(|s| s.item_id);
+    let input_id = item_id.and_then(|id| client.item_name(id as u32)).unwrap_or("").to_string();
+    let selected = open.properties.get(&0).copied().unwrap_or(-1);
+    let recipes = stonecutter_recipes_json(
+        client.stonecutter_recipes(),
+        item_id,
+        &|id| client.item_name(id as u32).map(str::to_string),
+        &|tag, id| client.contains_in_tag("minecraft:item", tag, id),
+    );
+    serde_json::json!({
+        "container": open.id, "menu": open.menu_type, "input": input_id,
+        "inputName": friendly_item_name(&input_id), "selected": selected,
+        "revision": client.stonecutter_revision(), "recipes": recipes,
     }).to_string()
 }
 
@@ -1628,6 +1687,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_dialog_revision = u64::MAX;
     let mut last_command_revision = u64::MAX;
     let mut last_command_request: Option<(Instant, String)> = None;
+    let mut last_stonecutter_key: Option<(i32, i32, i32, i16, u64)> = None;
     let mut advancement_count = 0usize;
     let mut advancement_completed = 0usize;
     let mut dead_since: Option<Instant> = None;
@@ -1952,6 +2012,15 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 last_recipe_revision = recipe_revision;
                 let json = recipe_list_json(&client);
                 if let Ok(mut cache) = RECIPE_CACHE.lock() { *cache = json; }
+            }
+            let stonecutter_key = client.open_container().filter(|c| c.menu_type == 25).map(|c| {
+                let input = c.slots.first().filter(|s| !s.is_empty()).map(|s| s.item_id).unwrap_or(0);
+                (c.id, c.menu_type, input, c.properties.get(&0).copied().unwrap_or(-1), client.stonecutter_revision())
+            });
+            if stonecutter_key != last_stonecutter_key {
+                last_stonecutter_key = stonecutter_key;
+                let json = stonecutter_list_json(&client);
+                if let Ok(mut cache) = STONECUTTER_CACHE.lock() { *cache = json; }
             }
             let advancement_revision = client.advancement_revision();
             if advancement_revision != last_advancement_revision {
@@ -3207,6 +3276,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if let Ok(mut queue) = CONTAINER_QUEUE.lock() { queue.clear(); }
     if let Ok(mut queue) = RECIPE_QUEUE.lock() { queue.clear(); }
     if let Ok(mut cache) = RECIPE_CACHE.lock() { cache.clear(); }
+    if let Ok(mut cache) = STONECUTTER_CACHE.lock() { cache.clear(); }
     if let Ok(mut queue) = TRADE_QUEUE.lock() { queue.clear(); }
     if let Ok(mut cache) = TRADE_CACHE.lock() { cache.clear(); }
     if let Ok(mut queue) = ADVANCEMENT_QUEUE.lock() { queue.clear(); }
@@ -3592,6 +3662,21 @@ pub extern "C" fn xycl_game_dialog() -> *mut c_char {
     let json = DIALOG_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
     if json.is_empty() {
         cstring(serde_json::json!({ "visible": false, "revision": 0 }).to_string())
+    } else {
+        cstring(json)
+    }
+}
+
+/// 当前切石机菜单的可选配方 JSON（按输入物品过滤，button 为服务器菜单按钮索引）；
+/// 调用方用 xycl_game_free_string 释放。未打开切石机时返回 container=-1、recipes=[]。
+#[no_mangle]
+pub extern "C" fn xycl_game_stonecutter_recipes() -> *mut c_char {
+    let json = STONECUTTER_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
+    if json.is_empty() {
+        cstring(serde_json::json!({
+            "container": -1, "menu": 25, "input": "", "inputName": "",
+            "selected": -1, "revision": 0, "recipes": [],
+        }).to_string())
     } else {
         cstring(json)
     }
@@ -4213,5 +4298,33 @@ mod tests {
         assert!(names.contains(&"minecraft:speed"));
         assert!(!names.contains(&"minecraft:regeneration"));
         assert_eq!(value["secondary"][0]["name"], "minecraft:regeneration");
+    }
+
+    #[test]
+    fn stonecutter_list_filters_by_input_and_renumbers_buttons() {
+        use xycl_game::recipe::{ItemHolderSet, SingleInputEntry, SlotDisplay};
+        let entries = vec![
+            SingleInputEntry { input: ItemHolderSet::Tag("minecraft:stone_tool_materials".into()), result: SlotDisplay::ItemStack { item_id: 1, count: 2 } },
+            SingleInputEntry { input: ItemHolderSet::Ids(vec![3]), result: SlotDisplay::Item(5) },
+            SingleInputEntry { input: ItemHolderSet::Ids(vec![4]), result: SlotDisplay::Item(6) },
+            SingleInputEntry { input: ItemHolderSet::Ids(vec![3]), result: SlotDisplay::Item(7) },
+        ];
+        let name = |id: i32| match id {
+            1 => Some("minecraft:stone_slab".to_string()),
+            5 => Some("minecraft:stone_stairs".to_string()),
+            7 => Some("minecraft:stone_bricks".to_string()),
+            _ => None,
+        };
+        let in_tag = |tag: &str, id: i32| tag == "minecraft:stone_tool_materials" && id == 3;
+        let recipes = stonecutter_recipes_json(&entries, Some(3), &name, &in_tag);
+        assert_eq!(recipes.len(), 3);
+        assert_eq!(recipes[0]["button"], 0);
+        assert_eq!(recipes[0]["result"]["name"], "stone slab");
+        assert_eq!(recipes[0]["result"]["count"], 2);
+        assert_eq!(recipes[1]["button"], 1);
+        assert_eq!(recipes[1]["result"]["name"], "stone stairs");
+        assert_eq!(recipes[2]["button"], 2);
+        assert_eq!(recipes[2]["result"]["id"], "minecraft:stone_bricks");
+        assert!(stonecutter_recipes_json(&entries, None, &name, &in_tag).is_empty());
     }
 }

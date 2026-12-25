@@ -522,6 +522,8 @@ pub struct GameClient {
     recipe_property_sets: std::collections::HashMap<String, Vec<i32>>,
     /// UPDATE_RECIPES: stonecutter selectable single-input entries.
     stonecutter_recipes: Vec<crate::recipe::SingleInputEntry>,
+    /// Incremented whenever UPDATE_RECIPES replaces the recipe tables.
+    stonecutter_revision: u64,
     /// RECIPE_BOOK_ADD: recipe display id -> entry (flags + display).
     recipe_book_entries: std::collections::HashMap<i32, crate::recipe::RecipeBookEntry>,
     /// Incremented whenever the unlocked recipe entry set changes (used by the UI to refresh).
@@ -1000,6 +1002,7 @@ impl GameClient {
             recipe_book: RecipeBookSettings::default(),
             recipe_property_sets: std::collections::HashMap::new(),
             stonecutter_recipes: Vec::new(),
+            stonecutter_revision: 0,
         recipe_book_entries: std::collections::HashMap::new(),
         recipe_book_revision: 0,
         ghost_recipe: None,
@@ -1160,6 +1163,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn stonecutter_recipes(&self) -> &[crate::recipe::SingleInputEntry] {
         &self.stonecutter_recipes
     }
+    pub fn stonecutter_revision(&self) -> u64 { self.stonecutter_revision }
     pub fn recipe_book_entries(&self) -> &std::collections::HashMap<i32, crate::recipe::RecipeBookEntry> {
         &self.recipe_book_entries
     }
@@ -3467,6 +3471,7 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 let cutter_count = update.stonecutter_recipes.len();
                 self.recipe_property_sets = update.item_sets.into_iter().collect();
                 self.stonecutter_recipes = update.stonecutter_recipes;
+                self.stonecutter_revision = self.stonecutter_revision.wrapping_add(1);
                 self.log(&format!("recipes updated property sets={set_count} stonecutter={cutter_count}"));
                 Ok(())
             }
