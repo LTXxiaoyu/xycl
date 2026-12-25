@@ -284,6 +284,9 @@ pub struct OpenContainer {
     pub title: String,
     pub slots: Vec<ItemStack>,
     pub state_id: i32,
+    /// Container property values from ClientboundContainerSetData (for example
+    /// beacon levels/primary/secondary or lectern page). Cleared when the menu closes.
+    pub properties: std::collections::HashMap<i16, i16>,
 }
 
 /// One boss bar as sent by ClientboundBossEventPacket.
@@ -3085,7 +3088,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 self.open_container = if id == 0 {
                     None
                 } else {
-                    Some(OpenContainer { id, menu_type, title, slots: Vec::new(), state_id: 0 })
+                    Some(OpenContainer { id, menu_type, title, slots: Vec::new(), state_id: 0, properties: std::collections::HashMap::new() })
                 };
                 Ok(())
             }
@@ -3104,9 +3107,14 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 Ok(())
             }
             CB_PLAY_CONTAINER_SET_DATA => {
-                let _container = r.read_varint()?;
-                let _id = r.read_i16()?;
-                let _value = r.read_i16()?;
+                let container = r.read_varint()?;
+                let id = r.read_i16()?;
+                let value = r.read_i16()?;
+                if let Some(open) = self.open_container.as_mut() {
+                    if open.id == container {
+                        open.properties.insert(id, value);
+                    }
+                }
                 Ok(())
             }
             CB_PLAY_SET_CURSOR_ITEM => match read_item_stack(r) {
@@ -3296,7 +3304,7 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
             CB_PLAY_MOUNT_SCREEN_OPEN => {
                 let (id, columns, entity) = decode_mount_open(r)?;
                 self.log(&format!("mount screen id={id} columns={columns} entity={entity}"));
-                self.open_container = Some(OpenContainer { id, menu_type: -1, title: "骑乘".to_string(), slots: Vec::new(), state_id: 0 });
+                self.open_container = Some(OpenContainer { id, menu_type: -1, title: "骑乘".to_string(), slots: Vec::new(), state_id: 0, properties: std::collections::HashMap::new() });
                 Ok(())
             }
             CB_PLAY_DEBUG_SAMPLE => {

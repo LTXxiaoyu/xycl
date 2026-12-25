@@ -2070,7 +2070,10 @@ fn run_local_loop(
         .collect();
     let mob_count = if java_save.is_some() { 0 } else { 14 };
     let mut local_mobs = xycl_game::mobs::LocalMobs::spawn(spawn, &mob_kinds, mob_count, 0x5EED_1234_ABCD_9876);
-    let zombie_kind = xycl_game::builtin::entity_type_id("minecraft:zombie").map(|id| id as i32);
+    let hostile_kinds: Vec<i32> = xycl_game::mobs::HOSTILE_IDS
+        .iter()
+        .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
+        .collect();
     let mut local_health = 20.0f32;
     let mut player_dead = false;
     let mut respawn_at: Option<Instant> = None;
@@ -2121,11 +2124,9 @@ fn run_local_loop(
             let time_of_day = day_time.rem_euclid(24000.0) as i32;
             let has_hostile = local_mobs.entities.values().any(|e| xycl_game::mobs::is_hostile_kind(e.kind));
             if (13000..23000).contains(&time_of_day) {
-                if !has_hostile {
-                    if let Some(zid) = zombie_kind {
-                        let mut night = xycl_game::mobs::LocalMobs::spawn_hostile(player.position, &[zid], 4, 0x5EED_0000 + time_of_day as u64);
-                        local_mobs.entities.extend(night.entities.drain());
-                    }
+                if !has_hostile && !hostile_kinds.is_empty() {
+                    let mut night = xycl_game::mobs::LocalMobs::spawn_hostile(player.position, &hostile_kinds, 4, 0x5EED_0000 + time_of_day as u64);
+                    local_mobs.entities.extend(night.entities.drain());
                 }
             } else if time_of_day < 12000 && has_hostile {
                 local_mobs.entities.retain(|_, e| !xycl_game::mobs::is_hostile_kind(e.kind));
@@ -2318,13 +2319,35 @@ fn run_local_loop(
                     let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
                     let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
                     let (drop, event) = match short {
-                        "cow" => ("minecraft:beef", "minecraft:entity.cow.death"),
-                        "sheep" => ("minecraft:white_wool", "minecraft:entity.sheep.death"),
-                        "chicken" => ("minecraft:chicken", "minecraft:entity.chicken.death"),
-                        _ => ("minecraft:porkchop", "minecraft:entity.pig.death"),
+                        "cow" => (Some("minecraft:beef"), "minecraft:entity.cow.death"),
+                        "sheep" => (Some("minecraft:white_wool"), "minecraft:entity.sheep.death"),
+                        "chicken" => (Some("minecraft:chicken"), "minecraft:entity.chicken.death"),
+                        "pig" => (Some("minecraft:porkchop"), "minecraft:entity.pig.death"),
+                        "rabbit" => (Some("minecraft:rabbit"), "minecraft:entity.rabbit.death"),
+                        "horse" => (Some("minecraft:leather"), "minecraft:entity.horse.death"),
+                        "donkey" => (Some("minecraft:leather"), "minecraft:entity.donkey.death"),
+                        "mule" => (Some("minecraft:leather"), "minecraft:entity.mule.death"),
+                        "llama" | "trader_llama" => (Some("minecraft:leather"), "minecraft:entity.llama.death"),
+                        "camel" => (Some("minecraft:leather"), "minecraft:entity.camel.death"),
+                        "parrot" => (Some("minecraft:feather"), "minecraft:entity.parrot.death"),
+                        "panda" => (Some("minecraft:bamboo"), "minecraft:entity.panda.death"),
+                        "polar_bear" => (Some("minecraft:cod"), "minecraft:entity.polar_bear.death"),
+                        "cat" | "ocelot" => (None, "minecraft:entity.cat.death"),
+                        "wolf" => (None, "minecraft:entity.wolf.death"),
+                        "fox" => (None, "minecraft:entity.fox.death"),
+                        "goat" => (None, "minecraft:entity.goat.death"),
+                        "zombie" => (Some("minecraft:rotten_flesh"), "minecraft:entity.zombie.death"),
+                        "husk" => (Some("minecraft:rotten_flesh"), "minecraft:entity.husk.death"),
+                        "drowned" => (Some("minecraft:rotten_flesh"), "minecraft:entity.drowned.death"),
+                        "skeleton" => (Some("minecraft:bone"), "minecraft:entity.skeleton.death"),
+                        "spider" => (Some("minecraft:string"), "minecraft:entity.spider.death"),
+                        "creeper" => (Some("minecraft:gunpowder"), "minecraft:entity.creeper.death"),
+                        _ => (Some("minecraft:porkchop"), "minecraft:entity.pig.death"),
                     };
-                    if let Some(state) = table.find_state(drop, &[]) {
-                        inventory.add(drop, state, 1);
+                    if let Some(drop) = drop {
+                        if let Some(state) = table.find_state(drop, &[]) {
+                            inventory.add(drop, state, 1);
+                        }
                     }
                     let listener = [eye[0], eye[1], eye[2]];
                     play_local_sound(&mut sound_registry, event, [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);

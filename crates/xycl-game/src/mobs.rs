@@ -4,8 +4,32 @@ use crate::local::{height_at, SEA_LEVEL};
 use crate::world::World;
 use std::collections::HashMap;
 
-pub const MOB_IDS: &[&str] = &["minecraft:pig", "minecraft:cow", "minecraft:sheep", "minecraft:chicken"];
-pub const HOSTILE_IDS: &[&str] = &["minecraft:zombie"];
+pub const MOB_IDS: &[&str] = &[
+    "minecraft:pig",
+    "minecraft:cow",
+    "minecraft:sheep",
+    "minecraft:chicken",
+    "minecraft:rabbit",
+    "minecraft:horse",
+    "minecraft:donkey",
+    "minecraft:fox",
+    "minecraft:wolf",
+    "minecraft:cat",
+    "minecraft:parrot",
+    "minecraft:llama",
+    "minecraft:goat",
+    "minecraft:panda",
+    "minecraft:polar_bear",
+];
+/// Hostile mob kinds spawned after dusk in single-player worlds.
+pub const HOSTILE_IDS: &[&str] = &[
+    "minecraft:zombie",
+    "minecraft:skeleton",
+    "minecraft:spider",
+    "minecraft:husk",
+    "minecraft:drowned",
+    "minecraft:creeper",
+];
 
 /// True for locally simulated mob kinds that chase and hit the player at night.
 pub fn is_hostile_kind(kind: i32) -> bool {
@@ -215,6 +239,18 @@ mod tests {
             assert!((m.pos[0] - spawn[0]).abs() <= 40.0 && (m.pos[2] - spawn[2]).abs() <= 40.0);
             let h = height_at(m.pos[0].floor() as i32, m.pos[2].floor() as i32);
             assert!((m.pos[1] - (h as f64 + 1.0)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn spawn_lists_resolve_to_entity_type_ids() {
+        for name in MOB_IDS.iter().chain(HOSTILE_IDS.iter()) {
+            let id = crate::builtin::entity_type_id(name).unwrap_or_else(|| panic!("missing entity type {name}"));
+            if HOSTILE_IDS.contains(name) {
+                assert!(is_hostile_kind(id as i32), "{name} should be hostile");
+            } else {
+                assert!(!is_hostile_kind(id as i32), "{name} should not be hostile");
+            }
         }
     }
 }
