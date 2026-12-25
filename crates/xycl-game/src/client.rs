@@ -191,6 +191,10 @@ const CB_PLAY_TEST_INSTANCE_BLOCK_STATUS: i32 = 130;
 const CB_PLAY_CUSTOM_REPORT_DETAILS: i32 = 140;
 const CB_PLAY_CLEAR_DIALOG: i32 = 143;
 const CB_PLAY_BLOCK_ENTITY_DATA: i32 = 7;
+const CB_PLAY_AWARD_STATS: i32 = 4;
+const CB_PLAY_COMMANDS: i32 = 17;
+const CB_PLAY_MAP_ITEM_DATA: i32 = 53;
+const CB_PLAY_SHOW_DIALOG: i32 = 144;
 const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
 const SB_PLAY_ATTACK: i32 = 1;
 const SB_PLAY_SET_CARRIED_ITEM: i32 = 54;
@@ -439,6 +443,8 @@ pub struct GameClient {
     dialog_visible: bool,
     /// Last command suggestions response from the server.
     command_suggestions: Option<CommandSuggestions>,
+    /// Command tree from COMMANDS (server-side Brigadier nodes).
+    command_tree: Option<crate::commands::CommandTree>,
     /// Registry identifier -> tag identifier -> registry ids (UPDATE_TAGS).
     tags: std::collections::HashMap<String, std::collections::HashMap<String, Vec<i32>>>,
     /// Recipe book UI state for crafting/furnace/blast furnace/smoker (open, filtering).
@@ -451,6 +457,12 @@ pub struct GameClient {
     recipe_book_entries: std::collections::HashMap<i32, crate::recipe::RecipeBookEntry>,
     /// PLACE_GHOST_RECIPE: container id and display to preview.
     ghost_recipe: Option<crate::recipe::PlaceGhostRecipe>,
+    /// AWARD_STATS: (stat type id, value id) -> counter value.
+    stats: std::collections::HashMap<(i32, i32), i32>,
+    /// MAP_ITEM_DATA: tracked filled maps by map id.
+    maps: std::collections::HashMap<i32, crate::map::TrackedMap>,
+    /// SHOW_DIALOG: the dialog currently shown, if any.
+    dialog: Option<crate::dialog::DialogRef>,
 }
 
 /// RecipeBookSettings packet: (open, filtering) for crafting, furnace, blast furnace and smoker.
@@ -844,12 +856,16 @@ impl GameClient {
             custom_report_details: std::collections::HashMap::new(),
             dialog_visible: false,
             command_suggestions: None,
+            command_tree: None,
             tags: std::collections::HashMap::new(),
             recipe_book: RecipeBookSettings::default(),
             recipe_property_sets: std::collections::HashMap::new(),
             stonecutter_recipes: Vec::new(),
             recipe_book_entries: std::collections::HashMap::new(),
             ghost_recipe: None,
+            stats: std::collections::HashMap::new(),
+            maps: std::collections::HashMap::new(),
+            dialog: None,
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -983,6 +999,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn custom_report_details(&self) -> &std::collections::HashMap<String, String> { &self.custom_report_details }
     pub fn dialog_visible(&self) -> bool { self.dialog_visible }
     pub fn command_suggestions(&self) -> Option<&CommandSuggestions> { self.command_suggestions.as_ref() }
+    pub fn command_tree(&self) -> Option<&crate::commands::CommandTree> { self.command_tree.as_ref() }
     pub fn tag_ids(&self, registry: &str, tag: &str) -> Option<&[i32]> {
         self.tags.get(registry).and_then(|tags| tags.get(tag)).map(|ids| ids.as_slice())
     }
@@ -1000,6 +1017,13 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         &self.recipe_book_entries
     }
     pub fn ghost_recipe(&self) -> Option<&crate::recipe::PlaceGhostRecipe> { self.ghost_recipe.as_ref() }
+    pub fn stats(&self) -> &std::collections::HashMap<(i32, i32), i32> { &self.stats }
+    pub fn stat_value(&self, stat_type: i32, value_id: i32) -> Option<i32> {
+        self.stats.get(&(stat_type, value_id)).copied()
+    }
+    pub fn maps(&self) -> &std::collections::HashMap<i32, crate::map::TrackedMap> { &self.maps }
+    pub fn map(&self, map_id: i32) -> Option<&crate::map::TrackedMap> { self.maps.get(&map_id) }
+    pub fn dialog(&self) -> Option<&crate::dialog::DialogRef> { self.dialog.as_ref() }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -2768,6 +2792,14 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 self.command_suggestions = Some(decode_command_suggestions(r)?);
                 Ok(())
             }
+            CB_PLAY_COMMANDS => {
+                let tree = crate::commands::decode_commands(r)?;
+                let nodes = tree.nodes.len();
+                let root = tree.root;
+                self.command_tree = Some(tree);
+                self.log(&format!("command tree nodes={nodes} root={root}"));
+                Ok(())
+            }
             CB_PLAY_RECIPE_BOOK_SETTINGS => {
                 let mut categories = [(false, false); 4];
                 for slot in categories.iter_mut() {
@@ -2804,6 +2836,27 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
             }
             CB_PLAY_CLEAR_DIALOG => {
                 self.dialog_visible = false;
+                self.dialog = None;
+                Ok(())
+            }
+            CB_PLAY_AWARD_STATS => {
+                let entries = crate::stats::decode_award_stats(r)?;
+                let count = entries.len();
+                for entry in entries {
+                    self.stats.insert((entry.stat_type, entry.value_id), entry.value);
+                }
+                self.log(&format!("award stats entries={count} total={}", self.stats.len()));
+                Ok(())
+            }
+            CB_PLAY_MAP_ITEM_DATA => {
+                let data = crate::map::decode_map_item_data(r)?;
+                let map_id = data.map_id;
+                self.maps.entry(map_id).or_default().apply(&data);
+                Ok(())
+            }
+            CB_PLAY_SHOW_DIALOG => {
+                self.dialog = Some(crate::dialog::decode_show_dialog(r)?);
+                self.dialog_visible = true;
                 Ok(())
             }
             other => { self.log(&format!("ignoring play packet id {other} ({} bytes)", r.remaining())); Ok(()) }
