@@ -93,7 +93,7 @@ static const CGFloat kJoyRadius = 46.0;
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout;
 @end
 
-static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOOL local, CGRect bounds, UIEdgeInsets safe) {
+static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOOL local, NSInteger craft, CGRect bounds, UIEdgeInsets safe) {
     NSMutableArray<NSNumber *> *order = [NSMutableArray array];
     if (server) {
         NSInteger containerSlots = count - 36;
@@ -107,6 +107,15 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         }
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = containerSlots; s < count; s++) [order addObject:@(s)];
+    } else if (local && craft == 3) {
+        // 本地 3x3 合成台：槽 0 结果、槽 1..=9 输入格，背包映射到屏幕槽 10..=45
+        [order addObjectsFromArray:@[@0, @(-1), @1, @2, @3, @(-1), @(-1), @(-1), @(-1)]];
+        [order addObjectsFromArray:@[@(-1), @(-1), @(-1), @4, @5, @6, @(-1), @(-1), @(-1)]];
+        [order addObjectsFromArray:@[@(-1), @(-1), @(-1), @7, @8, @9, @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 10; s <= 36; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 37; s <= 45; s++) [order addObject:@(s)];
     } else if (local) {
         // 本地背包：2x2 合成（槽 0 结果、槽 1..=4 输入格）放在最上方
         [order addObjectsFromArray:@[@0, @(-1), @1, @2, @(-1), @(-1), @(-1), @(-1), @(-1)]];
@@ -455,6 +464,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, copy) NSDictionary *containerScreen;
 @property (nonatomic, assign) NSInteger containerMode;
 @property (nonatomic, assign) BOOL showInventory;
+@property (nonatomic, assign) NSInteger containerCraft;
 @property (nonatomic, assign) BOOL signPrompting;
 @property (nonatomic, strong) UIView *bagButton;
 @property (nonatomic, strong) UIView *exitButton;
@@ -610,6 +620,10 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         }
     }
     if (newId != 0) self.showInventory = NO;
+    NSInteger craft = screen ? [screen[@"craft"] integerValue] : 0;
+    if (craft == 3 && self.containerCraft != 3) self.showInventory = YES;
+    if (craft != 3 && self.containerCraft == 3) self.showInventory = NO;
+    self.containerCraft = craft;
     self.containerScreen = screen;
     self.hud.menuScreen = screen;
     self.hud.inventoryOpen = self.showInventory;
@@ -2175,7 +2189,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     NSInteger count = [screen[@"count"] integerValue];
     BOOL server = [screen[@"id"] integerValue] != 0;
     BOOL local = [screen[@"local"] boolValue];
-    return XYCLSlotLayout(count, server, local, bounds, safe);
+    NSInteger craft = screen[@"craft"] ? [screen[@"craft"] integerValue] : 0;
+    return XYCLSlotLayout(count, server, local, craft, bounds, safe);
 }
 
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout {

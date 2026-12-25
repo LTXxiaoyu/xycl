@@ -117,6 +117,8 @@ struct ContainerScreen {
     properties: Vec<(i16, i16)>,
     /// True for the single-player inventory screen (which also hosts the 2x2 crafting grid).
     local: bool,
+    /// Width of the local crafting grid (3 while a crafting table is open, 2 for the inventory, 0 for server screens).
+    craft_width: i32,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -248,6 +250,8 @@ struct LocalStack {
 struct LocalInventory {
     slots: Vec<Option<LocalStack>>,
     cursor: Option<LocalStack>,
+    /// 打开的 3x3 合成台：槽 0 结果、1..=9 输入格（背包仍使用 slots 9..=44）。
+    table: Option<Vec<Option<LocalStack>>>,
 }
 
 impl LocalInventory {
@@ -256,7 +260,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64 });
         }
-        Self { slots, cursor: None }
+        Self { slots, cursor: None, table: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -306,20 +310,25 @@ impl LocalInventory {
 
     /// mode 0：光标与指定槽位的拿放/交换/合并。
     fn click_stack(&mut self, idx: usize) {
-        let cur = self.cursor.take();
-        match (cur, self.slots[idx].take()) {
-            (None, Some(s)) => self.cursor = Some(s),
-            (Some(c), None) => self.slots[idx] = Some(c),
+        Self::stack_click(&mut self.cursor, &mut self.slots[idx]);
+    }
+
+    /// 光标与单个槽位的拿放/交换/合并。
+    fn stack_click(cur: &mut Option<LocalStack>, cell: &mut Option<LocalStack>) {
+        let held = cur.take();
+        match (held, cell.take()) {
+            (None, Some(s)) => *cur = Some(s),
+            (Some(c), None) => *cell = Some(c),
             (Some(mut c), Some(mut s)) => {
                 if c.item == s.item && c.state == s.state {
                     let moved = (64 - s.count).min(c.count);
                     s.count += moved;
                     c.count -= moved;
-                    self.slots[idx] = Some(s);
-                    if c.count > 0 { self.cursor = Some(c); }
+                    *cell = Some(s);
+                    if c.count > 0 { *cur = Some(c); }
                 } else {
-                    self.cursor = Some(s);
-                    self.slots[idx] = Some(c);
+                    *cur = Some(s);
+                    *cell = Some(c);
                 }
             }
             (None, None) => {}
@@ -425,6 +434,116 @@ impl LocalInventory {
         self.recompute_craft(recipes, state_of);
     }
 
+    fn table_open(&self) -> bool { self.table.is_some() }
+
+    /// 打开 3x3 合成台（先退回 2x2 合成格里的物品）。
+    fn open_table(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.table.is_some() { return; }
+        self.return_craft(recipes, state_of);
+        self.table = Some(vec![None; 10]);
+        self.recompute_table(recipes, state_of);
+    }
+
+    fn table_grid(table: &[Option<LocalStack>]) -> Vec<Option<String>> {
+        (1..=9).map(|i| table[i].as_ref().map(|s| s.item.clone())).collect()
+    }
+
+    fn table_result(table: &[Option<LocalStack>], recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) -> Option<LocalStack> {
+        recipes.match_grid(&Self::table_grid(table), 3, 3)
+            .map(|(item, count)| LocalStack { state: state_of(&item), item, count })
+    }
+
+    /// 按 3x3 输入格重算合成台结果（槽 0）。
+    fn recompute_table(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut table) = self.table.take() else { return; };
+        table[0] = Self::table_result(&table, recipes, state_of);
+        self.table = Some(table);
+    }
+
+    /// 3x3 合成台点击：0 结果、1..=9 输入格、10..=45 映射到背包 9..=44。
+    fn click_table(&mut self, slot: i32, mode: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if (10..=45).contains(&slot) {
+            self.click(slot - 1, mode);
+            return;
+        }
+        if !(0..=9).contains(&slot) { return; }
+        let Some(mut table) = self.table.take() else { return; };
+        if slot == 0 {
+            match mode {
+                0 => {
+                    if let Some(result) = table[0].clone() {
+                        let take = match &mut self.cursor {
+                            None => { self.cursor = Some(result.clone()); true }
+                            Some(c) => {
+                                if c.item == result.item && c.state == result.state && c.count + result.count <= 64 {
+                                    c.count += result.count;
+                                    true
+                                } else { false }
+                            }
+                        };
+                        if take {
+                            for cell in table.iter_mut().skip(1) {
+                                if let Some(s) = cell {
+                                    s.count -= 1;
+                                    if s.count <= 0 { *cell = None; }
+                                }
+                            }
+                        }
+                    }
+                }
+                1 => loop {
+                    let Some(result) = table[0].clone() else { break; };
+                    if !self.can_fit(&result.item, result.state, result.count) { break; }
+                    self.add(&result.item, result.state, result.count);
+                    for cell in table.iter_mut().skip(1) {
+                        if let Some(s) = cell {
+                            s.count -= 1;
+                            if s.count <= 0 { *cell = None; }
+                        }
+                    }
+                    table[0] = Self::table_result(&table, recipes, state_of);
+                },
+                _ => {}
+            }
+        } else {
+            let idx = slot as usize;
+            match mode {
+                0 => Self::stack_click(&mut self.cursor, &mut table[idx]),
+                1 => {
+                    if let Some(stack) = table[idx].take() {
+                        if self.can_fit(&stack.item, stack.state, stack.count) {
+                            self.add(&stack.item, stack.state, stack.count);
+                        } else {
+                            table[idx] = Some(stack);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.table = Some(table);
+        self.recompute_table(recipes, state_of);
+    }
+
+    /// 关闭合成台：输入格物品放回背包；全部放回后关闭界面并恢复 2x2 合成。
+    fn return_table(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut table) = self.table.take() else { return; };
+        for i in 1..=9 {
+            if let Some(stack) = table[i].take() {
+                if self.can_fit(&stack.item, stack.state, stack.count) {
+                    self.add(&stack.item, stack.state, stack.count);
+                } else {
+                    table[i] = Some(stack);
+                }
+            }
+        }
+        if table.iter().skip(1).all(|c| c.is_none()) {
+            self.recompute_craft(recipes, state_of);
+        } else {
+            self.table = Some(table);
+        }
+    }
+
     /// 关闭界面时把光标物品放回背包（放不下的留在光标上）。
     fn return_cursor(&mut self) {
         let Some(mut c) = self.cursor.take() else { return; };
@@ -473,13 +592,28 @@ impl LocalInventory {
 
 fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Option<(String, String, i32)>) {
     let mut slots = Vec::new();
-    for (i, s) in inv.slots.iter().enumerate() {
-        if let Some(st) = s {
-            slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+    let (title, count, craft_width) = if let Some(table) = &inv.table {
+        for (i, s) in table.iter().enumerate() {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
         }
-    }
+        for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
+            if let Some(st) = s {
+                slots.push(((i + 1) as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        ("container.crafting", table.len() + 36, 3)
+    } else {
+        for (i, s) in inv.slots.iter().enumerate() {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        ("container.inventory", inv.slots.len(), 2)
+    };
     (
-        Some(ContainerScreen { id: 0, title: "container.inventory".to_string(), count: inv.slots.len(), slots, menu: -1, properties: Vec::new(), local: true }),
+        Some(ContainerScreen { id: 0, title: title.to_string(), count, slots, menu: -1, properties: Vec::new(), local: true, craft_width }),
         inv.cursor.as_ref().map(|c| (c.item.clone(), c.item.clone(), c.count)),
     )
 }
@@ -591,7 +725,7 @@ fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, 
         let slots = open.slots.iter().enumerate().filter(|(_, st)| !st.is_empty()).map(|(i, st)| stack_entry(i as i32, st)).collect();
         let mut properties: Vec<(i16, i16)> = open.properties.iter().map(|(k, v)| (*k, *v)).collect();
         properties.sort_unstable();
-        Some(ContainerScreen { id: open.id, title: open.title.clone(), count: open.slots.len(), slots, menu: open.menu_type, properties, local: false })
+        Some(ContainerScreen { id: open.id, title: open.title.clone(), count: open.slots.len(), slots, menu: open.menu_type, properties, local: false, craft_width: 0 })
     } else {
         let mut slots = Vec::new();
         for inv in 0..=40 {
@@ -603,7 +737,7 @@ fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, 
                 }
             }
         }
-        Some(ContainerScreen { id: 0, title: "container.inventory".into(), count: 46, slots, menu: -1, properties: Vec::new(), local: false })
+        Some(ContainerScreen { id: 0, title: "container.inventory".into(), count: 46, slots, menu: -1, properties: Vec::new(), local: false, craft_width: 0 })
     };
     (screen, cursor)
 }
@@ -2314,11 +2448,21 @@ fn run_local_loop(
         }
         if let Ok(mut q) = CLICK_QUEUE.lock() {
             let clicks: Vec<(i32, i32, i32)> = q.drain(..).collect();
-            for (slot, _button, mode) in clicks { inventory.click_craft(slot, mode, &recipes, &item_state); }
+            for (slot, _button, mode) in clicks {
+                if inventory.table_open() {
+                    inventory.click_table(slot, mode, &recipes, &item_state);
+                } else {
+                    inventory.click_craft(slot, mode, &recipes, &item_state);
+                }
+            }
         }
         if CLOSE_SCREEN.swap(false, Ordering::SeqCst) {
             inventory.return_cursor();
-            inventory.return_craft(&recipes, &item_state);
+            if inventory.table_open() {
+                inventory.return_table(&recipes, &item_state);
+            } else {
+                inventory.return_craft(&recipes, &item_state);
+            }
         }
         {
             let (screen, cursor) = local_screen_snapshot(&inventory);
@@ -2448,6 +2592,7 @@ fn run_local_loop(
         };
         if place {
             if let Some((hx, hy, hz, face)) = raycast(&world, eye, dir, 5.0) {
+                let is_crafting_table = table.block_name(world.block_state(hx, hy, hz)) == Some("minecraft:crafting_table");
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
                 let px = player.position[0];
@@ -2457,7 +2602,7 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !is_crafting_table && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -2472,6 +2617,9 @@ fn run_local_loop(
                             }
                         }
                     }
+                }
+                if is_crafting_table && !inventory.table_open() {
+                    inventory.open_table(&recipes, &item_state);
                 }
             }
         }
@@ -2663,6 +2811,8 @@ fn run_local_loop(
         }
     }
     {
+        inventory.return_table(&recipes, &item_state);
+        inventory.return_cursor();
         let inv_save: Vec<LocalSaveStack> = inventory.slots.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64 })
         }).collect();
@@ -3122,6 +3272,7 @@ fn container_screen_json(sc: &ContainerScreen, slots: Vec<serde_json::Value>) ->
         "properties": properties,
         "slots": slots,
         "local": sc.local,
+        "craft": sc.craft_width,
     })
 }
 
@@ -3440,6 +3591,51 @@ mod tests {
     }
 
     #[test]
+    fn local_crafting_table_uses_3x3_grid_and_remaps_inventory_slots() {
+        let recipes = craft::Recipes::from_json(&[
+            ("t".to_string(), r###"{"type":"minecraft:crafting_shaped","key":{"#":"minecraft:oak_planks"},"pattern":["##","##"],"result":{"count":1,"id":"minecraft:crafting_table"}}"###.to_string()),
+        ], &[]);
+        let state_of = |item: &str| if item == "minecraft:crafting_table" { 9 } else { 7 };
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[9] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 8 });
+        // 2x2 合成格里的物品在打开合成台时退回背包
+        inv.slots[1] = Some(LocalStack { item: "minecraft:stick".into(), state: 3, count: 2 });
+        inv.open_table(&recipes, &state_of);
+        assert!(inv.slots[1].is_none());
+        assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:stick" && s.count == 2)));
+        {
+            let table = inv.table.as_mut().unwrap();
+            table[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
+            table[2] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
+            table[4] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
+            table[5] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
+        }
+        inv.recompute_table(&recipes, &state_of);
+        assert_eq!(inv.table.as_ref().unwrap()[0].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:crafting_table", 1)));
+        inv.click_table(0, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.state)), Some(("minecraft:crafting_table", 9)));
+        assert!(inv.table.as_ref().unwrap().iter().skip(1).all(|c| c.is_none()));
+        // 屏幕槽 10 映射到背包槽 9
+        inv.click_table(10, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:oak_planks", 8)));
+        inv.click_table(10, 0, &recipes, &state_of);
+        assert_eq!(inv.slots[9].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:oak_planks", 8)));
+        let (screen, _) = local_screen_snapshot(&inv);
+        let screen = screen.unwrap();
+        assert_eq!(screen.craft_width, 3);
+        assert_eq!(screen.count, 46);
+        assert!(screen.slots.iter().all(|(slot, ..)| (0..=45).contains(slot)));
+        assert!(screen.slots.iter().any(|(slot, item, ..)| *slot == 10 && item == "minecraft:oak_planks"));
+        // 关闭合成台退回输入格物品并恢复 2x2 合成
+        inv.table.as_mut().unwrap()[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 2 });
+        inv.return_table(&recipes, &state_of);
+        assert!(inv.table.is_none());
+        inv.slots[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
+        inv.recompute_craft(&recipes, &state_of);
+        assert!(inv.slots[0].is_none());
+    }
+
+    #[test]
     fn base64_matches_rfc4648_vectors() {
         assert_eq!(encode_base64(b""), "");
         assert_eq!(encode_base64(b"f"), "Zg==");
@@ -3560,6 +3756,7 @@ mod tests {
             menu: 10,
             properties: vec![(0, 4), (1, 0), (2, -1)],
             local: false,
+            craft_width: 0,
         };
         let value = container_screen_json(&sc, vec![serde_json::json!({"slot": 0, "id": "minecraft:iron_ingot", "name": "Iron Ingot", "count": 5})]);
         assert_eq!(value["id"], 3);
@@ -3569,6 +3766,7 @@ mod tests {
         assert_eq!(value["properties"]["2"], -1);
         assert_eq!(value["slots"][0]["name"], "Iron Ingot");
         assert_eq!(value["local"], false);
+        assert_eq!(value["craft"], 0);
     }
 
     #[test]
