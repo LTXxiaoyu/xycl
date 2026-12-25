@@ -198,6 +198,7 @@ const CB_PLAY_SHOW_DIALOG: i32 = 144;
 const CB_PLAY_UPDATE_ADVANCEMENTS: i32 = 134;
 const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
 const SB_PLAY_ATTACK: i32 = 1;
+const SB_PLAY_INTERACT: i32 = 26;
 const SB_PLAY_SET_CARRIED_ITEM: i32 = 54;
 const SB_PLAY_CHAT_COMMAND: i32 = 7;
 const SB_PLAY_CHAT: i32 = 9;
@@ -245,6 +246,32 @@ pub struct RayHit {
     /// World-space hit location.
     pub location: [f32; 3],
     pub inside: bool,
+}
+
+/// LpVec3: 3 low bytes of a packed triple (optional VarInt scale continuation)
+/// followed by the big-endian upper 32 bits of the packed buffer.
+fn write_lp_vec3(w: &mut Writer, v: [f64; 3]) {
+    let sanitize = |x: f64| if x.is_nan() { 0.0 } else { x.clamp(-1.7179869183e10, 1.7179869183e10) };
+    let (x, y, z) = (sanitize(v[0]), sanitize(v[1]), sanitize(v[2]));
+    let len = x.abs().max(y.abs()).max(z.abs());
+    if len < 3.051944088384301e-5 {
+        w.u8(0);
+        return;
+    }
+    let scale = len.ceil() as i64;
+    let partial = (scale & 3) != scale;
+    let markers = if partial { (scale & 3) | 4 } else { scale };
+    let pack = |q: f64| ((q * 0.5 + 0.5) * 32766.0).round() as i64;
+    let xn = pack(x / scale as f64) << 3;
+    let yn = pack(y / scale as f64) << 18;
+    let zn = pack(z / scale as f64) << 33;
+    let buffer = markers | xn | yn | zn;
+    w.u8(buffer as u8);
+    w.u8((buffer >> 8) as u8);
+    w.bytes(&((buffer >> 16) as u32).to_be_bytes());
+    if partial {
+        w.varint((scale >> 2) as i32);
+    }
 }
 
 /// Menu opened by the server (container id != 0). Item slots use the menu's own
@@ -388,6 +415,8 @@ pub struct GameClient {
     cursor_item: ItemStack,
     inventory_state_id: i32,
     open_container: Option<OpenContainer>,
+    /// Latest villager trade list from ClientboundMerchantOffersPacket.
+    merchant_offers: Option<crate::trading::MerchantOffers>,
     tab: crate::tablist::TabList,
     scoreboard: crate::scoreboard::Scoreboard,
     /// Open sign editor from the server: (block position, front side).
@@ -841,6 +870,7 @@ impl GameClient {
             cursor_item: ItemStack::default(),
             inventory_state_id: 0,
             open_container: None,
+            merchant_offers: None,
             tab: Default::default(),
             scoreboard: Default::default(),
             sign_editor: None,
@@ -1084,6 +1114,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn cursor_item(&self) -> &ItemStack { &self.cursor_item }
     /// Menu currently opened by the server, if any.
     pub fn open_container(&self) -> Option<&OpenContainer> { self.open_container.as_ref() }
+    pub fn merchant_offers(&self) -> Option<&crate::trading::MerchantOffers> { self.merchant_offers.as_ref() }
     /// Raw container-0 (player inventory) slot for a normalized inventory slot.
     pub fn inventory_to_container_slot(inv_slot: i32) -> Option<i32> {
         match inv_slot {
@@ -1125,6 +1156,9 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     /// Close the server-opened container (no-op when none is open).
     pub fn close_container(&mut self) -> Result<()> {
         let Some(open) = self.open_container.take() else { return Ok(()); };
+        sync_player_inventory_from_menu(&mut self.inventory, open.menu_type, &open.slots);
+        // The server does not echo a close packet for a client-initiated close.
+        self.merchant_offers = None;
         self.cursor_item = ItemStack::default();
         let mut w = Writer::new();
         w.varint(open.id);
@@ -1424,6 +1458,24 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         self.conn.send_packet(SB_PLAY_PUNCH, &[])?;
         self.uses += 1;
         Ok(())
+    }
+
+    /// Right click on an entity. `hand` is 0 (main) or 1 (offhand) and `location`
+    /// is the interaction point sent as an LpVec3; `[0.0, 0.0, 0.0]` is accepted.
+    pub fn interact_entity(&mut self, id: i32, hand: i32, location: [f64; 3], shift: bool) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("entity interaction can only be sent in play state".into()));
+        }
+        if !(0..=1).contains(&hand) {
+            return Err(Error::Protocol(format!("bad interaction hand {hand}")));
+        }
+        let mut w = Writer::new();
+        w.varint(id);
+        w.varint(hand);
+        write_lp_vec3(&mut w, location);
+        w.bool(shift);
+        self.log(&format!("send interact entity={id} hand={hand} shift={shift}"));
+        self.conn.send_packet(SB_PLAY_INTERACT, &w.into_vec())
     }
 
     /// Hold-to-mine flag: while true the client keeps breaking the block under
@@ -2602,8 +2654,12 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 Ok(())
             }
             CB_PLAY_MERCHANT_OFFERS => {
-                let container = r.read_varint()?;
-                self.log(&format!("merchant offers container={container} ({} bytes unparsed)", r.remaining()));
+                let offers = crate::trading::decode_merchant_offers(r)?;
+                self.log(&format!(
+                    "merchant offers container={} offers={} level={} xp={} restock={}",
+                    offers.container_id, offers.offers.len(), offers.villager_level, offers.villager_xp, offers.can_restock
+                ));
+                self.merchant_offers = Some(offers);
                 Ok(())
             }
             CB_PLAY_ADD_ENTITY => self.entities.add(r),
@@ -2689,7 +2745,11 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                         if slot == -1 {
                             self.cursor_item = stack;
                         } else if slot >= 0 && (slot as usize) < open.slots.len() {
-                            open.slots[slot as usize] = stack;
+                            let index = slot as usize;
+                            open.slots[index] = stack.clone();
+                            if let Some(inv_slot) = menu_slot_to_inventory(open.menu_type, open.slots.len(), index) {
+                                if stack.is_empty() { self.inventory.remove(&inv_slot); } else { self.inventory.insert(inv_slot, stack); }
+                            }
                         }
                     }
                 }
@@ -2729,6 +2789,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                     if open.id == container {
                         open.state_id = state;
                         open.slots = stacks;
+                        sync_player_inventory_from_menu(&mut self.inventory, open.menu_type, &open.slots);
                     }
                 }
                 Ok(())
@@ -2738,6 +2799,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 let menu_type = r.read_varint()?;
                 let title = read_component(r)?;
                 self.log(&format!("open screen id={id} type={menu_type} title={title}"));
+                self.merchant_offers = None;
                 self.open_container = if id == 0 {
                     None
                 } else {
@@ -2747,7 +2809,13 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
             }
             CB_PLAY_CONTAINER_CLOSE => {
                 let id = r.read_varint()?;
+                if self.merchant_offers.as_ref().map(|m| m.container_id) == Some(id) {
+                    self.merchant_offers = None;
+                }
                 if self.open_container.as_ref().map(|c| c.id) == Some(id) {
+                    if let Some(open) = &self.open_container {
+                        sync_player_inventory_from_menu(&mut self.inventory, open.menu_type, &open.slots);
+                    }
                     self.open_container = None;
                     self.cursor_item = ItemStack::default();
                 }
@@ -3150,6 +3218,55 @@ fn container_slot_to_inventory(slot: i32) -> Option<i32> {
     }
 }
 
+/// 26.4 MenuType id of the crafter menu, the one non-player menu that appends
+/// its result slot after the standard 36-slot player inventory part.
+const MENU_TYPE_CRAFTER_3X3: i32 = 7;
+
+/// Index of the first player-inventory slot (27 main slots followed by the 9
+/// hotbar slots) inside a non-player menu whose server-side slot list has
+/// `total_slots` entries. Menus without a player part (for example the lectern
+/// screen) return None.
+fn menu_player_inventory_base(menu_type: i32, total_slots: usize) -> Option<usize> {
+    if menu_type == MENU_TYPE_CRAFTER_3X3 {
+        if total_slots >= 46 { Some(total_slots - 37) } else { None }
+    } else if total_slots >= 36 {
+        Some(total_slots - 36)
+    } else {
+        None
+    }
+}
+
+/// Maps a slot index of a non-player menu to the normalized player inventory
+/// layout (0..8 hotbar, 9..35 main, 36..39 armor, 40 offhand).
+fn menu_slot_to_inventory(menu_type: i32, total_slots: usize, slot: usize) -> Option<i32> {
+    let base = menu_player_inventory_base(menu_type, total_slots)?;
+    if slot < base { return None; }
+    let j = slot - base;
+    if j < 27 {
+        Some((j + 9) as i32)
+    } else if j < 36 {
+        Some((j - 27) as i32)
+    } else {
+        None
+    }
+}
+
+/// Mirrors the player-inventory part of an open non-player menu into the
+/// normalized inventory cache, because moving items inside that menu also
+/// changes the player's inventory and a closed menu's last state is the only
+/// authoritative copy left on the client.
+fn sync_player_inventory_from_menu(
+    inventory: &mut std::collections::HashMap<i32, ItemStack>,
+    menu_type: i32,
+    slots: &[ItemStack],
+) {
+    for (slot, stack) in slots.iter().enumerate() {
+        if let Some(inv_slot) = menu_slot_to_inventory(menu_type, slots.len(), slot) {
+            if stack.is_empty() { inventory.remove(&inv_slot); } else { inventory.insert(inv_slot, stack.clone()); }
+        }
+    }
+}
+
 fn split_host_port(addr: &str) -> (String, u16) {
     if let Some(rest) = addr.strip_prefix('[') {
         if let Some((host, tail)) = rest.split_once("]:") {
@@ -3216,6 +3333,42 @@ mod tests {
         assert_eq!(container_slot_to_inventory(44), Some(8));
         assert_eq!(container_slot_to_inventory(45), Some(40));
         assert_eq!(container_slot_to_inventory(46), None);
+    }
+
+    #[test]
+    fn non_player_menu_slots_map_to_player_inventory() {
+        // Merchant menu: 3 trade slots followed by the standard 36-slot player part.
+        assert_eq!(menu_slot_to_inventory(20, 39, 2), None);
+        assert_eq!(menu_slot_to_inventory(20, 39, 3), Some(9));
+        assert_eq!(menu_slot_to_inventory(20, 39, 29), Some(35));
+        assert_eq!(menu_slot_to_inventory(20, 39, 30), Some(0));
+        assert_eq!(menu_slot_to_inventory(20, 39, 38), Some(8));
+        assert_eq!(menu_slot_to_inventory(20, 39, 39), None);
+        // Crafter menu: 9 crafting slots, then the player part, then a result slot.
+        assert_eq!(menu_slot_to_inventory(7, 46, 8), None);
+        assert_eq!(menu_slot_to_inventory(7, 46, 9), Some(9));
+        assert_eq!(menu_slot_to_inventory(7, 46, 35), Some(35));
+        assert_eq!(menu_slot_to_inventory(7, 46, 36), Some(0));
+        assert_eq!(menu_slot_to_inventory(7, 46, 44), Some(8));
+        assert_eq!(menu_slot_to_inventory(7, 46, 45), None);
+        // Menus without a player inventory part.
+        assert_eq!(menu_slot_to_inventory(18, 1, 0), None);
+    }
+
+    #[test]
+    fn menu_sync_overwrites_player_inventory_cache() {
+        let mut inventory = std::collections::HashMap::new();
+        inventory.insert(0, ItemStack { item_id: 1, count: 5, ..ItemStack::default() });
+        let mut slots = vec![ItemStack::default(); 39];
+        slots[0] = ItemStack { item_id: 1036, count: 7, ..ItemStack::default() };
+        slots[3] = ItemStack { item_id: 75, count: 16, ..ItemStack::default() };
+        slots[30] = ItemStack { item_id: 1420, count: 1, ..ItemStack::default() };
+        sync_player_inventory_from_menu(&mut inventory, 20, &slots);
+        assert_eq!(inventory.get(&9).map(|s| s.item_id), Some(75));
+        assert_eq!(inventory.get(&0).map(|s| s.item_id), Some(1420));
+        assert!(!inventory.contains_key(&10));
+        // Container slots never leak into the player inventory cache.
+        assert!(inventory.values().all(|s| s.item_id != 1036));
     }
     #[test]
     fn offline_uuid_matches_known_value() {

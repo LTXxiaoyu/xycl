@@ -27,6 +27,7 @@ pub mod scoreboard;
 pub mod sounds;
 pub mod stats;
 pub mod tablist;
+pub mod trading;
 pub mod world;
 pub mod worldgen;
 pub mod entities;

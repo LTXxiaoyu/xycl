@@ -89,6 +89,23 @@ pub(crate) fn read_stack_template_parts(r: &mut Reader<'_>, depth: u32) -> Resul
     Ok((item, count))
 }
 
+/// ItemCost: item holder id, required count, then a DataComponentExactPredicate
+/// (a list of typed component values). Components are validated but not kept.
+pub(crate) fn read_item_cost(r: &mut Reader<'_>) -> Result<(i32, i32)> {
+    let item = r.read_varint()?;
+    let count = r.read_varint()?;
+    let components = r.read_varint()?;
+    if !(0..=1024).contains(&components) {
+        return Err(Error::Protocol(format!("bad item cost component count {components}")));
+    }
+    let mut dummy = ItemStack::default();
+    for _ in 0..components {
+        let type_id = r.read_varint()?;
+        read_component_value(r, type_id, &mut dummy, 0)?;
+    }
+    Ok((item, count))
+}
+
 fn read_effect_details(r: &mut Reader<'_>, depth: u32) -> Result<()> {
     let _amplifier = r.read_varint()?;
     let _duration = r.read_varint()?;
