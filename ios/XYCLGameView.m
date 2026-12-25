@@ -2735,7 +2735,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                         }
                     }
                 }
-                if (menu == 15) {
+                if (menu == 15 || menu == 11 || menu == 23) {
                     NSDictionary *props = [screen[@"properties"] isKindOfClass:[NSDictionary class]] ? screen[@"properties"] : nil;
                     NSInteger burn = (props && [props[@"0"] isKindOfClass:[NSNumber class]]) ? [props[@"0"] integerValue] : 0;
                     NSInteger burnTotal = (props && [props[@"1"] isKindOfClass:[NSNumber class]]) ? [props[@"1"] integerValue] : 0;
@@ -2744,6 +2744,21 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                     CGFloat pct = burnTotal > 0 ? MIN(1.0, MAX(0.0, (double)burn / (double)(burnTotal > 1 ? burnTotal - 1 : 1))) : 0.0;
                     CGFloat cookPct = cookTotal > 0 ? MIN(1.0, MAX(0.0, (double)cook / (double)cookTotal)) : 0.0;
                     NSString *footer = [NSString stringWithFormat:@"燃烧 %ld%% · 烹饪 %ld%%", (long)(pct * 100.0), (long)(cookPct * 100.0)];
+                    NSDictionary *attrs = @{
+                        NSFontAttributeName: [UIFont systemFontOfSize:13.0],
+                        NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85]
+                    };
+                    XYCLDrawCenteredText(footer, CGRectMake(CGRectGetMinX(panel) + 8.0, CGRectGetMaxY(panel) - 38.0, CGRectGetWidth(panel) - 16.0, 30.0), attrs);
+                }
+                if (menu == 13) {
+                    NSDictionary *props = [screen[@"properties"] isKindOfClass:[NSDictionary class]] ? screen[@"properties"] : nil;
+                    NSInteger brewTime = (props && [props[@"0"] isKindOfClass:[NSNumber class]]) ? [props[@"0"] integerValue] : 0;
+                    NSInteger fuel = (props && [props[@"1"] isKindOfClass:[NSNumber class]]) ? [props[@"1"] integerValue] : 0;
+                    NSInteger brewTotal = (props && [props[@"2"] isKindOfClass:[NSNumber class]]) ? [props[@"2"] integerValue] : 0;
+                    NSInteger fuelTotal = (props && [props[@"3"] isKindOfClass:[NSNumber class]]) ? [props[@"3"] integerValue] : 0;
+                    CGFloat brewPct = brewTotal > 0 ? MIN(1.0, MAX(0.0, 1.0 - (double)brewTime / (double)brewTotal)) : 0.0;
+                    CGFloat fuelPct = fuelTotal > 0 ? MIN(1.0, MAX(0.0, (double)fuel / (double)fuelTotal)) : 0.0;
+                    NSString *footer = [NSString stringWithFormat:@"酿造 %ld%% · 燃料 %ld%%", (long)(brewPct * 100.0), (long)(fuelPct * 100.0)];
                     NSDictionary *attrs = @{
                         NSFontAttributeName: [UIFont systemFontOfSize:13.0],
                         NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85]

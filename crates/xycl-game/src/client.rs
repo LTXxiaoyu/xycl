@@ -240,6 +240,7 @@ const SB_PLAY_RENAME_ITEM: i32 = 49;
 const SB_PLAY_SEEN_ADVANCEMENTS: i32 = 51;
 const SB_PLAY_SELECT_TRADE: i32 = 52;
 const SB_PLAY_SET_BEACON: i32 = 53;
+const SB_PLAY_PLAYER_COMMAND: i32 = 42;
 const SB_PLAY_CUSTOM_CLICK_ACTION: i32 = 68;
 
 pub const TICK_INTERVAL: Duration = Duration::from_millis(50);
@@ -1327,6 +1328,29 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         w.varint(0);
         self.conn.send_packet(SB_PLAY_CLIENT_COMMAND, &w.into_vec())
     }
+    /// Send ServerboundPlayerCommand for the local player. `action` is the
+    /// 26.4 wire enum: 0 stop sleeping, 1 start sprinting, 2 stop sprinting,
+    /// 3 start riding jump, 4 stop riding jump, 5 open inventory,
+    /// 6 start fall flying. `data` is the jump boost for riding actions.
+    pub fn player_command(&mut self, action: i32, data: i32) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("player command can only be sent in play state".into()));
+        }
+        if !(0..=6).contains(&action) || data < 0 {
+            return Err(Error::Protocol("invalid player command".into()));
+        }
+        let Some(player_id) = self.player_id else {
+            return Err(Error::Protocol("player id is not known yet".into()));
+        };
+        let mut w = Writer::new();
+        w.varint(player_id);
+        w.varint(action);
+        w.varint(data);
+        self.log(&format!("send player command id={player_id} action={action} data={data}"));
+        self.conn.send_packet(SB_PLAY_PLAYER_COMMAND, &w.into_vec())
+    }
+    /// Tell the server the local player stopped sleeping (PlayerCommand action 0).
+    pub fn stop_sleeping(&mut self) -> Result<()> { self.player_command(0, 0) }
     /// Dismiss the pending sign editor without sending anything (player cancelled).
     pub fn clear_sign_editor(&mut self) { self.sign_editor = None; }
     /// Submit edited sign text (ServerboundSignUpdate): position, four lines and the side.
@@ -2074,8 +2098,13 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         };
         self.player.tick_with_fluid(TICK_INTERVAL.as_secs_f64(), &self.input, &solid, &liquid);
         if self.input != self.last_input {
+            let sprint_started = self.input.sprint && !self.last_input.sprint;
+            let sprint_stopped = !self.input.sprint && self.last_input.sprint;
             self.conn.send_packet(SB_PLAY_PLAYER_INPUT, &[self.input.flags()])?;
             self.last_input = self.input;
+            if sprint_started || sprint_stopped {
+                self.player_command(if sprint_started { 1 } else { 2 }, 0)?;
+            }
         }
         let p = &self.player;
         let current = (p.position, p.yaw, p.pitch, p.on_ground, p.horizontal_collision);
