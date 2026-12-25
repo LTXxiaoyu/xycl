@@ -1718,6 +1718,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 renderer.set_fog_color_override(None);
             }
         }
+        let anim_tick = (anim_start.elapsed().as_millis() / 50) as u32;
+        renderer.update_animated_atlas(&gpu, &atlas, anim_tick);
         renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera, (xycl_render::gpu::sky_darken_for_time(day) * weather_dim).max(0.12));
         gpu.queue.submit(Some(encoder.finish()));
         output.present();
@@ -2488,6 +2490,8 @@ fn run_local_loop(
                 renderer.set_fog_color_override(None);
             }
         }
+        let anim_tick = (anim_start.elapsed().as_millis() / 50) as u32;
+        renderer.update_animated_atlas(gpu, atlas, anim_tick);
         renderer.render(gpu, &mut encoder, &view, depth_view, &camera, xycl_render::gpu::sky_darken_for_time(day_time as i64));
         gpu.queue.submit(Some(encoder.finish()));
         output.present();
