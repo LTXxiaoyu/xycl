@@ -3,6 +3,7 @@
 //! 协议、加密与网络层全部依据 Minecraft 26.4 公开网络行为独立实现。
 
 pub mod anvil;
+pub mod advancements;
 pub mod client;
 pub mod builtin;
 pub mod commands;

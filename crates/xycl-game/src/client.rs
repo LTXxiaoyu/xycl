@@ -195,6 +195,7 @@ const CB_PLAY_AWARD_STATS: i32 = 4;
 const CB_PLAY_COMMANDS: i32 = 17;
 const CB_PLAY_MAP_ITEM_DATA: i32 = 53;
 const CB_PLAY_SHOW_DIALOG: i32 = 144;
+const CB_PLAY_UPDATE_ADVANCEMENTS: i32 = 134;
 const SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0;
 const SB_PLAY_ATTACK: i32 = 1;
 const SB_PLAY_SET_CARRIED_ITEM: i32 = 54;
@@ -463,6 +464,12 @@ pub struct GameClient {
     maps: std::collections::HashMap<i32, crate::map::TrackedMap>,
     /// SHOW_DIALOG: the dialog currently shown, if any.
     dialog: Option<crate::dialog::DialogRef>,
+    /// UPDATE_ADVANCEMENTS: advancement id -> positioned definition.
+    advancements: std::collections::HashMap<String, crate::advancements::PositionedAdvancement>,
+    /// UPDATE_ADVANCEMENTS: advancement id -> per-criterion progress.
+    advancement_progress: std::collections::HashMap<String, crate::advancements::AdvancementProgress>,
+    /// UPDATE_ADVANCEMENTS: whether the advancement screen should be shown.
+    show_advancements: bool,
 }
 
 /// RecipeBookSettings packet: (open, filtering) for crafting, furnace, blast furnace and smoker.
@@ -866,6 +873,9 @@ impl GameClient {
             stats: std::collections::HashMap::new(),
             maps: std::collections::HashMap::new(),
             dialog: None,
+            advancements: std::collections::HashMap::new(),
+            advancement_progress: std::collections::HashMap::new(),
+            show_advancements: false,
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -1024,6 +1034,16 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn maps(&self) -> &std::collections::HashMap<i32, crate::map::TrackedMap> { &self.maps }
     pub fn map(&self, map_id: i32) -> Option<&crate::map::TrackedMap> { self.maps.get(&map_id) }
     pub fn dialog(&self) -> Option<&crate::dialog::DialogRef> { self.dialog.as_ref() }
+    pub fn advancements(&self) -> &std::collections::HashMap<String, crate::advancements::PositionedAdvancement> {
+        &self.advancements
+    }
+    pub fn advancement_progress(&self) -> &std::collections::HashMap<String, crate::advancements::AdvancementProgress> {
+        &self.advancement_progress
+    }
+    pub fn advancement_progress_for(&self, id: &str) -> Option<&crate::advancements::AdvancementProgress> {
+        self.advancement_progress.get(id)
+    }
+    pub fn show_advancements(&self) -> bool { self.show_advancements }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -2857,6 +2877,31 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
             CB_PLAY_SHOW_DIALOG => {
                 self.dialog = Some(crate::dialog::decode_show_dialog(r)?);
                 self.dialog_visible = true;
+                Ok(())
+            }
+            CB_PLAY_UPDATE_ADVANCEMENTS => {
+                let update = crate::advancements::decode_update_advancements(r)?;
+                let reset = update.reset;
+                let show = update.show_advancements;
+                if reset {
+                    self.advancements.clear();
+                    self.advancement_progress.clear();
+                }
+                let added = update.added.len();
+                for entry in update.added {
+                    self.advancements.insert(entry.id.clone(), entry);
+                }
+                let removed = update.removed.len();
+                for id in &update.removed {
+                    self.advancements.remove(id);
+                    self.advancement_progress.remove(id);
+                }
+                let progress = update.progress.len();
+                for (id, entry) in update.progress {
+                    self.advancement_progress.insert(id, entry);
+                }
+                self.show_advancements = show;
+                self.log(&format!("advancements reset={reset} added={added} removed={removed} progress={progress} total={} show={show}", self.advancements.len()));
                 Ok(())
             }
             other => { self.log(&format!("ignoring play packet id {other} ({} bytes)", r.remaining())); Ok(()) }
