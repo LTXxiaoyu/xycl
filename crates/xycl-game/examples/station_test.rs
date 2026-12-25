@@ -62,12 +62,15 @@ fn aim(client: &mut GameClient, target: [f64; 3]) {
 }
 
 fn open_block(client: &mut GameClient, at: [i32; 3]) -> Option<OpenContainer> {
-    for _attempt in 0..4 {
+    for attempt in 0..4 {
+        let _ = &attempt;
         aim(client, [at[0] as f64 + 0.5, at[1] as f64 + 0.5, at[2] as f64 + 0.5]);
         let hit = client.raycast(4.5);
+        if hit.is_none() { println!("  open_block attempt {} at {:?}: no block in reach", attempt, at); }
         if let Some(hit) = hit {
             run_for(client, 100);
-            client.use_item_on(hit.pos, hit.face).expect("use_item_on");
+            let res = client.use_item_on(hit.pos, hit.face);
+            if let Err(e) = &res { println!("  use_item_on error: {e}"); }
             if wait_until(client, 2500, |c| c.open_container().is_some()) {
                 return client.open_container().cloned();
             }
@@ -127,6 +130,7 @@ fn main() {
     // --- Anvil ---
     println!("== anvil ==");
     println!("  rcon give: {}", rcon(&format!("item replace entity {name} container.0 with minecraft:diamond_sword 1")).trim());
+    println!("  rcon xp: {}", rcon(&format!("xp set {name} 30 levels")).trim());
     println!("  rcon setblock: {}", rcon(&format!("setblock {bx} {by} {bz} minecraft:anvil")).trim());
     run_for(&mut client, 500);
     if let Some(open) = open_ready(&mut client, [bx, by, bz]) {
@@ -198,7 +202,7 @@ fn main() {
 
     // --- Lectern ---
     println!("== lectern ==");
-    let book = rcon(&format!("item replace entity {name} container.0 with minecraft:written_book[minecraft:written_book_content={{pages:[\"First page\",\"Second page\"],title:\"XYCL Book\"}}] 1"));
+    let book = rcon(&format!("item replace entity {name} container.0 with minecraft:written_book[minecraft:written_book_content={{pages:[\"First page\",\"Second page\"],title:\"XYCL Book\",author:\"XYCL\"}}] 1"));
     println!("  rcon book: {}", book.trim());
     println!("  rcon setblock: {}", rcon(&format!("setblock {bx} {by} {bz} minecraft:lectern")).trim());
     run_for(&mut client, 500);
