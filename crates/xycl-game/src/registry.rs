@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::io::Reader;
-use crate::world::skip_nbt;
+use crate::nbt::{read_nbt, Nbt};
 use std::collections::HashMap;
 
 /// Registries synchronized by the server during the configuration phase.
@@ -8,6 +8,10 @@ use std::collections::HashMap;
 #[derive(Debug, Default, Clone)]
 pub struct Registries {
     entries: HashMap<String, Vec<String>>,
+    /// Optional NBT payloads kept for registries the client needs to interpret
+    /// (currently `minecraft:dialog`; the three built-in dialogs are only known
+    /// from this data).
+    data: HashMap<String, Vec<Option<Nbt>>>,
 }
 
 impl Registries {
@@ -20,14 +24,16 @@ impl Registries {
             return Err(Error::Protocol(format!("bad registry entry count {count} for {key}")));
         }
         let mut list = Vec::with_capacity(count as usize);
+        let keep_data = key == "minecraft:dialog";
+        let mut data = Vec::new();
         for _ in 0..count {
             let id = r.read_utf(32767)?;
-            if r.read_bool()? {
-                skip_nbt(r)?;
-            }
+            let nbt = if r.read_bool()? { Some(read_nbt(r)?) } else { None };
+            if keep_data { data.push(nbt); }
             list.push(id);
         }
         self.entries.insert(key.clone(), list);
+        if keep_data { self.data.insert(key.clone(), data); }
         Ok(self.entries.get_key_value(&key).map(|(k, _)| k.as_str()).unwrap())
     }
 
@@ -41,6 +47,11 @@ impl Registries {
 
     pub fn id_of(&self, registry: &str, name: &str) -> Option<u32> {
         self.entries.get(registry).and_then(|v| v.iter().position(|s| s == name)).map(|i| i as u32)
+    }
+
+    /// Optional NBT data of a synchronized registry entry.
+    pub fn data_of(&self, registry: &str, id: u32) -> Option<&Nbt> {
+        self.data.get(registry).and_then(|v| v.get(id as usize)).and_then(|o| o.as_ref())
     }
 
     /// Item and entity type registries are static on both sides (not synced during

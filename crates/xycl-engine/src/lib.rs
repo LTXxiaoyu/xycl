@@ -91,6 +91,9 @@ struct Status {
     /// Held map id (-1 when not holding a tracked filled map) and map data revision.
     held_map: i32,
     map_revision: u64,
+    /// Whether a server dialog is on screen and a revision counter for on-demand dialog fetches.
+    dialog_visible: bool,
+    dialog_revision: u64,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -161,6 +164,8 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     advancement_tab: None,
     held_map: -1,
     map_revision: 0,
+    dialog_visible: false,
+    dialog_revision: 0,
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -400,6 +405,17 @@ static ADVANCEMENT_CACHE: Mutex<String> = Mutex::new(String::new());
 
 /// JSON cache for the filled map held in the main hand.
 static MAP_CACHE: Mutex<String> = Mutex::new(String::new());
+
+/// Dialog requests from the host UI.
+enum DialogAction {
+    Click(usize),
+    Cancel,
+    Input(String, String),
+}
+static DIALOG_QUEUE: Mutex<Vec<DialogAction>> = Mutex::new(Vec::new());
+
+/// JSON cache for the dialog currently on screen; rebuilt when the client dialog revision changes.
+static DIALOG_CACHE: Mutex<String> = Mutex::new(String::new());
 
 /// 请求关闭当前打开的服务器容器（UI 线程置位，游戏线程处理）。
 static CLOSE_SCREEN: AtomicBool = AtomicBool::new(false);
@@ -649,6 +665,101 @@ fn held_map_json(map_id: i32, revision: u64, map: &xycl_game::map::TrackedMap) -
         "revision": revision,
         "colors": encode_base64(&map.colors),
         "decorations": decorations,
+    }).to_string()
+}
+
+/// Serialize a dialog action for the host UI.
+fn dialog_action_json(action: &Option<xycl_game::dialog::DialogClick>) -> serde_json::Value {
+    use xycl_game::dialog::DialogClick;
+    let Some(action) = action else { return serde_json::Value::Null };
+    match action {
+        DialogClick::RunCommand(c) => serde_json::json!({ "kind": "run_command", "command": c }),
+        DialogClick::SuggestCommand(c) => serde_json::json!({ "kind": "suggest_command", "command": c }),
+        DialogClick::OpenUrl(u) => serde_json::json!({ "kind": "open_url", "url": u }),
+        DialogClick::ShowDialog(_) => serde_json::json!({ "kind": "show_dialog" }),
+        DialogClick::ChangePage(p) => serde_json::json!({ "kind": "change_page", "page": p }),
+        DialogClick::CopyToClipboard(v) => serde_json::json!({ "kind": "copy_to_clipboard", "value": v }),
+        DialogClick::Custom { id, .. } => serde_json::json!({ "kind": "custom", "id": id }),
+        DialogClick::DynamicRunCommand { template } => serde_json::json!({ "kind": "dynamic/run_command", "template": template }),
+        DialogClick::DynamicCustom { id, .. } => serde_json::json!({ "kind": "dynamic/custom", "id": id }),
+    }
+}
+
+/// Serialize the dialog currently on screen for the host UI.
+fn dialog_json(active: Option<&xycl_game::dialog::ActiveDialog>, revision: u64) -> String {
+    use xycl_game::dialog::{DialogBody, InputControl};
+    let Some(active) = active else {
+        return serde_json::json!({ "visible": false, "revision": revision }).to_string();
+    };
+    let dialog = &active.dialog;
+    let body: Vec<serde_json::Value> = dialog.body.iter().map(|b| match b {
+        DialogBody::Plain { contents, width } => serde_json::json!({
+            "type": "plain", "contents": contents, "width": width,
+        }),
+        DialogBody::Item { item, count, description, show_decorations, show_tooltip, width, height, .. } => serde_json::json!({
+            "type": "item",
+            "item": item,
+            "name": friendly_item_name(item),
+            "count": count,
+            "description": description,
+            "showDecorations": show_decorations,
+            "showTooltip": show_tooltip,
+            "width": width,
+            "height": height,
+        }),
+    }).collect();
+    let inputs: Vec<serde_json::Value> = dialog.inputs.iter().map(|input| {
+        let initial = input.initial_value();
+        let value = active.inputs.iter().find(|(k, _)| *k == input.key).map(|(_, v)| v.as_str()).unwrap_or(&initial);
+        let extra = match &input.control {
+            InputControl::Boolean { on_true, on_false, .. } => serde_json::json!({
+                "onTrue": on_true, "onFalse": on_false,
+            }),
+            InputControl::NumberRange { width, label_format, start, end, initial, step } => serde_json::json!({
+                "width": width, "labelFormat": label_format, "start": start, "end": end,
+                "initial": initial, "step": step,
+            }),
+            InputControl::SingleOption { width, label_visible, options, initial } => serde_json::json!({
+                "width": width, "labelVisible": label_visible, "initial": initial,
+                "options": options.iter().map(|o| serde_json::json!({ "id": o.id, "label": o.label })).collect::<Vec<_>>(),
+            }),
+            InputControl::Text { width, label_visible, initial, max_length, multiline } => serde_json::json!({
+                "width": width, "labelVisible": label_visible, "initial": initial,
+                "maxLength": max_length, "multiline": multiline,
+            }),
+        };
+        let mut value_json = serde_json::json!({
+            "key": input.key,
+            "label": input.label,
+            "type": input.type_name(),
+            "value": value,
+        });
+        if let (Some(obj), Some(extra)) = (value_json.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra { obj.insert(k.clone(), v.clone()); }
+        }
+        value_json
+    }).collect();
+    let buttons: Vec<serde_json::Value> = active.buttons.iter().map(|b| serde_json::json!({
+        "label": b.label,
+        "tooltip": b.tooltip,
+        "width": b.width,
+        "role": b.role.name(),
+        "action": dialog_action_json(&b.action),
+    })).collect();
+    serde_json::json!({
+        "visible": true,
+        "revision": revision,
+        "kind": dialog.kind.name(),
+        "columns": dialog.kind.columns(),
+        "buttonWidth": dialog.kind.button_width(),
+        "title": dialog.title,
+        "externalTitle": dialog.external_title,
+        "canCloseWithEscape": dialog.can_close_with_escape,
+        "pause": dialog.pause,
+        "afterAction": dialog.after_action.name(),
+        "body": body,
+        "inputs": inputs,
+        "buttons": buttons,
     }).to_string()
 }
 
@@ -957,8 +1068,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_hand_state: Option<(Option<u32>, Option<[u32; 2]>)> = None;
     let mut last_recipe_revision = u64::MAX;
     let mut last_trade_revision = u64::MAX;
-    let mut last_advancement_revision = u64::MAX;
-    let mut last_held_map: Option<(i32, u64)> = None;
+        let mut last_advancement_revision = u64::MAX;
+        let mut last_held_map: Option<(i32, u64)> = None;
+        let mut last_dialog_revision = u64::MAX;
     let mut advancement_count = 0usize;
     let mut advancement_completed = 0usize;
     let mut dead_since: Option<Instant> = None;
@@ -1125,6 +1237,28 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 }
             }
         }
+        if let Ok(mut queue) = DIALOG_QUEUE.lock() {
+            for action in queue.drain(..) {
+                if !client.is_play() { continue; }
+                match action {
+                    DialogAction::Click(index) => {
+                        if let Err(e) = client.dialog_click(index) {
+                            log_line(&format!("dialog click failed: {e}"));
+                        }
+                    }
+                    DialogAction::Cancel => {
+                        if let Err(e) = client.dialog_cancel() {
+                            log_line(&format!("dialog cancel failed: {e}"));
+                        }
+                    }
+                    DialogAction::Input(key, value) => {
+                        if !client.set_dialog_input(&key, &value) {
+                            log_line(&format!("dialog input rejected: {key}"));
+                        }
+                    }
+                }
+            }
+        }
         if CLOSE_SCREEN.swap(false, Ordering::SeqCst) && client.open_container().is_some() {
             if let Err(e) = client.close_container() {
                 return Err(format!("关闭容器失败: {e}"));
@@ -1236,6 +1370,13 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 };
                 if let Ok(mut cache) = MAP_CACHE.lock() { *cache = json; }
             }
+            let dialog_revision = client.dialog_revision();
+            if dialog_revision != last_dialog_revision {
+                last_dialog_revision = dialog_revision;
+                let json = dialog_json(client.dialog_screen(), dialog_revision);
+                if let Ok(mut cache) = DIALOG_CACHE.lock() { *cache = json; }
+            }
+            let dialog_visible = client.dialog_visible();
             status_with(|s| {
                 s.health = health; s.food = food; s.held_slot = held_slot;
                 s.exp_progress = exp_progress; s.exp_level = exp_level;
@@ -1298,6 +1439,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.advancement_tab != advancement_tab { s.advancement_tab = advancement_tab; }
                 if s.held_map != held_map { s.held_map = held_map; }
                 if s.map_revision != map_revision { s.map_revision = map_revision; }
+                if s.dialog_revision != dialog_revision { s.dialog_revision = dialog_revision; }
+                if s.dialog_visible != dialog_visible { s.dialog_visible = dialog_visible; }
             });
         }
         pending_dirty.extend(client.drain_dirty_chunks());
@@ -2322,6 +2465,8 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if let Ok(mut queue) = ADVANCEMENT_QUEUE.lock() { queue.clear(); }
     if let Ok(mut cache) = ADVANCEMENT_CACHE.lock() { cache.clear(); }
     if let Ok(mut cache) = MAP_CACHE.lock() { cache.clear(); }
+    if let Ok(mut queue) = DIALOG_QUEUE.lock() { queue.clear(); }
+    if let Ok(mut cache) = DIALOG_CACHE.lock() { cache.clear(); }
     CLOSE_SCREEN.store(false, Ordering::SeqCst);
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
@@ -2342,6 +2487,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.advancement_count = 0; s.advancement_completed = 0; s.advancement_revision = 0;
         s.advancement_toasts = false; s.advancement_tab = None;
         s.held_map = -1; s.map_revision = 0;
+        s.dialog_visible = false; s.dialog_revision = 0;
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -2433,6 +2579,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (trades_available, trade_container, trade_count, trade_revision) = STATUS.lock().map(|s| (s.trades_available, s.trade_container, s.trade_count, s.trade_revision)).unwrap_or((false, -1, 0, 0));
     let (advancement_count, advancement_completed, advancement_revision, advancement_toasts, advancement_tab) = STATUS.lock().map(|s| (s.advancement_count, s.advancement_completed, s.advancement_revision, s.advancement_toasts, s.advancement_tab.clone())).unwrap_or((0, 0, 0, false, None));
     let (held_map, map_revision) = STATUS.lock().map(|s| (s.held_map, s.map_revision)).unwrap_or((-1, 0));
+    let (dialog_visible, dialog_revision) = STATUS.lock().map(|s| (s.dialog_visible, s.dialog_revision)).unwrap_or((false, 0));
     let (tab_header, tab_footer, tab_players, sidebar) = STATUS.lock().map(|s| (s.tab_header.clone(), s.tab_footer.clone(), s.tab_players.clone(), s.sidebar.clone())).unwrap_or_default();
     let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency, color)| serde_json::json!({"name": name, "latency": latency, "color": color})).collect();
     let sidebar_json: Option<serde_json::Value> = sidebar.map(|(title, rows)| {
@@ -2504,6 +2651,10 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "map": {
             "id": held_map,
             "revision": map_revision,
+        },
+        "dialog": {
+            "visible": dialog_visible,
+            "revision": dialog_revision,
         },
     })
     .to_string())
@@ -2673,6 +2824,54 @@ pub extern "C" fn xycl_game_held_map() -> *mut c_char {
     } else {
         cstring(json)
     }
+}
+
+/// 当前对话框 JSON（标题、正文、输入控件与按钮）；调用方用 xycl_game_free_string 释放。
+#[no_mangle]
+pub extern "C" fn xycl_game_dialog() -> *mut c_char {
+    let json = DIALOG_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
+    if json.is_empty() {
+        cstring(serde_json::json!({ "visible": false, "revision": 0 }).to_string())
+    } else {
+        cstring(json)
+    }
+}
+
+/// 点击当前对话框的第 index 个按钮（顺序同 xycl_game_dialog 的 buttons）。
+#[no_mangle]
+pub extern "C" fn xycl_game_dialog_click(index: i32) {
+    if index < 0 { return; }
+    if let Ok(mut queue) = DIALOG_QUEUE.lock() {
+        if queue.len() < 16 {
+            queue.push(DialogAction::Click(index as usize));
+        }
+    }
+}
+
+/// 取消当前对话框（Escape / 关闭按钮）。
+#[no_mangle]
+pub extern "C" fn xycl_game_dialog_cancel() {
+    if let Ok(mut queue) = DIALOG_QUEUE.lock() {
+        if queue.len() < 16 {
+            queue.push(DialogAction::Cancel);
+        }
+    }
+}
+
+/// 修改当前对话框的输入值；返回非 0 表示该输入键存在（仍可能因校验失败而未采纳）。
+#[no_mangle]
+pub extern "C" fn xycl_game_dialog_input(key: *const c_char, value: *const c_char) -> i32 {
+    if key.is_null() || value.is_null() { return 0; }
+    let key = unsafe { CStr::from_ptr(key) }.to_string_lossy().to_string();
+    let value = unsafe { CStr::from_ptr(value) }.to_string_lossy().to_string();
+    if key.is_empty() { return 0; }
+    if let Ok(mut queue) = DIALOG_QUEUE.lock() {
+        if queue.len() < 16 {
+            queue.push(DialogAction::Input(key, value));
+            return 1;
+        }
+    }
+    0
 }
 
 /// 设置移动输入：forward/strafe 取 -1..1（前正、右正）；flags 位 0 跳、1 潜行、2 冲刺。
@@ -2884,5 +3083,65 @@ mod tests {
         assert_eq!(value["decorations"][0]["x"], -12);
         assert_eq!(value["decorations"][0]["y"], 34);
         assert_eq!(value["decorations"][0]["name"], "Home");
+    }
+
+    #[test]
+    fn dialog_json_encodes_kind_inputs_and_buttons() {
+        use xycl_game::dialog::*;
+        let buttons = vec![
+            DialogButton { label: "Say".into(), tooltip: None, width: 150, role: DialogButtonRole::Main, action: Some(DialogClick::DynamicRunCommand { template: "/say $(name)".into() }) },
+            DialogButton { label: "返回".into(), tooltip: None, width: 150, role: DialogButtonRole::Exit, action: None },
+        ];
+        let dialog = Dialog {
+            title: "XYCL Dialog Test".into(),
+            external_title: Some("XYCL Menu".into()),
+            can_close_with_escape: true,
+            pause: true,
+            after_action: AfterAction::Close,
+            body: vec![
+                DialogBody::Plain { contents: "Hello".into(), width: 200 },
+                DialogBody::Item { item: "minecraft:diamond".into(), count: 2, components: None, description: Some("A diamond".into()), show_decorations: true, show_tooltip: false, width: 16, height: 16 },
+            ],
+            inputs: vec![DialogInput {
+                key: "name".into(),
+                label: "Name".into(),
+                control: InputControl::Text { width: 200, label_visible: true, initial: "Alex".into(), max_length: 8, multiline: false },
+            }],
+            kind: DialogKind::MultiAction { columns: 2 },
+            buttons: buttons.clone(),
+            exit_button: None,
+        };
+        let active = ActiveDialog {
+            source: DialogRef::Registry(0),
+            dialog,
+            inputs: vec![("name".into(), "Alex".into())],
+            buttons,
+        };
+        let value: serde_json::Value = serde_json::from_str(&dialog_json(Some(&active), 4)).unwrap();
+        assert_eq!(value["visible"], true);
+        assert_eq!(value["revision"], 4);
+        assert_eq!(value["kind"], "multi_action");
+        assert_eq!(value["columns"], 2);
+        assert_eq!(value["title"], "XYCL Dialog Test");
+        assert_eq!(value["externalTitle"], "XYCL Menu");
+        assert_eq!(value["afterAction"], "close");
+        assert_eq!(value["body"][0]["type"], "plain");
+        assert_eq!(value["body"][0]["contents"], "Hello");
+        assert_eq!(value["body"][1]["type"], "item");
+        assert_eq!(value["body"][1]["name"], "diamond");
+        assert_eq!(value["body"][1]["count"], 2);
+        assert_eq!(value["body"][1]["showTooltip"], false);
+        assert_eq!(value["inputs"][0]["key"], "name");
+        assert_eq!(value["inputs"][0]["type"], "text");
+        assert_eq!(value["inputs"][0]["value"], "Alex");
+        assert_eq!(value["inputs"][0]["maxLength"], 8);
+        assert_eq!(value["buttons"][0]["role"], "main");
+        assert_eq!(value["buttons"][0]["action"]["kind"], "dynamic/run_command");
+        assert_eq!(value["buttons"][0]["action"]["template"], "/say $(name)");
+        assert_eq!(value["buttons"][1]["role"], "exit");
+        assert!(value["buttons"][1]["action"].is_null());
+        let hidden: serde_json::Value = serde_json::from_str(&dialog_json(None, 5)).unwrap();
+        assert_eq!(hidden["visible"], false);
+        assert_eq!(hidden["revision"], 5);
     }
 }

@@ -229,6 +229,7 @@ const SB_PLAY_RENAME_ITEM: i32 = 49;
 const SB_PLAY_SEEN_ADVANCEMENTS: i32 = 51;
 const SB_PLAY_SELECT_TRADE: i32 = 52;
 const SB_PLAY_SET_BEACON: i32 = 53;
+const SB_PLAY_CUSTOM_CLICK_ACTION: i32 = 68;
 
 pub const TICK_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -483,8 +484,14 @@ pub struct GameClient {
     test_instance_status: Option<(String, Option<[i32; 3]>)>,
     /// Custom report details sent by the server: key -> value.
     custom_report_details: std::collections::HashMap<String, String>,
-    /// Whether a dialog is currently shown (CLEAR_DIALOG hides it).
-    dialog_visible: bool,
+    /// SHOW_DIALOG: the dialog currently shown with resolved buttons and input values.
+    dialog_screen: Option<crate::dialog::ActiveDialog>,
+    /// Incremented whenever the shown dialog, its inputs or its resolution changes.
+    dialog_revision: u64,
+    /// Client-side hints produced by dialog actions for the host UI.
+    dialog_url: Option<String>,
+    dialog_clipboard: Option<String>,
+    dialog_suggestion: Option<String>,
     /// Last command suggestions response from the server.
     command_suggestions: Option<CommandSuggestions>,
     /// Command tree from COMMANDS (server-side Brigadier nodes).
@@ -509,8 +516,6 @@ pub struct GameClient {
     maps: std::collections::HashMap<i32, crate::map::TrackedMap>,
     /// Incremented whenever a tracked map receives an update.
     map_revision: u64,
-    /// SHOW_DIALOG: the dialog currently shown, if any.
-    dialog: Option<crate::dialog::DialogRef>,
     /// UPDATE_ADVANCEMENTS: advancement id -> positioned definition.
     advancements: std::collections::HashMap<String, crate::advancements::PositionedAdvancement>,
     /// UPDATE_ADVANCEMENTS: advancement id -> per-criterion progress.
@@ -912,7 +917,11 @@ impl GameClient {
             tag_query: None,
             test_instance_status: None,
             custom_report_details: std::collections::HashMap::new(),
-            dialog_visible: false,
+            dialog_screen: None,
+            dialog_revision: 0,
+            dialog_url: None,
+            dialog_clipboard: None,
+            dialog_suggestion: None,
             command_suggestions: None,
             command_tree: None,
             tags: std::collections::HashMap::new(),
@@ -925,7 +934,6 @@ impl GameClient {
             stats: std::collections::HashMap::new(),
         maps: std::collections::HashMap::new(),
         map_revision: 0,
-            dialog: None,
             advancements: std::collections::HashMap::new(),
             advancement_progress: std::collections::HashMap::new(),
             show_advancements: false,
@@ -1061,7 +1069,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn tag_query(&self) -> Option<&(i32, Option<Nbt>)> { self.tag_query.as_ref() }
     pub fn test_instance_status(&self) -> Option<&(String, Option<[i32; 3]>)> { self.test_instance_status.as_ref() }
     pub fn custom_report_details(&self) -> &std::collections::HashMap<String, String> { &self.custom_report_details }
-    pub fn dialog_visible(&self) -> bool { self.dialog_visible }
+    pub fn dialog_visible(&self) -> bool { self.dialog_screen.is_some() }
     pub fn command_suggestions(&self) -> Option<&CommandSuggestions> { self.command_suggestions.as_ref() }
     pub fn command_tree(&self) -> Option<&crate::commands::CommandTree> { self.command_tree.as_ref() }
     pub fn tag_ids(&self, registry: &str, tag: &str) -> Option<&[i32]> {
@@ -1090,7 +1098,14 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn map(&self, map_id: i32) -> Option<&crate::map::TrackedMap> { self.maps.get(&map_id) }
     /// Revision bumped on every MAP_ITEM_DATA update, used by UIs to refresh held map images.
     pub fn map_revision(&self) -> u64 { self.map_revision }
-    pub fn dialog(&self) -> Option<&crate::dialog::DialogRef> { self.dialog.as_ref() }
+    pub fn dialog(&self) -> Option<&crate::dialog::DialogRef> {
+        self.dialog_screen.as_ref().map(|d| &d.source)
+    }
+    pub fn dialog_screen(&self) -> Option<&crate::dialog::ActiveDialog> { self.dialog_screen.as_ref() }
+    pub fn dialog_revision(&self) -> u64 { self.dialog_revision }
+    pub fn take_dialog_url(&mut self) -> Option<String> { self.dialog_url.take() }
+    pub fn take_dialog_clipboard(&mut self) -> Option<String> { self.dialog_clipboard.take() }
+    pub fn take_dialog_suggestion(&mut self) -> Option<String> { self.dialog_suggestion.take() }
     pub fn advancements(&self) -> &std::collections::HashMap<String, crate::advancements::PositionedAdvancement> {
         &self.advancements
     }
@@ -1450,6 +1465,242 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         w.u8(1);            // checksum of an empty last-seen list
         self.log(&format!("send chat: {text}"));
         self.conn.send_packet(SB_PLAY_CHAT, &w.into_vec())
+    }
+
+    /// Resolve a dialog holder (inline NBT, registry id, or registry name) into a parsed dialog.
+    pub fn resolve_dialog(&self, source: &crate::dialog::DialogRef) -> Result<Option<crate::dialog::Dialog>> {
+        let nbt = match source {
+            crate::dialog::DialogRef::Inline(nbt) => Some(nbt.clone()),
+            crate::dialog::DialogRef::Registry(id) => {
+                if *id < 0 {
+                    return Err(Error::Protocol(format!("dialog id out of range: {id}")));
+                }
+                self.registries.data_of("minecraft:dialog", *id as u32).cloned()
+            }
+            crate::dialog::DialogRef::Named(name) => {
+                let name = crate::dialog::normalize_identifier(name);
+                self.registries
+                    .id_of("minecraft:dialog", &name)
+                    .and_then(|id| self.registries.data_of("minecraft:dialog", id))
+                    .cloned()
+            }
+        };
+        match nbt {
+            Some(nbt) => crate::dialog::parse_dialog(&nbt).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Replace the shown dialog and bump the revision.
+    fn set_dialog(&mut self, dialog: Option<crate::dialog::ActiveDialog>) {
+        self.dialog_screen = dialog;
+        self.dialog_revision = self.dialog_revision.wrapping_add(1);
+    }
+
+    /// Show a dialog from a SHOW_DIALOG packet or from a ShowDialog action.
+    fn show_dialog_source(&mut self, source: crate::dialog::DialogRef) {
+        let dialog = match self.resolve_dialog(&source) {
+            Ok(Some(dialog)) => dialog,
+            Ok(None) => {
+                self.log(&format!("dialog unavailable source={source:?}"));
+                self.set_dialog(None);
+                return;
+            }
+            Err(e) => {
+                self.log(&format!("dialog parse failed: {e}"));
+                self.set_dialog(None);
+                return;
+            }
+        };
+        let mut buttons = dialog.buttons.clone();
+        match &dialog.kind {
+            crate::dialog::DialogKind::ServerLinks { button_width, .. } => {
+                for (label, url) in &self.server_links {
+                    buttons.push(crate::dialog::DialogButton {
+                        label: label.clone(),
+                        tooltip: None,
+                        width: *button_width,
+                        role: crate::dialog::DialogButtonRole::Entry,
+                        action: Some(crate::dialog::DialogClick::OpenUrl(url.clone())),
+                    });
+                }
+            }
+            crate::dialog::DialogKind::DialogList { button_width, source, .. } => {
+                let holders: Vec<crate::dialog::DialogRef> = match source {
+                    crate::dialog::DialogListSource::Dialogs(refs) => refs.clone(),
+                    crate::dialog::DialogListSource::Tag(tag) => self
+                        .tag_ids("minecraft:dialog", tag)
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter(|id| **id >= 0)
+                        .map(|id| crate::dialog::DialogRef::Registry(*id))
+                        .collect(),
+                };
+                for holder in holders {
+                    match self.resolve_dialog(&holder) {
+                        Ok(Some(sub)) => buttons.push(crate::dialog::DialogButton {
+                            label: sub.external_name().to_string(),
+                            tooltip: None,
+                            width: *button_width,
+                            role: crate::dialog::DialogButtonRole::Entry,
+                            action: Some(crate::dialog::DialogClick::ShowDialog(holder)),
+                        }),
+                        _ => self.log(&format!("dialog list entry unavailable {holder:?}")),
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(exit) = &dialog.exit_button {
+            buttons.push(exit.clone());
+        }
+        let inputs: Vec<(String, String)> = dialog
+            .inputs
+            .iter()
+            .map(|input| (input.key.clone(), input.initial_value()))
+            .collect();
+        let kind = dialog.kind.name();
+        let title = dialog.title.clone();
+        self.log(&format!(
+            "dialog opened kind={kind} title={title:?} buttons={} inputs={}",
+            buttons.len(),
+            inputs.len()
+        ));
+        self.set_dialog(Some(crate::dialog::ActiveDialog { source, dialog, inputs, buttons }));
+    }
+
+    /// Click one of the shown dialog's buttons by index (see ActiveDialog::buttons).
+    pub fn dialog_click(&mut self, index: usize) -> Result<()> {
+        let Some(active) = self.dialog_screen.as_ref() else {
+            return Ok(());
+        };
+        let Some(button) = active.buttons.get(index).cloned() else {
+            return Err(Error::Protocol(format!("dialog button index out of range: {index}")));
+        };
+        self.log(&format!(
+            "dialog click index={index} label={:?} action={:?}",
+            button.label,
+            button.action.as_ref().map(|a| a.kind_name())
+        ));
+        self.run_dialog_click(button.action)
+    }
+
+    /// Cancel the shown dialog; runs its onCancel action and closing behaviour.
+    pub fn dialog_cancel(&mut self) -> Result<()> {
+        let Some(active) = self.dialog_screen.as_ref() else {
+            return Ok(());
+        };
+        let action = active.dialog.on_cancel();
+        self.log(&format!("dialog cancel action={:?}", action.as_ref().map(|a| a.kind_name())));
+        self.run_dialog_click(action)
+    }
+
+    fn run_dialog_click(&mut self, action: Option<crate::dialog::DialogClick>) -> Result<()> {
+        let Some((after, inputs)) = self
+            .dialog_screen
+            .as_ref()
+            .map(|a| (a.dialog.after_action, a.inputs.clone()))
+        else {
+            return Ok(());
+        };
+        use crate::dialog::{AfterAction, DialogClick};
+        match action {
+            None => {}
+            Some(DialogClick::ShowDialog(source)) => {
+                self.show_dialog_source(source);
+                return Ok(());
+            }
+            Some(DialogClick::RunCommand(command)) => self.send_dialog_command(&command)?,
+            Some(DialogClick::DynamicRunCommand { template }) => {
+                let command = crate::dialog::substitute_template(&template, &inputs);
+                self.send_dialog_command(&command)?;
+            }
+            Some(DialogClick::SuggestCommand(command)) => self.dialog_suggestion = Some(command),
+            Some(DialogClick::OpenUrl(url)) => self.dialog_url = Some(url),
+            Some(DialogClick::CopyToClipboard(value)) => self.dialog_clipboard = Some(value),
+            Some(DialogClick::Custom { id, payload }) => self.send_custom_click(&id, payload.as_ref())?,
+            Some(DialogClick::DynamicCustom { id, additions }) => {
+                let payload = crate::dialog::custom_payload_with_inputs(additions.as_ref(), &inputs);
+                self.send_custom_click(&id, Some(&payload))?;
+            }
+            Some(DialogClick::ChangePage(page)) => {
+                self.log(&format!("dialog change_page ignored page={page}"));
+            }
+        }
+        match after {
+            AfterAction::Close | AfterAction::WaitForResponse => {
+                if self.dialog_screen.is_some() {
+                    self.set_dialog(None);
+                }
+            }
+            AfterAction::None => {}
+        }
+        Ok(())
+    }
+
+    fn send_dialog_command(&mut self, command: &str) -> Result<()> {
+        let command = command.trim().trim_start_matches('/');
+        if command.is_empty() {
+            return Ok(());
+        }
+        self.send_chat(&format!("/{command}"))
+    }
+
+    fn send_custom_click(&mut self, id: &str, payload: Option<&Nbt>) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("custom click action can only be sent in play state".into()));
+        }
+        let bytes = match payload {
+            Some(tag) => {
+                let mut w = Writer::new();
+                crate::nbt::write_nbt(&mut w, tag)?;
+                let bytes = w.into_vec();
+                if bytes.len() > 65536 {
+                    return Err(Error::Protocol("custom click payload is larger than 65536 bytes".into()));
+                }
+                bytes
+            }
+            None => vec![0u8],
+        };
+        let mut w = Writer::new();
+        w.utf(id);
+        w.varint(bytes.len() as i32);
+        w.bytes(&bytes);
+        self.log(&format!("send custom click action id={id} payload_bytes={}", bytes.len()));
+        self.conn.send_packet(SB_PLAY_CUSTOM_CLICK_ACTION, &w.into_vec())
+    }
+
+    /// Update one input of the shown dialog; truncates text inputs to max_length characters.
+    pub fn set_dialog_input(&mut self, key: &str, value: &str) -> bool {
+        let validation = {
+            let Some(active) = self.dialog_screen.as_ref() else {
+                return false;
+            };
+            let Some(input) = active.dialog.inputs.iter().find(|i| i.key == key) else {
+                return false;
+            };
+            let value = match &input.control {
+                crate::dialog::InputControl::Text { max_length, .. } => {
+                    value.chars().take(*max_length as usize).collect::<String>()
+                }
+                _ => value.to_string(),
+            };
+            (input.accepts(&value), value)
+        };
+        let (ok, value) = validation;
+        if !ok {
+            self.log(&format!("dialog input rejected key={key} value={value:?}"));
+            return false;
+        }
+        let Some(active) = self.dialog_screen.as_mut() else {
+            return false;
+        };
+        let Some(slot) = active.inputs.iter_mut().find(|(k, _)| k == key) else {
+            return false;
+        };
+        slot.1 = value;
+        self.dialog_revision = self.dialog_revision.wrapping_add(1);
+        true
     }
 
     /// Nearest tracked entity hit by the crosshair ray within `reach` blocks.
@@ -3147,8 +3398,7 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 Ok(())
             }
             CB_PLAY_CLEAR_DIALOG => {
-                self.dialog_visible = false;
-                self.dialog = None;
+                self.set_dialog(None);
                 Ok(())
             }
             CB_PLAY_AWARD_STATS => {
@@ -3168,8 +3418,8 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 Ok(())
             }
             CB_PLAY_SHOW_DIALOG => {
-                self.dialog = Some(crate::dialog::decode_show_dialog(r)?);
-                self.dialog_visible = true;
+                let source = crate::dialog::decode_show_dialog(r)?;
+                self.show_dialog_source(source);
                 Ok(())
             }
             CB_PLAY_UPDATE_ADVANCEMENTS => {

@@ -23,6 +23,10 @@ extern void xycl_game_trade_select(int32_t offerIndex);
 extern char *xycl_game_advancements(void);
 extern void xycl_game_advancement_tab(const char *tab);
 extern char *xycl_game_held_map(void);
+extern char *xycl_game_dialog(void);
+extern void xycl_game_dialog_click(int32_t index);
+extern void xycl_game_dialog_cancel(void);
+extern int32_t xycl_game_dialog_input(const char *key, const char *value);
 
 static const CGFloat kJoystickSize = 132.0;
 static const CGFloat kKnobSize = 56.0;
@@ -76,6 +80,9 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, assign) NSInteger heldMapScale;
 @property (nonatomic, assign) BOOL heldMapLocked;
 @property (nonatomic, assign) BOOL mapPanelOpen;
+@property (nonatomic, copy) NSDictionary *dialogData;
+@property (nonatomic, assign) BOOL dialogOpen;
+@property (nonatomic, assign) NSInteger dialogPage;
 + (NSArray<NSDictionary *> *)slotLayoutForScreen:(NSDictionary *)screen bounds:(CGRect)bounds safeInsets:(UIEdgeInsets)safe;
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout;
 @end
@@ -252,6 +259,68 @@ static void XYCLTradeRowCells(CGRect panel, CGRect *cells) {
     }
 }
 
+enum { XYCLDialogMaxInputs = 6, XYCLDialogMaxButtons = 24 };
+
+static CGRect XYCLDialogPanelRect(CGSize size) {
+    CGFloat pw = MIN(size.width * 0.94, 720.0);
+    CGFloat ph = MIN(size.height * 0.88, 600.0);
+    return CGRectMake((size.width - pw) * 0.5, (size.height - ph) * 0.5, pw, ph);
+}
+
+static CGFloat XYCLDialogBodyHeight(CGRect panel) {
+    CGFloat h = CGRectGetHeight(panel) * 0.24;
+    if (h < 36.0) h = 36.0;
+    if (h > 140.0) h = 140.0;
+    return h;
+}
+
+static void XYCLDialogInputCells(NSDictionary *dialog, CGRect panel, CGRect *cells, NSInteger *count) {
+    NSArray *inputs = [dialog[@"inputs"] isKindOfClass:[NSArray class]] ? dialog[@"inputs"] : @[];
+    CGFloat top = CGRectGetMinY(panel) + 42.0 + XYCLDialogBodyHeight(panel) + 4.0;
+    CGFloat bottom = CGRectGetMaxY(panel) - 36.0 - 84.0;
+    NSInteger rows = (NSInteger)((bottom - top) / 34.0);
+    if (rows < 0) rows = 0;
+    if (rows > XYCLDialogMaxInputs) rows = XYCLDialogMaxInputs;
+    if (rows > (NSInteger)inputs.count) rows = (NSInteger)inputs.count;
+    *count = rows;
+    for (NSInteger i = 0; i < rows; i++) {
+        cells[i] = CGRectMake(CGRectGetMinX(panel) + 14.0, top + i * 34.0, CGRectGetWidth(panel) - 28.0, 30.0);
+    }
+}
+
+static void XYCLDialogButtonCells(NSDictionary *dialog, CGRect panel, CGRect *cells, NSInteger *count, NSInteger *columns, NSInteger *perPage) {
+    NSArray *buttons = [dialog[@"buttons"] isKindOfClass:[NSArray class]] ? dialog[@"buttons"] : @[];
+    NSInteger cols = [dialog[@"columns"] integerValue];
+    if (cols < 1) cols = 1;
+    if (cols > 4) cols = 4;
+    if (columns) *columns = cols;
+    NSInteger inputCount = 0;
+    CGRect inputCells[XYCLDialogMaxInputs];
+    XYCLDialogInputCells(dialog, panel, inputCells, &inputCount);
+    CGFloat top = inputCount > 0 ? CGRectGetMaxY(inputCells[inputCount - 1]) + 8.0 : CGRectGetMinY(panel) + 42.0 + XYCLDialogBodyHeight(panel) + 8.0;
+    CGFloat bottom = CGRectGetMaxY(panel) - 36.0;
+    NSInteger rows = (NSInteger)((bottom - top) / 38.0);
+    if (rows < 1) rows = 1;
+    NSInteger per = rows * cols;
+    if (per > XYCLDialogMaxButtons) per = XYCLDialogMaxButtons;
+    if (per < 1) per = 1;
+    if (perPage) *perPage = per;
+    NSInteger total = (NSInteger)buttons.count;
+    *count = total < per ? total : per;
+    CGFloat gap = 6.0;
+    CGFloat cw = (CGRectGetWidth(panel) - 28.0 - gap * (cols - 1)) / cols;
+    if (cw < 1.0) cw = 1.0;
+    for (NSInteger i = 0; i < *count; i++) {
+        NSInteger row = i / cols;
+        NSInteger col = i % cols;
+        cells[i] = CGRectMake(CGRectGetMinX(panel) + 14.0 + col * (cw + gap), top + row * 38.0, cw, 32.0);
+    }
+}
+
+static CGRect XYCLDialogCancelRect(CGRect panel) {
+    return CGRectMake(CGRectGetMaxX(panel) - 86.0, CGRectGetMinY(panel) + 8.0, 72.0, 28.0);
+}
+
 /// 26.4 地图调色板（MapColor.MATERIAL_COLORS 0..61，62/63 未定义按 NONE 处理）。
 static const uint32_t XYCLMapPalette[64] = {
     0x000000u, 8368696u, 16247203u, 0xC7C7C7u, 0xFF0000u, 0xA0A0FFu, 0xA7A7A7u, 31744u,
@@ -361,6 +430,12 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, assign) NSInteger mapServerId;
 @property (nonatomic, assign) NSInteger mapServerRevision;
 @property (nonatomic, assign) NSInteger mapLoadedRevision;
+@property (nonatomic, assign) BOOL showServerDialog;
+@property (nonatomic, copy) NSDictionary *dialogData;
+@property (nonatomic, assign) NSInteger dialogServerRevision;
+@property (nonatomic, assign) NSInteger dialogLoadedRevision;
+@property (nonatomic, assign) NSInteger dialogPage;
+@property (nonatomic, assign) BOOL dialogInputPrompting;
 @end
 
 @implementation XYCLGameView
@@ -553,6 +628,21 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
             } else {
                 [self refreshHeldMap];
             }
+        }
+    }
+    v = status[@"dialog"];
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dlg = (NSDictionary *)v;
+        BOOL visible = [dlg[@"visible"] isKindOfClass:[NSNumber class]] ? [dlg[@"visible"] boolValue] : NO;
+        if ([dlg[@"revision"] isKindOfClass:[NSNumber class]]) {
+            self.dialogServerRevision = [dlg[@"revision"] integerValue];
+        }
+        if (visible) {
+            if (!self.showServerDialog || self.dialogServerRevision != self.dialogLoadedRevision) {
+                [self refreshDialog];
+            }
+        } else if (self.showServerDialog) {
+            [self closeServerDialog];
         }
     }
 }
@@ -779,6 +869,14 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.hud.heldMapDecorations = @[];
     self.hud.heldMapScale = 0;
     self.hud.heldMapLocked = NO;
+    self.showServerDialog = NO;
+    self.dialogData = nil;
+    self.dialogServerRevision = 0;
+    self.dialogLoadedRevision = -1;
+    self.dialogPage = 0;
+    self.dialogInputPrompting = NO;
+    self.hud.dialogOpen = NO;
+    self.hud.dialogData = nil;
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
@@ -818,6 +916,11 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.hud.advancementDetailOpen = NO;
     self.showMapPanel = NO;
     self.hud.mapPanelOpen = NO;
+    self.showServerDialog = NO;
+    self.dialogData = nil;
+    self.dialogInputPrompting = NO;
+    self.hud.dialogOpen = NO;
+    self.hud.dialogData = nil;
     self.lookTouch = nil;
     self.moveTouch = nil;
     self.jumpTouch = nil;
@@ -1157,6 +1260,156 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     }
 }
 
+/// 拉取引擎缓存的当前服务器对话框（标题、正文、输入与按钮）。
+- (void)refreshDialog {
+    char *reply = xycl_game_dialog();
+    if (!reply) return;
+    NSString *json = [NSString stringWithUTF8String:reply];
+    xycl_game_free_string(reply);
+    NSData *data = json ? [json dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (![parsed isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *obj = (NSDictionary *)parsed;
+    BOOL visible = [obj[@"visible"] isKindOfClass:[NSNumber class]] && [obj[@"visible"] boolValue];
+    if (!visible) {
+        [self closeServerDialog];
+        return;
+    }
+    if (!self.showServerDialog) self.dialogPage = 0;
+    self.dialogData = obj;
+    self.dialogLoadedRevision = [obj[@"revision"] isKindOfClass:[NSNumber class]] ? [obj[@"revision"] integerValue] : self.dialogServerRevision;
+    self.showServerDialog = YES;
+    [self syncDialogHud];
+}
+
+- (void)syncDialogHud {
+    NSDictionary *dialog = self.dialogData;
+    NSArray *buttons = [dialog[@"buttons"] isKindOfClass:[NSArray class]] ? dialog[@"buttons"] : @[];
+    CGRect cells[XYCLDialogMaxButtons];
+    NSInteger cellCount = 0, columns = 1, per = 1;
+    XYCLDialogButtonCells(dialog, XYCLDialogPanelRect(self.bounds.size), cells, &cellCount, &columns, &per);
+    NSInteger total = (NSInteger)buttons.count;
+    NSInteger pages = (total + per - 1) / per;
+    if (pages < 1) pages = 1;
+    if (self.dialogPage >= pages) self.dialogPage = pages - 1;
+    if (self.dialogPage < 0) self.dialogPage = 0;
+    self.hud.dialogPage = self.dialogPage;
+    self.hud.dialogData = self.showServerDialog ? dialog : nil;
+    self.hud.dialogOpen = self.showServerDialog;
+}
+
+/// 服务器关闭或清除了对话框：只清本地显示，不回发取消。
+- (void)closeServerDialog {
+    if (!self.showServerDialog) return;
+    self.showServerDialog = NO;
+    self.dialogData = nil;
+    self.dialogLoadedRevision = -1;
+    self.dialogPage = 0;
+    self.dialogInputPrompting = NO;
+    self.hud.dialogOpen = NO;
+    self.hud.dialogData = nil;
+}
+
+- (void)promptDialogInput:(NSDictionary *)input atPoint:(CGPoint)p {
+    UIResponder *responder = self.nextResponder;
+    while (responder && ![responder isKindOfClass:[UIViewController class]]) responder = responder.nextResponder;
+    UIViewController *controller = (UIViewController *)responder;
+    if (!controller || controller.presentedViewController) return;
+    NSString *key = [input[@"key"] isKindOfClass:[NSString class]] ? input[@"key"] : nil;
+    if (key.length == 0) return;
+    NSString *type = [input[@"type"] isKindOfClass:[NSString class]] ? input[@"type"] : @"";
+    NSString *label = ([input[@"label"] isKindOfClass:[NSString class]] && [input[@"label"] length] > 0) ? input[@"label"] : key;
+    NSString *value = [input[@"value"] isKindOfClass:[NSString class]] ? input[@"value"] : @"";
+    self.dialogInputPrompting = YES;
+    __weak XYCLGameView *weakSelf = self;
+    void (^submit)(NSString *) = ^(NSString *newValue) {
+        xycl_game_dialog_input(key.UTF8String, (newValue ?: @"").UTF8String);
+        weakSelf.dialogInputPrompting = NO;
+    };
+    if ([type isEqualToString:@"boolean"] || [type isEqualToString:@"single_option"]) {
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:label message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+        if ([type isEqualToString:@"boolean"]) {
+            NSString *onTrue = [input[@"onTrue"] isKindOfClass:[NSString class]] ? input[@"onTrue"] : @"true";
+            NSString *onFalse = [input[@"onFalse"] isKindOfClass:[NSString class]] ? input[@"onFalse"] : @"false";
+            for (NSString *candidate in @[onTrue, onFalse]) {
+                [sheet addAction:[UIAlertAction actionWithTitle:candidate style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { submit(candidate); }]];
+            }
+        } else {
+            NSArray *options = [input[@"options"] isKindOfClass:[NSArray class]] ? input[@"options"] : @[];
+            for (id opt in options) {
+                if (![opt isKindOfClass:[NSDictionary class]]) continue;
+                NSString *optId = [opt[@"id"] isKindOfClass:[NSString class]] ? opt[@"id"] : nil;
+                if (optId.length == 0) continue;
+                NSString *optLabel = ([opt[@"label"] isKindOfClass:[NSString class]] && [opt[@"label"] length] > 0) ? opt[@"label"] : optId;
+                [sheet addAction:[UIAlertAction actionWithTitle:optLabel style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { submit(optId); }]];
+            }
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) { weakSelf.dialogInputPrompting = NO; }]];
+        sheet.popoverPresentationController.sourceView = self;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(p.x, p.y, 1.0, 1.0);
+        [controller presentViewController:sheet animated:YES completion:nil];
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:label message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = value;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        if ([type isEqualToString:@"number_range"]) field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) { weakSelf.dialogInputPrompting = NO; }]];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        UITextField *field = weakAlert.textFields.firstObject;
+        submit(field.text ?: @"");
+    }]];
+    [controller presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)handleDialogTouch:(CGPoint)p {
+    if (self.dialogInputPrompting) return;
+    NSDictionary *dialog = self.dialogData;
+    if (![dialog isKindOfClass:[NSDictionary class]]) return;
+    CGRect panel = XYCLDialogPanelRect(self.bounds.size);
+    BOOL canClose = [dialog[@"canCloseWithEscape"] isKindOfClass:[NSNumber class]] && [dialog[@"canCloseWithEscape"] boolValue];
+    if (canClose && CGRectContainsPoint(XYCLDialogCancelRect(panel), p)) {
+        xycl_game_dialog_cancel();
+        return;
+    }
+    NSInteger inputCount = 0;
+    CGRect inputCells[XYCLDialogMaxInputs];
+    XYCLDialogInputCells(dialog, panel, inputCells, &inputCount);
+    NSArray *inputs = [dialog[@"inputs"] isKindOfClass:[NSArray class]] ? dialog[@"inputs"] : @[];
+    for (NSInteger i = 0; i < inputCount && i < (NSInteger)inputs.count; i++) {
+        if (!CGRectContainsPoint(inputCells[i], p)) continue;
+        NSDictionary *input = [inputs[i] isKindOfClass:[NSDictionary class]] ? inputs[i] : nil;
+        if (input) [self promptDialogInput:input atPoint:p];
+        return;
+    }
+    NSInteger cellCount = 0, columns = 1, per = 1;
+    CGRect cells[XYCLDialogMaxButtons];
+    XYCLDialogButtonCells(dialog, panel, cells, &cellCount, &columns, &per);
+    NSArray *buttons = [dialog[@"buttons"] isKindOfClass:[NSArray class]] ? dialog[@"buttons"] : @[];
+    NSInteger total = (NSInteger)buttons.count;
+    NSInteger pages = (total + per - 1) / per;
+    if (pages < 1) pages = 1;
+    if (pages > 1) {
+        if (CGRectContainsPoint(XYCLRecipePrevRect(panel), p)) {
+            if (self.dialogPage > 0) { self.dialogPage -= 1; [self syncDialogHud]; }
+            return;
+        }
+        if (CGRectContainsPoint(XYCLRecipeNextRect(panel), p)) {
+            if (self.dialogPage + 1 < pages) { self.dialogPage += 1; [self syncDialogHud]; }
+            return;
+        }
+    }
+    for (NSInteger i = 0; i < cellCount; i++) {
+        if (!CGRectContainsPoint(cells[i], p)) continue;
+        NSInteger index = self.dialogPage * per + i;
+        if (index < 0 || index >= total) return;
+        xycl_game_dialog_click((int32_t)index);
+        return;
+    }
+}
 /// 拉取引擎缓存的商人交易报价列表。
 - (void)refreshTrades {
     char *reply = xycl_game_trades();
@@ -1300,6 +1553,10 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *touch in touches) {
         CGPoint p = [touch locationInView:self];
+        if (self.showServerDialog) {
+            [self handleDialogTouch:p];
+            continue;
+        }
         if (self.showTradeBook) {
             [self handleTradeTouch:p];
             continue;
@@ -1473,6 +1730,9 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @synthesize heldMapScale = _heldMapScale;
 @synthesize heldMapLocked = _heldMapLocked;
 @synthesize mapPanelOpen = _mapPanelOpen;
+@synthesize dialogData = _dialogData;
+@synthesize dialogOpen = _dialogOpen;
+@synthesize dialogPage = _dialogPage;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -1524,6 +1784,9 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         _heldMapScale = 0;
         _heldMapLocked = NO;
         _mapPanelOpen = NO;
+        _dialogData = nil;
+        _dialogOpen = NO;
+        _dialogPage = 0;
     }
     return self;
 }
@@ -1583,6 +1846,9 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
  - (void)setHeldMapScale:(NSInteger)heldMapScale { if (_heldMapScale != heldMapScale) { _heldMapScale = heldMapScale; [self setNeedsDisplay]; } }
  - (void)setHeldMapLocked:(BOOL)heldMapLocked { if (_heldMapLocked != heldMapLocked) { _heldMapLocked = heldMapLocked; [self setNeedsDisplay]; } }
  - (void)setMapPanelOpen:(BOOL)mapPanelOpen { if (_mapPanelOpen != mapPanelOpen) { _mapPanelOpen = mapPanelOpen; [self setNeedsDisplay]; } }
+ - (void)setDialogData:(NSDictionary *)dialogData { _dialogData = [dialogData copy]; [self setNeedsDisplay]; }
+ - (void)setDialogOpen:(BOOL)dialogOpen { if (_dialogOpen != dialogOpen) { _dialogOpen = dialogOpen; [self setNeedsDisplay]; } }
+ - (void)setDialogPage:(NSInteger)dialogPage { if (_dialogPage != dialogPage) { _dialogPage = dialogPage; [self setNeedsDisplay]; } }
 
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -2264,6 +2530,143 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         }
     }
 
+    // 服务器对话框
+    if (self.dialogOpen && [self.dialogData isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dlg = self.dialogData;
+        CGRect panel = XYCLDialogPanelRect(bounds.size);
+        [[UIColor colorWithWhite:0.0 alpha:0.6] setFill];
+        UIRectFill(bounds);
+        UIBezierPath *dlgPath = [UIBezierPath bezierPathWithRoundedRect:panel cornerRadius:10.0];
+        [[UIColor colorWithWhite:0.08 alpha:0.97] setFill];
+        [dlgPath fill];
+        [[UIColor colorWithWhite:1.0 alpha:0.35] setStroke];
+        dlgPath.lineWidth = 1.5;
+        [dlgPath stroke];
+        NSString *dlgTitle = [dlg[@"title"] isKindOfClass:[NSString class]] ? dlg[@"title"] : @"";
+        if (dlgTitle.length == 0) dlgTitle = @"提示";
+        BOOL dlgCanClose = [dlg[@"canCloseWithEscape"] isKindOfClass:[NSNumber class]] && [dlg[@"canCloseWithEscape"] boolValue];
+        CGFloat dlgTitleWidth = CGRectGetWidth(panel) - 28.0 - (dlgCanClose ? 82.0 : 0.0);
+        NSMutableParagraphStyle *dlgStyle = [[NSMutableParagraphStyle alloc] init];
+        dlgStyle.lineBreakMode = NSLineBreakByTruncatingTail;
+        [dlgTitle drawInRect:CGRectMake(CGRectGetMinX(panel) + 14.0, CGRectGetMinY(panel) + 11.0, dlgTitleWidth, 24.0) withAttributes:@{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:17.0],
+            NSForegroundColorAttributeName: [UIColor whiteColor],
+            NSParagraphStyleAttributeName: dlgStyle
+        }];
+        if (dlgCanClose) XYCLDrawPanelButton(XYCLDialogCancelRect(panel), @"取消");
+        CGFloat dlgBodyX = CGRectGetMinX(panel) + 14.0;
+        CGFloat dlgBodyW = CGRectGetWidth(panel) - 28.0;
+        CGFloat dlgBodyY = CGRectGetMinY(panel) + 42.0;
+        CGFloat dlgBodyLimit = dlgBodyY + XYCLDialogBodyHeight(panel);
+        NSArray *dlgBody = [dlg[@"body"] isKindOfClass:[NSArray class]] ? dlg[@"body"] : @[];
+        for (id raw in dlgBody) {
+            if (![raw isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *entry = (NSDictionary *)raw;
+            NSString *kind = [entry[@"type"] isKindOfClass:[NSString class]] ? entry[@"type"] : @"";
+            if ([kind isEqualToString:@"plain"]) {
+                NSString *text = [entry[@"contents"] isKindOfClass:[NSString class]] ? entry[@"contents"] : @"";
+                NSDictionary *attrs = @{
+                    NSFontAttributeName: [UIFont systemFontOfSize:14.0],
+                    NSForegroundColorAttributeName: [UIColor colorWithWhite:0.92 alpha:1.0],
+                    NSParagraphStyleAttributeName: dlgStyle
+                };
+                CGRect need = [text boundingRectWithSize:CGSizeMake(dlgBodyW, 1000.0) options:NSStringDrawingUsesLineFragmentOrigin attributes:attrs context:nil];
+                CGFloat th = ceil(need.size.height);
+                if (dlgBodyY + th > dlgBodyLimit) break;
+                [text drawWithRect:CGRectMake(dlgBodyX, dlgBodyY, dlgBodyW, th) options:NSStringDrawingUsesLineFragmentOrigin attributes:attrs context:nil];
+                dlgBodyY += th + 6.0;
+            } else if ([kind isEqualToString:@"item"]) {
+                if (dlgBodyY + 36.0 > dlgBodyLimit) break;
+                NSString *itemId = [entry[@"name"] isKindOfClass:[NSString class]] ? entry[@"name"] : @"";
+                NSInteger itemCount = [entry[@"count"] isKindOfClass:[NSNumber class]] ? [entry[@"count"] integerValue] : 1;
+                NSDictionary *iconEntry = @{ @"id": [@"minecraft:" stringByAppendingString:itemId], @"count": @(itemCount) };
+                XYCLDrawItemEntry(iconEntry, CGRectMake(dlgBodyX, dlgBodyY, 30.0, 30.0), self.iconAtlas, self.iconIndex, self.iconCell > 0.0 ? self.iconCell : 32.0);
+                NSString *itemLine = itemCount > 1 ? [NSString stringWithFormat:@"%@ ×%ld", itemId, (long)itemCount] : itemId;
+                [itemLine drawInRect:CGRectMake(dlgBodyX + 36.0, dlgBodyY, dlgBodyW - 36.0, 16.0) withAttributes:@{
+                    NSFontAttributeName: [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium],
+                    NSForegroundColorAttributeName: [UIColor whiteColor],
+                    NSParagraphStyleAttributeName: dlgStyle
+                }];
+                NSString *itemDesc = [entry[@"description"] isKindOfClass:[NSString class]] ? entry[@"description"] : @"";
+                if (itemDesc.length > 0) {
+                    [itemDesc drawInRect:CGRectMake(dlgBodyX + 36.0, dlgBodyY + 16.0, dlgBodyW - 36.0, 16.0) withAttributes:@{
+                        NSFontAttributeName: [UIFont systemFontOfSize:12.0],
+                        NSForegroundColorAttributeName: [UIColor colorWithWhite:0.72 alpha:1.0],
+                        NSParagraphStyleAttributeName: dlgStyle
+                    }];
+                }
+                dlgBodyY += 36.0;
+            }
+        }
+        CGRect dlgInputCells[XYCLDialogMaxInputs];
+        NSInteger dlgInputCount = 0;
+        XYCLDialogInputCells(dlg, panel, dlgInputCells, &dlgInputCount);
+        NSArray *dlgInputs = [dlg[@"inputs"] isKindOfClass:[NSArray class]] ? dlg[@"inputs"] : @[];
+        for (NSInteger i = 0; i < dlgInputCount && i < (NSInteger)dlgInputs.count; i++) {
+            if (![dlgInputs[i] isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *inp = dlgInputs[i];
+            CGRect cell = dlgInputCells[i];
+            UIBezierPath *inputPath = [UIBezierPath bezierPathWithRoundedRect:cell cornerRadius:6.0];
+            [[UIColor colorWithWhite:0.16 alpha:0.9] setFill];
+            [inputPath fill];
+            [[UIColor colorWithWhite:1.0 alpha:0.22] setStroke];
+            inputPath.lineWidth = 1.0;
+            [inputPath stroke];
+            NSString *inpLabel = [inp[@"label"] isKindOfClass:[NSString class]] && [inp[@"label"] length] > 0 ? inp[@"label"] : ([inp[@"key"] isKindOfClass:[NSString class]] ? inp[@"key"] : @"");
+            NSString *inpValue = [inp[@"value"] isKindOfClass:[NSString class]] ? inp[@"value"] : @"";
+            CGFloat inpLabelW = CGRectGetWidth(cell) * 0.42;
+            [inpLabel drawInRect:CGRectMake(CGRectGetMinX(cell) + 8.0, CGRectGetMinY(cell) + 6.0, inpLabelW - 8.0, 18.0) withAttributes:@{
+                NSFontAttributeName: [UIFont systemFontOfSize:13.0],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.88 alpha:1.0],
+                NSParagraphStyleAttributeName: dlgStyle
+            }];
+            [inpValue drawInRect:CGRectMake(CGRectGetMinX(cell) + inpLabelW + 6.0, CGRectGetMinY(cell) + 6.0, CGRectGetWidth(cell) - inpLabelW - 14.0, 18.0) withAttributes:@{
+                NSFontAttributeName: [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium],
+                NSForegroundColorAttributeName: [UIColor colorWithRed:0.72 green:0.9 blue:1.0 alpha:1.0],
+                NSParagraphStyleAttributeName: dlgStyle
+            }];
+        }
+        if ((NSInteger)dlgInputs.count > dlgInputCount && dlgInputCount > 0) {
+            NSString *more = [NSString stringWithFormat:@"还有 %ld 个输入项未显示", (long)((NSInteger)dlgInputs.count - dlgInputCount)];
+            CGRect lastInput = dlgInputCells[dlgInputCount - 1];
+            [more drawInRect:CGRectMake(CGRectGetMinX(lastInput), CGRectGetMaxY(lastInput), CGRectGetWidth(lastInput), 14.0) withAttributes:@{
+                NSFontAttributeName: [UIFont systemFontOfSize:11.0],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.7 alpha:1.0]
+            }];
+        }
+        CGRect dlgButtonCells[XYCLDialogMaxButtons];
+        NSInteger dlgButtonCount = 0, dlgColumns = 1, dlgPerPage = 1;
+        XYCLDialogButtonCells(dlg, panel, dlgButtonCells, &dlgButtonCount, &dlgColumns, &dlgPerPage);
+        NSArray *dlgButtons = [dlg[@"buttons"] isKindOfClass:[NSArray class]] ? dlg[@"buttons"] : @[];
+        NSInteger dlgTotal = (NSInteger)dlgButtons.count;
+        NSInteger dlgPages = (dlgTotal + dlgPerPage - 1) / dlgPerPage;
+        if (dlgPages < 1) dlgPages = 1;
+        NSInteger dlgPage = self.dialogPage;
+        if (dlgPage < 0) dlgPage = 0;
+        if (dlgPage >= dlgPages) dlgPage = dlgPages - 1;
+        if (dlgPages > 1) {
+            XYCLDrawPanelButton(XYCLRecipePrevRect(panel), @"上一页");
+            XYCLDrawPanelButton(XYCLRecipeNextRect(panel), @"下一页");
+            XYCLDrawCenteredText([NSString stringWithFormat:@"%ld / %ld", (long)(dlgPage + 1), (long)dlgPages], CGRectMake(CGRectGetMidX(panel) - 60.0, CGRectGetMaxY(panel) - 36.0, 120.0, 28.0), @{
+                NSFontAttributeName: [UIFont systemFontOfSize:13.0],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.9 alpha:1.0]
+            });
+        }
+        if (dlgTotal == 0) {
+            XYCLDrawCenteredText(@"没有可执行的按钮", CGRectMake(CGRectGetMinX(panel), CGRectGetMaxY(panel) - 64.0, CGRectGetWidth(panel), 24.0), @{
+                NSFontAttributeName: [UIFont systemFontOfSize:14.0],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.75 alpha:1.0]
+            });
+        }
+        for (NSInteger i = 0; i < dlgButtonCount; i++) {
+            NSInteger index = dlgPage * dlgPerPage + i;
+            if (index < 0 || index >= dlgTotal) break;
+            NSDictionary *button = [dlgButtons[index] isKindOfClass:[NSDictionary class]] ? dlgButtons[index] : nil;
+            NSString *buttonLabel = [button[@"label"] isKindOfClass:[NSString class]] ? button[@"label"] : @"";
+            if (buttonLabel.length == 0) buttonLabel = @" ";
+            XYCLDrawPanelButton(dlgButtonCells[i], buttonLabel);
+        }
+    }
     // 玩家列表（Tab）
     if (self.tabListOpen) {
         CGFloat pw = MIN(w * 0.62, 560.0);

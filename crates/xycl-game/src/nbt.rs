@@ -1,7 +1,7 @@
 //! Network NBT decoding for chat components and other server-sent tags.
 //! Minecraft's network NBT is an unnamed tag: one type byte followed by the payload.
 use crate::error::{Error, Result};
-use crate::io::Reader;
+use crate::io::{Reader, Writer};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Nbt {
@@ -37,6 +37,74 @@ pub fn read_nbt(r: &mut Reader<'_>) -> Result<Nbt> {
     let tag = r.read_u8()?;
     if tag == 0 { return Ok(Nbt::End); }
     read_payload(r, tag, 0)
+}
+
+fn tag_id(value: &Nbt) -> u8 {
+    match value {
+        Nbt::End => 0, Nbt::Byte(_) => 1, Nbt::Short(_) => 2, Nbt::Int(_) => 3, Nbt::Long(_) => 4,
+        Nbt::Float(_) => 5, Nbt::Double(_) => 6, Nbt::ByteArray(_) => 7, Nbt::String(_) => 8,
+        Nbt::List(_) => 9, Nbt::Compound(_) => 10, Nbt::IntArray(_) => 11, Nbt::LongArray(_) => 12,
+    }
+}
+
+fn write_string(w: &mut Writer, s: &str) -> Result<()> {
+    if s.len() > u16::MAX as usize {
+        return Err(Error::Protocol("nbt string too long".into()));
+    }
+    w.u16(s.len() as u16);
+    w.bytes(s.as_bytes());
+    Ok(())
+}
+
+fn write_payload(w: &mut Writer, value: &Nbt) -> Result<()> {
+    match value {
+        Nbt::End => {}
+        Nbt::Byte(v) => w.u8(*v as u8),
+        Nbt::Short(v) => w.u16(*v as u16),
+        Nbt::Int(v) => w.i32(*v),
+        Nbt::Long(v) => w.i64(*v),
+        Nbt::Float(v) => w.f32(*v),
+        Nbt::Double(v) => w.f64(*v),
+        Nbt::ByteArray(v) => { w.i32(v.len() as i32); w.bytes(v); }
+        Nbt::String(v) => write_string(w, v)?,
+        Nbt::List(items) => {
+            let elem = items.first().map(tag_id).unwrap_or(0);
+            if elem == 0 && !items.is_empty() {
+                return Err(Error::Protocol("nbt list of end tags".into()));
+            }
+            w.u8(elem);
+            w.i32(items.len() as i32);
+            for item in items {
+                if tag_id(item) != elem {
+                    return Err(Error::Protocol("nbt list element types differ".into()));
+                }
+                write_payload(w, item)?;
+            }
+        }
+        Nbt::Compound(entries) => {
+            for (name, v) in entries {
+                let t = tag_id(v);
+                if t == 0 { continue; }
+                w.u8(t);
+                write_string(w, name)?;
+                write_payload(w, v)?;
+            }
+            w.u8(0);
+        }
+        Nbt::IntArray(v) => { w.i32(v.len() as i32); for x in v { w.i32(*x); } }
+        Nbt::LongArray(v) => { w.i32(v.len() as i32); for x in v { w.i64(*x); } }
+    }
+    Ok(())
+}
+
+/// Write a network NBT tag: one type byte followed by the unnamed payload.
+pub fn write_nbt(w: &mut Writer, value: &Nbt) -> Result<()> {
+    let tag = tag_id(value);
+    w.u8(tag);
+    if tag != 0 {
+        write_payload(w, value)?;
+    }
+    Ok(())
 }
 
 fn read_string(r: &mut Reader<'_>) -> Result<String> {
