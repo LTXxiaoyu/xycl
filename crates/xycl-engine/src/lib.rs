@@ -13,6 +13,7 @@ use xycl_render::models::BlockModels;
 
 pub mod sound;
 pub mod skins;
+mod craft;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -114,6 +115,8 @@ struct ContainerScreen {
     menu: i32,
     /// Container property values (ClientboundContainerSetData), sorted by property id.
     properties: Vec<(i16, i16)>,
+    /// True for the single-player inventory screen (which also hosts the 2x2 crafting grid).
+    local: bool,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -274,26 +277,7 @@ impl LocalInventory {
         if !Self::is_slot(slot) { return; }
         let idx = slot as usize;
         match mode {
-            0 => {
-                let cur = self.cursor.take();
-                match (cur, self.slots[idx].take()) {
-                    (None, Some(s)) => self.cursor = Some(s),
-                    (Some(c), None) => self.slots[idx] = Some(c),
-                    (Some(mut c), Some(mut s)) => {
-                        if c.item == s.item && c.state == s.state {
-                            let moved = (64 - s.count).min(c.count);
-                            s.count += moved;
-                            c.count -= moved;
-                            self.slots[idx] = Some(s);
-                            if c.count > 0 { self.cursor = Some(c); }
-                        } else {
-                            self.cursor = Some(s);
-                            self.slots[idx] = Some(c);
-                        }
-                    }
-                    (None, None) => {}
-                }
-            }
+            0 => self.click_stack(idx),
             1 => {
                 let (lo, hi) = if (9..=35).contains(&slot) { (36usize, 45usize) } else { (9usize, 36usize) };
                 let Some(mut stack) = self.slots[idx].take() else { return; };
@@ -318,6 +302,127 @@ impl LocalInventory {
             }
             _ => {}
         }
+    }
+
+    /// mode 0：光标与指定槽位的拿放/交换/合并。
+    fn click_stack(&mut self, idx: usize) {
+        let cur = self.cursor.take();
+        match (cur, self.slots[idx].take()) {
+            (None, Some(s)) => self.cursor = Some(s),
+            (Some(c), None) => self.slots[idx] = Some(c),
+            (Some(mut c), Some(mut s)) => {
+                if c.item == s.item && c.state == s.state {
+                    let moved = (64 - s.count).min(c.count);
+                    s.count += moved;
+                    c.count -= moved;
+                    self.slots[idx] = Some(s);
+                    if c.count > 0 { self.cursor = Some(c); }
+                } else {
+                    self.cursor = Some(s);
+                    self.slots[idx] = Some(c);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// 2x2 合成输入格（槽 1..=4，行优先）的物品名。
+    fn craft_grid(&self) -> Vec<Option<String>> {
+        (1..=4).map(|i| self.slots[i].as_ref().map(|s| s.item.clone())).collect()
+    }
+
+    /// 按当前输入格重算合成结果（槽 0）。
+    fn recompute_craft(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        self.slots[0] = match recipes.match_grid(&self.craft_grid(), 2, 2) {
+            Some((item, count)) => Some(LocalStack { state: state_of(&item), item, count }),
+            None => None,
+        };
+    }
+
+    fn consume_craft_inputs(&mut self) {
+        for i in 1..=4 {
+            if let Some(s) = &mut self.slots[i] {
+                s.count -= 1;
+                if s.count <= 0 { self.slots[i] = None; }
+            }
+        }
+    }
+
+    /// 背包 9..=44 还能否放下指定物品（合并同类堆后的空位容量）。
+    fn can_fit(&self, item: &str, state: u32, count: i32) -> bool {
+        let mut room = 0;
+        for i in 9..=44 {
+            match &self.slots[i] {
+                None => room += 64,
+                Some(s) if s.item == item && s.state == state => room += 64 - s.count,
+                _ => {}
+            }
+        }
+        room >= count
+    }
+
+    /// 单机背包点击：槽 0 取合成结果（mode 1 连续合成进背包），槽 1..=4 操作输入格，其余沿用 click。
+    fn click_craft(&mut self, slot: i32, mode: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if (1..=4).contains(&slot) {
+            let idx = slot as usize;
+            match mode {
+                0 => self.click_stack(idx),
+                1 => {
+                    if let Some(stack) = self.slots[idx].take() {
+                        if self.can_fit(&stack.item, stack.state, stack.count) {
+                            self.add(&stack.item, stack.state, stack.count);
+                        } else {
+                            self.slots[idx] = Some(stack);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.recompute_craft(recipes, state_of);
+        } else if slot == 0 {
+            match mode {
+                0 => {
+                    let Some(result) = self.slots[0].clone() else { return; };
+                    let take = match &mut self.cursor {
+                        None => { self.cursor = Some(result.clone()); true }
+                        Some(c) => {
+                            if c.item == result.item && c.state == result.state && c.count + result.count <= 64 {
+                                c.count += result.count;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if take { self.consume_craft_inputs(); }
+                }
+                1 => loop {
+                    let Some(result) = self.slots[0].clone() else { break; };
+                    if !self.can_fit(&result.item, result.state, result.count) { break; }
+                    self.add(&result.item, result.state, result.count);
+                    self.consume_craft_inputs();
+                    self.recompute_craft(recipes, state_of);
+                },
+                _ => {}
+            }
+            self.recompute_craft(recipes, state_of);
+        } else {
+            self.click(slot, mode);
+        }
+    }
+
+    /// 关闭背包时把合成输入格里的物品放回背包（放不下的留在格中）。
+    fn return_craft(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        for i in 1..=4 {
+            if let Some(stack) = self.slots[i].take() {
+                if self.can_fit(&stack.item, stack.state, stack.count) {
+                    self.add(&stack.item, stack.state, stack.count);
+                } else {
+                    self.slots[i] = Some(stack);
+                }
+            }
+        }
+        self.recompute_craft(recipes, state_of);
     }
 
     /// 关闭界面时把光标物品放回背包（放不下的留在光标上）。
@@ -374,7 +479,7 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
         }
     }
     (
-        Some(ContainerScreen { id: 0, title: "container.inventory".to_string(), count: inv.slots.len(), slots, menu: -1, properties: Vec::new() }),
+        Some(ContainerScreen { id: 0, title: "container.inventory".to_string(), count: inv.slots.len(), slots, menu: -1, properties: Vec::new(), local: true }),
         inv.cursor.as_ref().map(|c| (c.item.clone(), c.item.clone(), c.count)),
     )
 }
@@ -486,7 +591,7 @@ fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, 
         let slots = open.slots.iter().enumerate().filter(|(_, st)| !st.is_empty()).map(|(i, st)| stack_entry(i as i32, st)).collect();
         let mut properties: Vec<(i16, i16)> = open.properties.iter().map(|(k, v)| (*k, *v)).collect();
         properties.sort_unstable();
-        Some(ContainerScreen { id: open.id, title: open.title.clone(), count: open.slots.len(), slots, menu: open.menu_type, properties })
+        Some(ContainerScreen { id: open.id, title: open.title.clone(), count: open.slots.len(), slots, menu: open.menu_type, properties, local: false })
     } else {
         let mut slots = Vec::new();
         for inv in 0..=40 {
@@ -498,7 +603,7 @@ fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, 
                 }
             }
         }
-        Some(ContainerScreen { id: 0, title: "container.inventory".into(), count: 46, slots, menu: -1, properties: Vec::new() })
+        Some(ContainerScreen { id: 0, title: "container.inventory".into(), count: 46, slots, menu: -1, properties: Vec::new(), local: false })
     };
     (screen, cursor)
 }
@@ -1091,7 +1196,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let solid_states = models.collision_table();
     let fluid_states = models.fluid_table();
     if server.is_empty() {
-        return run_local_loop(&game_dir, request.world.as_deref(), &mut models, &atlas, &entity_atlas, &icon_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states, sound_registry);
+        return run_local_loop(&game_dir, &jar_path, request.world.as_deref(), &mut models, &atlas, &entity_atlas, &icon_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states, sound_registry);
     }
     let join = join_callback(&request);
     log_line(&format!("connecting to {server}"));
@@ -2019,6 +2124,7 @@ fn local_light_props(state: u32, table: &xycl_render::blockstate::BlockStateTabl
 
 fn run_local_loop(
     game_dir: &str,
+    jar_path: &std::path::Path,
     world_name: Option<&str>,
     models: &mut BlockModels,
     atlas: &Atlas,
@@ -2061,6 +2167,17 @@ fn run_local_loop(
         ("minecraft:cobblestone".to_string(), pick("minecraft:cobblestone")?),
         ("minecraft:glass".to_string(), pick("minecraft:glass")?),
     ]);
+    let recipes = match craft::load_from_jar(jar_path) {
+        Ok(r) => {
+            log_line(&format!("crafting recipes loaded shaped={} shapeless={}", r.shaped_count(), r.shapeless_count()));
+            r
+        }
+        Err(e) => {
+            log_line(&format!("crafting recipes unavailable: {e}"));
+            craft::Recipes::default()
+        }
+    };
+    let item_state = |item: &str| table.find_state(item, &[]).unwrap_or(0);
     let mut local_held = 0i32;
     let saves_root = std::path::Path::new(game_dir).join("saves");
     let java_save = match world_name {
@@ -2087,6 +2204,7 @@ fn run_local_loop(
             }
         }
     }
+    inventory.recompute_craft(&recipes, &item_state);
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let ores = OreIds {
         coal: table.find_state("minecraft:coal_ore", &[]).unwrap_or(0),
@@ -2196,9 +2314,12 @@ fn run_local_loop(
         }
         if let Ok(mut q) = CLICK_QUEUE.lock() {
             let clicks: Vec<(i32, i32, i32)> = q.drain(..).collect();
-            for (slot, _button, mode) in clicks { inventory.click(slot, mode); }
+            for (slot, _button, mode) in clicks { inventory.click_craft(slot, mode, &recipes, &item_state); }
         }
-        if CLOSE_SCREEN.swap(false, Ordering::SeqCst) { inventory.return_cursor(); }
+        if CLOSE_SCREEN.swap(false, Ordering::SeqCst) {
+            inventory.return_cursor();
+            inventory.return_craft(&recipes, &item_state);
+        }
         {
             let (screen, cursor) = local_screen_snapshot(&inventory);
             let mut hotbar: Vec<(i32, String, String, i32)> = Vec::new();
@@ -3000,6 +3121,7 @@ fn container_screen_json(sc: &ContainerScreen, slots: Vec<serde_json::Value>) ->
         "menu": sc.menu,
         "properties": properties,
         "slots": slots,
+        "local": sc.local,
     })
 }
 
@@ -3292,6 +3414,32 @@ mod tests {
     }
 
     #[test]
+    fn local_crafting_consumes_inputs_and_quick_crafts() {
+        let recipes = craft::Recipes::from_json(&[
+            ("r1".to_string(), r##"{"type":"minecraft:crafting_shaped","key":{"#":"minecraft:oak_log"},"pattern":["#"],"result":{"count":4,"id":"minecraft:oak_planks"}}"##.to_string()),
+        ], &[]);
+        let state_of = |item: &str| if item == "minecraft:oak_planks" { 7 } else { 0 };
+        let mut inv = LocalInventory::new(&[("minecraft:oak_log".to_string(), 10)]);
+        inv.click_craft(36, 0, &recipes, &state_of);
+        inv.click_craft(1, 0, &recipes, &state_of);
+        assert_eq!(inv.slots[1].as_ref().map(|s| s.count), Some(64));
+        assert_eq!(inv.slots[0].as_ref().map(|s| (s.item.as_str(), s.state, s.count)), Some(("minecraft:oak_planks", 7, 4)));
+        inv.click_craft(0, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:oak_planks", 4)));
+        assert_eq!(inv.slots[1].as_ref().map(|s| s.count), Some(63));
+        assert_eq!(inv.slots[0].as_ref().map(|s| s.count), Some(4));
+        inv.click_craft(0, 1, &recipes, &state_of);
+        assert!(inv.slots[1].is_none());
+        assert!(inv.slots[0].is_none());
+        let total: i32 = (9..=44).filter_map(|i| inv.slots[i].as_ref()).filter(|s| s.item == "minecraft:oak_planks").map(|s| s.count).sum();
+        assert_eq!(total, 252);
+        inv.slots[2] = Some(LocalStack { item: "minecraft:stick".to_string(), state: 0, count: 5 });
+        inv.return_craft(&recipes, &state_of);
+        assert!(inv.slots[2].is_none());
+        assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:stick" && s.count == 5)));
+    }
+
+    #[test]
     fn base64_matches_rfc4648_vectors() {
         assert_eq!(encode_base64(b""), "");
         assert_eq!(encode_base64(b"f"), "Zg==");
@@ -3411,6 +3559,7 @@ mod tests {
             slots: vec![(0, "minecraft:iron_ingot".to_string(), "Iron Ingot".to_string(), 5)],
             menu: 10,
             properties: vec![(0, 4), (1, 0), (2, -1)],
+            local: false,
         };
         let value = container_screen_json(&sc, vec![serde_json::json!({"slot": 0, "id": "minecraft:iron_ingot", "name": "Iron Ingot", "count": 5})]);
         assert_eq!(value["id"], 3);
@@ -3419,6 +3568,7 @@ mod tests {
         assert_eq!(value["properties"]["0"], 4);
         assert_eq!(value["properties"]["2"], -1);
         assert_eq!(value["slots"][0]["name"], "Iron Ingot");
+        assert_eq!(value["local"], false);
     }
 
     #[test]

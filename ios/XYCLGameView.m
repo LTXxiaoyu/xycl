@@ -93,7 +93,7 @@ static const CGFloat kJoyRadius = 46.0;
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout;
 @end
 
-static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, CGRect bounds, UIEdgeInsets safe) {
+static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOOL local, CGRect bounds, UIEdgeInsets safe) {
     NSMutableArray<NSNumber *> *order = [NSMutableArray array];
     if (server) {
         NSInteger containerSlots = count - 36;
@@ -107,6 +107,14 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, CGR
         }
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = containerSlots; s < count; s++) [order addObject:@(s)];
+    } else if (local) {
+        // 本地背包：2x2 合成（槽 0 结果、槽 1..=4 输入格）放在最上方
+        [order addObjectsFromArray:@[@0, @(-1), @1, @2, @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        [order addObjectsFromArray:@[@(-1), @(-1), @(-1), @3, @4, @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 9; s <= 35; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 36; s <= 44; s++) [order addObject:@(s)];
     } else {
         for (NSInteger s = 9; s <= 35; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
@@ -2166,7 +2174,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if (![screen isKindOfClass:[NSDictionary class]]) return @[];
     NSInteger count = [screen[@"count"] integerValue];
     BOOL server = [screen[@"id"] integerValue] != 0;
-    return XYCLSlotLayout(count, server, bounds, safe);
+    BOOL local = [screen[@"local"] boolValue];
+    return XYCLSlotLayout(count, server, local, bounds, safe);
 }
 
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout {
