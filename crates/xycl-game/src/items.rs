@@ -25,6 +25,8 @@ pub struct ItemStack {
     pub glint: Option<bool>,
     /// Held map id from the `map_id` component (type 49).
     pub map_id: Option<i32>,
+    /// `provides_banner_patterns` component (type 68): banner patterns unlocked by a pattern item.
+    pub banner_pattern_provider: Option<crate::recipe::ItemHolderSet>,
 }
 
 impl ItemStack {
@@ -524,7 +526,8 @@ fn read_component_value(r: &mut Reader<'_>, type_id: i32, stack: &mut ItemStack,
         64 => read_instrument_holder(r)?,
         65 => read_trim_material_holder(r)?,
         67 => read_jukebox_holder(r)?,
-        68 => read_holder_set(r)?,
+        // provides_banner_patterns: HolderSet<BannerPattern> (0 + tag identifier, or n-1 ids)
+        68 => { stack.banner_pattern_provider = Some(crate::recipe::decode_item_holder_set(r)?); },
         // lodestone_tracker: optional GlobalPos, tracked flag
         70 => {
             if r.read_bool()? {
@@ -671,6 +674,36 @@ mod tests {
         let mut r = Reader::new(&bytes);
         let s = read_item_stack(&mut r).unwrap();
         assert_eq!(s.map_id, Some(42));
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn banner_pattern_provider_component_is_stored_on_stack() {
+        let mut w = Writer::new();
+        w.varint(1); w.varint(1); w.varint(1); w.varint(0);
+        w.varint(68); w.varint(3); w.varint(4); w.varint(5);
+        let bytes = w.into_vec();
+        let mut r = Reader::new(&bytes);
+        let s = read_item_stack(&mut r).unwrap();
+        assert_eq!(s.banner_pattern_provider, Some(crate::recipe::ItemHolderSet::Ids(vec![4, 5])));
+        assert_eq!(r.remaining(), 0);
+
+        let mut w = Writer::new();
+        w.varint(1); w.varint(1); w.varint(1); w.varint(0);
+        w.varint(68); w.varint(0); w.utf("xycl:patterns");
+        let bytes = w.into_vec();
+        let mut r = Reader::new(&bytes);
+        let s = read_item_stack(&mut r).unwrap();
+        assert_eq!(s.banner_pattern_provider, Some(crate::recipe::ItemHolderSet::Tag("xycl:patterns".to_string())));
+        assert_eq!(r.remaining(), 0);
+
+        let mut w = Writer::new();
+        w.varint(1); w.varint(1); w.varint(1); w.varint(0);
+        w.varint(68); w.varint(1);
+        let bytes = w.into_vec();
+        let mut r = Reader::new(&bytes);
+        let s = read_item_stack(&mut r).unwrap();
+        assert_eq!(s.banner_pattern_provider, Some(crate::recipe::ItemHolderSet::Ids(vec![])));
         assert_eq!(r.remaining(), 0);
     }
 

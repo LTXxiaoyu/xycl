@@ -1164,6 +1164,38 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         &self.stonecutter_recipes
     }
     pub fn stonecutter_revision(&self) -> u64 { self.stonecutter_revision }
+    /// Selectable banner patterns for the open loom menu (menu type 19), in the
+    /// order `LoomMenu.clickMenuButton` expects. Empty unless banner (slot 0) and
+    /// dye (slot 1) are both present; an empty pattern slot (2) yields the
+    /// `no_item_required` tag, otherwise the pattern item's
+    /// `provides_banner_patterns` holder set resolved to registry ids.
+    pub fn loom_patterns(&self) -> Vec<i32> {
+        let Some(open) = self.open_container.as_ref().filter(|c| c.menu_type == 19) else { return Vec::new(); };
+        let present = |i: usize| open.slots.get(i).is_some_and(|s| !s.is_empty());
+        if !present(0) || !present(1) { return Vec::new(); }
+        if !present(2) {
+            return self.tag_ids("minecraft:banner_pattern", "minecraft:no_item_required")
+                .map(|ids| ids.to_vec()).unwrap_or_default();
+        }
+        let Some(stack) = open.slots.get(2) else { return Vec::new(); };
+        match stack.banner_pattern_provider.as_ref() {
+            Some(crate::recipe::ItemHolderSet::Tag(tag)) => self
+                .tag_ids("minecraft:banner_pattern", tag)
+                .map(|ids| ids.to_vec()).unwrap_or_default(),
+            Some(crate::recipe::ItemHolderSet::Ids(ids)) => ids.iter().copied().filter(|id| *id >= 0).collect(),
+            None => {
+                // 26.4 pattern items carry provides_banner_patterns as a delayed (client-side)
+                // component, so it is absent from the wire stack; resolve the item's default
+                // `minecraft:pattern_item/<base>` banner pattern tag instead.
+                let Some(name) = self.item_name(stack.item_id as u32) else { return Vec::new(); };
+                let Some(base) = name.strip_prefix("minecraft:").and_then(|n| n.strip_suffix("_banner_pattern")) else {
+                    return Vec::new();
+                };
+                let tag = format!("minecraft:pattern_item/{base}");
+                self.tag_ids("minecraft:banner_pattern", &tag).map(|ids| ids.to_vec()).unwrap_or_default()
+            }
+        }
+    }
     pub fn recipe_book_entries(&self) -> &std::collections::HashMap<i32, crate::recipe::RecipeBookEntry> {
         &self.recipe_book_entries
     }

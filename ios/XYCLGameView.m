@@ -34,6 +34,7 @@ extern void xycl_game_rename_item(const char *name);
 extern void xycl_game_beacon_effects(int32_t primary, int32_t secondary);
 extern char *xycl_game_beacon_choices(void);
 extern char *xycl_game_stonecutter_recipes(void);
+extern char *xycl_game_loom_patterns(void);
 
 static const CGFloat kJoystickSize = 132.0;
 static const CGFloat kKnobSize = 56.0;
@@ -197,13 +198,14 @@ static CGRect XYCLCursorRect(CGRect panel) {
     return CGRectMake(CGRectGetMidX(panel) - 17.0, CGRectGetMinY(panel) - 42.0, 34.0, 34.0);
 }
 
-/// 带底部操作栏的站台类菜单（9 铁砧、10 信标、14 附魔台、18 讲台、25 切石机）。
+/// 带底部操作栏的站台类菜单（9 铁砧、10 信标、14 附魔台、18 讲台、19 织布机、25 切石机）。
 static NSArray<NSString *> *XYCLStationButtonTitles(NSInteger menuType) {
     switch (menuType) {
         case 9: return @[@"改名"];
         case 10: return @[@"效果"];
         case 14: return @[@"附魔1", @"附魔2", @"附魔3"];
         case 18: return @[@"上页", @"下页", @"取书"];
+        case 19: return @[@"图案"];
         case 25: return @[@"配方"];
         default: return @[];
     }
@@ -1188,6 +1190,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                 xycl_game_container_button((int32_t)i);
             } else if (menu == 18) {
                 xycl_game_container_button(i == 0 ? 1 : (i == 1 ? 2 : 3));
+            } else if (menu == 19) {
+                [self promptLoomPatternsAtPoint:p];
             } else if (menu == 25) {
                 [self promptStonecutterRecipesAtPoint:p];
             }
@@ -1252,6 +1256,55 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         NSString *name = [opt[@"name"] isKindOfClass:[NSString class]] ? opt[@"name"] : @"";
         [sheet addAction:[UIAlertAction actionWithTitle:XYCLBeaconEffectLabel(name) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             xycl_game_beacon_effects(primary, (int32_t)effectId);
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(p.x, p.y, 1.0, 1.0);
+    [controller presentViewController:sheet animated:YES completion:nil];
+}
+
+/// 织布机：列出当前可选旗帜图案（无图案物品时为 no_item_required 标签），点选后以列表索引作为菜单按钮发送。
+- (void)promptLoomPatternsAtPoint:(CGPoint)p {
+    UIViewController *controller = [self hostController];
+    if (!controller || controller.presentedViewController) return;
+    NSArray *patterns = @[];
+    NSString *message = @"请先放入旗帜和染料";
+    NSInteger selected = -1;
+    BOOL hasBanner = NO, hasDye = NO, hasPattern = NO;
+    char *reply = xycl_game_loom_patterns();
+    if (reply) {
+        NSData *data = [NSData dataWithBytes:reply length:strlen(reply)];
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+        xycl_game_free_string(reply);
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *root = parsed;
+            patterns = [root[@"patterns"] isKindOfClass:[NSArray class]] ? root[@"patterns"] : @[];
+            selected = [root[@"selected"] isKindOfClass:[NSNumber class]] ? [root[@"selected"] integerValue] : -1;
+            hasBanner = [root[@"hasBanner"] isKindOfClass:[NSNumber class]] && [root[@"hasBanner"] boolValue];
+            hasDye = [root[@"hasDye"] isKindOfClass:[NSNumber class]] && [root[@"hasDye"] boolValue];
+            hasPattern = [root[@"hasPattern"] isKindOfClass:[NSNumber class]] && [root[@"hasPattern"] boolValue];
+            if (hasBanner && hasDye && patterns.count > 0) {
+                message = hasPattern ? @"已按图案物品过滤" : @"使用通用图案";
+            }
+        }
+    }
+    if (patterns.count == 0) {
+        UIAlertController *empty = [UIAlertController alertControllerWithTitle:@"织布机图案" message:message preferredStyle:UIAlertControllerStyleAlert];
+        [empty addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+        [controller presentViewController:empty animated:YES completion:nil];
+        return;
+    }
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"织布机图案" message:message preferredStyle:UIAlertControllerStyleActionSheet];
+    for (id item in patterns) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSNumber *buttonNumber = [item[@"button"] isKindOfClass:[NSNumber class]] ? item[@"button"] : nil;
+        if (!buttonNumber) continue;
+        NSString *name = [item[@"name"] isKindOfClass:[NSString class]] ? item[@"name"] : @"";
+        int32_t button = (int32_t)[buttonNumber intValue];
+        NSString *title = button == selected ? [@"✓ " stringByAppendingString:name] : name;
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            xycl_game_container_button(button);
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -2667,6 +2720,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                         NSInteger c1 = (props && [props[@"1"] isKindOfClass:[NSNumber class]]) ? [props[@"1"] integerValue] : 0;
                         NSInteger c2 = (props && [props[@"2"] isKindOfClass:[NSNumber class]]) ? [props[@"2"] integerValue] : 0;
                         footer = [NSString stringWithFormat:@"花费 %ld/%ld/%ld", (long)data0, (long)c1, (long)c2];
+                    } else if (menu == 19 && data0 >= 0) {
+                        footer = [NSString stringWithFormat:@"已选图案 #%ld", (long)data0];
                     }
                     if (footer.length > 0) {
                         CGFloat lx = CGRectGetMinX(panel) + 12.0;

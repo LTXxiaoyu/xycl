@@ -955,6 +955,10 @@ static COMMAND_CACHE: Mutex<String> = Mutex::new(String::new());
 /// screen, input item, selected recipe or recipe tables change.
 static STONECUTTER_CACHE: Mutex<String> = Mutex::new(String::new());
 
+/// JSON cache for the open loom menu (selectable banner patterns); rebuilt when the
+/// container, selected pattern or resolved pattern list changes.
+static LOOM_CACHE: Mutex<String> = Mutex::new(String::new());
+
 /// Transaction id for ServerboundCommandSuggestionPacket.
 static COMMAND_REQUEST_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 
@@ -1118,6 +1122,40 @@ fn stonecutter_list_json(client: &GameClient) -> String {
         "container": open.id, "menu": open.menu_type, "input": input_id,
         "inputName": friendly_item_name(&input_id), "selected": selected,
         "revision": client.stonecutter_revision(), "recipes": recipes,
+    }).to_string()
+}
+
+/// Selectable loom banner patterns, preserving registry/tag order; "button" is the
+/// index the server's LoomMenu expects for ContainerButtonClick.
+fn loom_patterns_json(ids: &[i32], names: &dyn Fn(i32) -> Option<String>) -> Vec<serde_json::Value> {
+    ids.iter().enumerate().map(|(button, &id)| {
+        let identifier = names(id).unwrap_or_else(|| format!("banner_pattern_{id}"));
+        serde_json::json!({
+            "button": button,
+            "id": identifier,
+            "name": friendly_item_name(&identifier),
+        })
+    }).collect()
+}
+
+/// Serialize the open loom menu (menu type 19): banner/dye/pattern presence, the
+/// selected pattern property (index into the selectable list) and selectable patterns.
+fn loom_list_json(client: &GameClient) -> String {
+    let Some(open) = client.open_container().filter(|c| c.menu_type == 19) else {
+        return serde_json::json!({
+            "container": -1, "menu": 19, "selected": -1,
+            "hasBanner": false, "hasDye": false, "hasPattern": false, "patterns": [],
+        }).to_string();
+    };
+    let present = |i: usize| open.slots.get(i).is_some_and(|s| !s.is_empty());
+    let selected = open.properties.get(&0).copied().unwrap_or(-1);
+    let patterns = loom_patterns_json(&client.loom_patterns(), &|id| {
+        client.registries().name_of("minecraft:banner_pattern", id as u32).map(str::to_string)
+    });
+    serde_json::json!({
+        "container": open.id, "menu": open.menu_type, "selected": selected,
+        "hasBanner": present(0), "hasDye": present(1), "hasPattern": present(2),
+        "patterns": patterns,
     }).to_string()
 }
 
@@ -1688,6 +1726,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_command_revision = u64::MAX;
     let mut last_command_request: Option<(Instant, String)> = None;
     let mut last_stonecutter_key: Option<(i32, i32, i32, i16, u64)> = None;
+    let mut last_loom_key: Option<(i32, i16, Vec<i32>)> = None;
     let mut advancement_count = 0usize;
     let mut advancement_completed = 0usize;
     let mut dead_since: Option<Instant> = None;
@@ -2021,6 +2060,14 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 last_stonecutter_key = stonecutter_key;
                 let json = stonecutter_list_json(&client);
                 if let Ok(mut cache) = STONECUTTER_CACHE.lock() { *cache = json; }
+            }
+            let loom_key = client.open_container().filter(|c| c.menu_type == 19).map(|c| {
+                (c.id, c.properties.get(&0).copied().unwrap_or(-1), client.loom_patterns())
+            });
+            if loom_key != last_loom_key {
+                last_loom_key = loom_key;
+                let json = loom_list_json(&client);
+                if let Ok(mut cache) = LOOM_CACHE.lock() { *cache = json; }
             }
             let advancement_revision = client.advancement_revision();
             if advancement_revision != last_advancement_revision {
@@ -3277,6 +3324,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if let Ok(mut queue) = RECIPE_QUEUE.lock() { queue.clear(); }
     if let Ok(mut cache) = RECIPE_CACHE.lock() { cache.clear(); }
     if let Ok(mut cache) = STONECUTTER_CACHE.lock() { cache.clear(); }
+    if let Ok(mut cache) = LOOM_CACHE.lock() { cache.clear(); }
     if let Ok(mut queue) = TRADE_QUEUE.lock() { queue.clear(); }
     if let Ok(mut cache) = TRADE_CACHE.lock() { cache.clear(); }
     if let Ok(mut queue) = ADVANCEMENT_QUEUE.lock() { queue.clear(); }
@@ -3676,6 +3724,21 @@ pub extern "C" fn xycl_game_stonecutter_recipes() -> *mut c_char {
         cstring(serde_json::json!({
             "container": -1, "menu": 25, "input": "", "inputName": "",
             "selected": -1, "revision": 0, "recipes": [],
+        }).to_string())
+    } else {
+        cstring(json)
+    }
+}
+
+/// 当前织布机菜单（menu=19）的可选旗帜图案 JSON（button 为服务器菜单按钮索引）；
+/// 调用方用 xycl_game_free_string 释放。未打开织布机时返回 container=-1、patterns=[]。
+#[no_mangle]
+pub extern "C" fn xycl_game_loom_patterns() -> *mut c_char {
+    let json = LOOM_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
+    if json.is_empty() {
+        cstring(serde_json::json!({
+            "container": -1, "menu": 19, "selected": -1,
+            "hasBanner": false, "hasDye": false, "hasPattern": false, "patterns": [],
         }).to_string())
     } else {
         cstring(json)
@@ -4326,5 +4389,24 @@ mod tests {
         assert_eq!(recipes[2]["button"], 2);
         assert_eq!(recipes[2]["result"]["id"], "minecraft:stone_bricks");
         assert!(stonecutter_recipes_json(&entries, None, &name, &in_tag).is_empty());
+    }
+
+    #[test]
+    fn loom_patterns_keep_order_and_fallback_names() {
+        let names = |id: i32| match id {
+            1 => Some("minecraft:border".to_string()),
+            4 => Some("minecraft:creeper".to_string()),
+            _ => None,
+        };
+        let patterns = loom_patterns_json(&[1, 4, 9], &names);
+        assert_eq!(patterns.len(), 3);
+        assert_eq!(patterns[0]["button"], 0);
+        assert_eq!(patterns[0]["id"], "minecraft:border");
+        assert_eq!(patterns[0]["name"], "border");
+        assert_eq!(patterns[1]["button"], 1);
+        assert_eq!(patterns[1]["name"], "creeper");
+        assert_eq!(patterns[2]["button"], 2);
+        assert_eq!(patterns[2]["id"], "banner_pattern_9");
+        assert_eq!(patterns[2]["name"], "banner pattern 9");
     }
 }
