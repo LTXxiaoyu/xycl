@@ -40,6 +40,7 @@ const CB_CFG_REGISTRY_DATA: i32 = 7;
 const CB_CFG_RESOURCE_PACK_POP: i32 = 8;
 const CB_CFG_RESOURCE_PACK_PUSH: i32 = 9;
 const CB_CFG_SELECT_KNOWN_PACKS: i32 = 15;
+const CB_CFG_UPDATE_TAGS: i32 = 14;
 const CB_CFG_CODE_OF_CONDUCT: i32 = 20;
 const SB_CFG_CLIENT_INFORMATION: i32 = 0;
 const SB_CFG_COOKIE_RESPONSE: i32 = 1;
@@ -176,6 +177,8 @@ const CB_PLAY_GAME_TEST_HIGHLIGHT_POS: i32 = 42;
 const CB_PLAY_MOUNT_SCREEN_OPEN: i32 = 43;
 const CB_PLAY_LOW_DISK_SPACE_WARNING: i32 = 52;
 const CB_PLAY_RECIPE_BOOK_REMOVE: i32 = 77;
+const CB_PLAY_RECIPE_BOOK_SETTINGS: i32 = 78;
+const CB_PLAY_UPDATE_TAGS: i32 = 138;
 const CB_PLAY_CUSTOM_CHAT_COMPLETIONS: i32 = 24;
 const CB_PLAY_SELECT_ADVANCEMENTS_TAB: i32 = 88;
 const CB_PLAY_STORE_COOKIE: i32 = 123;
@@ -433,6 +436,17 @@ pub struct GameClient {
     dialog_visible: bool,
     /// Last command suggestions response from the server.
     command_suggestions: Option<CommandSuggestions>,
+    /// Registry identifier -> tag identifier -> registry ids (UPDATE_TAGS).
+    tags: std::collections::HashMap<String, std::collections::HashMap<String, Vec<i32>>>,
+    /// Recipe book UI state for crafting/furnace/blast furnace/smoker (open, filtering).
+    recipe_book: RecipeBookSettings,
+}
+
+/// RecipeBookSettings packet: (open, filtering) for crafting, furnace, blast furnace and smoker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecipeBookSettings {
+    /// (open, filtering) per RecipeBookType: 0 crafting, 1 furnace, 2 blast furnace, 3 smoker.
+    pub categories: [(bool, bool); 4],
 }
 
 /// ClientboundCommandSuggestionsPacket: transaction id, replaced range start/length and matches.
@@ -507,8 +521,37 @@ pub struct Waypoint {
     pub angle: f32,
 }
 
-/// Decodes a ClientboundTrackedWaypointPacket payload (operation + TrackedWaypoint)
-/// into (operation, identifier key, waypoint).
+/// UPDATE_TAGS: registry id -> tag id -> list of registry ids.
+fn decode_update_tags(r: &mut Reader<'_>) -> Result<Vec<(String, std::collections::HashMap<String, Vec<i32>>)>> {
+    let registry_count = r.read_varint()?;
+    if !(0..=4096).contains(&registry_count) {
+        return Err(Error::Protocol(format!("bad tag registry count {registry_count}")));
+    }
+    let mut out = Vec::with_capacity(registry_count as usize);
+    for _ in 0..registry_count {
+        let registry = r.read_utf(32767)?;
+        let tag_count = r.read_varint()?;
+        if !(0..=65536).contains(&tag_count) {
+            return Err(Error::Protocol(format!("bad tag count {tag_count} for {registry}")));
+        }
+        let mut tags = std::collections::HashMap::with_capacity(tag_count as usize);
+        for _ in 0..tag_count {
+            let tag = r.read_utf(32767)?;
+            let id_count = r.read_varint()?;
+            if !(0..=1_048_576).contains(&id_count) {
+                return Err(Error::Protocol(format!("bad tag value count {id_count} for {registry}/{tag}")));
+            }
+            let mut ids = Vec::with_capacity(id_count as usize);
+            for _ in 0..id_count {
+                ids.push(r.read_varint()?);
+            }
+            tags.insert(tag, ids);
+        }
+        out.push((registry, tags));
+    }
+    Ok(out)
+}
+
 /// ChunksBiomes packet: (ChunkPos packed long, raw biome PalettedContainer buffer) list.
 fn decode_chunk_biomes(r: &mut Reader<'_>) -> Result<Vec<(i64, Vec<u8>)>> {
     let count = r.read_varint()?;
@@ -622,6 +665,8 @@ fn decode_custom_report_details(r: &mut Reader<'_>) -> Result<Vec<(String, Strin
     Ok(out)
 }
 
+/// Decodes a ClientboundTrackedWaypointPacket payload (operation + TrackedWaypoint)
+/// into (operation, identifier key, waypoint).
 fn decode_waypoint(r: &mut Reader<'_>) -> Result<(u8, String, Waypoint)> {
     let op = r.read_u8()?;
     let id = if r.read_bool()? {
@@ -787,7 +832,9 @@ impl GameClient {
             test_instance_status: None,
             custom_report_details: std::collections::HashMap::new(),
             dialog_visible: false,
-    command_suggestions: None,
+            command_suggestions: None,
+            tags: std::collections::HashMap::new(),
+            recipe_book: RecipeBookSettings::default(),
             particles: crate::particles::ParticleSystem::new(),
             sounds: VecDeque::new(),
             stop_sounds: VecDeque::new(),
@@ -921,6 +968,13 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn custom_report_details(&self) -> &std::collections::HashMap<String, String> { &self.custom_report_details }
     pub fn dialog_visible(&self) -> bool { self.dialog_visible }
     pub fn command_suggestions(&self) -> Option<&CommandSuggestions> { self.command_suggestions.as_ref() }
+    pub fn tag_ids(&self, registry: &str, tag: &str) -> Option<&[i32]> {
+        self.tags.get(registry).and_then(|tags| tags.get(tag)).map(|ids| ids.as_slice())
+    }
+    pub fn contains_in_tag(&self, registry: &str, tag: &str, id: i32) -> bool {
+        self.tag_ids(registry, tag).is_some_and(|ids| ids.contains(&id))
+    }
+    pub fn recipe_book(&self) -> RecipeBookSettings { self.recipe_book }
     /// Finds the team a player name belongs to (teams list player names directly).
     pub fn team_for_player(&self, player: &str) -> Option<&TeamInfo> {
         self.teams.values().find(|t| t.players.iter().any(|p| p == player))
@@ -1578,6 +1632,15 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 let id = r.read_i32()?;
                 let mut w = Writer::new(); w.i32(id);
                 self.conn.send_packet(SB_CFG_PONG, &w.into_vec())
+            }
+            CB_CFG_UPDATE_TAGS => {
+                let groups = decode_update_tags(r)?;
+                let count = groups.len();
+                for (registry, tags) in groups {
+                    self.tags.insert(registry, tags);
+                }
+                self.log(&format!("configuration tags received registries={count}"));
+                Ok(())
             }
             CB_CFG_REGISTRY_DATA => {
                 let key = self.registries.read_packet(r)?.to_string();
@@ -2653,6 +2716,25 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 self.command_suggestions = Some(decode_command_suggestions(r)?);
                 Ok(())
             }
+            CB_PLAY_RECIPE_BOOK_SETTINGS => {
+                let mut categories = [(false, false); 4];
+                for slot in categories.iter_mut() {
+                    let open = r.read_bool()?;
+                    let filtering = r.read_bool()?;
+                    *slot = (open, filtering);
+                }
+                self.recipe_book = RecipeBookSettings { categories };
+                Ok(())
+            }
+            CB_PLAY_UPDATE_TAGS => {
+                let groups = decode_update_tags(r)?;
+                let count = groups.len();
+                for (registry, tags) in groups {
+                    self.tags.insert(registry, tags);
+                }
+                self.log(&format!("tags updated registries={count}"));
+                Ok(())
+            }
             CB_PLAY_TAG_QUERY => {
                 let id = r.read_varint()?;
                 let tag = read_nbt(r)?;
@@ -2832,6 +2914,59 @@ mod tests {
         assert_eq!(hash, "0123456789abcdef");
         assert!(required);
         assert_eq!(prompt.as_deref(), Some("Pack"));
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn update_tags_packet_decodes_registry_tag_map() {
+        let mut w = Writer::new();
+        w.varint(2);
+        w.utf("minecraft:block");
+        w.varint(2);
+        w.utf("minecraft:logs");
+        w.varint(3); w.varint(10); w.varint(20); w.varint(30);
+        w.utf("minecraft:empty");
+        w.varint(0);
+        w.utf("minecraft:item");
+        w.varint(1);
+        w.utf("minecraft:planks");
+        w.varint(2); w.varint(5); w.varint(7);
+        let buf = w.into_vec();
+        let mut r = Reader::new(&buf);
+        let groups = decode_update_tags(&mut r).unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].1["minecraft:logs"], vec![10, 20, 30]);
+        assert!(groups[0].1["minecraft:empty"].is_empty());
+        assert_eq!(groups[1].0, "minecraft:item");
+        assert_eq!(groups[1].1["minecraft:planks"], vec![5, 7]);
+    }
+
+    #[test]
+    fn update_tags_rejects_absurd_registry_count() {
+        let mut w = Writer::new();
+        w.varint(100_000);
+        let buf = w.into_vec();
+        let err = decode_update_tags(&mut Reader::new(&buf)).unwrap_err().to_string();
+        assert!(err.contains("bad tag registry count"), "{err}");
+    }
+
+    #[test]
+    fn recipe_book_settings_decodes_four_categories() {
+        let mut w = Writer::new();
+        w.bool(true); w.bool(false);
+        w.bool(true); w.bool(true);
+        w.bool(false); w.bool(false);
+        w.bool(false); w.bool(true);
+        let buf = w.into_vec();
+        let mut r = Reader::new(&buf);
+        let mut categories = [(false, false); 4];
+        for slot in categories.iter_mut() {
+            let open = r.read_bool().unwrap();
+            let filtering = r.read_bool().unwrap();
+            *slot = (open, filtering);
+        }
+        assert_eq!(categories, [(true, false), (true, true), (false, false), (false, true)]);
         assert_eq!(r.remaining(), 0);
     }
 
