@@ -116,8 +116,8 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         }
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = containerSlots; s < count; s++) [order addObject:@(s)];
-    } else if (local && menu == 15) {
-        // 本地熔炉：槽 0 输入、1 燃料、2 结果，背包映射到屏幕槽 3..=38
+    } else if (local && (menu == 15 || menu == 11 || menu == 23)) {
+        // 本地熔炉/高炉/烟熏炉：槽 0 输入、1 燃料、2 结果，背包映射到屏幕槽 3..=38
         [order addObjectsFromArray:@[@0, @1, @2, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 3; s <= 29; s++) [order addObject:@(s)];

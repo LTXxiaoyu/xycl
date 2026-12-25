@@ -265,6 +265,7 @@ struct LocalInventory {
     table: Option<Vec<Option<LocalStack>>>,
     /// 打开的熔炉：槽 0 输入、1 燃料、2 结果；另存燃烧/烹饪进度（tick）。
     furnace: Option<Vec<Option<LocalStack>>>,
+    furnace_kind: craft::CookingStation,
     furnace_burn: i32,
     furnace_burn_total: i32,
     furnace_cook: i32,
@@ -279,7 +280,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64 });
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -568,7 +569,7 @@ impl LocalInventory {
     fn furnace_open(&self) -> bool { self.furnace.is_some() }
 
     /// 打开熔炉（先退回当前合成格/工作台里的物品，退回失败则保持原界面）。
-    fn open_furnace(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+    fn open_furnace(&mut self, kind: craft::CookingStation, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
         if self.furnace.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
@@ -577,6 +578,7 @@ impl LocalInventory {
             self.return_craft(recipes, state_of);
         }
         self.furnace = Some(vec![None; 3]);
+        self.furnace_kind = kind;
         self.furnace_burn = 0;
         self.furnace_burn_total = 0;
         self.furnace_cook = 0;
@@ -669,7 +671,7 @@ impl LocalInventory {
             true
         } else { false };
         let input_item = furnace[0].as_ref().map(|s| s.item.clone());
-        let recipe_result = input_item.as_deref().and_then(|name| recipes.smelt(name))
+        let recipe_result = input_item.as_deref().and_then(|name| recipes.smelt_at(name, self.furnace_kind))
             .map(|r| (r.result.clone(), r.count, r.cooking_time));
         let can_cook = match &recipe_result {
             Some((item, count, _)) => match &furnace[2] {
@@ -850,14 +852,23 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
                 slots.push(((i - 6) as i32, st.item.clone(), st.item.clone(), st.count));
             }
         }
-        menu = 15;
+        menu = match inv.furnace_kind {
+            craft::CookingStation::BlastFurnace => 11,
+            craft::CookingStation::Smoker => 23,
+            craft::CookingStation::Furnace => 15,
+        };
         properties = vec![
             (0, inv.furnace_burn as i16),
             (1, inv.furnace_burn_total as i16),
             (2, inv.furnace_cook as i16),
             (3, inv.furnace_cook_total as i16),
         ];
-        ("container.furnace", furnace.len() + 36, 0)
+        let title = match inv.furnace_kind {
+            craft::CookingStation::BlastFurnace => "container.blast_furnace",
+            craft::CookingStation::Smoker => "container.smoker",
+            craft::CookingStation::Furnace => "container.furnace",
+        };
+        (title, furnace.len() + 36, 0)
     } else if let Some(table) = &inv.table {
         for (i, s) in table.iter().enumerate() {
             if let Some(st) = s {
@@ -3009,7 +3020,13 @@ fn run_local_loop(
             if let Some((hx, hy, hz, face)) = raycast(&world, eye, dir, 5.0) {
                 let hit_name = table.block_name(world.block_state(hx, hy, hz));
                 let is_crafting_table = hit_name == Some("minecraft:crafting_table");
-                let is_furnace = hit_name == Some("minecraft:furnace");
+                let cooking_station = match hit_name {
+                    Some("minecraft:furnace") => Some(craft::CookingStation::Furnace),
+                    Some("minecraft:blast_furnace") => Some(craft::CookingStation::BlastFurnace),
+                    Some("minecraft:smoker") => Some(craft::CookingStation::Smoker),
+                    _ => None,
+                };
+                let is_furnace = cooking_station.is_some();
                 let is_chest = matches!(hit_name, Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel"));
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
@@ -3045,8 +3062,10 @@ fn run_local_loop(
                 if is_crafting_table && !inventory.table_open() && !inventory.chest_open() {
                     inventory.open_table(&recipes, &item_state);
                 }
-                if is_furnace && !inventory.furnace_open() && !inventory.chest_open() {
-                    inventory.open_furnace(&recipes, &item_state);
+                if let Some(kind) = cooking_station {
+                    if !inventory.furnace_open() && !inventory.chest_open() {
+                        inventory.open_furnace(kind, &recipes, &item_state);
+                    }
                 }
             }
         }
@@ -4138,7 +4157,7 @@ mod tests {
         let mut inv = LocalInventory::new(&[]);
         inv.slots[9] = Some(LocalStack { item: "minecraft:raw_iron".into(), state: 5, count: 5 });
         inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 6, count: 6 });
-        inv.open_furnace(&recipes, &state_of);
+        inv.open_furnace(craft::CookingStation::Furnace, &recipes, &state_of);
         assert!(inv.furnace_open());
         // 屏幕槽 3..=38 映射到背包 9..=44：拿起矿铁放入输入槽。
         inv.click_furnace(3, 0);
@@ -4180,6 +4199,55 @@ mod tests {
         assert_eq!(inv.furnace_burn, 0);
         assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:raw_iron" && s.count == 4)));
         assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:coal" && s.count == 5)));
+    }
+
+    #[test]
+    fn local_blast_furnace_and_smoker_use_their_own_recipes() {
+        let recipes = craft::Recipes::from_json(&[
+            ("s".to_string(), r##"{"type":"minecraft:smelting","ingredient":"minecraft:raw_iron","result":{"id":"minecraft:iron_ingot"},"cookingtime":200}"##.to_string()),
+            ("b".to_string(), r##"{"type":"minecraft:blasting","ingredient":"minecraft:raw_iron","result":{"id":"minecraft:iron_ingot"},"cookingtime":2}"##.to_string()),
+            ("k".to_string(), r##"{"type":"minecraft:smoking","ingredient":"minecraft:beef","result":{"id":"minecraft:cooked_beef"},"cookingtime":2}"##.to_string()),
+        ], &[]);
+        let state_of = |_item: &str| 0u32;
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[9] = Some(LocalStack { item: "minecraft:raw_iron".into(), state: 0, count: 1 });
+        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 0, count: 2 });
+        inv.open_furnace(craft::CookingStation::BlastFurnace, &recipes, &state_of);
+        inv.click_furnace(3, 0); inv.click_furnace(0, 0);
+        inv.click_furnace(4, 0); inv.click_furnace(1, 0);
+        inv.tick_furnace(&recipes, &state_of);
+        assert_eq!((inv.furnace_burn_total, inv.furnace_cook_total, inv.furnace_cook), (1600, 2, 1));
+        inv.tick_furnace(&recipes, &state_of);
+        let furnace = inv.furnace.as_ref().unwrap();
+        assert_eq!(furnace[2].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:iron_ingot", 1)));
+        let (screen, _) = local_screen_snapshot(&inv);
+        let screen = screen.unwrap();
+        assert_eq!((screen.menu, screen.title.as_str()), (11, "container.blast_furnace"));
+        assert_eq!(screen.properties[2], (2, 0));
+        inv.return_furnace();
+        assert!(!inv.furnace_open());
+        // 烟熏炉只接受 smoking 配方：牛肉烤熟，生铁不烧。
+        inv.slots[9] = Some(LocalStack { item: "minecraft:beef".into(), state: 0, count: 1 });
+        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 0, count: 4 });
+        inv.open_furnace(craft::CookingStation::Smoker, &recipes, &state_of);
+        assert_eq!(local_screen_snapshot(&inv).0.unwrap().title, "container.smoker");
+        inv.click_furnace(3, 0); inv.click_furnace(0, 0);
+        inv.click_furnace(4, 0); inv.click_furnace(1, 0);
+        inv.tick_furnace(&recipes, &state_of);
+        inv.tick_furnace(&recipes, &state_of);
+        let furnace = inv.furnace.as_ref().unwrap();
+        assert_eq!(furnace[2].as_ref().map(|s| s.item.as_str()), Some("minecraft:cooked_beef"));
+        let (screen, _) = local_screen_snapshot(&inv);
+        assert_eq!(screen.unwrap().menu, 23);
+        inv.return_furnace();
+        inv.slots[9] = Some(LocalStack { item: "minecraft:raw_iron".into(), state: 0, count: 1 });
+        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 0, count: 4 });
+        inv.open_furnace(craft::CookingStation::Smoker, &recipes, &state_of);
+        inv.click_furnace(3, 0); inv.click_furnace(0, 0);
+        inv.click_furnace(4, 0); inv.click_furnace(1, 0);
+        inv.tick_furnace(&recipes, &state_of);
+        assert_eq!(inv.furnace.as_ref().unwrap()[2], None);
+        assert_eq!(inv.furnace_burn, 0);
     }
 
     #[test]

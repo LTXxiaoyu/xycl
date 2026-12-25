@@ -38,7 +38,15 @@ struct ShapelessRecipe {
     count: i32,
 }
 
-/// 熔炼配方（熔炉）。
+/// 烹饪站种类：决定可用的烧炼配方（数据包中的 smelting / blasting / smoking）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookingStation {
+    Furnace,
+    BlastFurnace,
+    Smoker,
+}
+
+/// 烧炼配方（熔炉、高炉或烟熏炉）。
 #[derive(Clone, Debug)]
 pub struct SmeltingRecipe {
     pub ingredient: Ingredient,
@@ -46,6 +54,7 @@ pub struct SmeltingRecipe {
     pub count: i32,
     pub cooking_time: i32,
     pub experience: f32,
+    pub station: CookingStation,
 }
 
 /// 已加载的合成/熔炼配方集合。
@@ -64,7 +73,12 @@ impl Recipes {
 
     /// 按输入物品寻找第一条匹配的熔炼配方。
     pub fn smelt(&self, item: &str) -> Option<&SmeltingRecipe> {
-        self.smelting.iter().find(|r| r.ingredient.matches(item, &self.tags))
+        self.smelt_at(item, CookingStation::Furnace)
+    }
+
+    /// 按输入物品和烹饪站种类寻找第一条匹配的烧炼配方。
+    pub fn smelt_at(&self, item: &str, station: CookingStation) -> Option<&SmeltingRecipe> {
+        self.smelting.iter().find(|r| r.station == station && r.ingredient.matches(item, &self.tags))
     }
 
     /// 在工作台网格（行优先，`width * height` 个格）中匹配第一个配方，返回 (物品 id, 数量)。
@@ -145,7 +159,9 @@ impl Recipes {
             match kind {
                 "crafting_shaped" => { if let Some(r) = parse_shaped(&v) { shaped.push(r); } }
                 "crafting_shapeless" => { if let Some(r) = parse_shapeless(&v) { shapeless.push(r); } }
-                "smelting" => { if let Some(r) = parse_smelting(&v) { smelting.push(r); } }
+                "smelting" => { if let Some(r) = parse_smelting(&v, CookingStation::Furnace) { smelting.push(r); } }
+                "blasting" => { if let Some(r) = parse_smelting(&v, CookingStation::BlastFurnace) { smelting.push(r); } }
+                "smoking" => { if let Some(r) = parse_smelting(&v, CookingStation::Smoker) { smelting.push(r); } }
                 _ => {}
             }
         }
@@ -153,12 +169,12 @@ impl Recipes {
     }
 }
 
-fn parse_smelting(v: &serde_json::Value) -> Option<SmeltingRecipe> {
+fn parse_smelting(v: &serde_json::Value, station: CookingStation) -> Option<SmeltingRecipe> {
     let ingredient = ingredient_from_value(v.get("ingredient")?)?;
     let (result, count) = parse_result(v)?;
     let cooking_time = v.get("cookingtime").and_then(|c| c.as_i64()).unwrap_or(200).max(1) as i32;
     let experience = v.get("experience").and_then(|e| e.as_f64()).unwrap_or(0.0) as f32;
-    Some(SmeltingRecipe { ingredient, result, count, cooking_time, experience })
+    Some(SmeltingRecipe { ingredient, result, count, cooking_time, experience, station })
 }
 
 /// 26.4 燃料燃烧时长（物品 cooking_fuel 组件解析后的值；普通熔炉速度倍率为 1）。
@@ -753,5 +769,22 @@ mod tests {
         let b = r.smelt("minecraft:oak_log").unwrap();
         assert_eq!((b.result.as_str(), b.count, b.cooking_time), ("minecraft:charcoal", 2, 200));
         assert!(r.smelt("minecraft:stone").is_none());
+    }
+
+    #[test]
+    fn blasting_and_smoking_recipes_are_kept_per_station() {
+        let recipes = vec![
+            ("a.json".to_string(), r##"{"type":"minecraft:smelting","ingredient":"minecraft:raw_iron","result":{"id":"minecraft:iron_ingot"},"cookingtime":200}"##.to_string()),
+            ("b.json".to_string(), r##"{"type":"minecraft:blasting","ingredient":"minecraft:raw_iron","result":{"id":"minecraft:iron_ingot"},"cookingtime":100}"##.to_string()),
+            ("c.json".to_string(), r##"{"type":"minecraft:smoking","ingredient":"minecraft:beef","result":{"id":"minecraft:cooked_beef"},"cookingtime":100}"##.to_string()),
+        ];
+        let r = Recipes::from_json(&recipes, &[]);
+        assert_eq!(r.smelting_count(), 3);
+        assert_eq!(r.smelt("minecraft:raw_iron").map(|s| (s.cooking_time, s.station)), Some((200, CookingStation::Furnace)));
+        assert!(r.smelt("minecraft:beef").is_none());
+        assert_eq!(r.smelt_at("minecraft:raw_iron", CookingStation::BlastFurnace).map(|s| s.cooking_time), Some(100));
+        assert!(r.smelt_at("minecraft:raw_iron", CookingStation::Smoker).is_none());
+        assert_eq!(r.smelt_at("minecraft:beef", CookingStation::Smoker).map(|s| (s.result.as_str(), s.cooking_time)), Some(("minecraft:cooked_beef", 100)));
+        assert!(r.smelt_at("minecraft:beef", CookingStation::BlastFurnace).is_none());
     }
 }
