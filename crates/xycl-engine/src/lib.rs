@@ -209,6 +209,9 @@ struct LocalSave {
     /// 背包物品（槽位、物品名、方块状态、数量）
     #[serde(default)]
     inventory: Vec<LocalSaveStack>,
+    /// 单机世界中箱子的内容（按方块坐标存储）
+    #[serde(default)]
+    chests: Vec<LocalChestSave>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -217,6 +220,14 @@ struct LocalSaveStack {
     item: String,
     state: i64,
     count: i64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+struct LocalChestSave {
+    x: i64,
+    y: i64,
+    z: i64,
+    slots: Vec<LocalSaveStack>,
 }
 
 fn local_save_path(game_dir: &str) -> std::path::PathBuf {
@@ -258,6 +269,8 @@ struct LocalInventory {
     furnace_burn_total: i32,
     furnace_cook: i32,
     furnace_cook_total: i32,
+    /// 打开的箱子/木桶：27 槽（0..=26）；关闭时由单机循环取走并写回世界中的箱子位置。
+    chest: Option<Vec<Option<LocalStack>>>,
 }
 
 impl LocalInventory {
@@ -266,7 +279,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64 });
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0 }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -716,6 +729,54 @@ impl LocalInventory {
     }
 
     /// 关闭界面时把光标物品放回背包（放不下的留在光标上）。
+    fn chest_open(&self) -> bool { self.chest.is_some() }
+
+    /// 打开箱子（先退回当前合成格/工作台/熔炉里的物品，仍需保持原界面时放弃打开）。
+    fn open_chest(&mut self, contents: Vec<Option<LocalStack>>, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.chest.is_some() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        self.return_furnace();
+        if self.furnace.is_some() { return; }
+        let mut slots = contents;
+        while slots.len() < 27 { slots.push(None); }
+        slots.truncate(27);
+        self.chest = Some(slots);
+    }
+
+    /// 箱子界面槽位：0..=26 箱子，27..=62 映射到背包 9..=44。
+    fn click_chest(&mut self, slot: i32, mode: i32) {
+        if (27..=62).contains(&slot) {
+            self.click(slot - 18, mode);
+            return;
+        }
+        if !(0..=26).contains(&slot) { return; }
+        let Some(mut chest) = self.chest.take() else { return; };
+        let idx = slot as usize;
+        match mode {
+            0 => Self::stack_click(&mut self.cursor, &mut chest[idx]),
+            1 => {
+                if let Some(stack) = chest[idx].take() {
+                    if self.can_fit(&stack.item, stack.state, stack.count) {
+                        self.add(&stack.item, stack.state, stack.count);
+                    } else {
+                        chest[idx] = Some(stack);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.chest = Some(chest);
+    }
+
+    /// 关闭箱子界面时取走内容，由单机循环存回该位置的箱子。
+    fn take_chest(&mut self) -> Option<Vec<Option<LocalStack>>> { self.chest.take() }
+
+    /// 关闭界面时把光标物品放回背包（放不下的留在光标上）。
     fn return_cursor(&mut self) {
         let Some(mut c) = self.cursor.take() else { return; };
         for i in 9..=44 {
@@ -765,7 +826,20 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
     let mut slots = Vec::new();
     let mut menu = -1;
     let mut properties = Vec::new();
-    let (title, count, craft_width) = if let Some(furnace) = &inv.furnace {
+    let (title, count, craft_width) = if let Some(chest) = &inv.chest {
+        for (i, s) in chest.iter().enumerate() {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
+            if let Some(st) = s {
+                slots.push(((i + 18) as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        menu = 2;
+        ("container.chest", chest.len() + 36, 0)
+    } else if let Some(furnace) = &inv.furnace {
         for (i, s) in furnace.iter().enumerate() {
             if let Some(st) = s {
                 slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
@@ -2531,6 +2605,17 @@ fn run_local_loop(
         }
     }
     inventory.recompute_craft(&recipes, &item_state);
+    let mut local_chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+    for chest in &save.chests {
+        let mut slots: Vec<Option<LocalStack>> = vec![None; 27];
+        for s in &chest.slots {
+            if (0..27).contains(&s.slot) {
+                slots[s.slot as usize] = Some(LocalStack { item: s.item.clone(), state: s.state as u32, count: s.count as i32 });
+            }
+        }
+        local_chests.insert([chest.x as i32, chest.y as i32, chest.z as i32], slots);
+    }
+    let mut open_chest_pos: Option<[i32; 3]> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let ores = OreIds {
         coal: table.find_state("minecraft:coal_ore", &[]).unwrap_or(0),
@@ -2642,7 +2727,9 @@ fn run_local_loop(
         if let Ok(mut q) = CLICK_QUEUE.lock() {
             let clicks: Vec<(i32, i32, i32)> = q.drain(..).collect();
             for (slot, _button, mode) in clicks {
-                if inventory.table_open() {
+                if inventory.chest_open() {
+                    inventory.click_chest(slot, mode);
+                } else if inventory.table_open() {
                     inventory.click_table(slot, mode, &recipes, &item_state);
                 } else if inventory.furnace_open() {
                     inventory.click_furnace(slot, mode);
@@ -2653,7 +2740,13 @@ fn run_local_loop(
         }
         if CLOSE_SCREEN.swap(false, Ordering::SeqCst) {
             inventory.return_cursor();
-            if inventory.table_open() {
+            if inventory.chest_open() {
+                if let Some(pos) = open_chest_pos.take() {
+                    if let Some(contents) = inventory.take_chest() {
+                        local_chests.insert(pos, contents);
+                    }
+                }
+            } else if inventory.table_open() {
                 inventory.return_table(&recipes, &item_state);
             } else if inventory.furnace_open() {
                 inventory.return_furnace();
@@ -2801,6 +2894,7 @@ fn run_local_loop(
                 let hit_name = table.block_name(world.block_state(hx, hy, hz));
                 let is_crafting_table = hit_name == Some("minecraft:crafting_table");
                 let is_furnace = hit_name == Some("minecraft:furnace");
+                let is_chest = matches!(hit_name, Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel"));
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
                 let px = player.position[0];
@@ -2810,7 +2904,7 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !is_crafting_table && !is_furnace && !inventory.table_open() && !inventory.furnace_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !is_crafting_table && !is_furnace && !is_chest && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -2826,10 +2920,16 @@ fn run_local_loop(
                         }
                     }
                 }
-                if is_crafting_table && !inventory.table_open() {
+                if is_chest && !inventory.chest_open() {
+                    let pos = [hx, hy, hz];
+                    let contents = local_chests.remove(&pos).unwrap_or_else(|| vec![None; 27]);
+                    inventory.open_chest(contents, &recipes, &item_state);
+                    if inventory.chest_open() { open_chest_pos = Some(pos); }
+                }
+                if is_crafting_table && !inventory.table_open() && !inventory.chest_open() {
                     inventory.open_table(&recipes, &item_state);
                 }
-                if is_furnace && !inventory.furnace_open() {
+                if is_furnace && !inventory.furnace_open() && !inventory.chest_open() {
                     inventory.open_furnace(&recipes, &item_state);
                 }
             }
@@ -2895,6 +2995,17 @@ fn run_local_loop(
                         local_particles.spawn_burst([hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.62, 0.62, 0.62], 14, 1.8, Some("particle/poof"));
                         destroyed += 1;
                         if let Some(name) = table.block_name(broken) {
+                            if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel") {
+                                if open_chest_pos != Some([hx, hy, hz]) {
+                                    if let Some(contents) = local_chests.remove(&[hx, hy, hz]) {
+                                        for stack in contents.into_iter().flatten() {
+                                            if stack.count > 0 {
+                                                inventory.add(&stack.item, stack.state, stack.count);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             let drop_name = local_block_drop(name).unwrap_or(name);
                             let item = if xycl_game::builtin::item_id(drop_name).is_some() {
                                 Some(drop_name)
@@ -3025,17 +3136,29 @@ fn run_local_loop(
         inventory.return_table(&recipes, &item_state);
         inventory.return_furnace();
         inventory.return_cursor();
+        if let Some(pos) = open_chest_pos.take() {
+            if let Some(contents) = inventory.take_chest() {
+                local_chests.insert(pos, contents);
+            }
+        }
         let inv_save: Vec<LocalSaveStack> = inventory.slots.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64 })
         }).collect();
-        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save);
+        let mut chest_save: Vec<LocalChestSave> = local_chests.iter().filter_map(|(pos, contents)| {
+            let slots: Vec<LocalSaveStack> = contents.iter().enumerate().filter_map(|(i, s)| {
+                s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64 })
+            }).collect();
+            if slots.is_empty() { None } else { Some(LocalChestSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, slots }) }
+        }).collect();
+        chest_save.sort_by_key(|c| (c.x, c.y, c.z));
+        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save);
     }
     Ok(())
 }
 
 /// 将单机世界（玩家位置/视角、方块修改与背包）写入 JSON 存档。
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -3043,6 +3166,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         player: [player.position[0], player.position[1], player.position[2], yaw as f64, pitch as f64],
         blocks: edits.to_vec(),
         inventory: inventory.to_vec(),
+        chests: chests.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -3676,12 +3800,17 @@ mod tests {
         let player = xycl_game::Player::new([1.5, 70.0, -2.5], 0.0, 0.0);
         let edits = vec![[1, 69, -3, 10]];
         let inventory = vec![LocalSaveStack { slot: 36, item: "minecraft:dirt".to_string(), state: 10, count: 64 }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory);
+        let chests = vec![LocalChestSave {
+            x: 2, y: 69, z: -4,
+            slots: vec![LocalSaveStack { slot: 3, item: "minecraft:bread".to_string(), state: 0, count: 5 }],
+        }];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
         assert_eq!(parsed.player, [1.5, 70.0, -2.5, 45.0, -10.0]);
         assert_eq!(parsed.inventory, inventory);
+        assert_eq!(parsed.chests, chests);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3903,6 +4032,40 @@ mod tests {
         assert_eq!(inv.furnace_burn, 0);
         assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:raw_iron" && s.count == 4)));
         assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:coal" && s.count == 5)));
+    }
+
+    #[test]
+    fn local_chest_stores_items_and_maps_screen_slots() {
+        let recipes = craft::Recipes::default();
+        let state_of = |_item: &str| 0u32;
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[9] = Some(LocalStack { item: "minecraft:cobblestone".into(), state: 4, count: 12 });
+        inv.open_chest(vec![], &recipes, &state_of);
+        assert!(inv.chest_open());
+        assert_eq!(inv.chest.as_ref().map(|c| c.len()), Some(27));
+        // 屏幕槽 27 映射到背包 9；拿起后再放到箱子槽 5。
+        inv.click_chest(27, 0);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:cobblestone", 12)));
+        inv.click_chest(5, 0);
+        assert!(inv.cursor.is_none());
+        assert!(inv.slots[9].is_none());
+        let (screen, _) = local_screen_snapshot(&inv);
+        let screen = screen.unwrap();
+        assert_eq!(screen.menu, 2);
+        assert_eq!(screen.count, 63);
+        assert_eq!(screen.title, "container.chest");
+        assert!(screen.properties.is_empty());
+        assert!(screen.slots.iter().any(|(slot, item, _, count)| *slot == 5 && item == "minecraft:cobblestone" && *count == 12));
+        // 箱子槽 mode 1 快速移回背包 9..=35，再放回箱子并关闭。
+        inv.click_chest(5, 1);
+        assert_eq!(inv.slots[36].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:cobblestone", 12)));
+        assert!(inv.chest.as_ref().unwrap()[5].is_none());
+        // 屏幕槽 54 映射到快捷栏 36，再放到箱子槽 26 并关闭。
+        inv.click_chest(54, 0);
+        inv.click_chest(26, 0);
+        let contents = inv.take_chest().unwrap();
+        assert!(!inv.chest_open());
+        assert_eq!(contents[26].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:cobblestone", 12)));
     }
 
     #[test]

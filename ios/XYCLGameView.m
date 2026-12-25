@@ -473,6 +473,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, assign) BOOL showInventory;
 @property (nonatomic, assign) NSInteger containerCraft;
 @property (nonatomic, assign) BOOL containerFurnace;
+@property (nonatomic, assign) BOOL containerChest;
 @property (nonatomic, assign) BOOL signPrompting;
 @property (nonatomic, strong) UIView *bagButton;
 @property (nonatomic, strong) UIView *exitButton;
@@ -636,6 +637,10 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if (localFurnace && !self.containerFurnace) self.showInventory = YES;
     if (!localFurnace && self.containerFurnace) self.showInventory = NO;
     self.containerFurnace = localFurnace;
+    BOOL localChest = screen && [screen[@"local"] boolValue] && [screen[@"menu"] integerValue] == 2;
+    if (localChest && !self.containerChest) self.showInventory = YES;
+    if (!localChest && self.containerChest) self.showInventory = NO;
+    self.containerChest = localChest;
     self.containerScreen = screen;
     self.hud.menuScreen = screen;
     self.hud.inventoryOpen = self.showInventory;
@@ -1061,6 +1066,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.commandLoadedRevision = -1;
     self.containerCraft = 0;
     self.containerFurnace = NO;
+    self.containerChest = NO;
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
@@ -1115,6 +1121,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.commandLoadedRevision = -1;
     self.containerCraft = 0;
     self.containerFurnace = NO;
+    self.containerChest = NO;
     self.lookTouch = nil;
     self.moveTouch = nil;
     self.jumpTouch = nil;
@@ -2203,10 +2210,10 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 + (NSArray<NSDictionary *> *)slotLayoutForScreen:(NSDictionary *)screen bounds:(CGRect)bounds safeInsets:(UIEdgeInsets)safe {
     if (![screen isKindOfClass:[NSDictionary class]]) return @[];
     NSInteger count = [screen[@"count"] integerValue];
-    BOOL server = [screen[@"id"] integerValue] != 0;
     BOOL local = [screen[@"local"] boolValue];
     NSInteger craft = screen[@"craft"] ? [screen[@"craft"] integerValue] : 0;
     NSInteger menu = screen[@"menu"] ? [screen[@"menu"] integerValue] : -1;
+    BOOL server = [screen[@"id"] integerValue] != 0 || (local && menu == 2);
     return XYCLSlotLayout(count, server, local, craft, menu, bounds, safe);
 }
 
