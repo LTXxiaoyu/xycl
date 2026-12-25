@@ -94,6 +94,12 @@ struct Status {
     /// Whether a server dialog is on screen and a revision counter for on-demand dialog fetches.
     dialog_visible: bool,
     dialog_revision: u64,
+    /// Latest command suggestion response: revision counter plus replaced range and entry count.
+    command_suggestions_revision: u64,
+    command_suggestion_id: i32,
+    command_suggestion_start: i32,
+    command_suggestion_length: i32,
+    command_suggestion_count: usize,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -166,6 +172,11 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     map_revision: 0,
     dialog_visible: false,
     dialog_revision: 0,
+    command_suggestions_revision: 0,
+    command_suggestion_id: 0,
+    command_suggestion_start: 0,
+    command_suggestion_length: 0,
+    command_suggestion_count: 0,
 });
 
 /// 待应用的视角输入增量（像素）。
@@ -417,6 +428,15 @@ static DIALOG_QUEUE: Mutex<Vec<DialogAction>> = Mutex::new(Vec::new());
 /// JSON cache for the dialog currently on screen; rebuilt when the client dialog revision changes.
 static DIALOG_CACHE: Mutex<String> = Mutex::new(String::new());
 
+/// Latest chat input text from the host UI; only the newest request is sent.
+static COMMAND_QUEUE: Mutex<Option<String>> = Mutex::new(None);
+
+/// JSON cache for the latest command suggestions; rebuilt when the client revision changes.
+static COMMAND_CACHE: Mutex<String> = Mutex::new(String::new());
+
+/// Transaction id for ServerboundCommandSuggestionPacket.
+static COMMAND_REQUEST_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
 /// 请求关闭当前打开的服务器容器（UI 线程置位，游戏线程处理）。
 static CLOSE_SCREEN: AtomicBool = AtomicBool::new(false);
 
@@ -665,6 +685,22 @@ fn held_map_json(map_id: i32, revision: u64, map: &xycl_game::map::TrackedMap) -
         "revision": revision,
         "colors": encode_base64(&map.colors),
         "decorations": decorations,
+    }).to_string()
+}
+
+/// Serialize a dialog action for the host UI.
+/// Serialize the latest command suggestions for the host UI.
+fn command_suggestions_json(suggestions: Option<&xycl_game::client::CommandSuggestions>, revision: u64) -> String {
+    let Some(s) = suggestions else {
+        return serde_json::json!({
+            "revision": revision, "id": 0, "start": 0, "length": 0, "entries": []
+        }).to_string();
+    };
+    let entries: Vec<serde_json::Value> = s.entries.iter().map(|(text, tooltip)| serde_json::json!({
+        "text": text, "tooltip": tooltip,
+    })).collect();
+    serde_json::json!({
+        "revision": revision, "id": s.id, "start": s.start, "length": s.length, "entries": entries,
     }).to_string()
 }
 
@@ -1070,7 +1106,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_trade_revision = u64::MAX;
         let mut last_advancement_revision = u64::MAX;
         let mut last_held_map: Option<(i32, u64)> = None;
-        let mut last_dialog_revision = u64::MAX;
+    let mut last_dialog_revision = u64::MAX;
+    let mut last_command_revision = u64::MAX;
+    let mut last_command_request: Option<(Instant, String)> = None;
     let mut advancement_count = 0usize;
     let mut advancement_completed = 0usize;
     let mut dead_since: Option<Instant> = None;
@@ -1259,6 +1297,27 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 }
             }
         }
+        if let Some(text) = COMMAND_QUEUE.lock().ok().and_then(|mut q| q.take()) {
+            if client.is_play() {
+                let command = text.strip_prefix('/').unwrap_or(&text).to_string();
+                let now = Instant::now();
+                let too_soon = last_command_request
+                    .as_ref()
+                    .is_some_and(|(at, _)| now.duration_since(*at) < Duration::from_millis(120));
+                if too_soon {
+                    if let Ok(mut q) = COMMAND_QUEUE.lock() { *q = Some(text); }
+                } else if !last_command_request
+                    .as_ref()
+                    .is_some_and(|(_, prev)| *prev == command)
+                {
+                    let id = COMMAND_REQUEST_ID.fetch_add(1, Ordering::SeqCst);
+                    match client.request_command_suggestions(id, &command) {
+                        Ok(()) => last_command_request = Some((now, command)),
+                        Err(e) => log_line(&format!("command suggestions request failed: {e}")),
+                    }
+                }
+            }
+        }
         if CLOSE_SCREEN.swap(false, Ordering::SeqCst) && client.open_container().is_some() {
             if let Err(e) = client.close_container() {
                 return Err(format!("关闭容器失败: {e}"));
@@ -1377,6 +1436,14 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if let Ok(mut cache) = DIALOG_CACHE.lock() { *cache = json; }
             }
             let dialog_visible = client.dialog_visible();
+            let command_suggestions_revision = client.command_suggestions_revision();
+            if command_suggestions_revision != last_command_revision {
+                last_command_revision = command_suggestions_revision;
+                let json = command_suggestions_json(client.command_suggestions(), command_suggestions_revision);
+                if let Ok(mut cache) = COMMAND_CACHE.lock() { *cache = json; }
+            }
+            let (command_suggestion_id, command_suggestion_start, command_suggestion_length, command_suggestion_count) =
+                client.command_suggestions().map(|s| (s.id, s.start, s.length, s.entries.len())).unwrap_or((0, 0, 0, 0));
             status_with(|s| {
                 s.health = health; s.food = food; s.held_slot = held_slot;
                 s.exp_progress = exp_progress; s.exp_level = exp_level;
@@ -1441,6 +1508,11 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.map_revision != map_revision { s.map_revision = map_revision; }
                 if s.dialog_revision != dialog_revision { s.dialog_revision = dialog_revision; }
                 if s.dialog_visible != dialog_visible { s.dialog_visible = dialog_visible; }
+                if s.command_suggestions_revision != command_suggestions_revision { s.command_suggestions_revision = command_suggestions_revision; }
+                if s.command_suggestion_id != command_suggestion_id { s.command_suggestion_id = command_suggestion_id; }
+                if s.command_suggestion_start != command_suggestion_start { s.command_suggestion_start = command_suggestion_start; }
+                if s.command_suggestion_length != command_suggestion_length { s.command_suggestion_length = command_suggestion_length; }
+                if s.command_suggestion_count != command_suggestion_count { s.command_suggestion_count = command_suggestion_count; }
             });
         }
         pending_dirty.extend(client.drain_dirty_chunks());
@@ -2467,6 +2539,9 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if let Ok(mut cache) = MAP_CACHE.lock() { cache.clear(); }
     if let Ok(mut queue) = DIALOG_QUEUE.lock() { queue.clear(); }
     if let Ok(mut cache) = DIALOG_CACHE.lock() { cache.clear(); }
+    if let Ok(mut queue) = COMMAND_QUEUE.lock() { *queue = None; }
+    if let Ok(mut cache) = COMMAND_CACHE.lock() { cache.clear(); }
+    COMMAND_REQUEST_ID.store(1, Ordering::SeqCst);
     CLOSE_SCREEN.store(false, Ordering::SeqCst);
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
@@ -2488,6 +2563,8 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.advancement_toasts = false; s.advancement_tab = None;
         s.held_map = -1; s.map_revision = 0;
         s.dialog_visible = false; s.dialog_revision = 0;
+        s.command_suggestions_revision = 0; s.command_suggestion_id = 0;
+        s.command_suggestion_start = 0; s.command_suggestion_length = 0; s.command_suggestion_count = 0;
     });
     RUNNING.store(true, Ordering::SeqCst);
     let layer = Layer(layer);
@@ -2580,6 +2657,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (advancement_count, advancement_completed, advancement_revision, advancement_toasts, advancement_tab) = STATUS.lock().map(|s| (s.advancement_count, s.advancement_completed, s.advancement_revision, s.advancement_toasts, s.advancement_tab.clone())).unwrap_or((0, 0, 0, false, None));
     let (held_map, map_revision) = STATUS.lock().map(|s| (s.held_map, s.map_revision)).unwrap_or((-1, 0));
     let (dialog_visible, dialog_revision) = STATUS.lock().map(|s| (s.dialog_visible, s.dialog_revision)).unwrap_or((false, 0));
+    let (command_suggestions_revision, command_suggestion_id, command_suggestion_start, command_suggestion_length, command_suggestion_count) = STATUS.lock().map(|s| (s.command_suggestions_revision, s.command_suggestion_id, s.command_suggestion_start, s.command_suggestion_length, s.command_suggestion_count)).unwrap_or((0, 0, 0, 0, 0));
     let (tab_header, tab_footer, tab_players, sidebar) = STATUS.lock().map(|s| (s.tab_header.clone(), s.tab_footer.clone(), s.tab_players.clone(), s.sidebar.clone())).unwrap_or_default();
     let tab_json: Vec<serde_json::Value> = tab_players.iter().map(|(name, latency, color)| serde_json::json!({"name": name, "latency": latency, "color": color})).collect();
     let sidebar_json: Option<serde_json::Value> = sidebar.map(|(title, rows)| {
@@ -2655,6 +2733,13 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "dialog": {
             "visible": dialog_visible,
             "revision": dialog_revision,
+        },
+        "commands": {
+            "revision": command_suggestions_revision,
+            "id": command_suggestion_id,
+            "start": command_suggestion_start,
+            "length": command_suggestion_length,
+            "count": command_suggestion_count,
         },
     })
     .to_string())
@@ -2872,6 +2957,26 @@ pub extern "C" fn xycl_game_dialog_input(key: *const c_char, value: *const c_cha
         }
     }
     0
+}
+
+/// 请求命令补全建议：text 以 '/' 开头时发送去掉斜线的命令文本，只保留最新一次请求。
+#[no_mangle]
+pub extern "C" fn xycl_game_command_request(text: *const c_char) {
+    if text.is_null() { return; }
+    let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().to_string();
+    if text.len() > 32500 { return; }
+    if let Ok(mut queue) = COMMAND_QUEUE.lock() { *queue = Some(text); }
+}
+
+/// 最新命令补全建议 JSON（revision、id、start、length 与 entries）；调用方用 xycl_game_free_string 释放。
+#[no_mangle]
+pub extern "C" fn xycl_game_command_suggestions() -> *mut c_char {
+    let json = COMMAND_CACHE.lock().ok().map(|s| s.clone()).unwrap_or_default();
+    if json.is_empty() {
+        cstring(serde_json::json!({"revision": 0, "id": 0, "start": 0, "length": 0, "entries": []}).to_string())
+    } else {
+        cstring(json)
+    }
 }
 
 /// 设置移动输入：forward/strafe 取 -1..1（前正、右正）；flags 位 0 跳、1 潜行、2 冲刺。
@@ -3143,5 +3248,25 @@ mod tests {
         let hidden: serde_json::Value = serde_json::from_str(&dialog_json(None, 5)).unwrap();
         assert_eq!(hidden["visible"], false);
         assert_eq!(hidden["revision"], 5);
+    }
+
+    #[test]
+    fn command_suggestions_json_encodes_range_and_tooltips() {
+        let suggestions = xycl_game::client::CommandSuggestions {
+            id: 7,
+            start: 2,
+            length: 3,
+            entries: vec![("help".to_string(), Some("show help".to_string())), ("hello".to_string(), None)],
+        };
+        let value: serde_json::Value = serde_json::from_str(&command_suggestions_json(Some(&suggestions), 3)).unwrap();
+        assert_eq!(value["revision"], 3);
+        assert_eq!(value["id"], 7);
+        assert_eq!(value["start"], 2);
+        assert_eq!(value["length"], 3);
+        assert_eq!(value["entries"][0]["text"], "help");
+        assert_eq!(value["entries"][0]["tooltip"], "show help");
+        assert!(value["entries"][1]["tooltip"].is_null());
+        let empty: serde_json::Value = serde_json::from_str(&command_suggestions_json(None, 0)).unwrap();
+        assert_eq!(empty["entries"].as_array().unwrap().len(), 0);
     }
 }

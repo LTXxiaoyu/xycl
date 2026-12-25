@@ -27,6 +27,8 @@ extern char *xycl_game_dialog(void);
 extern void xycl_game_dialog_click(int32_t index);
 extern void xycl_game_dialog_cancel(void);
 extern int32_t xycl_game_dialog_input(const char *key, const char *value);
+extern void xycl_game_command_request(const char *text);
+extern char *xycl_game_command_suggestions(void);
 
 static const CGFloat kJoystickSize = 132.0;
 static const CGFloat kKnobSize = 56.0;
@@ -436,6 +438,18 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, assign) NSInteger dialogLoadedRevision;
 @property (nonatomic, assign) NSInteger dialogPage;
 @property (nonatomic, assign) BOOL dialogInputPrompting;
+@property (nonatomic, strong) UIView *chatPanel;
+@property (nonatomic, strong) UITextField *chatField;
+@property (nonatomic, strong) UIButton *chatSendButton;
+@property (nonatomic, strong) UIButton *chatCancelButton;
+@property (nonatomic, strong) UIScrollView *chatSuggestionScroll;
+@property (nonatomic, assign) BOOL chatOpen;
+@property (nonatomic, copy) NSString *chatDraft;
+@property (nonatomic, assign) NSInteger commandServerRevision;
+@property (nonatomic, assign) NSInteger commandLoadedRevision;
+@property (nonatomic, assign) NSInteger commandSuggestionStart;
+@property (nonatomic, assign) NSInteger commandSuggestionLength;
+@property (nonatomic, copy) NSArray<NSDictionary *> *commandSuggestions;
 @end
 
 @implementation XYCLGameView
@@ -457,6 +471,10 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         _mapServerId = -1;
         _mapServerRevision = 0;
         _mapLoadedRevision = -1;
+        _chatDraft = @"";
+        _commandLoadedRevision = -1;
+        _commandServerRevision = 0;
+        _commandSuggestions = @[];
         NSData *reqData = requestPath ? [NSData dataWithContentsOfFile:requestPath] : nil;
         if (reqData) {
             id req = [NSJSONSerialization JSONObjectWithData:reqData options:0 error:nil];
@@ -645,6 +663,16 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
             [self closeServerDialog];
         }
     }
+    v = status[@"commands"];
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *cmds = (NSDictionary *)v;
+        if ([cmds[@"revision"] isKindOfClass:[NSNumber class]]) {
+            self.commandServerRevision = [cmds[@"revision"] integerValue];
+        }
+        if (self.chatOpen && self.commandServerRevision != self.commandLoadedRevision) {
+            [self refreshCommandSuggestions];
+        }
+    }
 }
 
 - (void)promptSignEditor {
@@ -769,6 +797,61 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     [self addSubview:self.sneakButton];
     self.sprintButton = [self makeRoundButton:@"跑" size:kActionSize];
     [self addSubview:self.sprintButton];
+    [self buildChatBar];
+}
+
+/// 原生聊天/命令输入栏：输入框 + 发送/取消 + 横向排布的服务端补全建议。
+- (void)buildChatBar {
+    UIView *panel = [[UIView alloc] initWithFrame:CGRectZero];
+    panel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
+    panel.layer.cornerRadius = 10.0;
+    panel.layer.borderWidth = 1.0;
+    panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+    panel.hidden = YES;
+    [self addSubview:panel];
+    self.chatPanel = panel;
+
+    UITextField *field = [[UITextField alloc] initWithFrame:CGRectZero];
+    field.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    field.textColor = [UIColor whiteColor];
+    field.tintColor = [UIColor whiteColor];
+    field.font = [UIFont systemFontOfSize:16.0];
+    field.layer.cornerRadius = 6.0;
+    field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    field.autocorrectionType = UITextAutocorrectionTypeNo;
+    field.returnKeyType = UIReturnKeySend;
+    field.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"消息，或 /help 这样的命令"
+                                                                   attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.35]}];
+    field.delegate = self;
+    [field addTarget:self action:@selector(chatTextChanged:) forControlEvents:UIControlEventEditingChanged];
+    [panel addSubview:field];
+    self.chatField = field;
+
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cancel setTitle:@"取消" forState:UIControlStateNormal];
+    cancel.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+    [cancel setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.8] forState:UIControlStateNormal];
+    cancel.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
+    cancel.layer.cornerRadius = 6.0;
+    [cancel addTarget:self action:@selector(cancelChatInput) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:cancel];
+    self.chatCancelButton = cancel;
+
+    UIButton *send = [UIButton buttonWithType:UIButtonTypeSystem];
+    [send setTitle:@"发送" forState:UIControlStateNormal];
+    send.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+    [send setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    send.backgroundColor = [UIColor colorWithRed:0.22 green:0.55 blue:0.95 alpha:0.9];
+    send.layer.cornerRadius = 6.0;
+    [send addTarget:self action:@selector(submitChatInput) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:send];
+    self.chatSendButton = send;
+
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    scroll.showsHorizontalScrollIndicator = NO;
+    scroll.backgroundColor = [UIColor clearColor];
+    [panel addSubview:scroll];
+    self.chatSuggestionScroll = scroll;
 }
 
 - (UIView *)makeRoundButton:(NSString *)text size:(CGFloat)size {
@@ -827,6 +910,15 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     [self bringSubviewToFront:self.sneakButton];
     self.sprintButton.center = CGPointMake(self.sneakButton.center.x, self.joyBase.center.y + kActionSize / 2.0 + 6.0);
     [self bringSubviewToFront:self.sprintButton];
+    CGFloat chatWidth = MIN(MAX(size.width - 16.0, 220.0), 640.0);
+    self.chatPanel.frame = CGRectMake((size.width - chatWidth) / 2.0, safe.top + 8.0, chatWidth, 92.0);
+    CGFloat cancelWidth = 48.0, sendWidth = 52.0, gap = 6.0;
+    CGFloat fieldWidth = MAX(60.0, chatWidth - 16.0 - sendWidth - cancelWidth - gap * 2.0);
+    self.chatField.frame = CGRectMake(8.0, 6.0, fieldWidth, 38.0);
+    self.chatSendButton.frame = CGRectMake(8.0 + fieldWidth + gap, 6.0, sendWidth, 38.0);
+    self.chatCancelButton.frame = CGRectMake(8.0 + fieldWidth + gap + sendWidth + gap, 6.0, cancelWidth, 38.0);
+    self.chatSuggestionScroll.frame = CGRectMake(8.0, 50.0, chatWidth - 16.0, 36.0);
+    [self bringSubviewToFront:self.chatPanel];
 }
 
 - (NSString *)start {
@@ -877,6 +969,14 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.dialogInputPrompting = NO;
     self.hud.dialogOpen = NO;
     self.hud.dialogData = nil;
+    self.chatOpen = NO;
+    self.chatPanel.hidden = YES;
+    [self.chatField resignFirstResponder];
+    self.chatField.text = @"";
+    self.chatDraft = @"";
+    [self rebuildChatSuggestions:@[]];
+    self.commandServerRevision = 0;
+    self.commandLoadedRevision = -1;
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
@@ -921,6 +1021,14 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.dialogInputPrompting = NO;
     self.hud.dialogOpen = NO;
     self.hud.dialogData = nil;
+    self.chatOpen = NO;
+    self.chatPanel.hidden = YES;
+    [self.chatField resignFirstResponder];
+    self.chatField.text = @"";
+    self.chatDraft = @"";
+    [self rebuildChatSuggestions:@[]];
+    self.commandServerRevision = 0;
+    self.commandLoadedRevision = -1;
     self.lookTouch = nil;
     self.moveTouch = nil;
     self.jumpTouch = nil;
@@ -972,26 +1080,122 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 }
 
 - (void)promptChat {
-    UIResponder *responder = self.nextResponder;
-    while (responder && ![responder isKindOfClass:[UIViewController class]]) {
-        responder = responder.nextResponder;
+    if (self.chatOpen) {
+        [self.chatField becomeFirstResponder];
+        return;
     }
-    UIViewController *controller = (UIViewController *)responder;
-    if (!controller || controller.presentedViewController) return;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"聊天 / 命令" message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
-        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        field.autocorrectionType = UITextAutocorrectionTypeNo;
-        field.returnKeyType = UIReturnKeySend;
-        field.placeholder = @"消息，或 /help 这样的命令";
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"发送" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *text = alert.textFields.firstObject.text;
-        if (text.length > 0) xycl_game_chat(text.UTF8String);
-    }]];
-    [controller presentViewController:alert animated:YES completion:nil];
+    self.chatOpen = YES;
+    self.chatField.text = self.chatDraft ?: @"";
+    self.chatPanel.hidden = NO;
+    self.commandLoadedRevision = self.commandServerRevision;
+    [self rebuildChatSuggestions:@[]];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    [self.chatField becomeFirstResponder];
+    if ([self.chatField.text hasPrefix:@"/"]) {
+        xycl_game_command_request(self.chatField.text.UTF8String);
+    }
 }
+
+- (void)chatTextChanged:(UITextField *)field {
+    if (field.text.length > 0 && [field.text hasPrefix:@"/"]) {
+        xycl_game_command_request(field.text.UTF8String);
+    } else {
+        [self rebuildChatSuggestions:@[]];
+    }
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [self submitChatInput];
+    return YES;
+}
+
+- (void)submitChatInput {
+    NSString *text = self.chatField.text ?: @"";
+    if (text.length > 0) xycl_game_chat(text.UTF8String);
+    self.chatDraft = @"";
+    [self closeChatInput];
+}
+
+- (void)cancelChatInput {
+    self.chatDraft = self.chatField.text ?: @"";
+    [self closeChatInput];
+}
+
+- (void)closeChatInput {
+    self.chatOpen = NO;
+    self.chatPanel.hidden = YES;
+    [self.chatField resignFirstResponder];
+    self.commandLoadedRevision = self.commandServerRevision;
+    [self rebuildChatSuggestions:@[]];
+}
+
+- (void)rebuildChatSuggestions:(NSArray *)entries {
+    for (UIView *view in self.chatSuggestionScroll.subviews) [view removeFromSuperview];
+    self.commandSuggestions = [entries isKindOfClass:[NSArray class]] ? entries : @[];
+    CGFloat x = 0.0;
+    for (NSUInteger i = 0; i < self.commandSuggestions.count; i++) {
+        id entry = self.commandSuggestions[i];
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        id value = ((NSDictionary *)entry)[@"text"];
+        if (![value isKindOfClass:[NSString class]] || [(NSString *)value length] == 0) continue;
+        NSString *text = (NSString *)value;
+        UIButton *chip = [UIButton buttonWithType:UIButtonTypeSystem];
+        [chip setTitle:text forState:UIControlStateNormal];
+        chip.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+        [chip setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        chip.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+        chip.layer.cornerRadius = 6.0;
+        chip.tag = (NSInteger)i;
+        CGFloat width = MAX(44.0, [text sizeWithAttributes:@{NSFontAttributeName: chip.titleLabel.font}].width + 20.0);
+        chip.frame = CGRectMake(x, 0.0, width, 34.0);
+        [chip addTarget:self action:@selector(chatSuggestionTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [self.chatSuggestionScroll addSubview:chip];
+        x += width + 6.0;
+    }
+    self.chatSuggestionScroll.contentSize = CGSizeMake(x, 36.0);
+}
+
+- (void)chatSuggestionTapped:(UIButton *)sender {
+    NSInteger index = sender.tag;
+    if (index < 0 || index >= (NSInteger)self.commandSuggestions.count) return;
+    id entry = self.commandSuggestions[(NSUInteger)index];
+    if (![entry isKindOfClass:[NSDictionary class]]) return;
+    id value = ((NSDictionary *)entry)[@"text"];
+    if (![value isKindOfClass:[NSString class]]) return;
+    NSString *current = self.chatField.text ?: @"";
+    NSInteger offset = [current hasPrefix:@"/"] ? 1 : 0;
+    NSInteger start = MAX(0, self.commandSuggestionStart + offset);
+    NSInteger length = MAX(0, self.commandSuggestionLength);
+    if (start + length > (NSInteger)current.length) return;
+    self.chatField.text = [current stringByReplacingCharactersInRange:NSMakeRange((NSUInteger)start, (NSUInteger)length)
+                                                             withString:(NSString *)value];
+    [self chatTextChanged:self.chatField];
+    [self.chatField becomeFirstResponder];
+}
+
+- (void)refreshCommandSuggestions {
+    self.commandLoadedRevision = self.commandServerRevision;
+    char *reply = xycl_game_command_suggestions();
+    if (!reply) {
+        [self rebuildChatSuggestions:@[]];
+        return;
+    }
+    NSString *json = [NSString stringWithUTF8String:reply];
+    xycl_game_free_string(reply);
+    NSData *data = json ? [json dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (![parsed isKindOfClass:[NSDictionary class]]) {
+        [self rebuildChatSuggestions:@[]];
+        return;
+    }
+    NSDictionary *obj = (NSDictionary *)parsed;
+    self.commandSuggestionStart = [obj[@"start"] isKindOfClass:[NSNumber class]] ? [obj[@"start"] integerValue] : 0;
+    self.commandSuggestionLength = [obj[@"length"] isKindOfClass:[NSNumber class]] ? [obj[@"length"] integerValue] : 0;
+    NSArray *entries = [obj[@"entries"] isKindOfClass:[NSArray class]] ? obj[@"entries"] : @[];
+    [self rebuildChatSuggestions:entries];
+}
+
 
 - (void)refreshRecipes {
     char *reply = xycl_game_recipes();
@@ -1553,6 +1757,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *touch in touches) {
         CGPoint p = [touch locationInView:self];
+        if (self.chatOpen) continue;
         if (self.showServerDialog) {
             [self handleDialogTouch:p];
             continue;

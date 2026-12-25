@@ -494,6 +494,8 @@ pub struct GameClient {
     dialog_suggestion: Option<String>,
     /// Last command suggestions response from the server.
     command_suggestions: Option<CommandSuggestions>,
+    /// Incremented on every ClientboundCommandSuggestionsPacket so hosts can refresh on demand.
+    command_suggestions_revision: u64,
     /// Command tree from COMMANDS (server-side Brigadier nodes).
     command_tree: Option<crate::commands::CommandTree>,
     /// Registry identifier -> tag identifier -> registry ids (UPDATE_TAGS).
@@ -923,6 +925,7 @@ impl GameClient {
             dialog_clipboard: None,
             dialog_suggestion: None,
             command_suggestions: None,
+            command_suggestions_revision: 0,
             command_tree: None,
             tags: std::collections::HashMap::new(),
             recipe_book: RecipeBookSettings::default(),
@@ -1071,6 +1074,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn custom_report_details(&self) -> &std::collections::HashMap<String, String> { &self.custom_report_details }
     pub fn dialog_visible(&self) -> bool { self.dialog_screen.is_some() }
     pub fn command_suggestions(&self) -> Option<&CommandSuggestions> { self.command_suggestions.as_ref() }
+    pub fn command_suggestions_revision(&self) -> u64 { self.command_suggestions_revision }
     pub fn command_tree(&self) -> Option<&crate::commands::CommandTree> { self.command_tree.as_ref() }
     pub fn tag_ids(&self, registry: &str, tag: &str) -> Option<&[i32]> {
         self.tags.get(registry).and_then(|tags| tags.get(tag)).map(|ids| ids.as_slice())
@@ -3353,6 +3357,7 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
             }
             CB_PLAY_COMMAND_SUGGESTIONS => {
                 self.command_suggestions = Some(decode_command_suggestions(r)?);
+                self.command_suggestions_revision = self.command_suggestions_revision.wrapping_add(1);
                 Ok(())
             }
             CB_PLAY_COMMANDS => {
