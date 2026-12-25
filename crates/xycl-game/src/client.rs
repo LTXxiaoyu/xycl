@@ -32,16 +32,27 @@ const SB_LOGIN_OPTIONS_APPLIED: i32 = 5;
 
 // Configuration protocol.
 const CB_CFG_COOKIE_REQUEST: i32 = 0;
+const CB_CFG_CUSTOM_PAYLOAD: i32 = 1;
 const CB_CFG_DISCONNECT: i32 = 2;
 const CB_CFG_FINISH_CONFIGURATION: i32 = 3;
 const CB_CFG_KEEP_ALIVE: i32 = 4;
 const CB_CFG_PING: i32 = 5;
+const CB_CFG_RESET_CHAT: i32 = 6;
 const CB_CFG_REGISTRY_DATA: i32 = 7;
 const CB_CFG_RESOURCE_PACK_POP: i32 = 8;
 const CB_CFG_RESOURCE_PACK_PUSH: i32 = 9;
+const CB_CFG_POST_EFFECTS: i32 = 10;
+const CB_CFG_STORE_COOKIE: i32 = 11;
+const CB_CFG_TRANSFER: i32 = 12;
+const CB_CFG_UPDATE_ENABLED_FEATURES: i32 = 13;
 const CB_CFG_SELECT_KNOWN_PACKS: i32 = 15;
 const CB_CFG_UPDATE_TAGS: i32 = 14;
+const CB_CFG_CUSTOM_REPORT_DETAILS: i32 = 16;
+const CB_CFG_SERVER_LINKS: i32 = 17;
+const CB_CFG_CLEAR_DIALOG: i32 = 18;
+const CB_CFG_SHOW_DIALOG: i32 = 19;
 const CB_CFG_CODE_OF_CONDUCT: i32 = 20;
+const CB_CFG_COMMANDS: i32 = 21;
 const SB_CFG_CLIENT_INFORMATION: i32 = 0;
 const SB_CFG_COOKIE_RESPONSE: i32 = 1;
 const SB_CFG_CUSTOM_PAYLOAD: i32 = 2;
@@ -450,6 +461,8 @@ pub struct GameClient {
     teams: std::collections::HashMap<String, TeamInfo>,
     /// Post effect identifiers from ClientboundPostEffectsPacket.
     post_effects: Vec<String>,
+    /// Feature identifiers enabled by ClientboundUpdateEnabledFeaturesPacket.
+    enabled_features: Vec<String>,
     /// Server tick rate and frozen state (ClientboundTickingStatePacket).
     tick_rate: f32,
     tick_frozen: bool,
@@ -754,6 +767,43 @@ fn decode_custom_report_details(r: &mut Reader<'_>) -> Result<Vec<(String, Strin
     Ok(out)
 }
 
+/// ClientboundPostEffectsPacket: list of post effect identifiers.
+fn decode_post_effects(r: &mut Reader<'_>) -> Result<Vec<String>> {
+    let count = r.read_varint()?;
+    if !(0..=256).contains(&count) { return Err(Error::Protocol(format!("bad post effect count {count}"))); }
+    let mut list = Vec::with_capacity(count as usize);
+    for _ in 0..count { list.push(r.read_utf(32767)?); }
+    Ok(list)
+}
+
+/// ClientboundUpdateEnabledFeaturesPacket: list of feature identifiers.
+fn decode_enabled_features(r: &mut Reader<'_>) -> Result<Vec<String>> {
+    let count = r.read_varint()?;
+    if !(0..=4096).contains(&count) {
+        return Err(Error::Protocol(format!("bad enabled feature count {count}")));
+    }
+    let mut features = Vec::with_capacity(count as usize);
+    for _ in 0..count { features.push(r.read_utf(32767)?); }
+    Ok(features)
+}
+
+/// ClientboundServerLinksPacket: (known type label or component text, url) entries.
+fn decode_server_links(r: &mut Reader<'_>) -> Result<Vec<(String, String)>> {
+    const KNOWN: [&str; 10] = ["report_bug", "community_guidelines", "support", "status", "feedback", "community", "website", "forums", "news", "announcements"];
+    let count = r.read_varint()?;
+    if !(0..=256).contains(&count) { return Err(Error::Protocol(format!("bad server link count {count}"))); }
+    let mut links = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let label = if r.read_bool()? {
+            let id = r.read_varint()?;
+            KNOWN.get(id.max(0) as usize).copied().unwrap_or("unknown").to_string()
+        } else { read_component(r)? };
+        let url = r.read_utf(32767)?;
+        links.push((label, url));
+    }
+    Ok(links)
+}
+
 /// Decodes a ClientboundTrackedWaypointPacket payload (operation + TrackedWaypoint)
 /// into (operation, identifier key, waypoint).
 fn decode_waypoint(r: &mut Reader<'_>) -> Result<(u8, String, Waypoint)> {
@@ -903,6 +953,7 @@ impl GameClient {
             transient_blocks: std::collections::HashMap::new(),
         teams: std::collections::HashMap::new(),
         post_effects: Vec::new(),
+        enabled_features: Vec::new(),
         tick_rate: 20.0,
         tick_frozen: false,
         tick_steps: 0,
@@ -1075,6 +1126,8 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn tag_query(&self) -> Option<&(i32, Option<Nbt>)> { self.tag_query.as_ref() }
     pub fn test_instance_status(&self) -> Option<&(String, Option<[i32; 3]>)> { self.test_instance_status.as_ref() }
     pub fn custom_report_details(&self) -> &std::collections::HashMap<String, String> { &self.custom_report_details }
+    /// Feature identifiers enabled by ClientboundUpdateEnabledFeaturesPacket.
+    pub fn enabled_features(&self) -> &[String] { &self.enabled_features }
     pub fn dialog_visible(&self) -> bool { self.dialog_screen.is_some() }
     pub fn command_suggestions(&self) -> Option<&CommandSuggestions> { self.command_suggestions.as_ref() }
     pub fn command_suggestions_revision(&self) -> u64 { self.command_suggestions_revision }
@@ -2142,9 +2195,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 self.conn.send_packet(SB_LOGIN_CUSTOM_QUERY_ANSWER, &w.into_vec())
             }
             CB_LOGIN_COOKIE_REQUEST => {
-                let key = r.read_utf(32767)?;
-                let mut w = Writer::new(); w.utf(&key); w.bool(false);
-                self.conn.send_packet(SB_LOGIN_COOKIE_RESPONSE, &w.into_vec())
+                self.handle_cookie_request(r, SB_LOGIN_COOKIE_RESPONSE)
             }
             CB_LOGIN_APPLY_OPTIONS => {
                 let options = r.read_u8()?;
@@ -2209,13 +2260,70 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         Ok(())
     }
 
+    /// Respond to a CookieRequest with the stored payload, or an explicit absence.
+    fn handle_cookie_request(&mut self, r: &mut Reader<'_>, response_id: i32) -> Result<()> {
+        let key = r.read_utf(32767)?;
+        let mut w = Writer::new();
+        w.utf(&key);
+        match self.cookies.get(&key) {
+            Some(payload) if payload.len() <= 5120 => {
+                w.bool(true);
+                w.varint(payload.len() as i32);
+                w.bytes(payload);
+            }
+            _ => w.bool(false),
+        }
+        self.conn.send_packet(response_id, &w.into_vec())
+    }
+
+    /// ClientboundCustomPayloadPacket: channel identifier followed by the payload.
+    fn handle_custom_payload(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let channel = r.read_utf(32767)?;
+        if channel == "minecraft:brand" {
+            let brand = r.read_utf(32767)?;
+            self.server_brand = brand.clone();
+            self.log(&format!("server brand: {brand}"));
+        } else {
+            let len = r.remaining();
+            self.log(&format!("custom payload {channel} ({len} bytes)"));
+            self.custom_payloads.push_back((channel, len));
+            while self.custom_payloads.len() > 16 { self.custom_payloads.pop_front(); }
+        }
+        Ok(())
+    }
+
+    /// ClientboundPostEffectsPacket: list of post effect identifiers.
+    fn handle_post_effects(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let list = decode_post_effects(r)?;
+        self.log(&format!("post effects: {list:?}"));
+        self.post_effects = list;
+        Ok(())
+    }
+
+    /// ClientboundServerLinksPacket: (known type id or component label, url) entries.
+    fn handle_server_links(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let links = decode_server_links(r)?;
+        self.log(&format!("server links: {:?}", links.iter().map(|(l, u)| format!("{l} -> {u}")).collect::<Vec<_>>()));
+        self.server_links = links;
+        Ok(())
+    }
+
+    /// ClientboundCommandsPacket: argument/literal node tree with root wire index.
+    fn handle_commands(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let tree = crate::commands::decode_commands(r)?;
+        let nodes = tree.nodes.len();
+        let root = tree.root;
+        self.command_tree = Some(tree);
+        self.log(&format!("command tree nodes={nodes} root={root}"));
+        Ok(())
+    }
+
     fn handle_configuration(&mut self, id: i32, r: &mut Reader<'_>) -> Result<()> {
         match id {
             CB_CFG_COOKIE_REQUEST => {
-                let key = r.read_utf(32767)?;
-                let mut w = Writer::new(); w.utf(&key); w.bool(false);
-                self.conn.send_packet(SB_CFG_COOKIE_RESPONSE, &w.into_vec())
+                self.handle_cookie_request(r, SB_CFG_COOKIE_RESPONSE)
             }
+            CB_CFG_CUSTOM_PAYLOAD => self.handle_custom_payload(r),
             CB_CFG_DISCONNECT => { let reason = read_component(r)?; Err(Error::Disconnected(reason)) }
             CB_CFG_FINISH_CONFIGURATION => {
                 self.conn.send_packet(SB_CFG_FINISH_CONFIGURATION, &[])?;
@@ -2234,6 +2342,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 let mut w = Writer::new(); w.i32(id);
                 self.conn.send_packet(SB_CFG_PONG, &w.into_vec())
             }
+            CB_CFG_RESET_CHAT => { self.log("configuration reset chat state"); Ok(()) }
             CB_CFG_UPDATE_TAGS => {
                 let groups = decode_update_tags(r)?;
                 let count = groups.len();
@@ -2256,6 +2365,39 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 let _code = r.read_utf(65535)?;
                 self.conn.send_packet(SB_CFG_ACCEPT_CODE_OF_CONDUCT, &[])
             }
+            CB_CFG_POST_EFFECTS => self.handle_post_effects(r),
+            CB_CFG_STORE_COOKIE => {
+                let (key, payload) = decode_store_cookie(r)?;
+                self.cookies.insert(key, payload);
+                Ok(())
+            }
+            CB_CFG_TRANSFER => {
+                let target = decode_transfer(r)?;
+                self.log(&format!("server requested transfer to {}:{} ({} properties)", target.host, target.port, target.properties.len()));
+                self.transfer = Some(target);
+                Ok(())
+            }
+            CB_CFG_UPDATE_ENABLED_FEATURES => {
+                let features = decode_enabled_features(r)?;
+                let count = features.len();
+                self.log(&format!("enabled features: {count}"));
+                self.enabled_features = features;
+                Ok(())
+            }
+            CB_CFG_CUSTOM_REPORT_DETAILS => {
+                self.custom_report_details.clear();
+                for (key, value) in decode_custom_report_details(r)? { self.custom_report_details.insert(key, value); }
+                self.log(&format!("custom report details: {} entries", self.custom_report_details.len()));
+                Ok(())
+            }
+            CB_CFG_SERVER_LINKS => self.handle_server_links(r),
+            CB_CFG_CLEAR_DIALOG => { self.set_dialog(None); Ok(()) }
+            CB_CFG_SHOW_DIALOG => {
+                let nbt = read_nbt(r)?;
+                self.show_dialog_source(crate::dialog::DialogRef::Inline(nbt));
+                Ok(())
+            }
+            CB_CFG_COMMANDS => self.handle_commands(r),
             CB_CFG_RESOURCE_PACK_PUSH => self.handle_resource_pack_push(r, SB_CFG_RESOURCE_PACK),
             CB_CFG_RESOURCE_PACK_POP => self.handle_resource_pack_pop(r),
             other => { self.log(&format!("ignoring configuration packet id {other} ({} bytes)", r.remaining())); Ok(()) }
@@ -2900,14 +3042,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 }
                 Ok(())
             }
-            CB_PLAY_POST_EFFECTS => {
-                let count = r.read_varint()?.clamp(0, 256) as usize;
-                let mut list = Vec::with_capacity(count);
-                for _ in 0..count { list.push(r.read_utf(32767)?); }
-                self.log(&format!("post effects: {list:?}"));
-                self.post_effects = list;
-                Ok(())
-            }
+            CB_PLAY_POST_EFFECTS => self.handle_post_effects(r),
             CB_PLAY_TICKING_STATE => {
                 let rate = r.read_f32()?;
                 let frozen = r.read_bool()?;
@@ -2922,22 +3057,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 self.log(&format!("ticking step {steps}"));
                 Ok(())
             }
-            CB_PLAY_SERVER_LINKS => {
-                const KNOWN: [&str; 10] = ["report_bug", "community_guidelines", "support", "status", "feedback", "community", "website", "forums", "news", "announcements"];
-                let count = r.read_varint()?.clamp(0, 256) as usize;
-                let mut links = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let label = if r.read_bool()? {
-                        let id = r.read_varint()?;
-                        KNOWN.get(id.max(0) as usize).copied().unwrap_or("unknown").to_string()
-                    } else { read_component(r)? };
-                    let url = r.read_utf(32767)?;
-                    links.push((label, url));
-                }
-                self.log(&format!("server links: {:?}", links.iter().map(|(l, u)| format!("{l} -> {u}")).collect::<Vec<_>>()));
-                self.server_links = links;
-                Ok(())
-            }
+            CB_PLAY_SERVER_LINKS => self.handle_server_links(r),
             CB_PLAY_MERCHANT_OFFERS => {
                 let offers = crate::trading::decode_merchant_offers(r)?;
                 self.log(&format!(
@@ -2987,9 +3107,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 Ok(())
             }
             CB_PLAY_COOKIE_REQUEST => {
-                let key = r.read_utf(32767)?;
-                let mut w = Writer::new(); w.utf(&key); w.bool(false);
-                self.conn.send_packet(SB_PLAY_COOKIE_RESPONSE, &w.into_vec())
+                self.handle_cookie_request(r, SB_PLAY_COOKIE_RESPONSE)
             }
             CB_PLAY_SET_PLAYER_INVENTORY => {
                 let slot = r.read_varint()?;
@@ -3267,20 +3385,7 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
             CB_PLAY_RESET_SCORE => self.scoreboard.handle_reset_score(r),
             CB_PLAY_RESOURCE_PACK_PUSH => self.handle_resource_pack_push(r, SB_PLAY_RESOURCE_PACK),
             CB_PLAY_RESOURCE_PACK_POP => self.handle_resource_pack_pop(r),
-            CB_PLAY_CUSTOM_PAYLOAD => {
-                let channel = r.read_utf(32767)?;
-                if channel == "minecraft:brand" {
-                    let brand = r.read_utf(32767)?;
-                    self.server_brand = brand.clone();
-                    self.log(&format!("server brand: {brand}"));
-                } else {
-                    let len = r.remaining();
-                    self.log(&format!("custom payload {channel} ({len} bytes)"));
-                    self.custom_payloads.push_back((channel, len));
-                    while self.custom_payloads.len() > 16 { self.custom_payloads.pop_front(); }
-                }
-                Ok(())
-            }
+            CB_PLAY_CUSTOM_PAYLOAD => self.handle_custom_payload(r),
             CB_PLAY_STORE_COOKIE => {
                 let (key, payload) = decode_store_cookie(r)?;
                 self.cookies.insert(key, payload);
@@ -3368,14 +3473,7 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 self.command_suggestions_revision = self.command_suggestions_revision.wrapping_add(1);
                 Ok(())
             }
-            CB_PLAY_COMMANDS => {
-                let tree = crate::commands::decode_commands(r)?;
-                let nodes = tree.nodes.len();
-                let root = tree.root;
-                self.command_tree = Some(tree);
-                self.log(&format!("command tree nodes={nodes} root={root}"));
-                Ok(())
-            }
+            CB_PLAY_COMMANDS => self.handle_commands(r),
             CB_PLAY_RECIPE_BOOK_SETTINGS => {
                 let mut categories = [(false, false); 4];
                 for slot in categories.iter_mut() {
@@ -3407,6 +3505,7 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
                 Ok(())
             }
             CB_PLAY_CUSTOM_REPORT_DETAILS => {
+                self.custom_report_details.clear();
                 for (key, value) in decode_custom_report_details(r)? { self.custom_report_details.insert(key, value); }
                 Ok(())
             }
@@ -3964,5 +4063,44 @@ mod packet_decoder_tests {
         assert_eq!(s.entries[0].0, "give");
         assert_eq!(s.entries[1].0, "gamemode");
         assert!(s.entries[0].1.is_none());
+    }
+
+    #[test]
+    fn common_configuration_packets_decode_lists() {
+        let mut w = Writer::new();
+        w.varint(2); w.utf("minecraft:water"); w.utf("minecraft:spider");
+        let buf = w.into_vec();
+        assert_eq!(decode_post_effects(&mut Reader::new(&buf)).unwrap(), vec!["minecraft:water".to_string(), "minecraft:spider".to_string()]);
+
+        let mut w = Writer::new();
+        w.varint(2); w.utf("minecraft:vanilla"); w.utf("minecraft:redstone");
+        let buf = w.into_vec();
+        assert_eq!(decode_enabled_features(&mut Reader::new(&buf)).unwrap(), vec!["minecraft:vanilla".to_string(), "minecraft:redstone".to_string()]);
+
+        let mut w = Writer::new();
+        w.varint(5000);
+        let buf = w.into_vec();
+        assert!(decode_enabled_features(&mut Reader::new(&buf)).is_err());
+    }
+
+    #[test]
+    fn server_links_decode_known_and_component_labels() {
+        let mut w = Writer::new();
+        w.varint(2);
+        w.bool(true); w.varint(5); w.utf("https://example.com/community");
+        w.bool(false);
+        // component NBT: compound { text: "support" }
+        w.u8(10); w.u8(8); w.u16(4); w.bytes(b"text"); w.u16(7); w.bytes(b"support"); w.u8(0);
+        w.utf("https://example.com/support");
+        let buf = w.into_vec();
+        let links = decode_server_links(&mut Reader::new(&buf)).unwrap();
+        assert_eq!(links, vec![
+            ("community".to_string(), "https://example.com/community".to_string()),
+            ("support".to_string(), "https://example.com/support".to_string()),
+        ]);
+        let mut w = Writer::new();
+        w.varint(300);
+        let buf = w.into_vec();
+        assert!(decode_server_links(&mut Reader::new(&buf)).is_err());
     }
 }
