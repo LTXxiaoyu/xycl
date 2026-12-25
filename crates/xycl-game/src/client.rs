@@ -693,6 +693,21 @@ fn decode_store_cookie(r: &mut Reader<'_>) -> Result<(String, Vec<u8>)> {
     Ok((key, payload))
 }
 
+/// ServerboundCookieResponsePacket body: key followed by an optional byte array (max 5120).
+fn encode_cookie_response(cookies: &std::collections::HashMap<String, Vec<u8>>, key: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.utf(key);
+    match cookies.get(key) {
+        Some(payload) if payload.len() <= 5120 => {
+            w.bool(true);
+            w.varint(payload.len() as i32);
+            w.bytes(payload);
+        }
+        _ => w.bool(false),
+    }
+    w.into_vec()
+}
+
 /// ClientboundGameRuleValuesPacket: map<ResourceKey<GameRule>, String>.
 fn decode_game_rules(r: &mut Reader<'_>) -> Result<Vec<(String, String)>> {
     let count = r.read_varint()?;
@@ -2263,17 +2278,8 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     /// Respond to a CookieRequest with the stored payload, or an explicit absence.
     fn handle_cookie_request(&mut self, r: &mut Reader<'_>, response_id: i32) -> Result<()> {
         let key = r.read_utf(32767)?;
-        let mut w = Writer::new();
-        w.utf(&key);
-        match self.cookies.get(&key) {
-            Some(payload) if payload.len() <= 5120 => {
-                w.bool(true);
-                w.varint(payload.len() as i32);
-                w.bytes(payload);
-            }
-            _ => w.bool(false),
-        }
-        self.conn.send_packet(response_id, &w.into_vec())
+        let body = encode_cookie_response(&self.cookies, &key);
+        self.conn.send_packet(response_id, &body)
     }
 
     /// ClientboundCustomPayloadPacket: channel identifier followed by the payload.
@@ -4102,5 +4108,27 @@ mod packet_decoder_tests {
         w.varint(300);
         let buf = w.into_vec();
         assert!(decode_server_links(&mut Reader::new(&buf)).is_err());
+    }
+
+    #[test]
+    fn cookie_response_echoes_stored_payload_and_rejects_oversized() {
+        let mut cookies = std::collections::HashMap::new();
+        let body = encode_cookie_response(&cookies, "xycl:missing");
+        let mut r = Reader::new(&body);
+        assert_eq!(r.read_utf(32767).unwrap(), "xycl:missing");
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+        cookies.insert("xycl:token".to_string(), vec![1, 2, 3]);
+        let body = encode_cookie_response(&cookies, "xycl:token");
+        let mut r = Reader::new(&body);
+        assert_eq!(r.read_utf(32767).unwrap(), "xycl:token");
+        assert!(r.read_bool().unwrap());
+        assert_eq!(r.read_byte_array(5120).unwrap(), vec![1, 2, 3]);
+        assert_eq!(r.remaining(), 0);
+        cookies.insert("xycl:big".to_string(), vec![9; 5121]);
+        let body = encode_cookie_response(&cookies, "xycl:big");
+        let mut r = Reader::new(&body);
+        assert_eq!(r.read_utf(32767).unwrap(), "xycl:big");
+        assert!(!r.read_bool().unwrap());
     }
 }
