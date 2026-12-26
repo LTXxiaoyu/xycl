@@ -519,12 +519,12 @@ impl LocalInventory {
     }
 
     /// 背包 9..=44 还能否放下指定物品（合并同类堆后的空位容量）。
-    fn can_fit(&self, item: &str, state: u32, count: i32) -> bool {
+    fn can_fit(&self, item: &str, state: u32, count: i32, damage: i32) -> bool {
         let mut room = 0;
         for i in 9..=44 {
             match &self.slots[i] {
                 None => room += 64,
-                Some(s) if s.item == item && s.state == state => room += 64 - s.count,
+                Some(s) if s.item == item && s.state == state && s.damage == damage => room += 64 - s.count,
                 _ => {}
             }
         }
@@ -539,8 +539,8 @@ impl LocalInventory {
                 0 => self.click_stack(idx),
                 1 => {
                     if let Some(stack) = self.slots[idx].take() {
-                        if self.can_fit(&stack.item, stack.state, stack.count) {
-                            self.add(&stack.item, stack.state, stack.count);
+                        if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                            self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                         } else {
                             self.slots[idx] = Some(stack);
                         }
@@ -568,8 +568,8 @@ impl LocalInventory {
                 }
                 1 => loop {
                     let Some(result) = self.slots[0].clone() else { break; };
-                    if !self.can_fit(&result.item, result.state, result.count) { break; }
-                    self.add(&result.item, result.state, result.count);
+                    if !self.can_fit(&result.item, result.state, result.count, result.damage) { break; }
+                    self.add_with_damage(&result.item, result.state, result.count, result.damage);
                     self.consume_craft_inputs();
                     self.recompute_craft(recipes, state_of);
                 },
@@ -585,8 +585,8 @@ impl LocalInventory {
     fn return_craft(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
         for i in 1..=4 {
             if let Some(stack) = self.slots[i].take() {
-                if self.can_fit(&stack.item, stack.state, stack.count) {
-                    self.add(&stack.item, stack.state, stack.count);
+                if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                    self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                 } else {
                     self.slots[i] = Some(stack);
                 }
@@ -731,8 +731,8 @@ impl LocalInventory {
                 }
                 1 => loop {
                     let Some(result) = table[0].clone() else { break; };
-                    if !self.can_fit(&result.item, result.state, result.count) { break; }
-                    self.add(&result.item, result.state, result.count);
+                    if !self.can_fit(&result.item, result.state, result.count, result.damage) { break; }
+                    self.add_with_damage(&result.item, result.state, result.count, result.damage);
                     for cell in table.iter_mut().skip(1) {
                         if let Some(s) = cell {
                             s.count -= 1;
@@ -749,8 +749,8 @@ impl LocalInventory {
                 0 => Self::stack_click(&mut self.cursor, &mut table[idx]),
                 1 => {
                     if let Some(stack) = table[idx].take() {
-                        if self.can_fit(&stack.item, stack.state, stack.count) {
-                            self.add(&stack.item, stack.state, stack.count);
+                        if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                            self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                         } else {
                             table[idx] = Some(stack);
                         }
@@ -768,8 +768,8 @@ impl LocalInventory {
         let Some(mut table) = self.table.take() else { return; };
         for i in 1..=9 {
             if let Some(stack) = table[i].take() {
-                if self.can_fit(&stack.item, stack.state, stack.count) {
-                    self.add(&stack.item, stack.state, stack.count);
+                if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                    self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                 } else {
                     table[i] = Some(stack);
                 }
@@ -855,8 +855,8 @@ impl LocalInventory {
                 }
                 1 => loop {
                     let Some(result) = crafter[9].clone() else { break; };
-                    if !self.can_fit(&result.item, result.state, result.count) { break; }
-                    self.add(&result.item, result.state, result.count);
+                    if !self.can_fit(&result.item, result.state, result.count, result.damage) { break; }
+                    self.add_with_damage(&result.item, result.state, result.count, result.damage);
                     Self::consume_crafter_inputs(&mut crafter, &self.crafter_disabled);
                     crafter[9] = Self::crafter_result(&crafter, &self.crafter_disabled, recipes, state_of);
                 },
@@ -869,8 +869,8 @@ impl LocalInventory {
                     0 => Self::stack_click(&mut self.cursor, &mut crafter[idx]),
                     1 => {
                         if let Some(stack) = crafter[idx].take() {
-                            if self.can_fit(&stack.item, stack.state, stack.count) {
-                                self.add(&stack.item, stack.state, stack.count);
+                            if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                                self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                             } else {
                                 crafter[idx] = Some(stack);
                             }
@@ -889,8 +889,8 @@ impl LocalInventory {
         let Some(mut crafter) = self.crafter.take() else { return; };
         for i in 0..9 {
             if let Some(stack) = crafter[i].take() {
-                if self.can_fit(&stack.item, stack.state, stack.count) {
-                    self.add(&stack.item, stack.state, stack.count);
+                if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                    self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                 } else {
                     crafter[i] = Some(stack);
                 }
@@ -983,8 +983,8 @@ impl LocalInventory {
                 }
                 1 => loop {
                     let Some(result) = screen[1].clone() else { break; };
-                    if !self.can_fit(&result.item, result.state, result.count) { break; }
-                    self.add(&result.item, result.state, result.count);
+                    if !self.can_fit(&result.item, result.state, result.count, result.damage) { break; }
+                    self.add_with_damage(&result.item, result.state, result.count, result.damage);
                     if let Some(input) = screen[0].as_mut() {
                         input.count -= 1;
                         if input.count <= 0 { screen[0] = None; }
@@ -1000,8 +1000,8 @@ impl LocalInventory {
                 0 => Self::stack_click(&mut self.cursor, &mut screen[0]),
                 1 => {
                     if let Some(stack) = screen[0].take() {
-                        if self.can_fit(&stack.item, stack.state, stack.count) {
-                            self.add(&stack.item, stack.state, stack.count);
+                        if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                            self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                         } else {
                             screen[0] = Some(stack);
                         }
@@ -1018,8 +1018,8 @@ impl LocalInventory {
     fn return_stonecutter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
         let Some(mut screen) = self.stonecutter.take() else { return; };
         if let Some(stack) = screen[0].take() {
-            if self.can_fit(&stack.item, stack.state, stack.count) {
-                self.add(&stack.item, stack.state, stack.count);
+            if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
             } else {
                 screen[0] = Some(stack);
             }
@@ -1078,8 +1078,8 @@ impl LocalInventory {
                 0 => Self::stack_click(&mut self.cursor, &mut screen[slot]),
                 1 => {
                     if let Some(stack) = screen[slot].take() {
-                        if self.can_fit(&stack.item, stack.state, stack.count) {
-                            self.add(&stack.item, stack.state, stack.count);
+                        if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                            self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                         } else {
                             screen[slot] = Some(stack);
                         }
@@ -1114,8 +1114,8 @@ impl LocalInventory {
                     1 => {
                         loop {
                             let Some(result) = screen[3].clone() else { break };
-                            if !self.can_fit(&result.item, result.state, result.count) { break; }
-                            self.add(&result.item, result.state, result.count);
+                            if !self.can_fit(&result.item, result.state, result.count, result.damage) { break; }
+                            self.add_with_damage(&result.item, result.state, result.count, result.damage);
                             consume(&mut screen);
                             self.smithing = Some(screen);
                             self.refresh_smithing(recipes, state_of);
@@ -1137,8 +1137,8 @@ impl LocalInventory {
         let mut remaining = false;
         for input in screen.iter_mut().take(3) {
             if let Some(stack) = input.take() {
-                if self.can_fit(&stack.item, stack.state, stack.count) {
-                    self.add(&stack.item, stack.state, stack.count);
+                if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                    self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                 } else {
                     *input = Some(stack);
                     remaining = true;
@@ -1185,8 +1185,8 @@ impl LocalInventory {
                     0 => Self::stack_click(&mut self.cursor, &mut furnace[idx]),
                     1 => {
                         if let Some(stack) = furnace[idx].take() {
-                            if self.can_fit(&stack.item, stack.state, stack.count) {
-                                self.add(&stack.item, stack.state, stack.count);
+                            if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                                self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                             } else {
                                 furnace[idx] = Some(stack);
                             }
@@ -1212,8 +1212,8 @@ impl LocalInventory {
                 }
                 1 => {
                     if let Some(result) = furnace[2].take() {
-                        if self.can_fit(&result.item, result.state, result.count) {
-                            self.add(&result.item, result.state, result.count);
+                        if self.can_fit(&result.item, result.state, result.count, result.damage) {
+                            self.add_with_damage(&result.item, result.state, result.count, result.damage);
                         } else {
                             furnace[2] = Some(result);
                         }
@@ -1231,8 +1231,8 @@ impl LocalInventory {
         let Some(mut furnace) = self.furnace.take() else { return; };
         for slot in furnace.iter_mut() {
             if let Some(stack) = slot.take() {
-                if self.can_fit(&stack.item, stack.state, stack.count) {
-                    self.add(&stack.item, stack.state, stack.count);
+                if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                    self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                 } else {
                     *slot = Some(stack);
                 }
@@ -1348,8 +1348,8 @@ impl LocalInventory {
             0 => Self::stack_click(&mut self.cursor, &mut chest[idx]),
             1 => {
                 if let Some(stack) = chest[idx].take() {
-                    if self.can_fit(&stack.item, stack.state, stack.count) {
-                        self.add(&stack.item, stack.state, stack.count);
+                    if self.can_fit(&stack.item, stack.state, stack.count, stack.damage) {
+                        self.add_with_damage(&stack.item, stack.state, stack.count, stack.damage);
                     } else {
                         chest[idx] = Some(stack);
                     }
@@ -5989,6 +5989,37 @@ mod tests {
         assert_eq!(inv.add("minecraft:dirt", 0, 3), 0);
         let dirt = inv.slots.iter().flatten().find(|s| s.item == "minecraft:dirt").unwrap();
         assert_eq!((dirt.count, dirt.damage), (5, 0));
+    }
+
+    #[test]
+    fn inventory_moves_preserve_tool_damage_and_can_fit_checks_damage() {
+        let mut inv = LocalInventory::new(&[]);
+        inv.furnace = Some(vec![
+            Some(LocalStack { item: "minecraft:iron_pickaxe".to_string(), state: 0, count: 1, damage: 12 }),
+            None,
+            None,
+        ]);
+        inv.return_furnace();
+        assert!(inv.furnace.is_none());
+        let moved = inv.slots.iter().flatten().find(|s| s.item == "minecraft:iron_pickaxe").unwrap();
+        assert_eq!((moved.count, moved.damage), (1, 12));
+
+        let mut chest = vec![None; 27];
+        chest[0] = Some(LocalStack { item: "minecraft:iron_shovel".to_string(), state: 0, count: 1, damage: 9 });
+        inv.chest = Some(chest);
+        inv.click_chest(0, 1);
+        let chest = inv.take_chest().unwrap();
+        assert!(chest[0].is_none());
+        let shovel = inv.slots.iter().flatten().find(|s| s.item == "minecraft:iron_shovel").unwrap();
+        assert_eq!((shovel.count, shovel.damage), (1, 9));
+
+        let mut full = LocalInventory::new(&[]);
+        for i in 9..=45 {
+            full.slots[i] = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 0, count: 64, damage: 0 });
+        }
+        full.slots[44] = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 0, count: 10, damage: 0 });
+        assert!(full.can_fit("minecraft:dirt", 0, 54, 0));
+        assert!(!full.can_fit("minecraft:dirt", 0, 1, 5));
     }
 
     #[test]
