@@ -242,6 +242,9 @@ struct LocalSave {
     /// 单机重生点（/spawnpoint 设置）；旧存档缺省使用世界出生点。
     #[serde(default)]
     spawn: Option<[f64; 3]>,
+    /// 单机总经验点（原版公式换算等级与进度）；旧存档缺省为 0。
+    #[serde(default)]
+    xp: i64,
 }
 
 fn default_local_food() -> i32 {
@@ -1901,7 +1904,7 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
     let tokens: Vec<&str> = before.split_whitespace().collect();
     let mut entries: Vec<(String, Option<String>)> = Vec::new();
     if tokens.is_empty() {
-        let commands = ["fill", "gamemode", "give", "gm", "help", "kill", "setblock", "spawnpoint", "summon", "time", "tp", "weather"];
+        let commands = ["fill", "gamemode", "give", "gm", "help", "kill", "setblock", "spawnpoint", "summon", "time", "tp", "weather", "xp"];
         for command in commands {
             if command.starts_with(&current.to_ascii_lowercase()) { entries.push((command.to_string(), None)); }
         }
@@ -1929,6 +1932,9 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
             "gamemode" | "gm" if arg_index == 0 => {
                 local_push_suggestions(&mut entries, ["survival", "creative"].iter().copied(), current, 8);
             }
+            "xp" if arg_index == 0 => {
+                local_push_suggestions(&mut entries, ["query", "set"].iter().copied(), current, 8);
+            }
             "setblock" if arg_index == 3 => {
                 let blocks = xycl_render::blockstate::BlockStateTable::load().block_names();
                 local_push_suggestions(&mut entries, blocks, current, 100);
@@ -1955,12 +1961,13 @@ fn local_command(
     inventory: &mut LocalInventory,
     day_time: &mut f64,
     creative: &mut bool,
+    xp: &mut i64,
     item_state: &dyn Fn(&str) -> u32,
 ) -> String {
     let mut parts = text.trim().split_whitespace();
     let Some(name) = parts.next() else { return String::new(); };
     match name {
-        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /setblock <x> <y> <z> <方块>, /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>, /kill".to_string(),
+        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /setblock <x> <y> <z> <方块>, /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>, /xp <数量>[L] | /xp set <数量>[L] | /xp query, /kill".to_string(),
         "give" => {
             let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
             let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
@@ -2017,6 +2024,10 @@ fn local_command(
             let Some(mode) = local_gamemode(value) else { return "用法: /gamemode survival|creative".to_string(); };
             *creative = mode;
             format!("游戏模式已切换为{}", if mode { "创造" } else { "生存" })
+        }
+        "xp" | "experience" => {
+            let rest: Vec<&str> = parts.collect();
+            local_xp_command(&rest.join(" "), xp)
         }
         other => format!("未知或尚未支持的本地命令: /{other}（输入 /help 查看）"),
     }
@@ -3901,6 +3912,100 @@ fn local_gamemode(value: &str) -> Option<bool> {
     }
 }
 
+/// 单机经验：原版升级所需经验（按当前等级 0 起步）。
+fn local_xp_needed(level: i32) -> i64 {
+    if level >= 30 {
+        112 + (level as i64 - 30) * 9
+    } else if level >= 15 {
+        37 + (level as i64 - 15) * 5
+    } else {
+        7 + level as i64 * 2
+    }
+}
+
+/// 单机经验：把总经验点分解为（等级，当前等级进度 0..=1）。
+fn local_xp_progress(total: i64) -> (i32, f32) {
+    let mut remaining = total.max(0);
+    let mut level = 0i32;
+    while level < 100_000 {
+        let need = local_xp_needed(level);
+        if remaining < need {
+            return (level, (remaining as f32 / need as f32).clamp(0.0, 1.0));
+        }
+        remaining -= need;
+        level += 1;
+    }
+    (level, 0.0)
+}
+
+/// 单机经验：达到指定等级所需的总经验点。
+fn local_xp_total_for_level(level: i32) -> i64 {
+    let mut total = 0i64;
+    for l in 0..level.max(0) {
+        total = total.saturating_add(local_xp_needed(l));
+    }
+    total
+}
+
+/// 单机挖掘经验：矿石给固定的简化经验值（原版是随机范围）。
+fn local_block_xp(block: &str) -> i64 {
+    match block.strip_prefix("minecraft:").unwrap_or(block) {
+        "coal_ore" | "deepslate_coal_ore" | "nether_gold_ore" | "redstone_ore" | "deepslate_redstone_ore" => 1,
+        "iron_ore" | "deepslate_iron_ore" | "copper_ore" | "deepslate_copper_ore" | "gold_ore" | "deepslate_gold_ore"
+        | "nether_quartz_ore" | "lapis_ore" | "deepslate_lapis_ore" => 2,
+        "diamond_ore" | "deepslate_diamond_ore" | "emerald_ore" | "deepslate_emerald_ore" => 3,
+        _ => 0,
+    }
+}
+
+/// 单机 /xp：<数量>[L] 增加，set <数量>[L] 设置，query 查询；L 后缀表示等级。
+fn local_xp_command(rest: &str, xp: &mut i64) -> String {
+    const USAGE: &str = "用法: /xp <数量>[L] | /xp set <数量>[L] | /xp query";
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (mode, arg) = match tokens.as_slice() {
+        [] => return USAGE.to_string(),
+        ["query"] => ("query", None),
+        ["set", value] => ("set", Some(*value)),
+        ["add", value] => ("add", Some(*value)),
+        [value] => ("add", Some(*value)),
+        _ => return USAGE.to_string(),
+    };
+    if mode == "query" {
+        let total = (*xp).max(0);
+        let (level, progress) = local_xp_progress(total);
+        return format!("经验等级: {level}，当前进度 {:.0}%，总经验 {total}", progress * 100.0);
+    }
+    let raw = arg.unwrap_or("");
+    let (number, levels) = match raw.strip_suffix('L').or_else(|| raw.strip_suffix('l')) {
+        Some(v) => (v, true),
+        None => (raw, false),
+    };
+    let Ok(number) = number.parse::<i64>() else { return USAGE.to_string(); };
+    if !(1..=1_000_000).contains(&number) { return "数量必须在 1 到 1000000 之间".to_string(); }
+    let (current_level, _) = local_xp_progress(*xp);
+    if mode == "set" {
+        let total = if levels { local_xp_total_for_level(number.min(100_000) as i32) } else { number };
+        *xp = total.min(1_000_000_000);
+    } else {
+        let delta = if levels {
+            let mut delta = 0i64;
+            for l in current_level..(current_level + number.min(100_000) as i32) {
+                delta = delta.saturating_add(local_xp_needed(l));
+            }
+            delta
+        } else {
+            number
+        };
+        *xp = xp.saturating_add(delta).min(1_000_000_000);
+    }
+    let (level, _) = local_xp_progress(*xp);
+    if mode == "set" {
+        format!("已将经验值设为 {}（{level} 级）", *xp)
+    } else {
+        format!("已增加经验（{level} 级，总经验 {}）", *xp)
+    }
+}
+
 /// 单机创造飞行开关：300ms 内连续两次按下跳跃切换飞行，返回本次是否发生切换。
 fn local_flight_toggle(flying: &mut bool, last_jump_tap: &mut Option<Instant>, now: Instant) -> bool {
     if last_jump_tap.map_or(false, |previous| now.duration_since(previous) <= Duration::from_millis(300)) {
@@ -4249,6 +4354,7 @@ fn run_local_loop(
     let mut local_health = save.health.clamp(1.0, 20.0);
     let mut local_food = save.food.clamp(0, 20);
     let mut local_creative = save.creative;
+    let mut local_xp = save.xp.max(0);
     let mut local_flying = false;
     let mut jump_was_down = false;
     let mut last_jump_tap: Option<Instant> = None;
@@ -4358,6 +4464,7 @@ fn run_local_loop(
                         let spawnpoint_tail = command.strip_prefix("spawnpoint").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let setblock_tail = command.strip_prefix("setblock").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let fill_tail = command.strip_prefix("fill").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                        let xp_tail = command.strip_prefix("xp").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let response = if let Some(rest) = summon_tail {
                             match parse_local_summon(rest, player.position) {
                                 Ok((kind, pos)) => {
@@ -4405,8 +4512,10 @@ fn run_local_loop(
                             local_setblock(rest, player.position, &table, &mut world, &mut edits, &solid_states)
                         } else if let Some(rest) = fill_tail {
                             local_fill(rest, player.position, &table, &mut world, &mut edits, &solid_states)
+                        } else if let Some(rest) = xp_tail {
+                            local_xp_command(rest, &mut local_xp)
                         } else {
-                            local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &item_state)
+                            local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &mut local_xp, &item_state)
                         };
                         for line in response.lines() {
                             if !line.is_empty() { local_chat.push(line.to_string()); }
@@ -4908,6 +5017,14 @@ fn run_local_loop(
                             local_drops.spawn(drop, state, 1, [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]], [0.0, 1.8, 0.0]);
                         }
                     }
+                    if !local_creative {
+                        let gained = match short {
+                            "chicken" | "rabbit" | "parrot" => 1,
+                            "zombie" | "husk" | "drowned" | "skeleton" | "spider" | "creeper" => 5,
+                            _ => 3,
+                        };
+                        local_xp = local_xp.saturating_add(gained).min(1_000_000_000);
+                    }
                     let listener = [eye[0], eye[1], eye[2]];
                     play_local_sound(&mut sound_registry, event, [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
                     local_particles.spawn_burst([entity.pos[0], entity.pos[1] + 0.9, entity.pos[2]], [0.86, 0.8, 0.72], 16, 1.6, Some("particle/poof"));
@@ -4969,6 +5086,7 @@ fn run_local_loop(
                                 }
                             }
                             if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
+                                local_xp = local_xp.saturating_add(local_block_xp(name)).min(1_000_000_000);
                                 let drop_name = local_block_drop(name).unwrap_or(name);
                                 let item = if xycl_game::builtin::item_id(drop_name).is_some() {
                                     Some(drop_name)
@@ -4998,6 +5116,7 @@ fn run_local_loop(
             mining_timer = 0.0;
             mining_target = None;
         }
+        let (exp_level, exp_progress) = local_xp_progress(local_xp);
         status_with(|s| {
             s.blocks = 1;
             s.uses = uses;
@@ -5005,6 +5124,8 @@ fn run_local_loop(
             s.health = local_health;
             s.food = local_food;
             s.dead = player_dead;
+            s.exp_level = exp_level;
+            s.exp_progress = exp_progress;
             if player_dead {
                 if s.death_message.is_empty() { s.death_message = "你被僵尸击杀了".to_string(); }
             } else {
@@ -5029,7 +5150,7 @@ fn run_local_loop(
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp);
                 last_autosave = Instant::now();
             }
         }
@@ -5135,7 +5256,7 @@ fn run_local_loop(
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
         let drop_save = local_drops_snapshot(&local_drops);
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp);
     }
     Ok(())
 }
@@ -5313,7 +5434,7 @@ fn local_drops_from_save(saved: &[LocalDropSave]) -> xycl_game::drops::LocalDrop
     drops
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -5329,6 +5450,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         drops: drops.to_vec(),
         weather: weather.clone(),
         spawn: spawn.map(|p| [p[0].clamp(-2.999e7, 2.999e7), p[1].clamp(-64.0, 320.0), p[2].clamp(-2.999e7, 2.999e7)]),
+        xp: xp.max(0),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -6195,7 +6317,7 @@ mod tests {
             pickup_delay: 0.25,
         }];
         let weather = LocalWeatherSave { kind: 2, rain: 0.7, thunder: 0.25, ticks: 1234.0, seed: 99 };
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]));
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -6209,6 +6331,7 @@ mod tests {
         assert_eq!(parsed.drops, drops);
         assert_eq!(parsed.weather, weather);
         assert_eq!(parsed.spawn, Some([2.5, 72.0, 3.5]));
+        assert_eq!(parsed.xp, 42);
         assert_eq!(parsed.food, 13);
         assert!((parsed.health - 7.5).abs() < 1e-4);
         assert!((parsed.day_time - 7000.0).abs() < 1e-4);
@@ -6223,6 +6346,7 @@ mod tests {
         assert!(parsed_legacy.drops.is_empty());
         assert_eq!(parsed_legacy.weather, LocalWeatherSave::default());
         assert_eq!(parsed_legacy.spawn, None);
+        assert_eq!(parsed_legacy.xp, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6722,50 +6846,52 @@ mod tests {
         let mut player = xycl_game::Player::new([0.0, 64.0, 0.0], 0.0, 0.0);
         let mut day_time = 6000.0f64;
         let mut creative = false;
+        let mut xp = 0i64;
         let state_of = |_item: &str| 0u32;
-        let reply = local_command("give oak_planks 16", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("give oak_planks 16", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("已给予 16 个 oak planks"), "reply={reply}");
         let total: i32 = inventory.slots.iter().flatten().filter(|s| s.item == "minecraft:oak_planks").map(|s| s.count).sum();
         assert_eq!(total, 16);
-        let reply = local_command("give minecraft:stick", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("give minecraft:stick", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("已给予 1 个 stick"), "reply={reply}");
-        let reply = local_command("give not_an_item 3", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("give not_an_item 3", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("未知物品"), "reply={reply}");
-        let reply = local_command("give stick 0", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("give stick 0", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("数量必须"), "reply={reply}");
-        let reply = local_command("tp ~1.5 100 -20", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("tp ~1.5 100 -20", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("已传送"), "reply={reply}");
         assert_eq!(player.position, [1.5, 100.0, -20.0]);
         assert_eq!(player.velocity, [0.0; 3]);
-        let reply = local_command("tp not a coord", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("tp not a coord", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("坐标必须是"), "reply={reply}");
         assert_eq!(player.position, [1.5, 100.0, -20.0]);
-        let reply = local_command("time set noon", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("time set noon", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("6000"), "reply={reply}");
         assert_eq!(day_time, 6000.0);
-        local_command("time add 200", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        local_command("time add 200", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert_eq!(day_time, 6200.0);
-        local_command("time set midnight", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        local_command("time set midnight", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert_eq!(day_time, 18000.0);
-        local_command("time set 25000", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        local_command("time set 25000", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert_eq!(day_time, 1000.0);
-        let reply = local_command("gamemode creative", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("gamemode creative", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("创造"), "reply={reply}");
         assert!(creative);
-        let reply = local_command("gamemode bogus", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("gamemode bogus", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("用法"), "reply={reply}");
         assert!(creative);
-        let reply = local_command("gm survival", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("gm survival", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("生存"), "reply={reply}");
         assert!(!creative);
-        let reply = local_command("gamemode 1", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("gamemode 1", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(creative, "reply={reply}");
-        let reply = local_command("bogus", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("bogus", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("未知或尚未支持的本地命令: /bogus"), "reply={reply}");
-        let reply = local_command("help", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        let reply = local_command("help", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
         assert!(reply.contains("/give") && reply.contains("/tp") && reply.contains("/time") && reply.contains("/gamemode"));
         assert!(reply.contains("/kill") && reply.contains("/spawnpoint"), "reply={reply}");
         assert!(reply.contains("/setblock") && reply.contains("/fill"), "reply={reply}");
+        assert!(reply.contains("/xp"), "reply={reply}");
     }
 
     #[test]
@@ -6831,8 +6957,9 @@ mod tests {
         assert!(local_command_suggestions("give stone").entries.is_empty());
         let all = local_command_suggestions("/");
         assert_eq!((all.start, all.length), (0, 0));
-        assert_eq!(texts(&all).len(), 12);
+        assert_eq!(texts(&all).len(), 13);
         assert!(texts(&all).contains(&"give"));
+        assert!(texts(&all).contains(&"xp"));
         assert!(texts(&all).contains(&"weather"));
         assert!(texts(&all).contains(&"fill"));
         assert!(texts(&all).contains(&"setblock"));
@@ -6875,6 +7002,51 @@ mod tests {
         assert_eq!((unicode.start, unicode.length), (5, 2));
         assert!(unicode.entries.is_empty());
         assert!(local_command_suggestions("/kill ").entries.is_empty());
+        assert_eq!(texts(&local_command_suggestions("/xp ")), vec!["query", "set"]);
+        assert_eq!(texts(&local_command_suggestions("/xp s")), vec!["set"]);
+        assert_eq!((local_command_suggestions("/xp q").start, local_command_suggestions("/xp q").length), (3, 1));
+    }
+
+    #[test]
+    fn local_xp_progress_uses_vanilla_level_curve_and_command() {
+        assert_eq!((local_xp_needed(0), local_xp_needed(14)), (7, 35));
+        assert_eq!((local_xp_needed(15), local_xp_needed(29)), (37, 107));
+        assert_eq!((local_xp_needed(30), local_xp_needed(31)), (112, 121));
+        assert_eq!(local_xp_progress(0), (0, 0.0));
+        assert_eq!(local_xp_progress(7), (1, 0.0));
+        assert_eq!(local_xp_total_for_level(2), 16);
+        let (level, progress) = local_xp_progress(10);
+        assert_eq!(level, 1);
+        assert!((progress - 3.0 / 9.0).abs() < 1e-6);
+        let (level, progress) = local_xp_progress(315);
+        assert_eq!((level, progress), (15, 0.0));
+        let (level, progress) = local_xp_progress(1395);
+        assert_eq!((level, progress), (30, 0.0));
+        assert_eq!(local_xp_progress(-50), (0, 0.0));
+        let mut xp = 0i64;
+        let reply = local_xp_command("query", &mut xp);
+        assert!(reply.contains("经验等级: 0"), "{reply}");
+        let reply = local_xp_command("7", &mut xp);
+        assert!(reply.contains("1 级"), "{reply}");
+        assert_eq!(xp, 7);
+        let reply = local_xp_command("add 3", &mut xp);
+        assert!(reply.contains("10"), "{reply}");
+        assert_eq!(xp, 10);
+        local_xp_command("set 2L", &mut xp);
+        assert_eq!(xp, 16);
+        local_xp_command("add 1L", &mut xp);
+        assert_eq!(xp, 27);
+        local_xp_command("set 315", &mut xp);
+        assert_eq!(local_xp_progress(xp), (15, 0.0));
+        assert!(local_xp_command("set 0", &mut xp).contains("数量必须"));
+        assert!(local_xp_command("set -5", &mut xp).contains("数量必须"));
+        assert!(local_xp_command("abc", &mut xp).contains("用法"));
+        assert!(local_xp_command("set", &mut xp).contains("用法"));
+        assert!(local_xp_command("query extra", &mut xp).contains("用法"));
+        assert!(local_xp_command("1000001", &mut xp).contains("数量必须"));
+        assert_eq!(local_block_xp("minecraft:coal_ore"), 1);
+        assert_eq!(local_block_xp("deepslate_diamond_ore"), 3);
+        assert_eq!(local_block_xp("dirt"), 0);
     }
 
     #[test]
