@@ -78,6 +78,9 @@ struct Status {
     /// Number of unlocked recipe entries and a revision counter for on-demand recipe list fetches.
     recipe_count: usize,
     recipe_revision: u64,
+    /// Revision of the filtered recipe list cache (changes when the player's inventory
+    /// or the "only craftable" filter changes the on-demand recipe list).
+    recipe_list_revision: u64,
     /// Villager trade list summary: available, container id, offer count, revision.
     trades_available: bool,
     trade_container: i32,
@@ -170,6 +173,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     recipe_book: [(false, false); 4],
     recipe_count: 0,
     recipe_revision: 0,
+    recipe_list_revision: 0,
     trades_available: false,
     trade_container: -1,
     trade_count: 0,
@@ -1492,9 +1496,49 @@ fn friendly_item_name(id: &str) -> String {
 }
 
 /// Serialize unlocked recipe book entries for the host UI (sorted by result name then id).
+/// Whether the player's cached inventory can satisfy every ingredient set of a
+/// recipe; mirrors the vanilla "only craftable" recipe book filter closely enough
+/// for the HUD list (each requirement consumes one matching item).
+fn recipe_can_craft(client: &GameClient, requirements: &[xycl_game::recipe::ItemHolderSet]) -> bool {
+    let mut counts: Vec<(i32, i32)> = Vec::new();
+    for slot in (0..=8).chain(9..=35).chain(std::iter::once(40)) {
+        if let Some(stack) = client.inventory_item(slot) {
+            if stack.count <= 0 { continue; }
+            if let Some(entry) = counts.iter_mut().find(|(id, _)| *id == stack.item_id) {
+                entry.1 += stack.count;
+            } else {
+                counts.push((stack.item_id, stack.count));
+            }
+        }
+    }
+    requirements_craftable(&counts, requirements, &|tag, id| client.contains_in_tag("minecraft:item", tag, id))
+}
+
+fn requirements_craftable(counts: &[(i32, i32)], requirements: &[xycl_game::recipe::ItemHolderSet], in_tag: &dyn Fn(&str, i32) -> bool) -> bool {
+    use xycl_game::recipe::ItemHolderSet;
+    let mut counts = counts.to_vec();
+    for requirement in requirements {
+        let found = counts.iter().position(|(id, count)| *count > 0 && match requirement {
+            ItemHolderSet::Tag(tag) => in_tag(tag, *id),
+            ItemHolderSet::Ids(ids) => ids.contains(id),
+        });
+        match found {
+            Some(i) => counts[i].1 -= 1,
+            None => return false,
+        }
+    }
+    true
+}
+
 fn recipe_list_json(client: &GameClient) -> String {
     use xycl_game::recipe::RecipeDisplay;
+    let filtering = client.recipe_book().categories[0].1;
     let mut recipes: Vec<serde_json::Value> = client.recipe_book_entries().values().filter_map(|entry| {
+        if filtering {
+            if let Some(requirements) = &entry.display.crafting_requirements {
+                if !recipe_can_craft(client, requirements) { return None; }
+            }
+        }
         let (kind, result) = match &entry.display.display {
             RecipeDisplay::Shapeless { result, .. } => ("shapeless", result),
             RecipeDisplay::Shaped { result, .. } => ("shaped", result),
@@ -2196,6 +2240,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_sky_bucket: i64 = i64::MIN;
     let mut last_hand_state: Option<(Option<u32>, Option<[u32; 2]>)> = None;
     let mut last_recipe_revision = u64::MAX;
+    let mut last_recipe_key = u64::MAX;
+    let mut recipe_list_revision = 0u64;
     let mut last_trade_revision = u64::MAX;
         let mut last_advancement_revision = u64::MAX;
         let mut last_held_map: Option<(i32, u64)> = None;
@@ -2520,6 +2566,21 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             let recipe_book = client.recipe_book();
             let recipe_revision = client.recipe_book_revision();
             let recipe_count = client.recipe_book_entries().len();
+            let recipe_inventory_key = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                if recipe_book.categories[0].1 {
+                    recipe_revision.hash(&mut hasher);
+                    for slot in (0..=8).chain(9..=35).chain(std::iter::once(40)) {
+                        slot.hash(&mut hasher);
+                        if let Some(stack) = client.inventory_item(slot) {
+                            stack.item_id.hash(&mut hasher);
+                            stack.count.hash(&mut hasher);
+                        }
+                    }
+                }
+                hasher.finish()
+            };
             let trade_revision = client.merchant_revision();
             let trades_available = client.merchant_offers().is_some();
             let trade_container = client.merchant_offers().map(|m| m.container_id).unwrap_or(-1);
@@ -2529,10 +2590,12 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 let json = trade_list_json(&client);
                 if let Ok(mut cache) = TRADE_CACHE.lock() { *cache = json; }
             }
-            if recipe_revision != last_recipe_revision {
+            if recipe_revision != last_recipe_revision || recipe_inventory_key != last_recipe_key {
                 last_recipe_revision = recipe_revision;
+                last_recipe_key = recipe_inventory_key;
                 let json = recipe_list_json(&client);
                 if let Ok(mut cache) = RECIPE_CACHE.lock() { *cache = json; }
+                recipe_list_revision = recipe_list_revision.wrapping_add(1);
             }
             let stonecutter_key = client.open_container().filter(|c| c.menu_type == 25).map(|c| {
                 let input = c.slots.first().filter(|s| !s.is_empty()).map(|s| s.item_id).unwrap_or(0);
@@ -2638,6 +2701,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 if s.recipe_book != recipe_book.categories { s.recipe_book = recipe_book.categories; }
                 if s.recipe_revision != recipe_revision { s.recipe_revision = recipe_revision; }
                 if s.recipe_count != recipe_count { s.recipe_count = recipe_count; }
+                if s.recipe_list_revision != recipe_list_revision { s.recipe_list_revision = recipe_list_revision; }
                 if s.trades_available != trades_available { s.trades_available = trades_available; }
                 if s.trade_container != trade_container { s.trade_container = trade_container; }
                 if s.trade_count != trade_count { s.trade_count = trade_count; }
@@ -4190,7 +4254,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.tab_header.clear(); s.tab_footer.clear();
         s.tab_players.clear(); s.sidebar = None;
         s.effects.clear(); s.cooldowns.clear();
-        s.recipe_book = [(false, false); 4]; s.recipe_count = 0; s.recipe_revision = 0;
+        s.recipe_book = [(false, false); 4]; s.recipe_count = 0; s.recipe_revision = 0; s.recipe_list_revision = 0;
         s.trades_available = false; s.trade_container = -1; s.trade_count = 0; s.trade_revision = 0;
         s.advancement_count = 0; s.advancement_completed = 0; s.advancement_revision = 0;
         s.advancement_toasts = false; s.advancement_tab = None;
@@ -4283,7 +4347,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (sign_editor, open_book, difficulty, difficulty_locked, in_combat, simulation_distance, title_times, camera_entity, server_motd, spawn_position) = STATUS.lock().map(|s| (s.sign_editor, s.open_book, s.difficulty, s.difficulty_locked, s.in_combat, s.simulation_distance, s.title_times, s.camera_entity, s.server_motd.clone(), s.spawn_position)).unwrap_or((None, None, 2, false, false, 10, [20, 60, 20], None, String::new(), None));
     let sign_editor_json: Option<serde_json::Value> = sign_editor.map(|(pos, front)| serde_json::json!({"x": pos[0], "y": pos[1], "z": pos[2], "front": front}));
     let spawn_position_json: Option<serde_json::Value> = spawn_position.map(|(pos, yaw, pitch)| serde_json::json!({"x": pos[0], "y": pos[1], "z": pos[2], "yaw": yaw, "pitch": pitch}));
-    let (recipe_book, recipe_count, recipe_revision) = STATUS.lock().map(|s| (s.recipe_book, s.recipe_count, s.recipe_revision)).unwrap_or(([(false, false); 4], 0, 0));
+    let (recipe_book, recipe_count, recipe_revision, recipe_list_revision) = STATUS.lock().map(|s| (s.recipe_book, s.recipe_count, s.recipe_revision, s.recipe_list_revision)).unwrap_or(([(false, false); 4], 0, 0, 0));
     let recipe_open: Vec<bool> = recipe_book.iter().map(|(open, _)| *open).collect();
     let recipe_filtering: Vec<bool> = recipe_book.iter().map(|(_, filtering)| *filtering).collect();
     let (trades_available, trade_container, trade_count, trade_revision) = STATUS.lock().map(|s| (s.trades_available, s.trade_container, s.trade_count, s.trade_revision)).unwrap_or((false, -1, 0, 0));
@@ -4345,6 +4409,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
             "filtering": recipe_filtering,
             "count": recipe_count,
             "revision": recipe_revision,
+            "listRevision": recipe_list_revision,
         },
         "trades": {
             "available": trades_available,
@@ -5623,5 +5688,17 @@ mod tests {
         assert_eq!(patterns[2]["button"], 2);
         assert_eq!(patterns[2]["id"], "banner_pattern_9");
         assert_eq!(patterns[2]["name"], "banner pattern 9");
+    }
+
+    #[test]
+    fn recipe_filter_matches_requirements_and_consumes_counts() {
+        use xycl_game::recipe::ItemHolderSet;
+        let req = |tag: &str, ids: &[i32]| if tag.is_empty() { ItemHolderSet::Ids(ids.to_vec()) } else { ItemHolderSet::Tag(tag.to_string()) };
+        let in_tag = |tag: &str, id: i32| tag == "planks" && (id == 10 || id == 11);
+        let counts = vec![(10, 2), (20, 1)];
+        assert!(requirements_craftable(&counts, &[req("planks", &[]), req("", &[20])], &in_tag));
+        assert!(!requirements_craftable(&[(10, 1)], &[req("planks", &[]), req("planks", &[])], &in_tag));
+        assert!(!requirements_craftable(&counts, &[req("", &[99])], &in_tag));
+        assert!(requirements_craftable(&counts, &[], &in_tag));
     }
 }
