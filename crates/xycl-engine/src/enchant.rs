@@ -597,6 +597,24 @@ pub fn find(id: &str) -> Option<&'static EnchantDef> {
     DEFS.iter().find(|d| d.id == id)
 }
 
+/// 26.4 Enchantment.canEnchant(ItemStack): 物品在 supported_items 中。
+pub fn can_enchant_item(id: &str, item: &str) -> bool {
+    find(id).map_or(false, |d| d.supported.contains(&item))
+}
+
+/// 26.4 Enchantment.areCompatible(holder, other): 不同附魔且互不在 exclusive_set 中。
+pub fn compatible(a: &str, b: &str) -> bool {
+    match (find(a), find(b)) {
+        (Some(x), Some(y)) => are_compatible(x, y),
+        _ => false,
+    }
+}
+
+/// 26.4 Enchantment.getMaxLevel()。
+pub fn max_level(id: &str) -> Option<i32> {
+    find(id).map(|d| d.max_level)
+}
+
 pub fn is_replaceable(name: &str) -> bool {
     REPLACEABLE.contains(&name)
 }

@@ -454,7 +454,8 @@ struct LocalInventory {
     /// 是否通过改名按钮提交过文本（未提交时保留物品原自定义名）。
     anvil_renamed: bool,
     /// 当前铁砧结果是否消耗右输入格。
-    anvil_uses_right: bool,
+    /// 取走铁砧结果时从右输入格消耗的物品数量（材料修复可能一次消耗多个）。
+    anvil_uses_right: i32,
     /// 打开的 26.4 附魔台：槽 0 物品、槽 1 青金石。
     enchanting: Option<Vec<Option<LocalStack>>>,
     /// 三个附魔栏位的等级花费（0 表示不可选）。
@@ -480,7 +481,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64, ..Default::default()});
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: false, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: 0, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -1045,17 +1046,19 @@ impl LocalInventory {
         self.anvil = Some(vec![None; 3]);
         self.anvil_name.clear();
         self.anvil_renamed = false;
-        self.anvil_uses_right = false;
+        self.anvil_uses_right = 0;
     }
 
-    /// 按简化版 26.4 铁砧规则计算结果：同名工具修复、附魔合并（同级 +1）、改名。
+    /// 按 26.4 AnvilMenu.createResult 的简化版计算结果（暂不计算等级花费与 repair_cost）：
+    /// 材料修复（每次 max/4，可消耗多个）、同名可损坏物品合并（第二件 + 12% 上限）、
+    /// 附魔合并（需 canEnchant 且与已有附魔兼容，同级 +1，上限 max_level）、改名。
     fn refresh_anvil(&mut self, state_of: &dyn Fn(&str) -> u32) {
         let name = self.anvil_name.clone();
         let renamed = self.anvil_renamed;
         let Some(screen) = self.anvil.as_mut() else { return; };
         let left = screen[0].clone();
         let right = screen[1].clone();
-        self.anvil_uses_right = false;
+        self.anvil_uses_right = 0;
         let Some(left) = left else {
             screen[2] = None;
             return;
@@ -1063,62 +1066,110 @@ impl LocalInventory {
         let mut result = left.clone();
         result.count = 1;
         result.state = state_of(&result.item);
-        let mut uses_right = false;
+        let mut price = 0i32;
+        let mut uses_right = 0i32;
+        let mut substantial = false;
         if let Some(r) = &right {
-            let same_item = r.item == left.item;
-            let mut combined = false;
-            if same_item {
-                if let Some(max) = local_tool_max_damage(&left.item) {
-                    if max > 1 && r.count > 0 {
-                        let bonus = max * 5 / 100;
-                        result.damage = (left.damage.max(0) + r.damage.max(0) - bonus).clamp(0, max - 1);
-                        combined = true;
-                    }
+            let using_book = r.item == "minecraft:enchanted_book";
+            let left_max = local_tool_max_damage(&left.item);
+            let repair_material = local_tool_repair_materials(&left.item)
+                .map_or(false, |materials| materials.contains(&r.item.as_str()));
+            if left_max.is_some() && left.damage > 0 && repair_material {
+                let max = left_max.unwrap();
+                let mut repair_amount = result.damage.min(max / 4);
+                if repair_amount <= 0 {
+                    screen[2] = None;
+                    return;
                 }
-                if !left.components.enchantments.is_empty() || !r.components.enchantments.is_empty() {
-                    let mut merged: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
-                    for (id, level) in &left.components.enchantments {
-                        let slot = merged.entry(id.clone()).or_insert(0);
-                        *slot = (*slot).max(*level);
-                    }
-                    for (id, level) in &r.components.enchantments {
-                        match merged.get_mut(id) {
-                            Some(existing) => {
-                                if *existing == *level {
-                                    *existing = (*existing + 1).min(255);
-                                } else if *level > *existing {
-                                    *existing = *level;
-                                }
-                            }
-                            None => { merged.insert(id.clone(), *level); }
+                while repair_amount > 0 && uses_right < r.count {
+                    result.damage -= repair_amount;
+                    price += 1;
+                    uses_right += 1;
+                    repair_amount = result.damage.min(max / 4);
+                }
+            } else {
+                let same_damageable = r.item == left.item && left_max.is_some();
+                if !(using_book || same_damageable) {
+                    screen[2] = None;
+                    return;
+                }
+                if let Some(max) = left_max {
+                    if !using_book && r.item == left.item {
+                        let remaining1 = (max - left.damage.max(0)).max(0);
+                        let remaining2 = (max - r.damage.max(0)).max(0);
+                        let additional = remaining2 + max * 12 / 100;
+                        let remaining = remaining1 + additional;
+                        let result_damage = (max - remaining).max(0);
+                        if result_damage < result.damage {
+                            result.damage = result_damage;
+                            price += 2;
+                            substantial = true;
                         }
                     }
+                }
+                let mut merged: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+                for (id, level) in &result.components.enchantments {
+                    merged.insert(id.clone(), *level);
+                }
+                let mut any_compatible = false;
+                let mut any_incompatible = false;
+                for (id, level) in &r.components.enchantments {
+                    let current = merged.get(id).copied().unwrap_or(0);
+                    let mut level = if current == *level { *level + 1 } else { (*level).max(current) };
+                    let mut compatible = using_book || left.item == "minecraft:enchanted_book" || enchant::can_enchant_item(id, &left.item);
+                    for other in merged.keys() {
+                        if other != id && !enchant::compatible(id, other) {
+                            compatible = false;
+                        }
+                    }
+                    if !compatible {
+                        any_incompatible = true;
+                        continue;
+                    }
+                    any_compatible = true;
+                    if let Some(limit) = enchant::max_level(id) {
+                        level = level.min(limit);
+                    }
+                    merged.insert(id.clone(), level);
+                    price += 1;
+                }
+                if any_incompatible && !any_compatible {
+                    screen[2] = None;
+                    return;
+                }
+                if any_compatible {
                     result.components.enchantments = merged.into_iter().collect();
-                    combined = true;
+                    substantial = true;
                 }
             }
-            if combined {
-                uses_right = true;
-                result.components.name = match (&left.components.name, &r.components.name) {
-                    (Some(a), _) => Some(a.clone()),
-                    (None, Some(b)) => Some(b.clone()),
-                    _ => None,
-                };
+            // 26.4 onTake: 材料修复按消耗数量扣除；同名合并或附魔合并会清空整个右输入格。
+            if substantial && uses_right == 0 {
+                uses_right = r.count.max(0);
             }
         }
         if renamed {
             let trimmed = name.trim();
             if trimmed.is_empty() {
-                result.components.name = None;
+                if result.components.name.is_some() {
+                    result.components.name = None;
+                    price += 1;
+                }
             } else {
                 let trunc: String = trimmed.chars().take(50).collect();
-                result.components.name = Some(trunc);
+                if result.components.name.as_deref() != Some(trunc.as_str()) {
+                    result.components.name = Some(trunc);
+                    price += 1;
+                }
             }
+        }
+        if price <= 0 {
+            screen[2] = None;
+            self.anvil_uses_right = 0;
+            return;
         }
         self.anvil_uses_right = uses_right;
         screen[2] = Some(result);
     }
-
     /// 提交铁砧改名文本（截断 50 字符）并刷新结果。
     fn set_anvil_name(&mut self, name: &str, state_of: &dyn Fn(&str) -> u32) {
         self.anvil_name = name.chars().take(50).collect();
@@ -1160,9 +1211,9 @@ impl LocalInventory {
                         left.count -= 1;
                         if left.count <= 0 { screen[0] = None; changed = true; }
                     }
-                    if uses_right {
+                    if uses_right > 0 {
                         if let Some(right) = &mut screen[1] {
-                            right.count -= 1;
+                            right.count -= uses_right;
                             if right.count <= 0 { screen[1] = None; changed = true; }
                         }
                     }
@@ -1221,7 +1272,7 @@ impl LocalInventory {
         if !remaining {
             self.anvil_name.clear();
             self.anvil_renamed = false;
-            self.anvil_uses_right = false;
+            self.anvil_uses_right = 0;
             self.recompute_craft(recipes, state_of);
         } else {
             self.anvil = Some(screen);
@@ -4620,7 +4671,33 @@ fn local_tool_max_damage(item: &str) -> Option<i32> {
     }
 }
 
-/// 手持工具消耗 1 点耐久；返回因本次消耗而损坏的物品名。非工具或已空手返回 None。
+/// 铁砧材料修复：26.4 ToolMaterial/MaterialItem 的 repairItems 标签（木/石/铜/铁/金/钻石/下界合金工具）。
+/// 剪子没有 REPAIRABLE 组件，只能与另一把剪子合并。
+fn local_tool_repair_materials(item: &str) -> Option<&'static [&'static str]> {
+    const PLANKS: &[&str] = &[
+        "minecraft:oak_planks", "minecraft:spruce_planks", "minecraft:birch_planks",
+        "minecraft:jungle_planks", "minecraft:acacia_planks", "minecraft:dark_oak_planks",
+        "minecraft:pale_oak_planks", "minecraft:crimson_planks", "minecraft:warped_planks",
+        "minecraft:mangrove_planks", "minecraft:bamboo_planks", "minecraft:cherry_planks",
+        "minecraft:poplar_planks",
+    ];
+    const STONE: &[&str] = &["minecraft:cobblestone", "minecraft:blackstone", "minecraft:cobbled_deepslate"];
+    let short = item.strip_prefix("minecraft:").unwrap_or(item);
+    let (material, kind) = short.rsplit_once('_')?;
+    if !["sword", "axe", "pickaxe", "shovel", "hoe", "spear"].contains(&kind) { return None; }
+    match material {
+        "wooden" => Some(PLANKS),
+        "stone" => Some(STONE),
+        "copper" => Some(&["minecraft:copper_ingot"]),
+        "iron" => Some(&["minecraft:iron_ingot"]),
+        "golden" => Some(&["minecraft:gold_ingot"]),
+        "diamond" => Some(&["minecraft:diamond"]),
+        "netherite" => Some(&["minecraft:netherite_ingot"]),
+        _ => None,
+    }
+}
+
+/// 手持工具消耗 1 点耐久；返回因本次消耗而损坏的物品名。非工具或已空手返回 None。\n/// 手持工具消耗 1 点耐久；返回因本次消耗而损坏的物品名。非工具或已空手返回 None。
 fn local_damage_held_tool(inventory: &mut LocalInventory, hotbar: i32) -> Option<String> {
     if !(0..9).contains(&hotbar) { return None; }
     let index = 36 + hotbar as usize;
@@ -6186,7 +6263,7 @@ fn local_drop_open_containers(inventory: &mut LocalInventory, drops: &mut xycl_g
         stacks.extend(anvil.into_iter().take(2).flatten());
         inventory.anvil_name.clear();
         inventory.anvil_renamed = false;
-        inventory.anvil_uses_right = false;
+        inventory.anvil_uses_right = 0;
     }
     if let Some(enchanting) = inventory.enchanting.take() {
         stacks.extend(enchanting.into_iter().flatten());
@@ -8612,11 +8689,12 @@ mod tests {
         inv.click_anvil(1, 0, &state_of);
         let result = inv.anvil.as_ref().unwrap()[2].clone().unwrap();
         assert_eq!(result.item, "minecraft:iron_pickaxe");
-        assert_eq!(result.damage, 100 + 50 - 250 * 5 / 100);
+        // 26.4: remaining = (250-100) + (250-50) + 250*12/100 → 结果耐久修满。
+        assert_eq!(result.damage, 0);
         assert_eq!(result.count, 1);
         inv.click_anvil(2, 0, &state_of);
         let taken = inv.cursor.clone().unwrap();
-        assert_eq!((taken.item.as_str(), taken.damage), ("minecraft:iron_pickaxe", 138));
+        assert_eq!((taken.item.as_str(), taken.damage), ("minecraft:iron_pickaxe", 0));
         let screen = inv.anvil.as_ref().unwrap();
         assert!(screen[0].is_none() && screen[1].is_none() && screen[2].is_none());
         inv.click_anvil(3, 0, &state_of);
@@ -8649,29 +8727,149 @@ mod tests {
         inv.click_anvil(5, 0, &state_of);
         assert!(inv.cursor.is_none());
 
-        // Only renaming with an incompatible right item keeps the right item.
+        // 右侧为空时仅改名不消耗任何物品。
         inv.slots[13] = Some(LocalStack { item: "minecraft:iron_sword".into(), state: 0, count: 1, damage: 0, components: C { name: Some("Old".into()), enchantments: vec![] } });
         inv.slots[14] = Some(LocalStack { item: "minecraft:dirt".into(), state: 0, count: 3, damage: 0, components: C::default() });
         inv.click_anvil(7, 0, &state_of);
         inv.click_anvil(0, 0, &state_of);
-        inv.click_anvil(8, 0, &state_of);
-        inv.click_anvil(1, 0, &state_of);
         inv.set_anvil_name("", &state_of);
         let result = inv.anvil.as_ref().unwrap()[2].clone().unwrap();
         assert_eq!(result.components.name, None);
-        assert!(!inv.anvil_uses_right);
+        assert_eq!(inv.anvil_uses_right, 0);
         inv.click_anvil(2, 0, &state_of);
         assert_eq!(inv.cursor.as_ref().unwrap().item, "minecraft:iron_sword");
         let screen = inv.anvil.as_ref().unwrap();
-        assert!(screen[0].is_none());
-        assert_eq!(screen[1].as_ref().unwrap().count, 3);
+        assert!(screen[0].is_none() && screen[1].is_none() && screen[2].is_none());
+        inv.click_anvil(7, 0, &state_of);
+        assert!(inv.cursor.is_none());
         inv.return_anvil(&recipes, &state_of);
         assert!(!inv.anvil_open());
-        assert!(inv.anvil_name.is_empty() && !inv.anvil_renamed && !inv.anvil_uses_right);
+        assert!(inv.anvil_name.is_empty() && !inv.anvil_renamed && inv.anvil_uses_right == 0);
         assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:dirt" && s.count == 3)));
-        assert_eq!(inv.cursor.as_ref().unwrap().item, "minecraft:iron_sword");
+
+        // 右侧放入无法参与合成的物品时不能仅靠改名完成（原版要求右侧为附魔书或同名可损坏物品）。
+        inv.slots[15] = Some(LocalStack { item: "minecraft:iron_sword".into(), state: 0, count: 1, damage: 0, components: C { name: Some("Old".into()), enchantments: vec![] } });
+        inv.open_anvil(&recipes, &state_of);
+        inv.click_anvil(9, 0, &state_of);
+        inv.click_anvil(0, 0, &state_of);
+        inv.click_anvil(8, 0, &state_of);
+        inv.click_anvil(1, 0, &state_of);
+        inv.set_anvil_name("New", &state_of);
+        assert!(inv.anvil.as_ref().unwrap()[2].is_none());
+        inv.return_anvil(&recipes, &state_of);
     }
 
+    #[test]
+    fn local_anvil_material_repair_and_enchant_compatibility_follow_26_4() {
+        use xycl_game::drops::LocalItemComponents as C;
+        let recipes = crate::craft::Recipes::default();
+        let state_of = |_item: &str| 0u32;
+        assert!(local_tool_repair_materials("minecraft:wooden_pickaxe").unwrap().contains(&"minecraft:oak_planks"));
+        assert!(local_tool_repair_materials("minecraft:stone_sword").unwrap().contains(&"minecraft:cobblestone"));
+        assert!(local_tool_repair_materials("minecraft:shears").is_none());
+        let mut inv = LocalInventory::new(&[]);
+        // 材料修复：钻石镐 1000 伤害 + 2 颗钻石，每颗修 max/4=390 → 1000→610→220，消耗 2 个。
+        inv.slots[9] = Some(LocalStack { item: "minecraft:diamond_pickaxe".into(), state: 0, count: 1, damage: 1000, components: C::default() });
+        inv.slots[10] = Some(LocalStack { item: "minecraft:diamond".into(), state: 0, count: 2, damage: 0, components: C::default() });
+        inv.open_anvil(&recipes, &state_of);
+        inv.click_anvil(3, 0, &state_of);
+        inv.click_anvil(0, 0, &state_of);
+        inv.click_anvil(4, 0, &state_of);
+        inv.click_anvil(1, 0, &state_of);
+        let result = inv.anvil.as_ref().unwrap()[2].clone().unwrap();
+        assert_eq!((result.item.as_str(), result.damage), ("minecraft:diamond_pickaxe", 220));
+        assert_eq!(inv.anvil_uses_right, 2);
+        inv.set_anvil_name("Digger", &state_of);
+        assert_eq!(inv.anvil.as_ref().unwrap()[2].as_ref().unwrap().components.name.as_deref(), Some("Digger"));
+        inv.click_anvil(2, 0, &state_of);
+        let taken = inv.cursor.clone().unwrap();
+        assert_eq!((taken.damage, taken.components.name.as_deref()), (220, Some("Digger")));
+        let screen = inv.anvil.as_ref().unwrap();
+        assert!(screen[0].is_none() && screen[1].is_none());
+        inv.click_anvil(3, 0, &state_of);
+        assert!(inv.cursor.is_none());
+        inv.return_anvil(&recipes, &state_of);
+        // 木镐 + 橡木木板（1 个）：伤害 40 → 26。
+        inv.slots[11] = Some(LocalStack { item: "wooden_pickaxe".into(), state: 0, count: 1, damage: 40, components: C::default() });
+        inv.slots[12] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 0, count: 1, damage: 0, components: C::default() });
+        inv.open_anvil(&recipes, &state_of);
+        inv.click_anvil(5, 0, &state_of);
+        inv.click_anvil(0, 0, &state_of);
+        inv.click_anvil(6, 0, &state_of);
+        inv.click_anvil(1, 0, &state_of);
+        assert_eq!(inv.anvil.as_ref().unwrap()[2].as_ref().unwrap().damage, 26);
+        inv.return_anvil(&recipes, &state_of);
+        // 铁镐 + 钻石不是修复材料，也不是同名物品：无结果（即使改名）。
+        inv.slots[13] = Some(LocalStack { item: "minecraft:iron_pickaxe".into(), state: 0, count: 1, damage: 100, components: C::default() });
+        inv.slots[14] = Some(LocalStack { item: "minecraft:diamond".into(), state: 0, count: 1, damage: 0, components: C::default() });
+        inv.open_anvil(&recipes, &state_of);
+        inv.click_anvil(7, 0, &state_of);
+        inv.click_anvil(0, 0, &state_of);
+        inv.click_anvil(8, 0, &state_of);
+        inv.click_anvil(1, 0, &state_of);
+        inv.set_anvil_name("X", &state_of);
+        assert!(inv.anvil.as_ref().unwrap()[2].is_none());
+        assert_eq!(inv.anvil_uses_right, 0);
+        inv.return_anvil(&recipes, &state_of);
+        // 锋利 3 的钻石剑 + 亡灵杀手 2 附魔书：互斥且无任何可应用附魔 → 无结果。
+        inv.slots[15] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 0, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 3)] } });
+        inv.slots[16] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:smite".into(), 2)] } });
+        inv.open_anvil(&recipes, &state_of);
+        inv.click_anvil(9, 0, &state_of);
+        inv.click_anvil(0, 0, &state_of);
+        inv.click_anvil(10, 0, &state_of);
+        inv.click_anvil(1, 0, &state_of);
+        assert!(inv.anvil.as_ref().unwrap()[2].is_none());
+        inv.return_anvil(&recipes, &state_of);
+        // 附魔书同时带互斥与兼容附魔：只应用兼容的，保留剑上已有附魔。
+        inv.slots[15] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 0, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 3)] } });
+        inv.slots[16] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:smite".into(), 2), ("minecraft:unbreaking".into(), 1)] } });
+        inv.open_anvil(&recipes, &state_of);
+        inv.click_anvil(9, 0, &state_of);
+        inv.click_anvil(0, 0, &state_of);
+        inv.click_anvil(10, 0, &state_of);
+        inv.click_anvil(1, 0, &state_of);
+        let result = inv.anvil.as_ref().unwrap()[2].clone().unwrap();
+        assert_eq!(result.components.enchantments, vec![("minecraft:sharpness".to_string(), 3), ("minecraft:unbreaking".to_string(), 1)]);
+        inv.return_anvil(&recipes, &state_of);
+        // 附魔书 + 附魔书：书可接受任意附魔，同级相加并封顶。
+        inv.slots[17] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 5)] } });
+        inv.slots[18] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 5), ("minecraft:mending".into(), 1)] } });
+        inv.open_anvil(&recipes, &state_of);
+        inv.click_anvil(11, 0, &state_of);
+        inv.click_anvil(0, 0, &state_of);
+        inv.click_anvil(12, 0, &state_of);
+        inv.click_anvil(1, 0, &state_of);
+        let result = inv.anvil.as_ref().unwrap()[2].clone().unwrap();
+        assert_eq!(result.item, "minecraft:enchanted_book");
+        assert_eq!(result.components.enchantments, vec![("minecraft:mending".to_string(), 1), ("minecraft:sharpness".to_string(), 5)]);
+        inv.return_anvil(&recipes, &state_of);
+        // 弓的无限与经验修补互斥：无兼容附魔时不产生结果。
+        inv.slots[19] = Some(LocalStack { item: "minecraft:bow".into(), state: 0, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:infinity".into(), 1)] } });
+        inv.slots[20] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:mending".into(), 1)] } });
+        inv.open_anvil(&recipes, &state_of);
+        inv.click_anvil(13, 0, &state_of);
+        inv.click_anvil(0, 0, &state_of);
+        inv.click_anvil(14, 0, &state_of);
+        inv.click_anvil(1, 0, &state_of);
+        assert!(inv.anvil.as_ref().unwrap()[2].is_none());
+        inv.return_anvil(&recipes, &state_of);
+        // 仅改名：右侧附魔书（无附魔）不参与合成，取走结果后仍保留。
+        inv.slots[21] = Some(LocalStack { item: "minecraft:iron_sword".into(), state: 0, count: 1, damage: 0, components: C { name: Some("Old".into()), enchantments: vec![] } });
+        inv.slots[22] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C::default() });
+        inv.open_anvil(&recipes, &state_of);
+        inv.click_anvil(15, 0, &state_of);
+        inv.click_anvil(0, 0, &state_of);
+        inv.click_anvil(16, 0, &state_of);
+        inv.click_anvil(1, 0, &state_of);
+        inv.set_anvil_name("Renamed", &state_of);
+        assert!(inv.anvil.as_ref().unwrap()[2].is_some());
+        assert_eq!(inv.anvil_uses_right, 0);
+        inv.click_anvil(2, 0, &state_of);
+        assert_eq!(inv.cursor.as_ref().unwrap().components.name.as_deref(), Some("Renamed"));
+        assert!(inv.anvil.as_ref().unwrap()[1].is_some());
+        inv.return_anvil(&recipes, &state_of);
+    }
     #[test]
     fn local_components_persist_and_keep_distinct_stacks() {
         use xycl_game::drops::LocalItemComponents as C;
