@@ -373,6 +373,10 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             world.dispenser_fired.push(p);
             continue;
         }
+        if crate::fire::is_fire(name) {
+            world.fire_fired.push(p);
+            continue;
+        }
         if !is_diode_name(name) {
             continue;
         }

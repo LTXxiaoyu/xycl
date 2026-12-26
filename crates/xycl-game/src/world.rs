@@ -193,6 +193,8 @@ pub struct World {
     pub dispenser_powered: HashSet<[i32; 3]>,
     /// Dispensers/droppers whose scheduled four-tick trigger is due; drained by the engine.
     pub dispenser_fired: Vec<[i32; 3]>,
+    /// Fire blocks whose scheduled tick is due; drained by the engine's fire simulation.
+    pub fire_fired: Vec<[i32; 3]>,
 }
 
 impl Default for World {
@@ -207,6 +209,7 @@ impl Default for World {
             game_time: 0,
             dispenser_powered: HashSet::new(),
             dispenser_fired: Vec::new(),
+            fire_fired: Vec::new(),
         }
     }
 }

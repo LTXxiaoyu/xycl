@@ -25,6 +25,7 @@ mod fluid;
 mod maps;
 mod doors;
 mod nature;
+mod fire;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -3747,7 +3748,13 @@ fn local_setblock(
     if parts.len() != 4 { return "用法: /setblock <x> <y> <z> <方块>".to_string(); }
     let pos = match parse_local_block_coords(&parts[..3], origin) { Ok(p) => p, Err(e) => return e };
     let state = match local_block_id(table, parts[3]) { Ok(s) => s, Err(e) => return e };
+    let state = if fire::is_fire(table.block_name(state).unwrap_or("minecraft:air")) {
+        fire::placement_state(world, table, solids, pos).unwrap_or(state)
+    } else { state };
     let changed = world.set_block_state(pos[0], pos[1], pos[2], state);
+    if fire::is_fire(table.block_name(state).unwrap_or("minecraft:air")) {
+        fire::schedule(world, pos, 35);
+    }
     record_edit(edits, pos[0], pos[1], pos[2], state);
     if changed {
         xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|s| local_light_props(s, table, solids));
@@ -3784,12 +3791,17 @@ fn local_fill(
     }
     let mut changes: Vec<(i32, i32, i32, u32)> = Vec::with_capacity(volume as usize);
     let mut chunks: Vec<(i32, i32)> = Vec::new();
+    let fire_fill = fire::is_fire(table.block_name(state).unwrap_or("minecraft:air"));
     for x in min_x..=max_x {
         for y in min_y..=max_y {
             for z in min_z..=max_z {
+                let state = if fire_fill { fire::placement_state(world, table, solids, [x, y, z]).unwrap_or(state) } else { state };
                 if world.set_block_state(x, y, z, state) {
                     let chunk = (x.div_euclid(16), z.div_euclid(16));
                     if !chunks.contains(&chunk) { chunks.push(chunk); }
+                }
+                if fire_fill {
+                    fire::schedule(world, [x, y, z], 35);
                 }
                 changes.push((x, y, z, state));
             }
@@ -8288,9 +8300,10 @@ fn run_local_loop(
                             }
                             uses += 1;
                             used_on_block = true;
-                        } else if world.block_state(tx, ty, tz) == 0 && solid_states.get(world.block_state(tx, ty - 1, tz) as usize).copied().unwrap_or(false) {
-                            if let Some(state) = table.find_state("minecraft:fire", &[]) {
+                        } else if world.block_state(tx, ty, tz) == 0 {
+                            if let Some(state) = fire::placement_state(&world, &table, &solid_states, [tx, ty, tz]) {
                                 if world.set_block_state(tx, ty, tz, state) {
+                                    fire::schedule(&mut world, [tx, ty, tz], 30 + (local_nature_rng.next_u32() % 10) as u64);
                                     xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                                     record_edit(&mut edits, tx, ty, tz, state);
                                     let listener = [eye[0], eye[1], eye[2]];
@@ -8858,6 +8871,29 @@ fn run_local_loop(
             }
             for (x, y, z, item) in nature_out.drops {
                 local_drops.spawn(&item, 0, 1, [x as f64 + 0.5, y as f64 + 0.2, z as f64 + 0.5], [0.0, 0.1, 0.0]);
+            }
+            // 火：处理到期刻（30~39 刻重排、增龄、邻格燃尽、蔓延、下雨熄灭、TNT 点燃）。
+            let fired_fire = std::mem::take(&mut world.fire_fired);
+            if !fired_fire.is_empty() {
+                let raining = local_weather.kind > 0 && local_weather.rain > 0.0;
+                let fire_out = fire::tick_fired(&mut world, &table, &solid_states, &fired_fire, &mut local_nature_rng, raining, 2);
+                if !fire_out.changes.is_empty() {
+                    merge_local_edits(&mut edits, &fire_out.changes);
+                    let mut chunks: Vec<(i32, i32)> = Vec::new();
+                    for &(x, _, z, _) in &fire_out.changes {
+                        let chunk = (x.div_euclid(16), z.div_euclid(16));
+                        if !chunks.contains(&chunk) { chunks.push(chunk); }
+                    }
+                    for (cx, cz) in chunks {
+                        xycl_game::light::relight_region(&mut world, cx, cz, 1, &|state| local_light_props(state, &table, &solid_states));
+                    }
+                    let seeds: Vec<(i32, i32, i32)> = fire_out.changes.iter().map(|&(x, y, z, _)| (x, y, z)).collect();
+                    let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
+                }
+                for pos in fire_out.tnt {
+                    local_tnt_prime(&mut local_tnts, [pos[0] as f64 + 0.5, pos[1] as f64, pos[2] as f64 + 0.5], [0.0, 0.0, 0.0], LOCAL_TNT_FUSE);
+                    play_local_sound(&mut sound_registry, "minecraft:entity.tnt.primed", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], player.eye_position(), 1.0, 1.0);
+                }
             }
         }
         if let Some(fluid_ids) = &fluid_ids {
@@ -9550,9 +9586,11 @@ fn local_dispense(
             local_tnt_prime(tnts, [target[0] as f64 + 0.5, target[1] as f64, target[2] as f64 + 0.5], [0.0, 0.0, 0.0], LOCAL_TNT_FUSE);
             true
         } else if t_state == 0 {
-            let below = world.block_state(target[0], target[1] - 1, target[2]);
-            let supported = solid_states.get(below as usize).copied().unwrap_or(false);
-            supported && table.find_state("minecraft:fire", &[]).map_or(false, |fire| place_success(world, edits, target, fire))
+            fire::placement_state(world, table, solid_states, target).map_or(false, |state| {
+                let placed = place_success(world, edits, target, state);
+                if placed { fire::schedule(world, target, (30.0 + rng.next_f64() * 10.0) as u64); }
+                placed
+            })
         } else { false };
         if !lit { return false; }
         consume = false;
@@ -14713,7 +14751,10 @@ mod tests {
         let stone = table.find_state("minecraft:stone", &[]).unwrap();
         let tnt_block = table.find_state("minecraft:tnt", &[]).unwrap();
         let water = table.find_state("minecraft:water", &[("level", "0")]).unwrap();
-        let fire = table.find_state("minecraft:fire", &[]).unwrap();
+        let fire = table.find_state("minecraft:fire", &[
+            ("age", "0"), ("north", "false"), ("east", "false"),
+            ("south", "false"), ("west", "false"), ("up", "false"),
+        ]).unwrap();
         for x in 0..16 {
             for z in 0..16 {
                 world.set_block_state(x, 69, z, stone);
@@ -14990,5 +15031,131 @@ mod tests {
         inv.open_hopper(vec![None; 5], &recipes, &state_of);
         assert_eq!(inv.chest_menu, 2);
         assert_eq!(inv.chest.as_ref().unwrap().len(), 27);
+    }
+
+    #[test]
+    fn local_fire_schedules_spreads_ages_and_primes_tnt() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block_state(x, 69, z, stone);
+            }
+        }
+        let tnt = table.find_state("minecraft:tnt", &[]).unwrap();
+        let planks = table.find_state("minecraft:oak_planks", &[]).unwrap();
+        let fire_base = table.find_state("minecraft:fire", &[
+            ("age", "0"), ("north", "false"), ("east", "false"),
+            ("south", "false"), ("west", "false"), ("up", "false"),
+        ]).unwrap();
+        let pos = [4, 70, 5];
+        world.set_block_state(pos[0], pos[1], pos[2], fire_base);
+        fire::schedule(&mut world, pos, 5);
+        fire::schedule(&mut world, pos, 5);
+        assert_eq!(world.scheduled_ticks.len(), 1);
+        for _ in 0..4 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+            assert!(world.fire_fired.is_empty());
+        }
+        world.game_time += 1;
+        let _ = redstone::update(&mut world, table, &[]);
+        assert_eq!(world.fire_fired, vec![pos]);
+        assert!(world.scheduled_ticks.is_empty());
+        let tnt_positions = [[3, 70, 5], [5, 70, 5], [4, 70, 4], [4, 70, 6]];
+        for p in tnt_positions {
+            world.set_block_state(p[0], p[1], p[2], tnt);
+        }
+        world.set_block_state(4, 71, 5, planks);
+        let mut rng = crate::nature::NatureRng::new(7);
+        let mut primed = Vec::new();
+        let mut max_age = 0u8;
+        for _ in 0..4000 {
+            let mut fires = Vec::new();
+            for x in 2..=7 {
+                for z in 3..=7 {
+                    for y in 70..=74 {
+                        let s = world.block_state(x, y, z);
+                        if table.block_name(s) == Some("minecraft:fire") {
+                            fires.push([x, y, z]);
+                            if let Some(a) = parse_props(table.variant_key(s)).get("age").and_then(|v| v.parse::<u8>().ok()) {
+                                max_age = max_age.max(a);
+                            }
+                        }
+                    }
+                }
+            }
+            if fires.is_empty() { break; }
+            let out = fire::tick_fired(&mut world, table, &solids, &fires, &mut rng, false, 2);
+            primed.extend(out.tnt.iter().copied());
+        }
+        assert!(max_age > 0, "fire should age over time");
+        assert!(primed.iter().any(|p| tnt_positions.contains(p)), "a burning TNT neighbour should be primed");
+        assert!(primed.iter().all(|p| world.block_state(p[0], p[1], p[2]) != tnt));
+        assert_ne!(world.block_state(4, 71, 5), planks);
+    }
+
+    #[test]
+    fn local_fire_rain_extinguishes_and_netherrack_fire_stays_dry() {
+        let (table, mut world, mut solids) = beacon_test_world();
+        let netherrack = table.find_state("minecraft:netherrack", &[]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let planks = table.find_state("minecraft:oak_planks", &[]).unwrap();
+        solids[netherrack as usize] = true;
+        let setup = |world: &mut xycl_game::world::World, x: i32, floor: u32| {
+            world.set_block_state(x, 69, 5, floor);
+            world.set_block_state(x + 1, 70, 5, planks);
+            let state = fire::placement_state(world, table, &solids, [x, 70, 5]).unwrap();
+            world.set_block_state(x, 70, 5, state);
+        };
+        setup(&mut world, 4, stone);
+        setup(&mut world, 9, netherrack);
+        let mut rng = crate::nature::NatureRng::new(11);
+        for _ in 0..2000 {
+            if table.block_name(world.block_state(4, 70, 5)) != Some("minecraft:fire") { break; }
+            fire::tick_fired(&mut world, table, &solids, &[[4, 70, 5]], &mut rng, true, 2);
+        }
+        assert_ne!(table.block_name(world.block_state(4, 70, 5)), Some("minecraft:fire"));
+        for _ in 0..500 {
+            fire::tick_fired(&mut world, table, &solids, &[[9, 70, 5]], &mut rng, false, 2);
+        }
+        assert_eq!(table.block_name(world.block_state(9, 70, 5)), Some("minecraft:fire"));
+    }
+
+    #[test]
+    fn local_fire_placement_uses_26_4_neighbours_and_flammable_table() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block_state(x, 69, z, stone);
+            }
+        }
+        let prop = |state: u32, key: &str| parse_props(table.variant_key(state)).get(key).map(|v| v.to_string());
+        let base = fire::placement_state(&world, table, &solids, [5, 70, 5]).unwrap();
+        assert_eq!(table.block_name(base), Some("minecraft:fire"));
+        for key in ["north", "east", "south", "west", "up"] {
+            assert_eq!(prop(base, key).as_deref(), Some("false"));
+        }
+        // Without a solid floor, fire uses the neighbours it can spread into.
+        world.set_block_state(6, 71, 5, table.find_state("minecraft:oak_planks", &[]).unwrap());
+        let beside = fire::placement_state(&world, table, &solids, [5, 71, 5]).unwrap();
+        assert_eq!(prop(beside, "east").as_deref(), Some("true"));
+        assert_eq!(prop(beside, "west").as_deref(), Some("false"));
+        world.set_block_state(2, 69, 5, table.find_state("minecraft:soul_sand", &[]).unwrap());
+        let soul = fire::placement_state(&world, table, &solids, [2, 70, 5]).unwrap();
+        assert_eq!(table.block_name(soul), Some("minecraft:soul_fire"));
+        assert_eq!(fire::placement_state(&world, table, &solids, [12, 72, 12]), None);
+        for (name, ignite, burn) in [
+            ("minecraft:oak_planks", 5, 20), ("minecraft:oak_log", 5, 5),
+            ("minecraft:oak_leaves", 30, 60), ("minecraft:tnt", 15, 100),
+            ("minecraft:white_wool", 30, 60), ("minecraft:stripped_pale_oak_wood", 5, 5),
+            ("minecraft:red_carpet", 60, 20),
+        ] {
+            assert_eq!(fire::flammable(name), Some((ignite, burn)), "{name}");
+        }
+        assert_eq!(fire::flammable("minecraft:stone"), None);
     }
 }
