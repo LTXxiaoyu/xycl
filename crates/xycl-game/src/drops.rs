@@ -24,6 +24,9 @@ pub struct LocalItemComponents {
     /// Potion id carried by potion items (for example `minecraft:strength`).
     #[serde(default)]
     pub potion: Option<String>,
+    /// (banner pattern id, DyeColor id) layers applied with a loom.
+    #[serde(default)]
+    pub banner_patterns: Vec<(String, i32)>,
 }
 
 /// Per-entity metadata that `Entity` itself does not carry (block state, age, pickup delay).

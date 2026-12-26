@@ -196,8 +196,8 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 5; s <= 31; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 32; s <= 40; s++) [order addObject:@(s)];
-    } else if (server && menu == 19) {
-        // 在线织布机：槽 0 旗帜、1 染料、2 图案物品、3 结果，背包从槽 4 开始
+    } else if ((server || local) && menu == 19) {
+        // 在线与单机织布机：槽 0 旗帜、1 染料、2 图案物品、3 结果，背包从槽 4 开始
         [order addObjectsFromArray:@[@0, @1, @2, @(-1), @3, @(-1), @(-1), @(-1), @(-1)]];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 4; s <= 30; s++) [order addObject:@(s)];
