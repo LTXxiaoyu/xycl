@@ -18,6 +18,7 @@ mod enchant;
 mod loom;
 mod food;
 mod potion;
+mod fishing;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -5802,6 +5803,7 @@ fn local_tool_max_damage(item: &str) -> Option<i32> {
         "flint_and_steel" => Some(64),
         "bow" => Some(384),
         "crossbow" => Some(465),
+        "fishing_rod" => Some(64),
         "chainmail_boots" => Some(195),
         "chainmail_chestplate" => Some(240),
         "chainmail_helmet" => Some(165),
@@ -6568,6 +6570,9 @@ fn run_local_loop(
     let mut local_projectile_rng: u64 = 0x94D0_49BB_1331_11EB;
     let mut local_potion_clouds: Vec<LocalPotionCloud> = Vec::new();
     let mut local_charging: Option<(u8, Instant)> = None;
+    let mut local_fishing_ticks = 0.0f64;
+    let mut local_fishing_rng: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut local_fishing: Option<fishing::FishingBobber> = None;
     let mut local_fuel_ticks = 0.0f64;
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
@@ -7327,6 +7332,58 @@ fn run_local_loop(
         } else {
             local_projectile_ticks = 0.0;
         }
+        if local_fishing.is_some() && !player_dead {
+            local_fishing_ticks = (local_fishing_ticks + dt * 20.0).min(4.0);
+            let raining = local_weather.kind >= 1 || local_weather.rain > 0.2;
+            let mut remove_fishing = false;
+            while local_fishing_ticks >= 1.0 && !remove_fishing {
+                local_fishing_ticks -= 1.0;
+                let rod_ok = inventory.held(local_held).map_or(false, |s| s.item == "minecraft:fishing_rod");
+                if !rod_ok {
+                    remove_fishing = true;
+                    break;
+                }
+                let result = {
+                    let Some(bobber) = local_fishing.as_mut() else { break; };
+                    let world_ref = &world;
+                    let solid = |x: i32, y: i32, z: i32| -> bool {
+                        let state = world_ref.block_state(x, y, z);
+                        state != 0 && *solid_states.get(state as usize).unwrap_or(&true)
+                    };
+                    let fluid = |x: i32, y: i32, z: i32| -> u8 {
+                        fluid_states.get(world_ref.block_state(x, y, z) as usize).copied().unwrap_or(0)
+                    };
+                    let table_ref = &table;
+                    let open_water = |x: i32, y: i32, z: i32| fishing::open_water(world_ref, table_ref, [x, y, z]);
+                    let see_sky = |x: i32, y: i32, z: i32| -> bool {
+                        for sky_y in y..=319 {
+                            let state = world_ref.block_state(x, sky_y, z);
+                            if state != 0 && *solid_states.get(state as usize).unwrap_or(&true) { return false; }
+                        }
+                        true
+                    };
+                    let pos = bobber.pos;
+                    let tick = bobber.tick(&solid, &fluid, &open_water, raining, &see_sky);
+                    let dist2 = (pos[0] - player.position[0]).powi(2)
+                        + (pos[1] - player.position[1]).powi(2)
+                        + (pos[2] - player.position[2]).powi(2);
+                    (tick, pos, dist2)
+                };
+                if result.0.discard || result.2 > 1024.0 {
+                    remove_fishing = true;
+                } else if result.0.splash {
+                    let eye = player.eye_position();
+                    play_local_sound(&mut sound_registry, "minecraft:fishing_bobber_splash", result.1, eye, 0.25, 1.0);
+                }
+            }
+            if remove_fishing {
+                local_fishing = None;
+                local_fishing_ticks = 0.0;
+            }
+        } else if local_fishing.is_some() {
+            local_fishing = None;
+            local_fishing_ticks = 0.0;
+        }
         let (feet_kind, head_kind) = {
             let fx = player.position[0].floor() as i32;
             let fy = player.position[1].floor() as i32;
@@ -7588,7 +7645,57 @@ fn run_local_loop(
                 }
             }
         }
-        if place && charge_weapon.is_none() {
+        let rod_held = inventory.held(local_held).map_or(false, |s| s.item == "minecraft:fishing_rod");
+        if rod_held && !player_dead && (use_down || place) {
+            let eye = player.eye_position();
+            let roll = (local_fishing_rng % 1000) as f32 / 1000.0;
+            if local_fishing.is_some() {
+                let (bite, on_ground, open_water, pos) = {
+                    let b = local_fishing.as_ref().unwrap();
+                    (b.biting(), b.on_ground, b.open_water, b.pos)
+                };
+                local_fishing = None;
+                local_fishing_ticks = 0.0;
+                let mut message = None;
+                if bite {
+                    let luck = local_held_enchantment(&inventory, local_held, "minecraft:luck_of_the_sea");
+                    let loot = fishing::loot(luck, open_water, &mut local_fishing_rng);
+                    message = Some(format!("钓到了 {} x{}", loot.item.trim_start_matches("minecraft:"), loot.count));
+                    let state = if loot.state != 0 { loot.state } else { item_state(&loot.item) };
+                    let stack = LocalStack { item: loot.item.clone(), state, count: loot.count, damage: loot.damage, components: loot.components };
+                    let left = inventory.add_stack(&stack);
+                    if left > 0 {
+                        local_drops.spawn_with_components(&stack.item, stack.state, left, stack.damage.max(0), stack.components.clone(), pos, [0.0, 1.2, 0.0]);
+                    }
+                    let gained = (local_fishing_rng % 6 + 1) as i64;
+                    local_xp = local_xp.saturating_add(gained).min(1_000_000_000);
+                }
+                if message.is_some() {
+                    local_chat.push(message.unwrap());
+                }
+                let dmg = if bite { 1 } else if on_ground { 2 } else { 0 };
+                if !local_creative {
+                    for _ in 0..dmg {
+                        if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                            break;
+                        }
+                    }
+                }
+                while local_chat.len() > 50 { local_chat.remove(0); }
+                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                play_local_sound(&mut sound_registry, "minecraft:fishing_bobber_retrieve", eye, eye, 1.0, 0.4 / (roll * 0.4 + 0.8));
+                uses += 1;
+            } else {
+                let luck = local_held_enchantment(&inventory, local_held, "minecraft:luck_of_the_sea");
+                let lure = local_held_enchantment(&inventory, local_held, "minecraft:lure") * 20;
+                let bobber = fishing::cast(eye, dir, yaw, luck, lure, &mut local_fishing_rng);
+                local_fishing = Some(bobber);
+                play_local_sound(&mut sound_registry, "minecraft:fishing_bobber_throw", eye, eye, 0.5, 0.4 / (roll * 0.4 + 0.8));
+                uses += 1;
+            }
+        }
+        if place && charge_weapon.is_none() && !rod_held {
             // 右键护甲：对应护甲槽为空时穿上（生存模式从快捷栏移出）。
             if let Some(st) = inventory.held(local_held).cloned() {
                 if st.count > 0 {
@@ -12697,5 +12804,44 @@ mod tests {
         let lingering = local_potion_projectile_spawn(4, "minecraft:poison", [1.0, 65.0, 2.0], 0.0, 0.0);
         assert_eq!(lingering.kind, 4);
         assert_eq!(lingering.gravity, 0.05);
+    }
+
+    #[test]
+    fn local_fishing_open_water_follows_26_4_column_rules() {
+        let (table, mut world, _solids) = beacon_test_world();
+        let water = table.find_state("minecraft:water", &[]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        for x in 6..=10 {
+            for z in 6..=10 {
+                world.set_block_state(x, 62, z, water);
+                world.set_block_state(x, 63, z, water);
+            }
+        }
+        assert!(crate::fishing::open_water(&world, table, [8, 63, 8]));
+        // 某一层混入石头即失败。
+        world.set_block_state(6, 63, 6, stone);
+        assert!(!crate::fishing::open_water(&world, table, [8, 63, 8]));
+        world.set_block_state(6, 63, 6, water);
+        // 上方空气层之上不能再出现水层。
+        world.set_block_state(8, 65, 8, water);
+        assert!(!crate::fishing::open_water(&world, table, [8, 63, 8]));
+        world.set_block_state(8, 65, 8, 0);
+        // 最底层（y=-1）必须是水：只有一层水、下方是空气时不算开阔水面。
+        let (table2, mut world2, _) = beacon_test_world();
+        let water2 = table2.find_state("minecraft:water", &[]).unwrap();
+        for x in 6..=10 {
+            for z in 6..=10 {
+                world2.set_block_state(x, 63, z, water2);
+            }
+        }
+        assert!(!crate::fishing::open_water(&world2, table2, [8, 63, 8]));
+        // 5x5 区域外不影响；底层补水后为开阔水面。
+        world2.set_block_state(5, 63, 8, table2.find_state("minecraft:stone", &[]).unwrap());
+        for x in 6..=10 {
+            for z in 6..=10 {
+                world2.set_block_state(x, 62, z, water2);
+            }
+        }
+        assert!(crate::fishing::open_water(&world2, table2, [8, 63, 8]));
     }
 }
