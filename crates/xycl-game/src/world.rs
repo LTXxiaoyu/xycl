@@ -198,6 +198,8 @@ pub struct World {
     /// Saplings that reached the mature stage (vanilla STAGE=1). The client
     /// blockstate table has no stage property, so this is tracked out-of-band.
     pub sapling_mature: HashSet<[i32; 3]>,
+    /// Composters that reached level 7 and are due to turn into level 8; drained by the engine.
+    pub composter_ready: Vec<[i32; 3]>,
 }
 
 impl Default for World {
@@ -214,6 +216,7 @@ impl Default for World {
             dispenser_fired: Vec::new(),
             fire_fired: Vec::new(),
             sapling_mature: HashSet::new(),
+            composter_ready: Vec::new(),
         }
     }
 }

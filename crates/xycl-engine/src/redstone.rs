@@ -323,7 +323,7 @@ fn diode_delay(table: &BlockStateTable, state: u32) -> u64 {
     }
 }
 
-fn schedule(world: &mut World, pos: [i32; 3], delay: u64) {
+pub(crate) fn schedule(world: &mut World, pos: [i32; 3], delay: u64) {
     if world.scheduled_ticks.iter().any(|&(_, p)| p == pos) {
         return;
     }
@@ -375,6 +375,14 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
         }
         if crate::fire::is_fire(name) {
             world.fire_fired.push(p);
+            continue;
+        }
+        if name == "minecraft:composter" {
+            if let Some(next) = crate::composter::tick_ready(world, table, p) {
+                changes.push((p[0], p[1], p[2], next));
+                fired.push(p);
+                world.composter_ready.push(p);
+            }
             continue;
         }
         if !is_diode_name(name) {

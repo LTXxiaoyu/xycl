@@ -28,6 +28,7 @@ mod nature;
 mod crops;
 mod saplings;
 mod fire;
+mod composter;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -3757,6 +3758,7 @@ fn local_setblock(
     if fire::is_fire(table.block_name(state).unwrap_or("minecraft:air")) {
         fire::schedule(world, pos, 35);
     }
+    composter::schedule_if_level_seven(world, table, pos);
     record_edit(edits, pos[0], pos[1], pos[2], state);
     if changed {
         xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|s| local_light_props(s, table, solids));
@@ -3805,6 +3807,7 @@ fn local_fill(
                 if fire_fill {
                     fire::schedule(world, [x, y, z], 35);
                 }
+                composter::schedule_if_level_seven(world, table, [x, y, z]);
                 changes.push((x, y, z, state));
             }
         }
@@ -8243,6 +8246,7 @@ fn run_local_loop(
         let is_lever = hit_name == Some("minecraft:lever");
         let is_button = hit_name.map(redstone::is_button_name).unwrap_or(false);
         let is_diode = hit_name == Some("minecraft:repeater") || hit_name == Some("minecraft:comparator");
+        let is_composter = hit_name == Some("minecraft:composter");
         let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
@@ -8261,6 +8265,47 @@ fn run_local_loop(
                 {
                     used_on_block = true;
                     uses += 1;
+                }
+                if !used_on_block && is_composter {
+                    if let Some(level) = composter::level(&table, world.block_state(hx, hy, hz)) {
+                        if level == composter::READY_LEVEL {
+                            let mut changes = Vec::new();
+                            if composter::extract(&mut world, &table, [hx, hy, hz], &mut changes) {
+                                for &(cx, cy, cz, st) in &changes {
+                                    record_edit(&mut edits, cx, cy, cz, st);
+                                }
+                                let listener = [eye[0], eye[1], eye[2]];
+                                play_local_sound(&mut sound_registry, "minecraft:block.composter.empty", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                                let ox = (local_nature_rng.next_u32() % 1000) as f64 / 1000.0 - 0.5;
+                                let oz = (local_nature_rng.next_u32() % 1000) as f64 / 1000.0 - 0.5;
+                                local_drops.spawn("minecraft:bone_meal", item_state("minecraft:bone_meal"), 1, [hx as f64 + 0.5 + ox, hy as f64 + 1.01, hz as f64 + 0.5 + oz], [0.0, 0.1, 0.0]);
+                                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                                uses += 1;
+                                used_on_block = true;
+                            }
+                        } else if let Some(stack) = inventory.held(local_held).cloned() {
+                            let mut changes = Vec::new();
+                            if let Some(_rolled) = composter::fill(&mut world, &table, [hx, hy, hz], &stack.item, &mut local_nature_rng, &mut changes) {
+                                if level < composter::MAX_LEVEL {
+                                    for &(cx, cy, cz, st) in &changes {
+                                        record_edit(&mut edits, cx, cy, cz, st);
+                                    }
+                                    let reached_ready = composter::level(&table, world.block_state(hx, hy, hz)) == Some(composter::MAX_LEVEL);
+                                    let sound = if reached_ready { "minecraft:block.composter.fill_success" } else { "minecraft:block.composter.fill" };
+                                    let listener = [eye[0], eye[1], eye[2]];
+                                    play_local_sound(&mut sound_registry, sound, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                                    if !local_creative {
+                                        inventory.consume_held(local_held);
+                                    }
+                                    if !changes.is_empty() {
+                                        let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                                    }
+                                    uses += 1;
+                                }
+                                used_on_block = true;
+                            }
+                        }
+                    }
                 }
                 if let Some(item) = held_item.as_deref() {
                     if let Some(kind) = local_block_transformer_kind(item) {
@@ -8815,6 +8860,14 @@ fn run_local_loop(
                         if let Some(name) = table.block_name(broken) {
                             local_hoppers.remove(&[hx, hy, hz]);
                             local_hopper_cooldowns.remove(&[hx, hy, hz]);
+                            if name == "minecraft:composter"
+                                && local_gamerules.block_drops
+                                && composter::level(&table, broken) == Some(composter::READY_LEVEL)
+                            {
+                                if let Some(state) = table.find_state("minecraft:bone_meal", &[]) {
+                                    local_drops.spawn("minecraft:bone_meal", state, 1, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
+                                }
+                            }
                             if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:hopper") {
                                 if open_chest_pos != Some([hx, hy, hz]) {
                                     if let Some(contents) = local_chests.remove(&[hx, hy, hz]) {
@@ -8929,6 +8982,9 @@ fn run_local_loop(
                 }
                 let event = if success { "minecraft:block.dispenser.dispense" } else { "minecraft:block.dispenser.fail" };
                 play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], player.eye_position(), 1.0, 1.0);
+            }
+            for pos in std::mem::take(&mut world.composter_ready) {
+                play_local_sound(&mut sound_registry, "minecraft:block.composter.ready", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], player.eye_position(), 1.0, 1.0);
             }
             // 漏斗每刻冷却递减，到期尝试推入/吸入，成功则重置 8 刻冷却。
             let hopper_positions: Vec<[i32; 3]> = local_hoppers.iter().copied().collect();
