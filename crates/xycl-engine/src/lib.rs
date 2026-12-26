@@ -45,6 +45,9 @@ struct Status {
     raining: bool,
     rain_level: f32,
     thunder_level: f32,
+    /// Local remaining air ticks (300 = full) and whether the player is burning.
+    air_supply: f32,
+    burning: bool,
     /// Hotbar slots 0..8: (slot, item id, display name, count) for non-empty slots.
     hotbar: Vec<(i32, String, String, i32)>,
     /// Currently open screen (server container, or the player inventory with container id 0).
@@ -152,6 +155,8 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     raining: false,
     rain_level: 0.0,
     thunder_level: 0.0,
+    air_supply: 300.0,
+    burning: false,
     hotbar: Vec::new(),
     screen: None,
     cursor: None,
@@ -6544,6 +6549,8 @@ fn run_local_loop(
             s.exp_level = exp_level;
             s.exp_progress = exp_progress;
             s.effects = local_effects.clone();
+            s.air_supply = (local_environment.air.max(0.0) as f32).min(300.0);
+            s.burning = local_environment.fire_ticks > 0.0;
             if player_dead {
                 if s.death_message.is_empty() { s.death_message = "你被僵尸击杀了".to_string(); }
             } else {
@@ -6989,6 +6996,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.boss_bars.clear();
         s.dead = false; s.death_message.clear();
         s.raining = false; s.rain_level = 0.0; s.thunder_level = 0.0;
+        s.air_supply = 300.0; s.burning = false;
         s.hotbar.clear();
         s.screen = None; s.cursor = None;
         s.sounds.clear();
@@ -7082,6 +7090,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (title, subtitle, action_bar) = STATUS.lock().map(|s| (s.title.clone(), s.subtitle.clone(), s.action_bar.clone())).unwrap_or_default();
     let boss_bars: Vec<serde_json::Value> = STATUS.lock().map(|s| s.boss_bars.iter().map(|(name, progress, color)| serde_json::json!({"name": name, "progress": progress, "color": color})).collect()).unwrap_or_default();
     let (raining, rain_level, thunder_level) = STATUS.lock().map(|s| (s.raining, s.rain_level, s.thunder_level)).unwrap_or((false, 0.0, 0.0));
+    let (air_supply, burning) = STATUS.lock().map(|s| (s.air_supply, s.burning)).unwrap_or((300.0, false));
     let (effects, cooldowns) = STATUS.lock().map(|s| (s.effects.clone(), s.cooldowns.clone())).unwrap_or_default();
     let effects_json: Vec<serde_json::Value> = effects.iter().map(|(name, amplifier, duration)| serde_json::json!({"name": name, "amplifier": amplifier, "duration": duration})).collect();
     let cooldowns_json: Vec<serde_json::Value> = cooldowns.iter().map(|(group, ticks)| serde_json::json!({"group": group, "ticks": ticks})).collect();
@@ -7129,6 +7138,8 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "dead": dead,
         "deathMessage": death_message,
         "weather": { "raining": raining, "rain": rain_level, "thunder": thunder_level },
+        "airSupply": air_supply,
+        "burning": burning,
         "tabHeader": tab_header,
         "tabFooter": tab_footer,
         "tabPlayers": tab_json,

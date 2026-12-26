@@ -49,6 +49,8 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, assign) NSInteger food;
 @property (nonatomic, assign) float expProgress;
 @property (nonatomic, assign) NSInteger expLevel;
+@property (nonatomic, assign) float airSupply;
+@property (nonatomic, assign) BOOL burning;
 @property (nonatomic, assign) NSInteger heldSlot;
 @property (nonatomic, copy) NSArray<NSString *> *chatLines;
 @property (nonatomic, assign) BOOL dead;
@@ -753,6 +755,10 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if ([v isKindOfClass:[NSNumber class]]) self.hud.expProgress = [v floatValue];
     v = status[@"expLevel"];
     if ([v isKindOfClass:[NSNumber class]]) self.hud.expLevel = [v integerValue];
+    v = status[@"airSupply"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.airSupply = [v floatValue];
+    v = status[@"burning"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.burning = [v boolValue];
     v = status[@"heldSlot"];
     if ([v isKindOfClass:[NSNumber class]]) self.hud.heldSlot = [v integerValue];
     v = status[@"chat"];
@@ -2532,6 +2538,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @synthesize food = _food;
 @synthesize expProgress = _expProgress;
 @synthesize expLevel = _expLevel;
+@synthesize airSupply = _airSupply;
+@synthesize burning = _burning;
 @synthesize heldSlot = _heldSlot;
 @synthesize chatLines = _chatLines;
 @synthesize dead = _dead;
@@ -2590,6 +2598,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         _food = 20;
         _expProgress = 0.0f;
         _expLevel = 0;
+        _airSupply = 300.0f;
+        _burning = NO;
         _heldSlot = 0;
         _chatLines = @[];
         _dead = NO;
@@ -2657,6 +2667,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 - (void)setFood:(NSInteger)food { _food = food; [self setNeedsDisplay]; }
 - (void)setExpProgress:(float)expProgress { _expProgress = expProgress; [self setNeedsDisplay]; }
 - (void)setExpLevel:(NSInteger)expLevel { _expLevel = expLevel; [self setNeedsDisplay]; }
+- (void)setAirSupply:(float)airSupply { if (_airSupply == airSupply) return; _airSupply = airSupply; [self setNeedsDisplay]; }
+- (void)setBurning:(BOOL)burning { if (_burning == burning) return; _burning = burning; [self setNeedsDisplay]; }
 - (void)setHeldSlot:(NSInteger)heldSlot { _heldSlot = heldSlot; [self setNeedsDisplay]; }
 - (void)setChatLines:(NSArray<NSString *> *)chatLines { _chatLines = [chatLines copy] ?: @[]; [self setNeedsDisplay]; }
 - (void)setDead:(BOOL)dead { if (_dead != dead) { _dead = dead; [self setNeedsDisplay]; } }
@@ -2934,6 +2946,33 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
             [[UIColor colorWithRed:0.9 green:0.15 blue:0.15 alpha:0.95] setFill];
             [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
         }
+    }
+
+    // 氧气与着火指示（单机环境伤害）
+    if (self.airSupply < 299.5f) {
+        float frac = self.airSupply / 300.0f;
+        if (frac < 0.0f) frac = 0.0f;
+        if (frac > 1.0f) frac = 1.0f;
+        NSInteger bubbles = (NSInteger)ceilf(frac * 10.0f);
+        CGFloat airY = hpY - icon - 5.0;
+        for (int i = 0; i < 10; i++) {
+            CGFloat x = barX + barW - (i + 1) * (icon + 2.0);
+            CGRect r = CGRectMake(x, airY, icon, icon * 0.6);
+            [[UIColor colorWithWhite:0.0 alpha:0.35] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
+            if (i < bubbles) {
+                [[UIColor colorWithRed:0.35 green:0.75 blue:1.0 alpha:0.95] setFill];
+                [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
+            }
+        }
+    }
+    if (self.burning) {
+        NSString *fireLabel = @"着火";
+        NSDictionary *fireAttrs = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:MAX(10.0, icon)],
+            NSForegroundColorAttributeName: [UIColor colorWithRed:1.0 green:0.55 blue:0.15 alpha:1.0]
+        };
+        [fireLabel drawInRect:CGRectMake(barX, hpY - icon - 4.0, 80.0, icon + 2.0) withAttributes:fireAttrs];
     }
 
     // 饥饿值
