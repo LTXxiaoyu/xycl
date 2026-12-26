@@ -233,6 +233,9 @@ struct LocalSave {
     /// 单机掉落物实体（物品名、方块状态、数量、位置、速度、年龄与拾取延迟）。
     #[serde(default)]
     drops: Vec<LocalDropSave>,
+    /// 单机天气：kind（0 晴 / 1 雨 / 2 雷雨）、雨量/雷量（0..=1）、剩余刻数与随机种子。
+    #[serde(default)]
+    weather: LocalWeatherSave,
 }
 
 fn default_local_food() -> i32 {
@@ -272,6 +275,84 @@ struct LocalDropSave {
     velocity: [f64; 3],
     age: f64,
     pickup_delay: f64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+struct LocalWeatherSave {
+    #[serde(default)]
+    kind: u8,
+    #[serde(default)]
+    rain: f32,
+    #[serde(default)]
+    thunder: f32,
+    #[serde(default = "default_local_weather_ticks")]
+    ticks: f64,
+    #[serde(default = "default_local_weather_seed")]
+    seed: u64,
+}
+
+impl Default for LocalWeatherSave {
+    fn default() -> Self {
+        Self { kind: 0, rain: 0.0, thunder: 0.0, ticks: default_local_weather_ticks(), seed: default_local_weather_seed() }
+    }
+}
+
+fn default_local_weather_ticks() -> f64 {
+    24000.0
+}
+
+fn default_local_weather_seed() -> u64 {
+    0x9E37_79B9_7F4A_7C15
+}
+
+/// 简单 xorshift64 随机数，仅用于单机天气时长/种类。
+fn local_weather_random(seed: &mut u64) -> u64 {
+    let mut x = if *seed == 0 { default_local_weather_seed() } else { *seed };
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *seed = x;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+/// 选择下一段天气：18% 雷雨、44% 下雨、38% 晴朗，时长按原版范围取值。
+fn local_weather_roll(weather: &mut LocalWeatherSave) {
+    let mut seed = weather.seed;
+    let pick = local_weather_random(&mut seed);
+    let duration = local_weather_random(&mut seed);
+    weather.seed = seed;
+    let roll = (pick % 100) as u8;
+    weather.kind = if roll < 18 { 2 } else if roll < 62 { 1 } else { 0 };
+    weather.ticks = match weather.kind {
+        2 => 3600.0 + (duration % 8400) as f64,
+        1 => 12000.0 + (duration % 12000) as f64,
+        _ => 12000.0 + (duration % 48000) as f64,
+    };
+}
+
+/// 推进单机天气：倒计时结束后掷下一段天气，雨量/雷量以每刻 0.01 向目标过渡。
+fn local_weather_step(weather: &mut LocalWeatherSave, ticks: f64) {
+    if !weather.rain.is_finite() { weather.rain = 0.0; }
+    if !weather.thunder.is_finite() { weather.thunder = 0.0; }
+    weather.rain = weather.rain.clamp(0.0, 1.0);
+    weather.thunder = weather.thunder.clamp(0.0, 1.0);
+    if !weather.ticks.is_finite() || weather.ticks < 0.0 { weather.ticks = 0.0; }
+    if weather.kind > 2 { weather.kind = 0; }
+    if weather.ticks <= 0.0 { local_weather_roll(weather); }
+    let mut remaining = if ticks.is_finite() { ticks.max(0.0) } else { 0.0 };
+    while remaining > 0.0 {
+        if weather.ticks <= 0.0 { local_weather_roll(weather); }
+        let step = remaining.min(weather.ticks.max(1e-6));
+        weather.ticks = (weather.ticks - step).max(0.0);
+        remaining -= step;
+        let target_rain = if weather.kind >= 1 { 1.0 } else { 0.0 };
+        let target_thunder = if weather.kind == 2 { 1.0 } else { 0.0 };
+        let delta = 0.01 * step as f32;
+        weather.rain += (target_rain - weather.rain).clamp(-delta, delta);
+        weather.thunder += (target_thunder - weather.thunder).clamp(-delta, delta);
+    }
+    weather.rain = weather.rain.clamp(0.0, 1.0);
+    weather.thunder = weather.thunder.clamp(0.0, 1.0);
 }
 
 fn local_save_path(game_dir: &str) -> std::path::PathBuf {
@@ -1626,6 +1707,31 @@ fn parse_local_summon(text: &str, origin: [f64; 3]) -> Result<(i32, [f64; 3]), S
     Ok((kind as i32, [x.clamp(-2.999e7, 2.999e7), y.clamp(-64.0, 320.0), z.clamp(-2.999e7, 2.999e7)]))
 }
 
+/// 解析单机 /weather clear|rain|thunder [秒数] 并直接应用（不发送网络包）。
+fn parse_local_weather(text: &str, weather: &mut LocalWeatherSave) -> String {
+    let mut parts = text.split_whitespace();
+    let Some(raw) = parts.next() else { return "用法: /weather <clear|rain|thunder> [秒数]".to_string(); };
+    let (kind, label) = match raw {
+        "clear" => (0u8, "晴朗"),
+        "rain" => (1, "下雨"),
+        "thunder" => (2, "雷雨"),
+        _ => return "用法: /weather <clear|rain|thunder> [秒数]".to_string(),
+    };
+    let duration = match parts.next() {
+        Some(v) => match v.parse::<f64>() {
+            Ok(n) if n.is_finite() && n > 0.0 => (n * 20.0).min(1_000_000.0),
+            _ => return "持续时间必须是正数（秒）".to_string(),
+        },
+        None => match kind { 2 => 6000.0, 1 => 12000.0, _ => 24000.0 },
+    };
+    weather.kind = kind;
+    // 与原版 /weather 一样立即生效，不再等待雨量逐刻过渡。
+    weather.rain = if kind >= 1 { 1.0 } else { 0.0 };
+    weather.thunder = if kind == 2 { 1.0 } else { 0.0 };
+    weather.ticks = duration;
+    format!("天气已设为{}，持续 {} 秒", label, (duration / 20.0).round() as i64)
+}
+
 /// 单机命令：不发送网络包，直接修改本地玩家/背包/时间，返回要显示的聊天行。
 fn local_command(
     text: &str,
@@ -1638,7 +1744,7 @@ fn local_command(
     let mut parts = text.trim().split_whitespace();
     let Some(name) = parts.next() else { return String::new(); };
     match name {
-        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z]".to_string(),
+        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数]".to_string(),
         "give" => {
             let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
             let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
@@ -3882,6 +3988,7 @@ fn run_local_loop(
     let mut last_recenter = Instant::now();
     let mut chunks_total = chunks_total;
     let mut day_time = if save.day_time.is_finite() { save.day_time.rem_euclid(24000.0) } else { 6000.0 };
+    let mut local_weather = save.weather.clone();
     let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
     let mut last_crack_verts: Vec<xycl_render::mesh::Vertex> = Vec::new();
     let mut local_particles = xycl_game::ParticleSystem::new();
@@ -3906,6 +4013,15 @@ fn run_local_loop(
             local_book = recipes.book_recipes(grid_size);
         }
         day_time += dt * 20.0;
+        local_weather_step(&mut local_weather, dt * 20.0);
+        {
+            let raining = local_weather.kind >= 1 || local_weather.rain > 0.2;
+            status_with(|s| {
+                if (s.rain_level - local_weather.rain).abs() > 1e-6 { s.rain_level = local_weather.rain; }
+                if (s.thunder_level - local_weather.thunder).abs() > 1e-6 { s.thunder_level = local_weather.thunder; }
+                if s.raining != raining { s.raining = raining; }
+            });
+        }
         {
             let time_of_day = day_time.rem_euclid(24000.0) as i32;
             let has_hostile = local_mobs.entities.values().any(|e| xycl_game::mobs::is_hostile_kind(e.kind));
@@ -3937,6 +4053,7 @@ fn run_local_loop(
                 for message in messages {
                     if let Some(command) = message.strip_prefix('/') {
                         let summon_tail = command.strip_prefix("summon").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                        let weather_tail = command.strip_prefix("weather").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let response = if let Some(rest) = summon_tail {
                             match parse_local_summon(rest, player.position) {
                                 Ok((kind, pos)) => {
@@ -3947,6 +4064,8 @@ fn run_local_loop(
                                 }
                                 Err(message) => message,
                             }
+                        } else if let Some(rest) = weather_tail {
+                            parse_local_weather(rest, &mut local_weather)
                         } else {
                             local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &item_state)
                         };
@@ -4528,7 +4647,7 @@ fn run_local_loop(
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather);
                 last_autosave = Instant::now();
             }
         }
@@ -4577,6 +4696,9 @@ fn run_local_loop(
                 renderer.upload_hand_item(gpu, &verts);
             }
         }
+        let weather_dim = (1.0 - 0.25 * local_weather.rain - 0.1 * local_weather.thunder).clamp(0.3, 1.0);
+        let weather_verts = xycl_render::mesh::build_weather_mesh(camera.eye, local_weather.rain, anim_start.elapsed().as_secs_f32(), false);
+        renderer.upload_weather(gpu, &weather_verts);
         let cloud_verts = xycl_render::mesh::build_cloud_mesh(camera.eye, anim_start.elapsed().as_secs_f32());
         renderer.upload_clouds(gpu, &cloud_verts);
         let fog_end = world.radius.unwrap_or(2).max(2) as f32 * 16.0;
@@ -4599,7 +4721,7 @@ fn run_local_loop(
         }
         let anim_tick = (anim_start.elapsed().as_millis() / 50) as u32;
         renderer.update_animated_atlas(gpu, atlas, anim_tick);
-        renderer.render(gpu, &mut encoder, &view, depth_view, &camera, xycl_render::gpu::sky_darken_for_time(day_time as i64));
+        renderer.render(gpu, &mut encoder, &view, depth_view, &camera, (xycl_render::gpu::sky_darken_for_time(day_time as i64) * weather_dim).max(0.12));
         gpu.queue.submit(Some(encoder.finish()));
         output.present();
         status_with(|s| s.frames += 1);
@@ -4631,7 +4753,7 @@ fn run_local_loop(
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
         let drop_save = local_drops_snapshot(&local_drops);
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather);
     }
     Ok(())
 }
@@ -4705,7 +4827,7 @@ fn local_drops_from_save(saved: &[LocalDropSave]) -> xycl_game::drops::LocalDrop
     drops
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -4719,6 +4841,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         day_time: if day_time.is_finite() { day_time.rem_euclid(24000.0) } else { 6000.0 },
         creative,
         drops: drops.to_vec(),
+        weather: weather.clone(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -5576,7 +5699,8 @@ mod tests {
             age: 12.5,
             pickup_delay: 0.25,
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops);
+        let weather = LocalWeatherSave { kind: 2, rain: 0.7, thunder: 0.25, ticks: 1234.0, seed: 99 };
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -5584,6 +5708,7 @@ mod tests {
         assert_eq!(parsed.inventory, inventory);
         assert_eq!(parsed.chests, chests);
         assert_eq!(parsed.drops, drops);
+        assert_eq!(parsed.weather, weather);
         assert_eq!(parsed.food, 13);
         assert!((parsed.health - 7.5).abs() < 1e-4);
         assert!((parsed.day_time - 7000.0).abs() < 1e-4);
@@ -5596,7 +5721,67 @@ mod tests {
         assert_eq!(parsed_legacy.day_time, 6000.0);
         assert!(!parsed_legacy.creative);
         assert!(parsed_legacy.drops.is_empty());
+        assert_eq!(parsed_legacy.weather, LocalWeatherSave::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_weather_rolls_and_transitions_rain_and_thunder() {
+        let mut weather = LocalWeatherSave { kind: 0, rain: 0.0, thunder: 0.0, ticks: 100.0, seed: 7 };
+        local_weather_step(&mut weather, 50.0);
+        assert_eq!(weather.kind, 0);
+        assert!((weather.ticks - 50.0).abs() < 1e-9);
+        assert_eq!(weather.rain, 0.0);
+        local_weather_step(&mut weather, 50.0);
+        assert_eq!(weather.kind, 0);
+        assert_eq!(weather.ticks, 0.0);
+        local_weather_step(&mut weather, 1.0);
+        let mut seed = 7u64;
+        let pick = local_weather_random(&mut seed);
+        let duration = local_weather_random(&mut seed);
+        let roll = (pick % 100) as u8;
+        let expected = if roll < 18 { 2 } else if roll < 62 { 1 } else { 0 };
+        assert_eq!(weather.kind, expected);
+        assert_eq!(weather.seed, seed);
+        assert!(weather.ticks >= 3598.0 && weather.ticks <= 60000.0);
+        let _ = duration;
+        let mut rain = LocalWeatherSave { kind: 1, rain: 0.0, thunder: 0.0, ticks: 1000.0, seed: 7 };
+        local_weather_step(&mut rain, 100.0);
+        assert!((rain.rain - 1.0).abs() < 1e-6);
+        assert_eq!(rain.thunder, 0.0);
+        let mut storm = LocalWeatherSave { kind: 2, rain: 0.0, thunder: 0.0, ticks: 1000.0, seed: 7 };
+        local_weather_step(&mut storm, 50.0);
+        assert!((storm.rain - 0.5).abs() < 1e-6);
+        assert!((storm.thunder - 0.5).abs() < 1e-6);
+        let mut cleared = LocalWeatherSave { kind: 0, rain: 1.0, thunder: 0.4, ticks: 1000.0, seed: 7 };
+        local_weather_step(&mut cleared, 45.0);
+        assert!((cleared.rain - 0.55).abs() < 1e-6);
+        assert_eq!(cleared.thunder, 0.0);
+        let mut broken = LocalWeatherSave { kind: 9, rain: f32::NAN, thunder: f32::INFINITY, ticks: f64::NAN, seed: 0 };
+        local_weather_step(&mut broken, f64::NAN);
+        assert!(broken.kind <= 2 && broken.rain.is_finite() && broken.thunder.is_finite() && broken.ticks > 0.0);
+    }
+
+    #[test]
+    fn local_weather_command_sets_state_and_validates() {
+        let mut weather = LocalWeatherSave::default();
+        let msg = parse_local_weather("rain", &mut weather);
+        assert_eq!((weather.kind, weather.rain, weather.thunder), (1, 1.0, 0.0));
+        assert!((weather.ticks - 12000.0).abs() < 1e-9);
+        assert!(msg.contains("下雨") && msg.contains("600"));
+        let msg = parse_local_weather("thunder 30", &mut weather);
+        assert_eq!((weather.kind, weather.rain, weather.thunder), (2, 1.0, 1.0));
+        assert!((weather.ticks - 600.0).abs() < 1e-9);
+        assert!(msg.contains("雷雨") && msg.contains("30"));
+        let msg = parse_local_weather("clear 5", &mut weather);
+        assert_eq!((weather.kind, weather.rain, weather.thunder), (0, 0.0, 0.0));
+        assert!((weather.ticks - 100.0).abs() < 1e-9);
+        assert!(msg.contains("晴朗"));
+        assert!(parse_local_weather("", &mut weather).starts_with("用法"));
+        assert!(parse_local_weather("snow", &mut weather).starts_with("用法"));
+        assert!(parse_local_weather("rain -5", &mut weather).contains("正数"));
+        assert!(parse_local_weather("rain abc", &mut weather).contains("正数"));
+        assert_eq!(weather.kind, 0);
     }
 
     #[test]
