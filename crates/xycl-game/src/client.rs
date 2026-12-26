@@ -1714,6 +1714,11 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
 
     /// Report whether the local player is flying (creative/spectator abilities).
     pub fn send_player_abilities(&mut self, flying: bool) -> Result<()> {
+        // The server does not echo this toggle back: the client predicts its own
+        // flight state locally, exactly like the vanilla local player does.
+        if self.abilities.can_fly {
+            self.abilities.flying = flying;
+        }
         let bytes = crate::serverbound::encode_player_abilities(flying);
         self.send_play_packet(SB_PLAY_PLAYER_ABILITIES, &bytes)
     }
@@ -2350,6 +2355,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         if self.respawn_pending {
             return Ok(());
         }
+        let flying = self.abilities.can_fly && self.abilities.flying;
         let world = &self.world;
         let table = &self.solid_states;
         let solid = |x: i32, y: i32, z: i32| -> bool {
@@ -2364,7 +2370,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
             let state = world.block_state(x, y, z);
             fluids.get(state as usize).copied().unwrap_or(0)
         };
-        self.player.tick_with_fluid(TICK_INTERVAL.as_secs_f64(), &self.input, &solid, &liquid);
+        self.player.tick_with_fluid_and_flight(TICK_INTERVAL.as_secs_f64(), &self.input, &solid, &liquid, flying);
         if self.input != self.last_input {
             let sprint_started = self.input.sprint && !self.last_input.sprint;
             let sprint_stopped = !self.input.sprint && self.last_input.sprint;

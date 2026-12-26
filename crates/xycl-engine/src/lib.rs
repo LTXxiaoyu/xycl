@@ -2444,6 +2444,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_change = Instant::now();
     let anim_start = Instant::now();
     let mut mining_was = false;
+    let mut jump_was_down = false;
+    let mut last_jump_tap: Option<Instant> = None;
         let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
         let mut last_particles_present = false;
     let mut last_outline: Option<[i32; 3]> = None;
@@ -2973,15 +2975,27 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
         }
         client.set_look(yaw, pitch);
         if let Ok(m) = MOVE_INPUT.lock() {
+            let jump = m.2 & 1 != 0;
             client.set_input(PlayerInput {
                 forward: m.0 > 0.2,
                 backward: m.0 < -0.2,
                 right: m.1 > 0.2,
                 left: m.1 < -0.2,
-                jump: m.2 & 1 != 0,
+                jump,
                 sneak: m.2 & 2 != 0,
                 sprint: m.2 & 4 != 0,
             });
+            let jump_pressed = jump && !jump_was_down;
+            jump_was_down = jump;
+            let abilities = client.abilities();
+            if !abilities.can_fly {
+                last_jump_tap = None;
+            } else if jump_pressed {
+                let mut flying = abilities.flying;
+                if local_flight_toggle(&mut flying, &mut last_jump_tap, Instant::now()) {
+                    let _ = client.send_player_abilities(flying);
+                }
+            }
         }
         let (want_mine, want_place) = match ACTION_INPUT.lock() {
             Ok(mut a) => { let p = a.1; a.1 = false; (a.0, p) }
