@@ -5,10 +5,12 @@
 //! redstone lamps, doors, trapdoors and fence gates (open while adjacent to power;
 //! iron doors/trapdoors can only be opened this way), repeaters (1..=4 tick delays
 //! of 2..=8 game ticks, locked while a side diode points at them) and comparators
-//! (compare/subtract modes selected by clicking, two-tick delay). Diode output is
-//! simplified to a boolean 15 signal: container signal strength, held item frames
-//! and comparator block-entity output are not modelled, and diodes do not power
-//! the block they are placed on. Redstone torches are not inverted or burned out,
+//! (compare/subtract modes selected by clicking, two-tick delay). Repeater output
+//! is a boolean 15 signal; comparators read analog container strength from
+//! `World::container_signals` (filled by the engine) or a composter's level and
+//! emit `World::comparator_outputs`. Held item frames and comparator block-entity
+//! output are not modelled, and diodes do not power the block they are placed on.
+//! Redstone torches are not inverted or burned out,
 //! wires only connect horizontally except along a diode's axis; pistons extend
 //! and retract instantly (see `crate::piston`); observers face the direction the
 //! player was looking when placed (detecting side), pulse for two ticks when the
@@ -269,7 +271,15 @@ fn emitted_now(world: &World, table: &BlockStateTable, src: [i32; 3], toward: [i
             return 0;
         }
         let f = facing_vec(table, state);
-        if toward[0] == -f[0] && toward[1] == -f[1] && toward[2] == -f[2] { 15 } else { 0 }
+        if toward[0] == -f[0] && toward[1] == -f[1] && toward[2] == -f[2] {
+            if name == "minecraft:comparator" {
+                world.comparator_outputs.get(&src).copied().unwrap_or(15).clamp(0, 15)
+            } else {
+                15
+            }
+        } else {
+            0
+        }
     } else {
         source_power(table, state)
     }
@@ -279,6 +289,15 @@ fn emitted_now(world: &World, table: &BlockStateTable, src: [i32; 3], toward: [i
 fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u32) -> i32 {
     let f = facing_vec(table, state);
     let src = [pos[0] + f[0], pos[1] + f[1], pos[2] + f[2]];
+    if table.block_name(state) == Some("minecraft:comparator") {
+        let src_state = world.block_state(src[0], src[1], src[2]);
+        if table.block_name(src_state) == Some("minecraft:composter") {
+            return crate::composter::level(table, src_state).unwrap_or(0).min(15) as i32;
+        }
+        if let Some(&signal) = world.container_signals.get(&src) {
+            return signal.clamp(0, 15);
+        }
+    }
     emitted_now(world, table, src, [-f[0], -f[1], -f[2]])
 }
 
@@ -321,6 +340,27 @@ fn diode_delay(table: &BlockStateTable, state: u32) -> u64 {
     } else {
         2
     }
+}
+
+/// Analog output strength a comparator would emit for its current inputs.
+fn comparator_strength(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u32) -> i32 {
+    if table.block_name(state) != Some("minecraft:comparator") {
+        return 0;
+    }
+    let input = input_signal(world, table, pos, state);
+    if input == 0 {
+        return 0;
+    }
+    let side = side_signal(world, table, pos, state, false);
+    let subtract = parse_props(table.variant_key(state)).get("mode").copied() == Some("subtract");
+    let strength = if subtract {
+        (input - side).max(0)
+    } else if input >= side {
+        input
+    } else {
+        0
+    };
+    strength.clamp(0, 15)
 }
 
 pub(crate) fn schedule(world: &mut World, pos: [i32; 3], delay: u64) {
@@ -398,6 +438,7 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
                 if next != state && world.set_block_state(p[0], p[1], p[2], next) {
                     changes.push((p[0], p[1], p[2], next));
                     fired.push(p);
+                    world.comparator_outputs.remove(&p);
                 }
             }
         } else if !on {
@@ -405,10 +446,29 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
                 if next != state && world.set_block_state(p[0], p[1], p[2], next) {
                     changes.push((p[0], p[1], p[2], next));
                     fired.push(p);
+                    if name == "minecraft:comparator" {
+                        let strength = comparator_strength(world, table, p, next);
+                        if strength > 0 {
+                            world.comparator_outputs.insert(p, strength);
+                        } else {
+                            world.comparator_outputs.remove(&p);
+                        }
+                    }
                     if !should {
                         schedule(world, p, diode_delay(table, state));
                     }
                 }
+            }
+        } else if name == "minecraft:comparator" {
+            let strength = comparator_strength(world, table, p, state);
+            let stored = world.comparator_outputs.get(&p).copied().unwrap_or(0);
+            if strength != stored {
+                if strength > 0 {
+                    world.comparator_outputs.insert(p, strength);
+                } else {
+                    world.comparator_outputs.remove(&p);
+                }
+                fired.push(p);
             }
         }
     }
@@ -540,6 +600,12 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
         let should = should_turn_on(world, table, p, state);
         if on != should {
             schedule(world, p, diode_delay(table, state));
+        } else if name == "minecraft:comparator" && on {
+            let strength = comparator_strength(world, table, p, state);
+            let stored = world.comparator_outputs.get(&p).copied().unwrap_or(0);
+            if strength != stored {
+                schedule(world, p, diode_delay(table, state));
+            }
         }
     }
     // Pistons follow adjacent power (any neighbour except the one they face) and

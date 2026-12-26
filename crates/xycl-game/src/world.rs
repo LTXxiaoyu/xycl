@@ -200,6 +200,12 @@ pub struct World {
     pub sapling_mature: HashSet<[i32; 3]>,
     /// Composters that reached level 7 and are due to turn into level 8; drained by the engine.
     pub composter_ready: Vec<[i32; 3]>,
+    /// Analog redstone output of every container the engine currently knows
+    /// about (chests, barrels, hoppers, dispensers, droppers, shulker boxes).
+    /// Refreshed by the single-player loop before redstone updates.
+    pub container_signals: HashMap<[i32; 3], i32>,
+    /// Output strength of powered comparators, keyed by comparator position.
+    pub comparator_outputs: HashMap<[i32; 3], i32>,
 }
 
 impl Default for World {
@@ -217,6 +223,8 @@ impl Default for World {
             fire_fired: Vec::new(),
             sapling_mature: HashSet::new(),
             composter_ready: Vec::new(),
+            container_signals: HashMap::new(),
+            comparator_outputs: HashMap::new(),
         }
     }
 }

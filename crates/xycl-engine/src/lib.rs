@@ -9175,7 +9175,8 @@ fn run_local_loop(
         while local_redstone_tick_accum >= 1.0 {
             local_redstone_tick_accum -= 1.0;
             world.game_time = world.game_time.saturating_add(1);
-            let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[]);
+            let container_seeds = local_sync_container_signals(&mut world, &table, &local_chests);
+            let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &container_seeds);
             let fired = std::mem::take(&mut world.dispenser_fired);
             for pos in fired {
                 if !matches!(table.block_name(world.block_state(pos[0], pos[1], pos[2])), Some("minecraft:dispenser") | Some("minecraft:dropper")) {
@@ -10076,6 +10077,57 @@ fn local_container_size(table: &xycl_render::blockstate::BlockStateTable, state:
 /// 潜影盒能否打开：上方被潜影盒压住时无法开启（26.4 的完整开盖碰撞盒检查在此简化）。
 fn local_shulker_blocked(table: &xycl_render::blockstate::BlockStateTable, above_state: u32) -> bool {
     table.block_name(above_state).map(|n| n.ends_with("shulker_box")).unwrap_or(false)
+}
+
+/// 容器给比较器的模拟信号强度（26.4 Container.getRedstoneSignal 的简化：每格按 64 堆叠上限）：
+/// floor(Σ(count / 64) / 容器格数 × 14) + (有物品 ? 1 : 0)，限制在 0..=15。
+fn local_chest_analog_signal(slots: &[Option<LocalStack>], size: usize) -> i32 {
+    if size == 0 { return 0; }
+    let mut total = 0.0f32;
+    let mut any = false;
+    for slot in slots.iter().take(size) {
+        if let Some(stack) = slot {
+            if stack.count > 0 && !stack.item.is_empty() {
+                total += (stack.count.min(64) as f32) / 64.0;
+                any = true;
+            }
+        }
+    }
+    if !any { return 0; }
+    (((total / size as f32) * 14.0).floor() as i32 + 1).clamp(0, 15)
+}
+
+/// 把本地容器（箱子/木桶/漏斗/发射器/投掷器/潜影盒）的模拟信号同步进
+/// World::container_signals，返回信号发生变化的容器坐标（作为红石刷新种子）。
+fn local_sync_container_signals(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    chests: &std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+) -> Vec<(i32, i32, i32)> {
+    let mut next: std::collections::HashMap<[i32; 3], i32> = std::collections::HashMap::new();
+    for (&pos, slots) in chests {
+        let state = world.block_state(pos[0], pos[1], pos[2]);
+        let Some(size) = local_container_size(table, state) else { continue; };
+        let signal = local_chest_analog_signal(slots, size);
+        if signal > 0 {
+            next.insert(pos, signal);
+        }
+    }
+    let mut changed: Vec<(i32, i32, i32)> = Vec::new();
+    for (&pos, &signal) in &next {
+        if world.container_signals.get(&pos).copied() != Some(signal) {
+            changed.push((pos[0], pos[1], pos[2]));
+        }
+    }
+    for &pos in world.container_signals.keys() {
+        if !next.contains_key(&pos) {
+            changed.push((pos[0], pos[1], pos[2]));
+        }
+    }
+    world.container_signals = next;
+    changed.sort_unstable();
+    changed.dedup();
+    changed
 }
 
 fn local_take_container(
@@ -15796,5 +15848,116 @@ mod tests {
         assert_eq!(ender_save[0].item, "minecraft:diamond");
         assert_eq!(local_ender_chest_drops(true), ("minecraft:ender_chest", 1));
         assert_eq!(local_ender_chest_drops(false), ("minecraft:obsidian", 8));
+    }
+
+    #[test]
+    fn local_chest_analog_signal_matches_vanilla_ratio() {
+        let stack = |count: i32| Some(LocalStack { item: "minecraft:stone".into(), state: 0, count, ..Default::default() });
+        assert_eq!(local_chest_analog_signal(&vec![None; 27], 27), 0);
+        let mut slots = vec![None; 27];
+        slots[0] = stack(1);
+        assert_eq!(local_chest_analog_signal(&slots, 27), 1);
+        assert_eq!(local_chest_analog_signal(&slots[..5], 5), 1);
+        let half: Vec<Option<LocalStack>> = (0..5).map(|i| if i < 5 { stack(32) } else { None }).collect();
+        assert_eq!(local_chest_analog_signal(&half, 5), 8);
+        let full = vec![stack(64); 27];
+        assert_eq!(local_chest_analog_signal(&full, 27), 15);
+        let eighteen: Vec<Option<LocalStack>> = (0..27).map(|i| if i < 18 { stack(64) } else { None }).collect();
+        assert_eq!(local_chest_analog_signal(&eighteen, 27), 10);
+        let nine = vec![stack(64); 9];
+        assert_eq!(local_chest_analog_signal(&nine, 9), 15);
+    }
+
+    #[test]
+    fn local_comparators_read_container_and_composter_analog_signals() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let power_at = |world: &xycl_game::world::World, p: [i32; 3]| -> i32 {
+            prop(world, p, "power").and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        let lit_at = |world: &xycl_game::world::World, p: [i32; 3]| -> bool {
+            prop(world, p, "lit").as_deref() == Some("true")
+        };
+        let tick = |world: &mut xycl_game::world::World, n: usize| {
+            for _ in 0..n {
+                world.game_time += 1;
+                let _ = redstone::update(world, table, &[]);
+            }
+        };
+        // Chest at (1,70,4) feeds a comparator at (2,70,4) facing west, then wire and lamp.
+        world.set_block_state(1, 70, 4, table.find_state("minecraft:chest", &[]).unwrap());
+        world.set_block_state(2, 70, 4, table.find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]).unwrap());
+        world.set_block_state(3, 70, 4, table.find_state("minecraft:redstone_wire", &[]).unwrap());
+        world.set_block_state(4, 70, 4, table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap());
+        let mut chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let stone = |count: i32| Some(LocalStack { item: "minecraft:stone".into(), state: 0, count, ..Default::default() });
+        let mut slots = vec![None; 27];
+        slots[0] = stone(1);
+        chests.insert([1, 70, 4], slots);
+        let seeds = local_sync_container_signals(&mut world, table, &chests);
+        assert_eq!(seeds, vec![(1, 70, 4)]);
+        assert_eq!(world.container_signals.get(&[1, 70, 4]), Some(&1));
+        let _ = redstone::update(&mut world, table, &seeds);
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [2, 70, 4], "powered").as_deref(), Some("true"));
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&1));
+        assert_eq!(power_at(&world, [3, 70, 4]), 1);
+        assert!(lit_at(&world, [4, 70, 4]));
+        // Filling the chest raises the comparator strength without turning it off.
+        chests.get_mut(&[1, 70, 4]).unwrap().iter_mut().for_each(|slot| *slot = stone(64));
+        let seeds = local_sync_container_signals(&mut world, table, &chests);
+        assert_eq!(seeds, vec![(1, 70, 4)]);
+        let _ = redstone::update(&mut world, table, &seeds);
+        tick(&mut world, 1);
+        assert_eq!(power_at(&world, [3, 70, 4]), 1);
+        tick(&mut world, 1);
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&15));
+        assert_eq!(power_at(&world, [3, 70, 4]), 15);
+        // A side lever equal to the input keeps compare on at 15, subtract turns it off.
+        let lever = table.state_with(table.find_state("minecraft:lever", &[]).unwrap(), &[("powered", "false")]).unwrap();
+        world.set_block_state(2, 70, 3, lever);
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 3]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 3)]);
+        tick(&mut world, 2);
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&15));
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 4]), Some(redstone::Click::Comparator { subtract: true }));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 4)]);
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [2, 70, 4], "powered").as_deref(), Some("false"));
+        assert_eq!(power_at(&world, [3, 70, 4]), 0);
+        assert!(!lit_at(&world, [4, 70, 4]));
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 3]), Some(redstone::Click::Lever { powered: false }));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 3)]);
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [2, 70, 4], "powered").as_deref(), Some("true"));
+        assert_eq!(power_at(&world, [3, 70, 4]), 15);
+        // Emptying the chest lowers the comparator to 0 and switches the lamp off.
+        chests.remove(&[1, 70, 4]);
+        let seeds = local_sync_container_signals(&mut world, table, &chests);
+        assert_eq!(seeds, vec![(1, 70, 4)]);
+        assert!(world.container_signals.is_empty());
+        let _ = redstone::update(&mut world, table, &seeds);
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [2, 70, 4], "powered").as_deref(), Some("false"));
+        assert_eq!(power_at(&world, [3, 70, 4]), 0);
+        // A composter feeds its level (0..=8) directly to a comparator.
+        world.set_block_state(1, 74, 4, table.find_state("minecraft:composter", &[("level", "7")]).unwrap());
+        world.set_block_state(2, 74, 4, table.find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]).unwrap());
+        world.set_block_state(3, 74, 4, table.find_state("minecraft:redstone_wire", &[]).unwrap());
+        world.set_block_state(4, 74, 4, table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap());
+        let _ = redstone::update(&mut world, table, &[(1, 74, 4)]);
+        tick(&mut world, 2);
+        assert_eq!(world.comparator_outputs.get(&[2, 74, 4]), Some(&7));
+        assert_eq!(power_at(&world, [3, 74, 4]), 7);
+        assert!(lit_at(&world, [4, 74, 4]));
+        world.set_block_state(1, 74, 4, table.find_state("minecraft:composter", &[("level", "8")]).unwrap());
+        let _ = redstone::update(&mut world, table, &[(1, 74, 4)]);
+        tick(&mut world, 2);
+        assert_eq!(world.comparator_outputs.get(&[2, 74, 4]), Some(&8));
+        assert_eq!(power_at(&world, [3, 74, 4]), 8);
     }
 }
