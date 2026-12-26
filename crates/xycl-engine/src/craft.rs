@@ -818,6 +818,8 @@ pub fn food_nutrition(item: &str) -> Option<i32> {
         "minecraft:melon_slice" => 2,
         "minecraft:mushroom_stew" => 6,
         "minecraft:mutton" => 2,
+        "minecraft:glow_berries" => 2,
+        "minecraft:poisonous_potato" => 2,
         "minecraft:porkchop" => 3,
         "minecraft:potato" => 1,
         "minecraft:pufferfish" => 1,

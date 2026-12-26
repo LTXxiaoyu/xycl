@@ -50,6 +50,7 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, assign) float expProgress;
 @property (nonatomic, assign) NSInteger expLevel;
 @property (nonatomic, assign) float airSupply;
+@property (nonatomic, assign) float absorption;
 @property (nonatomic, assign) BOOL burning;
 @property (nonatomic, assign) NSInteger heldSlot;
 @property (nonatomic, copy) NSArray<NSString *> *chatLines;
@@ -757,6 +758,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if ([v isKindOfClass:[NSNumber class]]) self.hud.expLevel = [v integerValue];
     v = status[@"airSupply"];
     if ([v isKindOfClass:[NSNumber class]]) self.hud.airSupply = [v floatValue];
+    v = status[@"absorption"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.absorption = [v floatValue];
     v = status[@"burning"];
     if ([v isKindOfClass:[NSNumber class]]) self.hud.burning = [v boolValue];
     v = status[@"heldSlot"];
@@ -2539,6 +2542,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @synthesize expProgress = _expProgress;
 @synthesize expLevel = _expLevel;
 @synthesize airSupply = _airSupply;
+@synthesize absorption = _absorption;
 @synthesize burning = _burning;
 @synthesize heldSlot = _heldSlot;
 @synthesize chatLines = _chatLines;
@@ -2599,6 +2603,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         _expProgress = 0.0f;
         _expLevel = 0;
         _airSupply = 300.0f;
+    _absorption = 0.0f;
         _burning = NO;
         _heldSlot = 0;
         _chatLines = @[];
@@ -2668,6 +2673,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 - (void)setExpProgress:(float)expProgress { _expProgress = expProgress; [self setNeedsDisplay]; }
 - (void)setExpLevel:(NSInteger)expLevel { _expLevel = expLevel; [self setNeedsDisplay]; }
 - (void)setAirSupply:(float)airSupply { if (_airSupply == airSupply) return; _airSupply = airSupply; [self setNeedsDisplay]; }
+- (void)setAbsorption:(float)absorption { if (_absorption == absorption) return; _absorption = absorption; [self setNeedsDisplay]; }
 - (void)setBurning:(BOOL)burning { if (_burning == burning) return; _burning = burning; [self setNeedsDisplay]; }
 - (void)setHeldSlot:(NSInteger)heldSlot { _heldSlot = heldSlot; [self setNeedsDisplay]; }
 - (void)setChatLines:(NSArray<NSString *> *)chatLines { _chatLines = [chatLines copy] ?: @[]; [self setNeedsDisplay]; }
@@ -2944,6 +2950,19 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
         if (i < hearts) {
             [[UIColor colorWithRed:0.9 green:0.15 blue:0.15 alpha:0.95] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
+        }
+    }
+
+    // 吸收护盾（金苹果等）：在生命值上方画黄色心形条。
+    if (self.absorption > 0.5f) {
+        NSInteger shieldHearts = (NSInteger)ceilf(self.absorption / 2.0f);
+        if (shieldHearts < 0) shieldHearts = 0;
+        if (shieldHearts > 10) shieldHearts = 10;
+        CGFloat shieldY = hpY - icon - 5.0;
+        for (int i = 0; i < shieldHearts; i++) {
+            CGRect r = CGRectMake(barX + i * (icon + 2.0), shieldY, icon, icon * 0.7);
+            [[UIColor colorWithRed:0.95 green:0.82 blue:0.2 alpha:0.95] setFill];
             [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
         }
     }
