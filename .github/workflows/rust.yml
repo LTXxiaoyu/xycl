@@ -1,0 +1,24 @@
+name: rust-tests
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-tests
+      - name: Run workspace library tests
+        run: cargo test --workspace --lib
+      - name: Check game examples
+        run: cargo check -p xycl-game --examples
