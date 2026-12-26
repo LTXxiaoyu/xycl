@@ -102,6 +102,21 @@ pub struct ImbueRecipe {
     pub count: i32,
 }
 
+/// 配方书条目：只暴露放置到合成网格所需的形状与原料。
+#[derive(Clone, Debug)]
+pub struct BookRecipe {
+    pub id: i32,
+    /// `shaped` 或 `shapeless`。
+    pub kind: &'static str,
+    /// 有序配方的宽高；无序配方为 0。
+    pub width: i32,
+    pub height: i32,
+    pub result: String,
+    pub count: i32,
+    /// 有序配方按 `width * height` 行优先；无序配方为原料列表（逐个占用格子）。
+    pub cells: Vec<Option<Ingredient>>,
+}
+
 /// 已加载的合成/熔炼配方集合。
 #[derive(Default)]
 pub struct Recipes {
@@ -125,6 +140,41 @@ impl Recipes {
     pub fn transmute_count(&self) -> usize { self.transmute.len() }
     pub fn dye_count(&self) -> usize { self.dye.len() }
     pub fn imbue_count(&self) -> usize { self.imbue.len() }
+
+    /// 判断一个原料是否匹配物品（含标签与候选数组）。
+    pub fn ingredient_matches(&self, ingredient: &Ingredient, item: &str) -> bool {
+        ingredient.matches(item, &self.tags)
+    }
+
+    /// 列出能在 `grid_size x grid_size` 网格中摆放的合成配方（按加载顺序，id 即下标）。
+    pub fn book_recipes(&self, grid_size: usize) -> Vec<BookRecipe> {
+        let mut out = Vec::new();
+        for r in &self.shaped {
+            if r.width == 0 || r.height == 0 || r.width > grid_size || r.height > grid_size { continue; }
+            out.push(BookRecipe {
+                id: out.len() as i32,
+                kind: "shaped",
+                width: r.width as i32,
+                height: r.height as i32,
+                result: r.result.clone(),
+                count: r.count,
+                cells: r.pattern.iter().flat_map(|row| row.iter().cloned()).collect(),
+            });
+        }
+        for r in &self.shapeless {
+            if r.ingredients.is_empty() || r.ingredients.len() > grid_size * grid_size { continue; }
+            out.push(BookRecipe {
+                id: out.len() as i32,
+                kind: "shapeless",
+                width: 0,
+                height: 0,
+                result: r.result.clone(),
+                count: r.count,
+                cells: r.ingredients.iter().cloned().map(Some).collect(),
+            });
+        }
+        out
+    }
 
     /// 按输入物品寻找第一条匹配的熔炼配方。
     pub fn smelt(&self, item: &str) -> Option<&SmeltingRecipe> {
@@ -956,6 +1006,18 @@ mod tests {
         let arrows = grid(3, &[Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:lingering_potion"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow")]);
         assert_eq!(r.match_grid(&arrows, 3, 3), Some(("minecraft:tipped_arrow".to_string(), 8)));
         assert!(r.smelt("minecraft:diamond").is_none());
+        // 配方书条目：2x2 列表只含适配 2x2 的有序配方与最多 4 原料的无序配方；3x3 列表更长。
+        let book2 = r.book_recipes(2);
+        let book3 = r.book_recipes(3);
+        assert!(book2.len() > 300, "book2={}", book2.len());
+        assert!(book3.len() > book2.len(), "book3={} book2={}", book3.len(), book2.len());
+        assert!(book2.iter().all(|b| b.kind == "shapeless" || (b.width <= 2 && b.height <= 2)));
+        assert!(book2.iter().all(|b| !b.cells.is_empty()));
+        assert!(book2.iter().enumerate().all(|(i, b)| b.id == i as i32));
+        assert!(book2.iter().any(|b| b.result == "minecraft:oak_planks" && b.cells.len() == 1));
+        assert!(book3.iter().any(|b| b.result == "minecraft:crafting_table" && b.width == 2 && b.height == 2));
+        assert!(book3.iter().any(|b| b.result == "minecraft:iron_pickaxe" && b.width == 3 && b.height == 3));
+        assert!(!book2.iter().any(|b| b.result == "minecraft:iron_pickaxe"));
         assert_eq!(cooking_fuel_ticks("minecraft:coal"), 1600);
         assert_eq!(cooking_fuel_ticks("minecraft:coal_block"), 16000);
         assert_eq!(cooking_fuel_ticks("minecraft:oak_planks"), 300);

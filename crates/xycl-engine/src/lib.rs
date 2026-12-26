@@ -484,6 +484,81 @@ impl LocalInventory {
         self.recompute_craft(recipes, state_of);
     }
 
+    /// 将配方书条目放入当前打开的合成网格（2x2 合成格或已打开的 3x3 工作台）。
+    /// 需要网格为空且背包原料充足，否则不修改任何状态。
+    fn place_book_recipe(&mut self, book: &[craft::BookRecipe], id: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) -> bool {
+        let Some(recipe) = book.get(id as usize).filter(|r| r.id == id) else { return false; };
+        let table_open = self.table.is_some();
+        let grid_size = if table_open { 3 } else { 2 };
+        // 2x2 合成格只在没有打开其他容器时可用。
+        if !table_open && (self.furnace.is_some() || self.chest.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some()) {
+            return false;
+        }
+        let placements: Vec<(usize, &craft::Ingredient)> = match recipe.kind {
+            "shaped" => {
+                let (w, h) = (recipe.width, recipe.height);
+                if w <= 0 || h <= 0 || w as usize > grid_size || h as usize > grid_size { return false; }
+                if recipe.cells.len() != (w * h) as usize { return false; }
+                let mut out = Vec::new();
+                for row in 0..h as usize {
+                    for col in 0..w as usize {
+                        if let Some(ingredient) = &recipe.cells[row * w as usize + col] {
+                            out.push((row * grid_size + col, ingredient));
+                        }
+                    }
+                }
+                out
+            }
+            "shapeless" => {
+                if recipe.cells.is_empty() || recipe.cells.len() > grid_size * grid_size { return false; }
+                let mut out = Vec::new();
+                for (i, cell) in recipe.cells.iter().enumerate() {
+                    let Some(ingredient) = cell else { return false; };
+                    out.push((i, ingredient));
+                }
+                out
+            }
+            _ => return false,
+        };
+        if table_open {
+            let Some(table) = self.table.as_ref() else { return false; };
+            if table.len() < 10 || table[1..=9].iter().any(|c| c.is_some()) { return false; }
+        } else if (1..=4).any(|i| self.slots.get(i).map_or(true, |c| c.is_some())) {
+            return false;
+        }
+        let mut sources: Vec<(usize, String, u32, i32)> = (9..=44)
+            .filter_map(|i| self.slots.get(i).and_then(|c| c.as_ref()).map(|s| (i, s.item.clone(), s.state, s.count)))
+            .collect();
+        let mut chosen: Vec<(usize, String, u32, usize)> = Vec::new();
+        for (target, ingredient) in placements {
+            let Some(src) = sources.iter_mut().find(|(_, item, _, count)| *count > 0 && recipes.ingredient_matches(ingredient, item)) else { return false; };
+            src.3 -= 1;
+            chosen.push((src.0, src.1.clone(), src.2, target));
+        }
+        for (slot, _, _, _) in &chosen {
+            if let Some(cell) = self.slots.get_mut(*slot) {
+                if let Some(s) = cell {
+                    s.count -= 1;
+                    if s.count <= 0 { *cell = None; }
+                }
+            }
+        }
+        if table_open {
+            if let Some(table) = self.table.as_mut() {
+                for (_, item, state, target) in chosen {
+                    table[target + 1] = Some(LocalStack { item, state, count: 1 });
+                }
+            }
+            self.recompute_table(recipes, state_of);
+        } else {
+            for (_, item, state, target) in chosen {
+                self.slots[target + 1] = Some(LocalStack { item, state, count: 1 });
+            }
+            self.recompute_craft(recipes, state_of);
+        }
+        true
+    }
+
     fn table_open(&self) -> bool { self.table.is_some() }
 
     /// 打开 3x3 合成台（先退回 2x2 合成格里的物品）。
@@ -1493,6 +1568,46 @@ fn recipe_slot_item(display: &xycl_game::recipe::SlotDisplay) -> Option<(i32, i3
 
 fn friendly_item_name(id: &str) -> String {
     id.strip_prefix("minecraft:").unwrap_or(id).replace('_', " ")
+}
+
+/// 单机配方书“仅可合成”过滤：背包 9..=44 的物品数量能否满足配方全部原料。
+fn local_recipe_craftable(recipes: &craft::Recipes, recipe: &craft::BookRecipe, items: &[(String, i32)]) -> bool {
+    let mut counts = items.to_vec();
+    for cell in &recipe.cells {
+        let Some(ingredient) = cell else { continue; };
+        let Some(found) = counts.iter_mut().find(|(item, count)| *count > 0 && recipes.ingredient_matches(ingredient, item)) else {
+            return false;
+        };
+        found.1 -= 1;
+    }
+    true
+}
+
+/// 序列化单机配方书条目（与在线配方书 JSON 结构一致，id 即条目下标）。
+fn local_recipe_list_json(book: &[craft::BookRecipe], recipes: &craft::Recipes, filtering: bool, inventory: &LocalInventory) -> String {
+    let items: Vec<(String, i32)> = (9..=44)
+        .filter_map(|i| inventory.slots.get(i).and_then(|c| c.as_ref()).map(|s| (s.item.clone(), s.count)))
+        .collect();
+    let mut entries: Vec<serde_json::Value> = book
+        .iter()
+        .filter(|r| !filtering || local_recipe_craftable(recipes, r, &items))
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "flags": 0,
+                "category": 0,
+                "group": serde_json::Value::Null,
+                "kind": r.kind,
+                "result": { "id": r.result, "name": friendly_item_name(&r.result), "count": r.count },
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        let left = (a["result"]["name"].as_str().unwrap_or(""), a["id"].as_i64().unwrap_or(0));
+        let right = (b["result"]["name"].as_str().unwrap_or(""), b["id"].as_i64().unwrap_or(0));
+        left.cmp(&right)
+    });
+    serde_json::json!({ "revision": 0, "total": entries.len(), "recipes": entries }).to_string()
 }
 
 /// Serialize unlocked recipe book entries for the host UI (sorted by result name then id).
@@ -3465,6 +3580,13 @@ fn run_local_loop(
         }
     };
     let item_state = |item: &str| table.find_state(item, &[]).unwrap_or(0);
+    // 单机配方书：2x2 合成格或已打开的 3x3 工作台决定可摆放的配方列表。
+    let mut local_recipe_filtering = false;
+    let mut local_recipe_open = false;
+    let mut local_book_grid = 2usize;
+    let mut local_book = recipes.book_recipes(local_book_grid);
+    let mut local_recipe_revision = 0u64;
+    let mut last_local_recipe_key: Option<(usize, bool, u64)> = None;
     let mut local_held = 0i32;
     let saves_root = std::path::Path::new(game_dir).join("saves");
     let java_save = match world_name {
@@ -3584,6 +3706,11 @@ fn run_local_loop(
         let frame_start = Instant::now();
         let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
         last_frame = frame_start;
+        let grid_size = if inventory.table_open() { 3 } else { 2 };
+        if grid_size != local_book_grid {
+            local_book_grid = grid_size;
+            local_book = recipes.book_recipes(grid_size);
+        }
         day_time += dt * 20.0;
         {
             let time_of_day = day_time.rem_euclid(24000.0) as i32;
@@ -3634,6 +3761,24 @@ fn run_local_loop(
                     inventory.click_smithing(slot, mode, &recipes, &item_state);
                 } else {
                     inventory.click_craft(slot, mode, &recipes, &item_state);
+                }
+            }
+        }
+        if let Ok(mut queue) = RECIPE_QUEUE.lock() {
+            let actions: Vec<RecipeAction> = queue.drain(..).collect();
+            for action in actions {
+                match action {
+                    RecipeAction::Place { id, .. } => {
+                        if !inventory.place_book_recipe(&local_book, id, &recipes, &item_state) {
+                            log_line(&format!("local recipe place failed: id={id}"));
+                        }
+                    }
+                    RecipeAction::Settings { book_type, open, filtering } => {
+                        if book_type == 0 {
+                            local_recipe_open = open;
+                            local_recipe_filtering = filtering;
+                        }
+                    }
                 }
             }
         }
@@ -3693,6 +3838,33 @@ fn run_local_loop(
         {
             let json = local_stonecutter_json(&inventory);
             if let Ok(mut cache) = STONECUTTER_CACHE.lock() { *cache = json; }
+        }
+        {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            if local_recipe_filtering {
+                for i in 9..=44 {
+                    if let Some(s) = inventory.slots.get(i).and_then(|c| c.as_ref()) {
+                        s.item.hash(&mut hasher);
+                        s.count.hash(&mut hasher);
+                    }
+                }
+            }
+            let inv_key = hasher.finish();
+            let key = (local_book_grid, local_recipe_filtering, inv_key);
+            if last_local_recipe_key != Some(key) {
+                last_local_recipe_key = Some(key);
+                let json = local_recipe_list_json(&local_book, &recipes, local_recipe_filtering, &inventory);
+                if let Ok(mut cache) = RECIPE_CACHE.lock() { *cache = json; }
+                local_recipe_revision = local_recipe_revision.wrapping_add(1);
+            }
+            status_with(|s| {
+                let rb = (local_recipe_open, local_recipe_filtering);
+                if s.recipe_book[0] != rb { s.recipe_book[0] = rb; }
+                if s.recipe_count != local_book.len() { s.recipe_count = local_book.len(); }
+                if s.recipe_revision != 0 { s.recipe_revision = 0; }
+                if s.recipe_list_revision != local_recipe_revision { s.recipe_list_revision = local_recipe_revision; }
+            });
         }
         pending_dirty.extend(world.take_dirty());
         pending_dirty.retain(|k| world.chunks.contains_key(k));
@@ -5188,6 +5360,102 @@ mod tests {
         inv.slots[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
         inv.recompute_craft(&recipes, &state_of);
         assert!(inv.slots[0].is_none());
+    }
+
+    #[test]
+    fn local_recipe_book_lists_and_places_craftable_recipes() {
+        let recipes = craft::Recipes::from_json(&[
+            ("planks".to_string(), r###"{"type":"minecraft:crafting_shaped","key":{"#":"minecraft:oak_log"},"pattern":["#"],"result":{"count":4,"id":"minecraft:oak_planks"}}"###.to_string()),
+            ("sticks".to_string(), r###"{"type":"minecraft:crafting_shaped","key":{"#":"minecraft:oak_planks"},"pattern":["#","#"],"result":{"count":4,"id":"minecraft:stick"}}"###.to_string()),
+            ("table".to_string(), r###"{"type":"minecraft:crafting_shaped","key":{"#":"minecraft:oak_planks"},"pattern":["##","##"],"result":{"count":1,"id":"minecraft:crafting_table"}}"###.to_string()),
+            ("torch".to_string(), r###"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:coal","minecraft:stick"],"result":{"count":4,"id":"minecraft:torch"}}"###.to_string()),
+            ("wide".to_string(), r####"{"type":"minecraft:crafting_shaped","key":{"#":"minecraft:oak_planks"},"pattern":["###","###","###"],"result":{"count":1,"id":"minecraft:iron_ingot"}}"####.to_string()),
+        ], &[]);
+        let state_of = |item: &str| match item {
+            "minecraft:oak_planks" => 7,
+            "minecraft:stick" => 8,
+            "minecraft:crafting_table" => 9,
+            "minecraft:torch" => 10,
+            _ => 0,
+        };
+        let book = recipes.book_recipes(2);
+        assert_eq!(book.len(), 4);
+        assert!(book.iter().all(|r| r.kind == "shapeless" || (r.width <= 2 && r.height <= 2)));
+        assert!(book.iter().all(|r| r.result != "minecraft:iron_ingot"));
+        let planks_id = book.iter().find(|r| r.result == "minecraft:oak_planks").unwrap().id;
+        let torch_id = book.iter().find(|r| r.result == "minecraft:torch").unwrap().id;
+        // 仅可合成过滤：日志能合成木板，但没有木板所以木棍不可合成，没有煤炭所以火把不可合成。
+        let mut inv = LocalInventory::new(&[("minecraft:oak_log".to_string(), 6)]);
+        let json = local_recipe_list_json(&book, &recipes, true, &inv);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let names: Vec<&str> = parsed["recipes"].as_array().unwrap().iter().map(|r| r["result"]["id"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["minecraft:oak_planks"]);
+        let json_all = local_recipe_list_json(&book, &recipes, false, &inv);
+        let parsed_all: serde_json::Value = serde_json::from_str(&json_all).unwrap();
+        assert_eq!(parsed_all["total"], 4);
+        // 放入配方：一个原木变成 2x2 合成格里的原木，结果槽是 4 块木板；未消耗背包时再放失败。
+        assert!(inv.place_book_recipe(&book, planks_id, &recipes, &state_of));
+        assert_eq!(inv.slots[1].as_ref().map(|s| (s.item.as_str(), s.count as usize)), Some(("minecraft:oak_log", 1)));
+        assert_eq!(inv.slots[0].as_ref().map(|s| (s.item.as_str(), s.state, s.count)), Some(("minecraft:oak_planks", 7, 4)));
+        assert!(!inv.place_book_recipe(&book, torch_id, &recipes, &state_of));
+        // 无序配方：煤炭 + 木棍放入两个格子得到 4 支火把。
+        let mut inv = LocalInventory::new(&[("minecraft:coal".to_string(), 0), ("minecraft:stick".to_string(), 8)]);
+        assert!(inv.place_book_recipe(&book, torch_id, &recipes, &state_of));
+        assert!(inv.slots[1].is_some() && inv.slots[2].is_some() && inv.slots[3].is_none() && inv.slots[4].is_none());
+        assert_eq!(inv.slots[0].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:torch", 4)));
+        assert_eq!(inv.slots[36].as_ref().map(|s| s.count), Some(63));
+        assert_eq!(inv.slots[37].as_ref().map(|s| s.count), Some(63));
+        // 3x3 工作台：book_recipes(3) 包含 3x3 配方并放到正确格子。
+        let book3 = recipes.book_recipes(3);
+        assert_eq!(book3.len(), 5);
+        let table3 = book3.iter().find(|r| r.result == "minecraft:crafting_table").unwrap().id;
+        let mut inv = LocalInventory::new(&[("minecraft:oak_planks".to_string(), 7)]);
+        inv.slots[36].as_mut().unwrap().count = 3;
+        assert!(!inv.place_book_recipe(&book3, table3, &recipes, &state_of));
+        inv.slots[36].as_mut().unwrap().count = 4;
+        inv.open_table(&recipes, &state_of);
+        assert!(inv.place_book_recipe(&book3, table3, &recipes, &state_of));
+        let table = inv.table.as_ref().unwrap();
+        assert!(table[1].is_some() && table[2].is_some() && table[4].is_some() && table[5].is_some());
+        assert!(table[3].is_none() && table[6].is_none() && table[7].is_none());
+        assert_eq!(table[0].as_ref().map(|s| (s.item.as_str(), s.state)), Some(("minecraft:crafting_table", 9)));
+        assert!(inv.slots[36].is_none());
+    }
+
+    #[test]
+    fn real_jar_recipe_book_places_common_recipes() {
+        let path = std::path::Path::new("D:/启动器工作区/minecraft-26.4/client.jar");
+        if !path.is_file() { return; }
+        let recipes = craft::load_from_jar(path).expect("load jar");
+        let state_of = |_item: &str| 0u32;
+        let book = recipes.book_recipes(2);
+        let planks = book.iter().find(|r| r.result == "minecraft:oak_planks").expect("planks recipe").id;
+        let torch = book.iter().find(|r| r.result == "minecraft:torch").expect("torch recipe").id;
+        let mut inv = LocalInventory::new(&[("minecraft:oak_log".to_string(), 0)]);
+        // 只有原木时“仅可合成”只列出木板类配方。
+        let filtered: serde_json::Value = serde_json::from_str(&local_recipe_list_json(&book, &recipes, true, &inv)).unwrap();
+        let names: Vec<&str> = filtered["recipes"].as_array().unwrap().iter().map(|r| r["result"]["id"].as_str().unwrap()).collect();
+        assert!(names.contains(&"minecraft:oak_planks"), "names={names:?}");
+        assert!(!names.contains(&"minecraft:stick"));
+        assert!(!names.contains(&"minecraft:torch"));
+        // 从配方书放入木板配方：合成格 1 为原木，结果槽 0 为 4 块木板。
+        assert!(inv.place_book_recipe(&book, planks, &recipes, &state_of));
+        assert_eq!(inv.slots[0].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:oak_planks", 4)));
+        assert_eq!(inv.slots[1].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:oak_log", 1)));
+        assert!(!inv.place_book_recipe(&book, torch, &recipes, &state_of));
+        // 3x3 工作台配方也能从配方书放入。
+        let book3 = recipes.book_recipes(3);
+        let pickaxe = book3.iter().find(|r| r.result == "minecraft:iron_pickaxe").expect("pickaxe recipe").id;
+        let mut inv = LocalInventory::new(&[
+            ("minecraft:iron_ingot".to_string(), 0),
+            ("minecraft:stick".to_string(), 0),
+        ]);
+        inv.open_table(&recipes, &state_of);
+        assert!(inv.place_book_recipe(&book3, pickaxe, &recipes, &state_of));
+        let table = inv.table.as_ref().unwrap();
+        assert!(table[1].is_some() && table[2].is_some() && table[3].is_some() && table[5].is_some() && table[8].is_some());
+        assert!(table[4].is_none() && table[6].is_none() && table[7].is_none() && table[9].is_none());
+        assert_eq!(table[0].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:iron_pickaxe", 1)));
     }
 
     #[test]
