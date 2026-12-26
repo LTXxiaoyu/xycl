@@ -2858,6 +2858,141 @@ fn local_block_drop(block: &str) -> Option<&'static str> {
     }
 }
 
+/// 单机近似方块硬度（26.4 常见方块，按原版数值取整）；空气/液体/基岩等不可破坏方块返回无穷。
+fn local_block_hardness(block: &str) -> f32 {
+    let s = block.strip_prefix("minecraft:").unwrap_or(block);
+    if s.is_empty()
+        || matches!(
+            s,
+            "air" | "cave_air" | "void_air" | "water" | "lava" | "bubble_column" | "fire" | "soul_fire"
+                | "bedrock" | "barrier" | "light" | "command_block" | "chain_command_block"
+                | "repeating_command_block" | "structure_block" | "jigsaw" | "end_portal_frame"
+                | "end_portal" | "end_gateway"
+        )
+    {
+        return f32::INFINITY;
+    }
+    if matches!(s, "obsidian" | "crying_obsidian" | "respawn_anchor") { return 50.0; }
+    if s == "ancient_debris" { return 30.0; }
+    if s == "ender_chest" { return 22.5; }
+    if matches!(s, "anvil" | "chipped_anvil" | "damaged_anvil") { return 5.0; }
+    if s == "deepslate" || s == "reinforced_deepslate" { return 3.0; }
+    if s.contains("ore") { return if s.starts_with("deepslate_") { 4.5 } else { 3.0 }; }
+    if matches!(
+        s,
+        "stone" | "cobblestone" | "mossy_cobblestone" | "granite" | "diorite" | "andesite" | "tuff"
+            | "calcite" | "dripstone_block" | "pointed_dripstone" | "basalt" | "smooth_basalt"
+            | "polished_basalt" | "blackstone" | "gilded_blackstone" | "polished_blackstone"
+    ) {
+        return if s == "stone" { 1.5 } else { 2.0 };
+    }
+    if matches!(
+        s,
+        "iron_block" | "gold_block" | "diamond_block" | "emerald_block" | "lapis_block"
+            | "redstone_block" | "copper_block" | "netherite_block" | "coal_block"
+            | "raw_iron_block" | "raw_gold_block" | "raw_copper_block"
+    ) {
+        return 5.0;
+    }
+    if s.contains("furnace") || s.contains("smoker") { return 3.5; }
+    if s.contains("sandstone") { return 0.8; }
+    if s.contains("terracotta") { return 1.25; }
+    if s == "crafting_table" { return 2.25; }
+    if matches!(s, "chest" | "trapped_chest" | "barrel") { return 2.5; }
+    if s.ends_with("_log") || s.ends_with("_wood") || s.contains("planks") || s.contains("fence")
+        || s.contains("stairs") || s.contains("slab") || s.contains("door") || s.contains("trapdoor")
+        || s.contains("_sign") || s.contains("bookshelf")
+    {
+        return 2.0;
+    }
+    if s.contains("leaves") { return 0.2; }
+    if s.contains("glass") || s.contains("ice") { return 0.3; }
+    if s.contains("netherrack") { return 0.4; }
+    if s.contains("wool") || s.contains("carpet") { return 0.8; }
+    if s.contains("dirt") || s.contains("grass") || s.contains("sand") || s.contains("gravel")
+        || s.contains("clay") || s.contains("farmland") || s.contains("snow") || s.contains("podzol")
+        || s.contains("mycelium")
+    {
+        return 0.5;
+    }
+    1.0
+}
+
+/// 工具类别（pickaxe/axe/shovel/空）与基础挖掘速度（金 12、下界合金 9、钻石 8、铁 6、石/铜 4、木 2）。
+fn local_tool_kind(item: &str) -> (&'static str, f32) {
+    let s = item.strip_prefix("minecraft:").unwrap_or(item);
+    let kind = if s.ends_with("_pickaxe") {
+        "pickaxe"
+    } else if s.ends_with("_axe") {
+        "axe"
+    } else if s.ends_with("_shovel") {
+        "shovel"
+    } else {
+        return ("", 1.0);
+    };
+    let speed = if s.starts_with("golden_") {
+        12.0
+    } else if s.starts_with("netherite_") {
+        9.0
+    } else if s.starts_with("diamond_") {
+        8.0
+    } else if s.starts_with("iron_") {
+        6.0
+    } else if s.starts_with("stone_") || s.starts_with("copper_") {
+        5.0
+    } else {
+        2.0
+    };
+    (kind, speed)
+}
+
+/// 方块偏好的工具类别；pickaxe 类方块没有镐时挖掘更慢且不掉落。
+fn local_block_tool(block: &str) -> &'static str {
+    let s = block.strip_prefix("minecraft:").unwrap_or(block);
+    if s.contains("ore") || s.contains("stone") || s.contains("deepslate") || s.contains("granite")
+        || s.contains("diorite") || s.contains("andesite") || s.contains("basalt") || s.contains("blackstone")
+        || s.contains("brick") || s.contains("terracotta") || s.contains("furnace") || s.contains("anvil")
+        || s.contains("obsidian") || s.contains("netherrack") || s.contains("quartz") || s.contains("prismarine")
+        || s.contains("purpur") || s.contains("concrete")
+        || (s.contains("_block") && (s.contains("iron") || s.contains("gold") || s.contains("diamond")
+            || s.contains("emerald") || s.contains("lapis") || s.contains("redstone") || s.contains("copper")
+            || s.contains("netherite") || s.contains("coal") || s.contains("raw_")))
+    {
+        "pickaxe"
+    } else if s.ends_with("_log") || s.ends_with("_wood") || s.contains("planks") || s.contains("fence")
+        || s.contains("stairs") || s.contains("slab") || s.contains("door") || s.contains("trapdoor")
+        || s.contains("_sign") || s.contains("bookshelf") || s.contains("crafting_table") || s.contains("chest")
+        || s.contains("barrel")
+    {
+        "axe"
+    } else if s.contains("dirt") || s.contains("grass") || s.contains("sand") || s.contains("gravel")
+        || s.contains("clay") || s.contains("farmland") || s.contains("snow") || s.contains("podzol")
+        || s.contains("soul_soil")
+    {
+        "shovel"
+    } else {
+        ""
+    }
+}
+
+/// 单机破坏一个方块所需秒数（原版公式：硬度 × (可掉落 1.5 / 不可掉落 5) / 工具速度）。
+fn local_mining_seconds(block: &str, held: Option<&str>) -> f32 {
+    let hardness = local_block_hardness(block);
+    if !hardness.is_finite() { return f32::INFINITY; }
+    let (kind, speed) = held.map(local_tool_kind).unwrap_or(("", 1.0));
+    let material = local_block_tool(block);
+    let correct = !material.is_empty() && kind == material;
+    let harvest = material != "pickaxe" || correct;
+    let effective = if correct { speed } else { 1.0 };
+    hardness * if harvest { 1.5 } else { 5.0 } / effective
+}
+
+/// 没有对应镐时石质/金属类方块不会掉落物品。
+fn local_block_can_harvest(block: &str, held: Option<&str>) -> bool {
+    if local_block_tool(block) != "pickaxe" { return true; }
+    held.map(|h| local_tool_kind(h).0 == "pickaxe").unwrap_or(false)
+}
+
 /// 单机简化重力方块（沙子、红沙、沙砾、可疑的沙/沙砾）：方块被破坏后让上方整列下落。
 /// 返回移动的方块数量；每次移动都写入存档修改列表。
 fn settle_falling_blocks(
@@ -3183,6 +3318,7 @@ fn run_local_loop(
     let mut geom_cache = std::collections::HashMap::new();
     let mut pending_dirty: std::collections::HashSet<(i32, i32)> = world.chunks.keys().copied().collect();
     let mut mining_timer = 0.0f64;
+    let mut mining_target: Option<(i32, i32, i32)> = None;
     let mut uses = 0u64;
     let mut destroyed = 0u64;
     let aspect = config.width as f32 / config.height.max(1) as f32;
@@ -3552,13 +3688,23 @@ fn run_local_loop(
             };
             if attacked {
                 mining_timer = 0.0;
+                mining_target = None;
             } else {
             mining_timer += dt;
-            if mining_timer >= 0.25 {
-                mining_timer = 0.0;
-                if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {
-                    let broken = world.block_state(hx, hy, hz);
-                    if broken != 0 && world.set_block_state(hx, hy, hz, 0) {
+            if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {
+                let broken = world.block_state(hx, hy, hz);
+                if mining_target != Some((hx, hy, hz)) {
+                    mining_target = Some((hx, hy, hz));
+                    mining_timer = 0.0;
+                }
+                let held_tool = inventory.held(local_held).map(|s| s.item.clone());
+                let seconds = if broken != 0 {
+                    local_mining_seconds(table.block_name(broken).unwrap_or(""), held_tool.as_deref())
+                } else {
+                    f32::INFINITY
+                };
+                if broken != 0 && mining_timer >= seconds as f64 && world.set_block_state(hx, hy, hz, 0) {
+                        mining_timer = 0.0;
                         xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                         record_edit(&mut edits, hx, hy, hz, 0);
                         settle_falling_blocks(&mut world, &table, hx, hy, hz, &mut edits, 64);
@@ -3576,28 +3722,35 @@ fn run_local_loop(
                                     }
                                 }
                             }
-                            let drop_name = local_block_drop(name).unwrap_or(name);
-                            let item = if xycl_game::builtin::item_id(drop_name).is_some() {
-                                Some(drop_name)
-                            } else if xycl_game::builtin::item_id(name).is_some() {
-                                Some(name)
-                            } else {
-                                None
-                            };
-                            if let Some(item) = item {
-                                let drop_state = if item == name { broken } else { table.find_state(item, &[]).unwrap_or(0) };
-                                inventory.add(item, drop_state, 1);
+                            if local_block_can_harvest(name, held_tool.as_deref()) {
+                                let drop_name = local_block_drop(name).unwrap_or(name);
+                                let item = if xycl_game::builtin::item_id(drop_name).is_some() {
+                                    Some(drop_name)
+                                } else if xycl_game::builtin::item_id(name).is_some() {
+                                    Some(name)
+                                } else {
+                                    None
+                                };
+                                if let Some(item) = item {
+                                    let drop_state = if item == name { broken } else { table.find_state(item, &[]).unwrap_or(0) };
+                                    inventory.add(item, drop_state, 1);
+                                }
                             }
                             let event = format!("minecraft:block.{}.break", block_sound_kind(name));
                             let listener = [player.eye_position()[0], player.eye_position()[1], player.eye_position()[2]];
                             play_local_sound(&mut sound_registry, &event, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 0.8 + 0.4 * ((destroyed % 5) as f32 / 4.0));
                         }
-                    }
+                } else if broken == 0 {
+                    mining_timer = 0.0;
                 }
+            } else {
+                mining_timer = 0.0;
+                mining_target = None;
             }
             }
         } else {
             mining_timer = 0.0;
+            mining_target = None;
         }
         status_with(|s| {
             s.blocks = 1;
@@ -4394,6 +4547,23 @@ mod tests {
         // 下方是实心方块时不再下落。
         assert!(world.set_block_state(4, 59, 7, stone));
         assert_eq!(settle_falling_blocks(&mut world, &table, 4, 60, 7, &mut edits, 64), 0);
+    }
+
+    #[test]
+    fn local_mining_times_follow_hardness_and_tools() {
+        use super::{local_block_can_harvest as can, local_mining_seconds as secs};
+        assert!((secs("minecraft:stone", Some("minecraft:iron_pickaxe")) - 0.375).abs() < 1e-4);
+        assert!((secs("minecraft:stone", None) - 7.5).abs() < 1e-4);
+        assert!((secs("minecraft:dirt", None) - 0.75).abs() < 1e-4);
+        assert!((secs("minecraft:dirt", Some("minecraft:iron_shovel")) - 0.125).abs() < 1e-4);
+        assert!((secs("minecraft:oak_log", Some("minecraft:iron_axe")) - 0.5).abs() < 1e-4);
+        assert!((secs("minecraft:diamond_ore", Some("minecraft:diamond_pickaxe")) - 0.5625).abs() < 1e-4);
+        assert!((secs("minecraft:obsidian", Some("minecraft:iron_pickaxe")) - 12.5).abs() < 1e-4);
+        assert!(secs("minecraft:bedrock", Some("minecraft:diamond_pickaxe")).is_infinite());
+        assert!(secs("minecraft:water", None).is_infinite());
+        assert!(!can("minecraft:stone", None));
+        assert!(can("minecraft:stone", Some("minecraft:wooden_pickaxe")));
+        assert!(can("minecraft:dirt", None));
     }
 
     use super::*;
