@@ -1570,6 +1570,84 @@ fn friendly_item_name(id: &str) -> String {
     id.strip_prefix("minecraft:").unwrap_or(id).replace('_', " ")
 }
 
+/// 解析 `/tp` 坐标：支持绝对小数与 `~`/`~偏移`。
+fn parse_local_coord(token: &str, current: f64) -> Option<f64> {
+    if token == "~" { return Some(current); }
+    if let Some(rest) = token.strip_prefix('~') {
+        if rest.is_empty() { return Some(current); }
+        return rest.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| current + v);
+    }
+    token.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// 单机命令：不发送网络包，直接修改本地玩家/背包/时间，返回要显示的聊天行。
+fn local_command(
+    text: &str,
+    player: &mut xycl_game::Player,
+    inventory: &mut LocalInventory,
+    day_time: &mut f64,
+    item_state: &dyn Fn(&str) -> u32,
+) -> String {
+    let mut parts = text.trim().split_whitespace();
+    let Some(name) = parts.next() else { return String::new(); };
+    match name {
+        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>".to_string(),
+        "give" => {
+            let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
+            let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
+            if item == "minecraft:air" || xycl_game::builtin::item_id(&item).is_none() {
+                return format!("未知物品: {raw_item}");
+            }
+            let count = match parts.next() {
+                Some(v) => match v.parse::<i32>() { Ok(n) if (1..=2304).contains(&n) => n, _ => return "数量必须在 1 到 2304 之间".to_string() },
+                None => 1,
+            };
+            inventory.add(&item, item_state(&item), count);
+            format!("已给予 {} 个 {}", count, friendly_item_name(&item))
+        }
+        "tp" => {
+            let (Some(x), Some(y), Some(z)) = (parts.next(), parts.next(), parts.next()) else {
+                return "用法: /tp <x> <y> <z>".to_string();
+            };
+            let (Some(x), Some(y), Some(z)) = (
+                parse_local_coord(x, player.position[0]),
+                parse_local_coord(y, player.position[1]),
+                parse_local_coord(z, player.position[2]),
+            ) else { return "坐标必须是数字或 ~偏移".to_string(); };
+            let x = x.clamp(-2.999e7, 2.999e7);
+            let y = y.clamp(-64.0, 320.0);
+            let z = z.clamp(-2.999e7, 2.999e7);
+            player.position = [x, y, z];
+            player.velocity = [0.0; 3];
+            player.on_ground = false;
+            format!("已传送到 {:.2} {:.2} {:.2}", x, y, z)
+        }
+        "time" => {
+            let (Some(mode), Some(value)) = (parts.next(), parts.next()) else {
+                return "用法: /time set|add <day|noon|night|midnight|刻>".to_string();
+            };
+            let parse_ticks = |v: &str| v.parse::<i64>().ok().filter(|n| *n >= 0);
+            let ticks = match (mode, value) {
+                ("set", "day") => 1000,
+                ("set", "noon") => 6000,
+                ("set", "night") => 13000,
+                ("set", "midnight") => 18000,
+                ("set", v) => match parse_ticks(v) { Some(n) => n, None => return "时间必须是 0 或正整数的刻".to_string() },
+                ("add", v) => match parse_ticks(v) {
+                    Some(n) => day_time.rem_euclid(24000.0) as i64 + n,
+                    None => return "时间必须是 0 或正整数的刻".to_string(),
+                },
+                _ => return "用法: /time set|add <day|noon|night|midnight|刻>".to_string(),
+            };
+            let ticks = ticks.rem_euclid(24000);
+            *day_time = ticks as f64;
+            format!("已将时间设为 {ticks}")
+        }
+        other => format!("未知或尚未支持的本地命令: /{other}（输入 /help 查看）"),
+    }
+}
+
+
 /// 单机配方书“仅可合成”过滤：背包 9..=44 的物品数量能否满足配方全部原料。
 fn local_recipe_craftable(recipes: &craft::Recipes, recipe: &craft::BookRecipe, items: &[(String, i32)]) -> bool {
     let mut counts = items.to_vec();
@@ -3702,6 +3780,7 @@ fn run_local_loop(
     let mut local_fuel_ticks = 0.0f64;
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
+    let mut local_chat: Vec<String> = Vec::new();
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
         let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
@@ -3737,7 +3816,24 @@ fn run_local_loop(
                 chunks_total = world.chunks.len() as u64;
             }
         }
-        if let Ok(mut queue) = CHAT_QUEUE.lock() { queue.clear(); }
+        if let Ok(mut queue) = CHAT_QUEUE.lock() {
+            let messages: Vec<String> = queue.drain(..).collect();
+            if !messages.is_empty() {
+                for message in messages {
+                    if let Some(command) = message.strip_prefix('/') {
+                        let response = local_command(command, &mut player, &mut inventory, &mut day_time, &item_state);
+                        for line in response.lines() {
+                            if !line.is_empty() { local_chat.push(line.to_string()); }
+                        }
+                    } else {
+                        local_chat.push(format!("Player: {message}"));
+                        log_line(&format!("local chat: {message}"));
+                    }
+                }
+                while local_chat.len() > 50 { local_chat.remove(0); }
+                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+            }
+        }
         if let Ok(mut slot) = SLOT_QUEUE.lock() {
             if let Some(index) = slot.take() {
                 if (0..9).contains(&index) { local_held = index; }
@@ -5360,6 +5456,44 @@ mod tests {
         inv.slots[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
         inv.recompute_craft(&recipes, &state_of);
         assert!(inv.slots[0].is_none());
+    }
+
+    #[test]
+    fn local_commands_give_tp_and_time() {
+        let mut inventory = LocalInventory::new(&[]);
+        let mut player = xycl_game::Player::new([0.0, 64.0, 0.0], 0.0, 0.0);
+        let mut day_time = 6000.0f64;
+        let state_of = |_item: &str| 0u32;
+        let reply = local_command("give oak_planks 16", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert!(reply.contains("已给予 16 个 oak planks"), "reply={reply}");
+        let total: i32 = inventory.slots.iter().flatten().filter(|s| s.item == "minecraft:oak_planks").map(|s| s.count).sum();
+        assert_eq!(total, 16);
+        let reply = local_command("give minecraft:stick", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert!(reply.contains("已给予 1 个 stick"), "reply={reply}");
+        let reply = local_command("give not_an_item 3", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert!(reply.contains("未知物品"), "reply={reply}");
+        let reply = local_command("give stick 0", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert!(reply.contains("数量必须"), "reply={reply}");
+        let reply = local_command("tp ~1.5 100 -20", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert!(reply.contains("已传送"), "reply={reply}");
+        assert_eq!(player.position, [1.5, 100.0, -20.0]);
+        assert_eq!(player.velocity, [0.0; 3]);
+        let reply = local_command("tp not a coord", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert!(reply.contains("坐标必须是"), "reply={reply}");
+        assert_eq!(player.position, [1.5, 100.0, -20.0]);
+        let reply = local_command("time set noon", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert!(reply.contains("6000"), "reply={reply}");
+        assert_eq!(day_time, 6000.0);
+        local_command("time add 200", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert_eq!(day_time, 6200.0);
+        local_command("time set midnight", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert_eq!(day_time, 18000.0);
+        local_command("time set 25000", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert_eq!(day_time, 1000.0);
+        let reply = local_command("bogus", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert!(reply.contains("未知或尚未支持的本地命令: /bogus"), "reply={reply}");
+        let reply = local_command("help", &mut player, &mut inventory, &mut day_time, &state_of);
+        assert!(reply.contains("/give") && reply.contains("/tp") && reply.contains("/time"));
     }
 
     #[test]
