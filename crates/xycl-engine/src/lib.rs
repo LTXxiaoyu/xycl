@@ -13866,6 +13866,77 @@ mod tests {
     }
 
     #[test]
+    fn local_observers_pulse_for_two_ticks_on_front_changes_and_output_backwards() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let tick = |world: &mut xycl_game::world::World, n: usize| {
+            for _ in 0..n {
+                world.game_time += 1;
+                let _ = redstone::update(world, table, &[]);
+            }
+        };
+        let observer = table.find_state("minecraft:observer", &[("facing", "east"), ("powered", "false")]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let planks = table.find_state("minecraft:oak_planks", &[]).unwrap();
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        let wire = table.find_state("minecraft:redstone_wire", &[]).unwrap();
+        // Placement facing follows the player's look direction (engine yaw 0 = south).
+        let placed = redstone::orient_placement(&table, table.find_state("minecraft:observer", &[]).unwrap(), 0.0);
+        assert_eq!(parse_props(table.variant_key(placed)).get("facing"), Some(&"south"));
+        // The observer detects changes on its facing (east) side and emits west.
+        world.set_block_state(4, 70, 4, observer);
+        world.set_block_state(5, 70, 4, stone);
+        world.set_block_state(3, 70, 4, lamp);
+        world.set_block_state(6, 70, 4, lamp);
+        let _ = redstone::update(&mut world, table, &[(4, 70, 4)]);
+        assert_eq!(prop(&world, [4, 70, 4], "powered").as_deref(), Some("false"));
+        assert!(world.set_block_state(5, 70, 4, planks));
+        let _ = redstone::update(&mut world, table, &[(5, 70, 4)]);
+        tick(&mut world, 1);
+        assert_eq!(prop(&world, [4, 70, 4], "powered").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [3, 70, 4], "lit").as_deref(), Some("false"));
+        tick(&mut world, 1);
+        assert_eq!(prop(&world, [4, 70, 4], "powered").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [3, 70, 4], "lit").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [6, 70, 4], "lit").as_deref(), Some("false"));
+        // The pulse lasts two ticks, then the observer turns itself off.
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [4, 70, 4], "powered").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [3, 70, 4], "lit").as_deref(), Some("false"));
+        // A change on the output side does not trigger the observer.
+        assert!(world.set_block_state(3, 70, 4, stone));
+        let _ = redstone::update(&mut world, table, &[(3, 70, 4)]);
+        tick(&mut world, 3);
+        assert_eq!(prop(&world, [4, 70, 4], "powered").as_deref(), Some("false"));
+        // Wires connect only on the output (west) side and carry the pulse to a lamp.
+        world.set_block_state(4, 70, 6, observer);
+        world.set_block_state(3, 70, 6, wire);
+        world.set_block_state(5, 70, 6, wire);
+        let _ = redstone::update(&mut world, table, &[(4, 70, 6)]);
+        assert_eq!(prop(&world, [3, 70, 6], "east").as_deref(), Some("side"));
+        assert_eq!(prop(&world, [5, 70, 6], "west").as_deref(), Some("none"));
+        world.set_block_state(4, 70, 8, observer);
+        world.set_block_state(5, 70, 8, stone);
+        world.set_block_state(3, 70, 8, wire);
+        world.set_block_state(2, 70, 8, lamp);
+        let _ = redstone::update(&mut world, table, &[(4, 70, 8)]);
+        assert!(world.set_block_state(5, 70, 8, planks));
+        let _ = redstone::update(&mut world, table, &[(5, 70, 8)]);
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [4, 70, 8], "powered").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [3, 70, 8], "power").as_deref(), Some("15"));
+        assert_eq!(prop(&world, [2, 70, 8], "lit").as_deref(), Some("true"));
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [4, 70, 8], "powered").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [3, 70, 8], "power").as_deref(), Some("0"));
+        assert_eq!(prop(&world, [2, 70, 8], "lit").as_deref(), Some("false"));
+    }
+
+    #[test]
     fn local_gamerules_command_and_defaults_follow_26_4_names() {
         let defaults = LocalGamerules::default();
         for name in LOCAL_GAMERULES {

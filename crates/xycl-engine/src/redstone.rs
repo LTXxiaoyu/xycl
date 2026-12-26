@@ -10,8 +10,11 @@
 //! and comparator block-entity output are not modelled, and diodes do not power
 //! the block they are placed on. Redstone torches are not inverted or burned out,
 //! wires only connect horizontally except along a diode's axis; pistons extend
-//! and retract instantly (see `crate::piston`), while observers and dispensers
-//! are not simulated. Delayed ticks are kept in `World::scheduled_ticks` and
+//! and retract instantly (see `crate::piston`); observers face the direction the
+//! player was looking when placed (detecting side), pulse for two ticks when the
+//! block on that side changes and output 15 towards the opposite side (wires
+//! only connect on the output side), while dispensers, droppers and hoppers are
+//! not simulated. Delayed ticks are kept in `World::scheduled_ticks` and
 //! are not saved to disk.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -58,6 +61,11 @@ pub fn is_diode_name(name: &str) -> bool {
     matches!(name, "minecraft:repeater" | "minecraft:comparator")
 }
 
+/// Observers pulse on changes in front of their `facing` side.
+pub fn is_observer_name(name: &str) -> bool {
+    name == "minecraft:observer"
+}
+
 pub fn is_button_name(name: &str) -> bool {
     name.ends_with("_button")
 }
@@ -98,7 +106,7 @@ pub fn source_power(table: &BlockStateTable, state: u32) -> i32 {
 /// lamps unlit.
 pub fn default_placement(table: &BlockStateTable, state: u32) -> u32 {
     let Some(name) = table.block_name(state) else { return state; };
-    if name == "minecraft:lever" || is_button_name(name) || is_diode_name(name) {
+    if name == "minecraft:lever" || is_button_name(name) || is_diode_name(name) || is_observer_name(name) {
         table.state_with(state, &[("powered", "false")]).unwrap_or(state)
     } else if name == "minecraft:redstone_lamp" {
         table.state_with(state, &[("lit", "false")]).unwrap_or(state)
@@ -113,6 +121,18 @@ pub fn orient_placement(table: &BlockStateTable, state: u32, yaw_degrees: f32) -
     let Some(name) = table.block_name(state) else { return state; };
     if piston::is_piston_name(name) {
         return piston::orient_placement(table, state, yaw_degrees);
+    }
+    if is_observer_name(name) {
+        let rad = yaw_degrees.to_radians();
+        let forward = [-rad.sin(), rad.cos()];
+        let facing = if forward[0].abs() > forward[1].abs() {
+            if forward[0] > 0.0 { "east" } else { "west" }
+        } else if forward[1] > 0.0 {
+            "south"
+        } else {
+            "north"
+        };
+        return table.state_with(state, &[("facing", facing)]).unwrap_or(state);
     }
     if !is_diode_name(name) {
         return state;
@@ -194,9 +214,14 @@ fn is_wire(state: u32, table: &BlockStateTable) -> bool {
 }
 
 /// Whether a wire next to `state` (direction `toward`) connects to it. Repeaters
-/// and comparators only connect along their facing axis.
+/// and comparators only connect along their facing axis; observers only connect
+/// on their output side.
 fn wire_connects_to(table: &BlockStateTable, state: u32, toward: [i32; 3]) -> bool {
     let Some(name) = table.block_name(state) else { return false; };
+    if is_observer_name(name) {
+        let f = facing_vec(table, state);
+        return toward[0] == f[0] && toward[1] == f[1] && toward[2] == f[2];
+    }
     if is_diode_name(name) {
         let f = facing_vec(table, state);
         return (toward[0] == f[0] && toward[2] == f[2]) || (toward[0] == -f[0] && toward[2] == -f[2]);
@@ -233,7 +258,7 @@ fn emitted_now(world: &World, table: &BlockStateTable, src: [i32; 3], toward: [i
         } else {
             0
         }
-    } else if is_diode_name(name) {
+    } else if is_diode_name(name) || is_observer_name(name) {
         if !prop_true(table, state, "powered") {
             return 0;
         }
@@ -325,6 +350,19 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
     for p in due {
         let state = world.block_state(p[0], p[1], p[2]);
         let Some(name) = table.block_name(state) else { continue; };
+        if is_observer_name(name) {
+            let on = prop_true(table, state, "powered");
+            if let Some(next) = table.state_with(state, &[("powered", if on { "false" } else { "true" })]) {
+                if next != state && world.set_block_state(p[0], p[1], p[2], next) {
+                    changes.push((p[0], p[1], p[2], next));
+                    fired.push(p);
+                    if !on {
+                        schedule(world, p, 2);
+                    }
+                }
+            }
+            continue;
+        }
         if !is_diode_name(name) {
             continue;
         }
@@ -576,6 +614,29 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
                 if world.set_block_state(p[0], p[1], p[2], state) {
                     changes.push((p[0], p[1], p[2], state));
                 }
+            }
+        }
+    }
+    // Observers schedule a two-tick pulse when the block on their facing side
+    // changes. `changes` already holds every block state written by this update,
+    // and `seeds` are the caller's changed positions.
+    let mut touched: HashSet<[i32; 3]> = seeds.iter().map(|&(x, y, z)| [x, y, z]).collect();
+    for &(x, y, z, _) in &changes {
+        touched.insert([x, y, z]);
+    }
+    let mut touched_positions: Vec<[i32; 3]> = touched.into_iter().collect();
+    touched_positions.sort_unstable();
+    for c in touched_positions {
+        for d in DIRECTIONS {
+            let o = [c[0] + d[0], c[1] + d[1], c[2] + d[2]];
+            let s = world.block_state(o[0], o[1], o[2]);
+            let Some(on) = table.block_name(s) else { continue; };
+            if !is_observer_name(on) {
+                continue;
+            }
+            let f = facing_vec(table, s);
+            if f[0] == -d[0] && f[1] == -d[1] && f[2] == -d[2] && !prop_true(table, s, "powered") {
+                schedule(world, o, 2);
             }
         }
     }
