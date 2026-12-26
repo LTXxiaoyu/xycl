@@ -17,6 +17,8 @@ pub const PLAYER_PICKUP_RADIUS: f64 = 1.5;
 pub struct DropMeta {
     /// Block state id used when the stack is picked up (for example a log axis).
     pub state: u32,
+    /// Tool damage carried by the stack (0 for freshly dropped blocks/mob loot).
+    pub damage: i32,
     pub age: f64,
     pub pickup_delay: f64,
 }
@@ -42,6 +44,11 @@ impl LocalDrops {
     /// Spawn a dropped stack at `pos` (bottom center) with initial `velocity`.
     /// Returns the entity id, or 0 if the item name is unknown or the count is empty.
     pub fn spawn(&mut self, item: &str, state: u32, count: i32, pos: [f64; 3], velocity: [f64; 3]) -> i32 {
+        self.spawn_with_damage(item, state, count, 0, pos, velocity)
+    }
+
+    /// Spawn a dropped stack that keeps tool damage (single-player death drops).
+    pub fn spawn_with_damage(&mut self, item: &str, state: u32, count: i32, damage: i32, pos: [f64; 3], velocity: [f64; 3]) -> i32 {
         if count <= 0 {
             return 0;
         }
@@ -73,7 +80,7 @@ impl LocalDrops {
             item: Some((item_id, count)),
             equipment: [None; 6],
         });
-        self.meta.insert(id, DropMeta { state, age: 0.0, pickup_delay: ITEM_PICKUP_DELAY });
+        self.meta.insert(id, DropMeta { state, damage: damage.max(0), age: 0.0, pickup_delay: ITEM_PICKUP_DELAY });
         id
     }
 

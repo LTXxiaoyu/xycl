@@ -273,6 +273,8 @@ struct LocalDropSave {
     item: String,
     state: i64,
     count: i64,
+    #[serde(default)]
+    damage: i64,
     pos: [f64; 3],
     velocity: [f64; 3],
     age: f64,
@@ -1386,11 +1388,16 @@ impl LocalInventory {
 
     /// 把物品放入背包（先合并同类堆，再找空槽：主背包 9..=35 后快捷栏 36..=44）。
     fn add(&mut self, item: &str, state: u32, count: i32) -> i32 {
+        self.add_with_damage(item, state, count, 0)
+    }
+
+    /// 同 add，但合并时要求工具伤害相同并把伤害保留到新堆中（死亡掉落的工具）。
+    fn add_with_damage(&mut self, item: &str, state: u32, count: i32, damage: i32) -> i32 {
         let mut left = count;
         for i in 9..=44 {
             if left <= 0 { break; }
             if let Some(s) = &mut self.slots[i] {
-                if s.item == item && s.state == state && s.damage == 0 && s.count < 64 {
+                if s.item == item && s.state == state && s.damage == damage && s.count < 64 {
                     let moved = (64 - s.count).min(left);
                     s.count += moved;
                     left -= moved;
@@ -1401,7 +1408,7 @@ impl LocalInventory {
             if left <= 0 { break; }
             if self.slots[i].is_none() {
                 let moved = left.min(64);
-                self.slots[i] = Some(LocalStack { item: item.to_string(), state, count: moved, ..Default::default()});
+                self.slots[i] = Some(LocalStack { item: item.to_string(), state, count: moved, damage, ..Default::default()});
                 left -= moved;
             }
         }
@@ -4376,6 +4383,7 @@ fn run_local_loop(
                     if local_health <= 0.0 {
                         player_dead = true;
                         respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                        local_drop_inventory(&mut inventory, &mut local_drops, player.position);
                     }
                 }
             }
@@ -4421,7 +4429,7 @@ fn run_local_loop(
                     if dx * dx + dz * dz > radius_sq || !(-0.5..=2.2).contains(&dy) { continue; }
                     let Some((item_id, count)) = e.item else { continue; };
                     let Some(name) = xycl_game::builtin::item_name(item_id) else { continue; };
-                    let left = inventory.add(name, meta.state, count);
+                    let left = inventory.add_with_damage(name, meta.state, count, meta.damage);
                     if left <= 0 {
                         picked.push(*id);
                     } else if left != count {
@@ -4442,6 +4450,7 @@ fn run_local_loop(
                 if local_health <= 0.0 {
                     player_dead = true;
                     respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                    local_drop_inventory(&mut inventory, &mut local_drops, player.position);
                 }
             }
             if let Some(deadline) = respawn_at {
@@ -4877,6 +4886,29 @@ fn local_save_snapshot(
     Some((inv_save, chest_save))
 }
 
+/// 生存死亡时把背包全部物品与光标散落到死亡位置，保留工具伤害。
+fn local_drop_inventory(inventory: &mut LocalInventory, drops: &mut xycl_game::drops::LocalDrops, pos: [f64; 3]) {
+    let mut index = 0usize;
+    let mut drop_stack = |stack: LocalStack, index: usize, drops: &mut xycl_game::drops::LocalDrops| {
+        if stack.count <= 0 || stack.item.is_empty() {
+            return;
+        }
+        let angle = index as f64 * 2.399_963_229_728_653;
+        let speed = 0.9 + (index % 5) as f64 * 0.15;
+        let velocity = [angle.cos() * speed, 1.4 + (index % 3) as f64 * 0.25, angle.sin() * speed];
+        drops.spawn_with_damage(&stack.item, stack.state, stack.count, stack.damage.max(0), [pos[0], pos[1] + 0.8, pos[2]], velocity);
+    };
+    for slot in inventory.slots.iter_mut() {
+        if let Some(stack) = slot.take() {
+            drop_stack(stack, index, drops);
+            index += 1;
+        }
+    }
+    if let Some(stack) = inventory.cursor.take() {
+        drop_stack(stack, index, drops);
+    }
+}
+
 fn local_drops_snapshot(drops: &xycl_game::drops::LocalDrops) -> Vec<LocalDropSave> {
     let mut ids: Vec<i32> = drops.entities.keys().copied().collect();
     ids.sort_unstable();
@@ -4892,6 +4924,7 @@ fn local_drops_snapshot(drops: &xycl_game::drops::LocalDrops) -> Vec<LocalDropSa
             item,
             state: meta.state as i64,
             count: count as i64,
+            damage: meta.damage.max(0) as i64,
             pos: e.pos,
             velocity: e.velocity,
             age: meta.age,
@@ -4904,7 +4937,8 @@ fn local_drops_from_save(saved: &[LocalDropSave]) -> xycl_game::drops::LocalDrop
     let mut drops = xycl_game::drops::LocalDrops::new();
     for d in saved {
         let count = d.count.clamp(1, i32::MAX as i64) as i32;
-        let id = drops.spawn(&d.item, d.state.max(0) as u32, count, d.pos, d.velocity);
+        let damage = d.damage.clamp(0, i32::MAX as i64) as i32;
+        let id = drops.spawn_with_damage(&d.item, d.state.max(0) as u32, count, damage, d.pos, d.velocity);
         if let Some(meta) = drops.meta.get_mut(&id) {
             meta.age = if d.age.is_finite() { d.age.clamp(0.0, 299.0) } else { 0.0 };
             meta.pickup_delay = if d.pickup_delay.is_finite() { d.pickup_delay.clamp(0.0, 5.0) } else { 0.0 };
@@ -5780,6 +5814,7 @@ mod tests {
             item: "minecraft:stone".to_string(),
             state: 3,
             count: 5,
+            damage: 11,
             pos: [3.5, 64.0, 4.5],
             velocity: [0.0, 1.5, 0.0],
             age: 12.5,
@@ -5794,6 +5829,8 @@ mod tests {
         assert_eq!(parsed.inventory, inventory);
         let legacy_stack: LocalSaveStack = serde_json::from_str("{\"slot\":0,\"item\":\"minecraft:dirt\",\"state\":0,\"count\":1}").unwrap();
         assert_eq!(legacy_stack.damage, 0);
+        let legacy_drop: LocalDropSave = serde_json::from_str("{\"item\":\"minecraft:stone\",\"state\":0,\"count\":1,\"pos\":[0,0,0],\"velocity\":[0,0,0],\"age\":0,\"pickup_delay\":0}").unwrap();
+        assert_eq!(legacy_drop.damage, 0);
         assert_eq!(parsed.chests, chests);
         assert_eq!(parsed.drops, drops);
         assert_eq!(parsed.weather, weather);
@@ -5875,7 +5912,7 @@ mod tests {
     #[test]
     fn local_drops_snapshot_and_restore_keep_entity_state() {
         let mut drops = xycl_game::drops::LocalDrops::new();
-        let id = drops.spawn("minecraft:stone", 7, 3, [1.5, 64.0, 2.5], [0.25, 0.0, -0.5]);
+        let id = drops.spawn_with_damage("minecraft:stone", 7, 3, 42, [1.5, 64.0, 2.5], [0.25, 0.0, -0.5]);
         let meta = drops.meta.get_mut(&id).unwrap();
         meta.age = 42.0;
         meta.pickup_delay = 0.0;
@@ -5884,6 +5921,7 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].item, "minecraft:stone");
         assert_eq!((saved[0].state, saved[0].count), (7, 3));
+        assert_eq!(saved[0].damage, 42);
         assert_eq!(saved[0].pos, [1.5, 64.0, 2.5]);
         assert_eq!(saved[0].velocity, [0.25, 0.0, -0.5]);
         let restored = local_drops_from_save(&saved);
@@ -5893,18 +5931,64 @@ mod tests {
         assert_eq!(e.pos, [1.5, 64.0, 2.5]);
         let meta = restored.meta.values().next().unwrap();
         assert_eq!(meta.state, 7);
+        assert_eq!(meta.damage, 42);
         assert_eq!(meta.age, 42.0);
         assert_eq!(meta.pickup_delay, 0.0);
         // Out-of-range saved values are clamped instead of producing unusable entities.
         let clamped = local_drops_from_save(&[
-            LocalDropSave { item: "minecraft:dirt".to_string(), state: -5, count: 0, pos: [0.0; 3], velocity: [0.0; 3], age: f64::NAN, pickup_delay: 99.0 },
-            LocalDropSave { item: "minecraft:not_an_item".to_string(), state: 0, count: 1, pos: [0.0; 3], velocity: [0.0; 3], age: 0.0, pickup_delay: 0.0 },
+            LocalDropSave { item: "minecraft:dirt".to_string(), state: -5, count: 0, damage: -3, pos: [0.0; 3], velocity: [0.0; 3], age: f64::NAN, pickup_delay: 99.0 },
+            LocalDropSave { item: "minecraft:not_an_item".to_string(), state: 0, count: 1, damage: 0, pos: [0.0; 3], velocity: [0.0; 3], age: 0.0, pickup_delay: 0.0 },
         ]);
         assert_eq!(clamped.entities.len(), 1);
         let meta = clamped.meta.values().next().unwrap();
         assert_eq!(meta.state, 0);
+        assert_eq!(meta.damage, 0);
         assert_eq!(meta.age, 0.0);
         assert_eq!(meta.pickup_delay, 5.0);
+    }
+
+    #[test]
+    fn local_death_drops_spawn_inventory_with_damage() {
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[9] = Some(LocalStack { item: "minecraft:iron_pickaxe".to_string(), state: 0, count: 1, damage: 7 });
+        inv.slots[10] = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 0, count: 10, damage: 0 });
+        inv.slots[36] = Some(LocalStack { item: "minecraft:stone".to_string(), state: 5, count: 2, damage: 0 });
+        inv.cursor = Some(LocalStack { item: "minecraft:bread".to_string(), state: 0, count: 4, damage: 0 });
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        local_drop_inventory(&mut inv, &mut drops, [2.5, 64.0, 3.5]);
+        assert!(inv.slots.iter().all(|s| s.is_none()));
+        assert!(inv.cursor.is_none());
+        assert_eq!(drops.entities.len(), 4);
+        let mut found = Vec::new();
+        for (id, e) in &drops.entities {
+            let (item_id, count) = e.item.unwrap();
+            let name = xycl_game::builtin::item_name(item_id).unwrap().to_string();
+            let meta = drops.meta.get(id).unwrap();
+            found.push((name, meta.state, count, meta.damage));
+            assert!(e.pos[1] > 64.0);
+        }
+        found.sort();
+        assert_eq!(found, vec![
+            ("minecraft:bread".to_string(), 0, 4, 0),
+            ("minecraft:dirt".to_string(), 0, 10, 0),
+            ("minecraft:iron_pickaxe".to_string(), 0, 1, 7),
+            ("minecraft:stone".to_string(), 5, 2, 0),
+        ]);
+    }
+
+    #[test]
+    fn dropped_damaged_tool_pickup_preserves_damage_and_separates_stacks() {
+        let mut inv = LocalInventory::new(&[]);
+        assert_eq!(inv.add_with_damage("minecraft:iron_pickaxe", 0, 1, 7), 0);
+        assert_eq!(inv.add_with_damage("minecraft:iron_pickaxe", 0, 1, 8), 0);
+        let slots: Vec<(usize, i32)> = inv.slots.iter().enumerate().filter_map(|(i, s)| {
+            s.as_ref().map(|s| (i, s.damage))
+        }).collect();
+        assert_eq!(slots, vec![(36, 7), (37, 8)]);
+        assert_eq!(inv.add_with_damage("minecraft:dirt", 0, 2, 0), 0);
+        assert_eq!(inv.add("minecraft:dirt", 0, 3), 0);
+        let dirt = inv.slots.iter().flatten().find(|s| s.item == "minecraft:dirt").unwrap();
+        assert_eq!((dirt.count, dirt.damage), (5, 0));
     }
 
     #[test]
