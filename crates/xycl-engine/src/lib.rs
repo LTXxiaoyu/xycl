@@ -3458,7 +3458,7 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
     let tokens: Vec<&str> = before.split_whitespace().collect();
     let mut entries: Vec<(String, Option<String>)> = Vec::new();
     if tokens.is_empty() {
-        let commands = ["clear", "fill", "gamemode", "give", "gm", "help", "kill", "setblock", "spawnpoint", "summon", "time", "tp", "weather", "xp"];
+        let commands = ["clear", "effect", "fill", "gamemode", "give", "gm", "help", "kill", "setblock", "spawnpoint", "summon", "time", "tp", "weather", "xp"];
         for command in commands {
             if command.starts_with(&current.to_ascii_lowercase()) { entries.push((command.to_string(), None)); }
         }
@@ -3492,6 +3492,13 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
             }
             "xp" if arg_index == 0 => {
                 local_push_suggestions(&mut entries, ["query", "set"].iter().copied(), current, 8);
+            }
+            "effect" if arg_index == 0 => {
+                local_push_suggestions(&mut entries, ["clear", "give"].iter().copied(), current, 8);
+            }
+            "effect" if arg_index == 1 && matches!(tokens.get(1), Some(&"give") | Some(&"clear")) => {
+                let names = xycl_game::builtin::MOB_EFFECT_NAMES.iter().copied();
+                local_push_suggestions(&mut entries, names, current, 100);
             }
             "setblock" if arg_index == 3 => {
                 let blocks = xycl_render::blockstate::BlockStateTable::load().block_names();
@@ -3561,6 +3568,72 @@ fn local_clear_inventory(inventory: &mut LocalInventory, raw_item: Option<&str>,
     format!("已清除 {cleared} 个 {label}")
 }
 
+/// 26.4 效果注册表查找：接受带/不带 minecraft: 前缀，返回完整 id 与短名。
+fn local_effect_key(raw: &str) -> Option<(&'static str, &'static str)> {
+    let typed = raw.to_ascii_lowercase();
+    let typed = typed.strip_prefix("minecraft:").unwrap_or(&typed);
+    xycl_game::builtin::MOB_EFFECT_NAMES.iter().copied().find_map(|full| {
+        let short = full.strip_prefix("minecraft:").unwrap_or(full);
+        if short == typed { Some((full, short)) } else { None }
+    })
+}
+
+/// 单机 /effect：give <效果> [秒数] [等级] 与 clear [效果]，直接修改本地效果列表。
+fn local_effect_command(rest: &str, effects: &mut Vec<(String, i32, i32)>, health: &mut f32, creative: bool) -> String {
+    let usage = "用法: /effect give <效果> [秒数] [等级] | /effect clear [效果]";
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let Some((mode, rest_parts)) = parts.split_first() else { return usage.to_string(); };
+    match mode.to_ascii_lowercase().as_str() {
+        "clear" => {
+            if rest_parts.len() > 1 { return usage.to_string(); }
+            if let Some(raw) = rest_parts.first() {
+                let Some((full, short)) = local_effect_key(raw) else { return format!("未知效果: {raw}"); };
+                let before = effects.len();
+                effects.retain(|(name, _, _)| name != full);
+                if effects.len() == before { return "目标没有该效果".to_string(); }
+                format!("已清除效果 {short}")
+            } else {
+                effects.clear();
+                "已清除全部效果".to_string()
+            }
+        }
+        "give" => {
+            if rest_parts.is_empty() || rest_parts.len() > 3 { return usage.to_string(); }
+            let raw = rest_parts[0];
+            let Some((full, short)) = local_effect_key(raw) else { return format!("未知效果: {raw}"); };
+            let seconds = match rest_parts.get(1) {
+                Some(v) => match v.parse::<i64>() {
+                    Ok(n) if (1..=1_000_000).contains(&n) => n,
+                    _ => return "秒数必须在 1 到 1000000 之间".to_string(),
+                },
+                None => 30,
+            };
+            let level = match rest_parts.get(2) {
+                Some(v) => match v.parse::<i32>() {
+                    Ok(n) if (1..=256).contains(&n) => n,
+                    _ => return "等级必须在 1 到 256 之间".to_string(),
+                },
+                None => 1,
+            };
+            let amp = level - 1;
+            if short == "instant_health" || short == "instant_damage" {
+                if !creative {
+                    if short == "instant_health" {
+                        *health = (*health + 4.0 * level as f32).min(20.0);
+                    } else {
+                        *health = (*health - 6.0 * level as f32).max(0.0);
+                    }
+                }
+            } else {
+                let duration = (seconds * 20).min(i32::MAX as i64) as i32;
+                potion::apply(effects, full, amp, duration);
+            }
+            format!("已给予效果 {short}（{seconds} 秒，等级 {level}）")
+        }
+        _ => usage.to_string(),
+    }
+}
+
 /// 单机命令：不发送网络包，直接修改本地玩家/背包/时间，返回要显示的聊天行。
 fn local_command(
     text: &str,
@@ -3574,7 +3647,7 @@ fn local_command(
     let mut parts = text.trim().split_whitespace();
     let Some(name) = parts.next() else { return String::new(); };
     match name {
-        "help" => "本地命令: /give <物品> [数量], /clear [物品] [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /setblock <x> <y> <z> <方块>, /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>, /xp <数量>[L] | /xp set <数量>[L] | /xp query, /kill".to_string(),
+        "help" => "本地命令: /give <物品> [数量], /clear [物品] [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /setblock <x> <y> <z> <方块>, /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>, /xp <数量>[L] | /xp set <数量>[L] | /xp query, /effect give <效果> [秒数] [等级] | /effect clear [效果], /kill".to_string(),
         "give" => {
             let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
             let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
@@ -6255,6 +6328,7 @@ fn run_local_loop(
                         let setblock_tail = command.strip_prefix("setblock").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let fill_tail = command.strip_prefix("fill").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let xp_tail = command.strip_prefix("xp").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                        let effect_tail = command.strip_prefix("effect").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let response = if let Some(rest) = summon_tail {
                             match parse_local_summon(rest, player.position) {
                                 Ok((kind, pos)) => {
@@ -6304,9 +6378,23 @@ fn run_local_loop(
                             local_fill(rest, player.position, &table, &mut world, &mut edits, &solid_states)
                         } else if let Some(rest) = xp_tail {
                             local_xp_command(rest, &mut local_xp)
+                        } else if let Some(rest) = effect_tail {
+                            local_effect_command(rest, &mut local_effects, &mut local_health, local_creative)
                         } else {
                             local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &mut local_xp, &item_state)
                         };
+                        if local_health <= 0.0 && !player_dead && !local_creative {
+                            player_dead = true;
+                            respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                            local_drop_inventory(&mut inventory, &mut local_drops, player.position);
+                            if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
+                                if let Some(pos) = open_chest_pos.take() {
+                                    local_chests.remove(&pos);
+                                }
+                            }
+                            let eye = player.eye_position();
+                            play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                        }
                         for line in response.lines() {
                             if !line.is_empty() { local_chat.push(line.to_string()); }
                         }
@@ -9206,13 +9294,23 @@ mod tests {
         assert!(local_command_suggestions("give stone").entries.is_empty());
         let all = local_command_suggestions("/");
         assert_eq!((all.start, all.length), (0, 0));
-        assert_eq!(texts(&all).len(), 14);
+        assert_eq!(texts(&all).len(), 15);
         assert!(texts(&all).contains(&"give"));
+        assert!(texts(&all).contains(&"effect"));
         assert!(texts(&all).contains(&"clear"));
         assert!(texts(&all).contains(&"xp"));
         assert!(texts(&all).contains(&"weather"));
         assert!(texts(&all).contains(&"fill"));
         assert!(texts(&all).contains(&"setblock"));
+        let effect = local_command_suggestions("/effect ");
+        assert_eq!(texts(&effect), vec!["clear", "give"]);
+        let effects_hint = local_command_suggestions("/effect give ");
+        assert_eq!((effects_hint.start, effects_hint.length), (12, 0));
+        assert_eq!(texts(&effects_hint).len(), 41);
+        assert!(texts(&effects_hint).contains(&"minecraft:speed"));
+        let effect_filtered = local_command_suggestions("/effect give sp");
+        assert_eq!(texts(&effect_filtered), vec!["minecraft:speed"]);
+        assert_eq!((effect_filtered.start, effect_filtered.length), (12, 2));
         let commands = local_command_suggestions("/g");
         assert_eq!((commands.start, commands.length), (0, 1));
         assert_eq!(texts(&commands), vec!["gamemode", "give", "gm"]);
@@ -10634,5 +10732,47 @@ mod tests {
         for item in ["minecraft:white_banner", "minecraft:blue_dye", "minecraft:creeper_banner_pattern"] {
             assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == item)), "{item} should return to inventory");
         }
+    }
+
+    #[test]
+    fn local_effect_command_applies_clears_and_validates() {
+        let mut effects: Vec<(String, i32, i32)> = Vec::new();
+        let mut health = 10.0f32;
+        assert!(local_effect_command("", &mut effects, &mut health, false).contains("用法"));
+        assert!(local_effect_command("give nope", &mut effects, &mut health, false).contains("未知效果"));
+        assert!(local_effect_command("give speed 0", &mut effects, &mut health, false).contains("秒数"));
+        assert!(local_effect_command("give speed 1000001", &mut effects, &mut health, false).contains("秒数"));
+        assert!(local_effect_command("give speed 30 0", &mut effects, &mut health, false).contains("等级"));
+        assert!(local_effect_command("give speed 30 257", &mut effects, &mut health, false).contains("等级"));
+        assert!(local_effect_command("give speed 30 1 extra", &mut effects, &mut health, false).contains("用法"));
+        let reply = local_effect_command("give speed", &mut effects, &mut health, false);
+        assert!(reply.contains("speed") && reply.contains("30 秒") && reply.contains("等级 1"), "{reply}");
+        assert_eq!(effects, vec![("minecraft:speed".to_string(), 0, 600)]);
+        let reply = local_effect_command("give minecraft:strength 10 2", &mut effects, &mut health, false);
+        assert!(reply.contains("strength") && reply.contains("10 秒") && reply.contains("等级 2"), "{reply}");
+        assert_eq!(effects.iter().find(|(n, _, _)| n == "minecraft:strength"), Some(&("minecraft:strength".to_string(), 1, 200)));
+        // 同效果再给予更高等级覆盖，低等级不覆盖。
+        local_effect_command("give speed 5 2", &mut effects, &mut health, false);
+        assert_eq!(effects.iter().find(|(n, _, _)| n == "minecraft:speed"), Some(&("minecraft:speed".to_string(), 1, 100)));
+        // 即时效果直接改血量，创造模式不生效。
+        let reply = local_effect_command("give instant_health 5 2", &mut effects, &mut health, false);
+        assert!(reply.contains("instant_health"), "{reply}");
+        assert_eq!(health, 18.0);
+        assert!(effects.iter().all(|(n, _, _)| n != "minecraft:instant_health"));
+        let before = health;
+        local_effect_command("give instant_damage 5 3", &mut effects, &mut health, true);
+        assert_eq!(health, before);
+        local_effect_command("give instant_damage 5 3", &mut effects, &mut health, false);
+        assert_eq!(health, 0.0);
+        // clear 只清除指定效果，全部 clear 清空；不存在的效果提示。
+        let reply = local_effect_command("clear strength", &mut effects, &mut health, false);
+        assert!(reply.contains("strength"), "{reply}");
+        assert!(effects.iter().all(|(n, _, _)| n != "minecraft:strength"));
+        assert!(local_effect_command("clear strength", &mut effects, &mut health, false).contains("没有"));
+        assert!(!effects.is_empty());
+        assert!(local_effect_command("clear", &mut effects, &mut health, false).contains("已清除全部效果"));
+        assert!(effects.is_empty());
+        assert!(local_effect_command("clear speed extra", &mut effects, &mut health, false).contains("用法"));
+        assert!(local_effect_command("grant speed", &mut effects, &mut health, false).contains("用法"));
     }
 }
