@@ -126,6 +126,7 @@ fn main() {
     let by = pos[1].floor() as i32;
     let bz = pos[2].floor() as i32;
     println!("POS {:.2} {:.2} {:.2} TARGET {} {} {} NAME {}", pos[0], pos[1], pos[2], bx, by, bz, name);
+    println!("  rcon peaceful: {}", rcon("difficulty peaceful").trim());
 
     // --- Anvil ---
     println!("== anvil ==");
@@ -195,6 +196,48 @@ fn main() {
                 println!("ENC no cost available, skipping button");
             }
         }
+        let _ = client.close_container();
+        run_for(&mut client, 300);
+    }
+    println!("  rcon clear: {}", rcon(&format!("setblock {bx} {by} {bz} air")).trim());
+
+    // --- Brewing stand ---
+    println!("== brewing ==");
+    println!("  rcon give bottle: {}", rcon(&format!("item replace entity {name} container.0 with minecraft:potion[minecraft:potion_contents={{potion:\"minecraft:water\"}}] 1")).trim());
+    println!("  rcon give wart: {}", rcon(&format!("item replace entity {name} container.1 with minecraft:nether_wart 1")).trim());
+    println!("  rcon give blaze: {}", rcon(&format!("item replace entity {name} container.2 with minecraft:blaze_powder 1")).trim());
+    println!("  rcon setblock: {}", rcon(&format!("setblock {bx} {by} {bz} minecraft:brewing_stand")).trim());
+    run_for(&mut client, 500);
+    if let Some(open) = open_ready(&mut client, [bx, by, bz]) {
+        println!("  brewing menu={} title={:?} slots={}", open.menu_type, open.title, open.slots.len());
+        dump(&client, "BREW open");
+        let base = open.slots.len() as i32 - 36;
+        let hotbar0 = base + 27;
+        client.container_click(hotbar0, 0, 0).expect("click bottle");
+        run_for(&mut client, 500);
+        client.container_click(0, 0, 0).expect("place bottle");
+        run_for(&mut client, 500);
+        client.container_click(hotbar0 + 1, 0, 0).expect("click wart");
+        run_for(&mut client, 500);
+        client.container_click(3, 0, 0).expect("place wart");
+        run_for(&mut client, 500);
+        client.container_click(hotbar0 + 2, 0, 0).expect("click blaze");
+        run_for(&mut client, 500);
+        client.container_click(4, 0, 0).expect("place blaze");
+        run_for(&mut client, 1200);
+        dump(&client, "BREW loaded");
+        let started = wait_until(&mut client, 15000, |c| {
+            c.open_container().map_or(false, |o| o.properties.get(&0).copied().unwrap_or(0) > 0)
+        });
+        let props = client.open_container().map(|o| o.properties.clone()).unwrap_or_default();
+        println!("BREW started={} props={:?}", started, props);
+        let done = wait_until(&mut client, 30000, |c| {
+            c.open_container().map_or(false, |o| o.properties.get(&0).copied().unwrap_or(0) == 0
+                && o.slots.get(0).map_or(false, |s| s.item_id_name() == Some("minecraft:potion")))
+        });
+        let props = client.open_container().map(|o| o.properties.clone()).unwrap_or_default();
+        println!("BREW done={} props={:?}", done, props);
+        dump(&client, "BREW result");
         let _ = client.close_container();
         run_for(&mut client, 300);
     }

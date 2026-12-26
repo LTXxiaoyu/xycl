@@ -2750,7 +2750,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                     };
                     XYCLDrawCenteredText(footer, CGRectMake(CGRectGetMinX(panel) + 8.0, CGRectGetMaxY(panel) - 38.0, CGRectGetWidth(panel) - 16.0, 30.0), attrs);
                 }
-                if (menu == 13) {
+            if (menu == 12) {
                     NSDictionary *props = [screen[@"properties"] isKindOfClass:[NSDictionary class]] ? screen[@"properties"] : nil;
                     NSInteger brewTime = (props && [props[@"0"] isKindOfClass:[NSNumber class]]) ? [props[@"0"] integerValue] : 0;
                     NSInteger fuel = (props && [props[@"1"] isKindOfClass:[NSNumber class]]) ? [props[@"1"] integerValue] : 0;
