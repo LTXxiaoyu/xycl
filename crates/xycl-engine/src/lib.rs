@@ -463,6 +463,8 @@ struct LocalInventory {
     enchanting_power: i32,
     /// 玩家的附魔种子（原版 XpSeed）。
     enchanting_seed: u64,
+    /// 打开的 26.4 砂轮：槽 0/1 输入、槽 2 结果（由前两格计算）。
+    grindstone: Option<Vec<Option<LocalStack>>>,
 }
 
 impl LocalStack {
@@ -478,7 +480,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64, ..Default::default()});
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: false, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: false, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -664,7 +666,7 @@ impl LocalInventory {
         let table_open = self.table.is_some();
         let grid_size = if table_open { 3 } else { 2 };
         // 2x2 合成格只在没有打开其他容器时可用。
-        if !table_open && (self.furnace.is_some() || self.chest.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some()) {
+        if !table_open && (self.furnace.is_some() || self.chest.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some()) {
             return false;
         }
         let placements: Vec<(usize, &craft::Ingredient)> = match recipe.kind {
@@ -754,7 +756,7 @@ impl LocalInventory {
 
     /// 打开附魔台：先关闭其他本地站台并退回其中的物品。
     fn open_enchanting(&mut self, power: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.enchanting.is_some() { return; }
+        if self.enchanting.is_some() || self.grindstone.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -776,7 +778,7 @@ impl LocalInventory {
         } else {
             self.return_craft(recipes, state_of);
         }
-        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() {
+        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.grindstone.is_some() {
             return;
         }
         self.enchanting = Some(vec![None; 2]);
@@ -880,9 +882,20 @@ impl LocalInventory {
         }
     }
 
-    /// 打开铁砧：先关闭其他本地站台并退回其中的物品。
-    fn open_anvil(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.anvil.is_some() || self.enchanting.is_some() { return; }
+
+    fn grindstone_open(&self) -> bool { self.grindstone.is_some() }
+
+    /// 重新计算砂轮结果：单格去除非法附魔，双格合并同名工具的耐久并只保留诅咒。
+    fn refresh_grindstone(&mut self, state_of: &dyn Fn(&str) -> u32) {
+        let Some(screen) = self.grindstone.as_mut() else { return; };
+        let left = screen[0].clone();
+        let right = screen[1].clone();
+        screen[2] = local_grindstone_result(left.as_ref(), right.as_ref(), state_of);
+    }
+
+    /// 打开砂轮：先关闭其他本地站台并退回其中的物品。
+    fn open_grindstone(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.grindstone.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -901,7 +914,132 @@ impl LocalInventory {
         } else {
             self.return_craft(recipes, state_of);
         }
-        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() {
+        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() {
+            return;
+        }
+        self.grindstone = Some(vec![None; 3]);
+    }
+
+    /// 砂轮点击：0/1 输入格、2 结果、3..=38 映射背包 9..=44。
+    fn click_grindstone(&mut self, slot: i32, mode: i32, xp: &mut i64, state_of: &dyn Fn(&str) -> u32) {
+        if (3..=38).contains(&slot) {
+            self.click(slot + 6, mode);
+            self.refresh_grindstone(state_of);
+            return;
+        }
+        if !(0..=2).contains(&slot) { return; }
+        let Some(mut screen) = self.grindstone.take() else { return; };
+        match slot {
+            0 | 1 => {
+                let idx = slot as usize;
+                match mode {
+                    0 => {
+                        if screen[idx].is_none() {
+                            if let Some(cur) = &self.cursor {
+                                if !local_grindstone_input_ok(cur) {
+                                    self.grindstone = Some(screen);
+                                    return;
+                                }
+                            }
+                        }
+                        Self::stack_click(&mut self.cursor, &mut screen[idx]);
+                    }
+                    1 => {
+                        if let Some(stack) = screen[idx].take() {
+                            if self.can_fit_stack(&stack) {
+                                self.add_stack(&stack);
+                            } else {
+                                screen[idx] = Some(stack);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                let gain = local_grindstone_xp(screen[0].as_ref(), screen[1].as_ref(), *xp);
+                match mode {
+                    0 => {
+                        if let Some(result) = screen[2].clone() {
+                            let take = match &mut self.cursor {
+                                None => { self.cursor = Some(result); true }
+                                Some(c) => {
+                                    if LocalStack::same_kind(c, &result) && c.count + result.count <= 64 {
+                                        c.count += result.count;
+                                        true
+                                    } else { false }
+                                }
+                            };
+                            if take {
+                                screen[0] = None;
+                                screen[1] = None;
+                                *xp = xp.saturating_add(gain).min(1_000_000_000);
+                            }
+                        }
+                    }
+                    1 => {
+                        if let Some(result) = screen[2].clone() {
+                            if self.can_fit_stack(&result) {
+                                self.add_stack(&result);
+                                screen[0] = None;
+                                screen[1] = None;
+                                *xp = xp.saturating_add(gain).min(1_000_000_000);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.grindstone = Some(screen);
+        self.refresh_grindstone(state_of);
+    }
+
+    /// 关闭砂轮：输入格放回背包；全部放回后关闭界面并恢复 2x2 合成。
+    fn return_grindstone(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut screen) = self.grindstone.take() else { return; };
+        let mut remaining = false;
+        for input in screen.iter_mut().take(2) {
+            if let Some(stack) = input.take() {
+                if self.can_fit_stack(&stack) {
+                    self.add_stack(&stack);
+                } else {
+                    *input = Some(stack);
+                    remaining = true;
+                }
+            }
+        }
+        screen[2] = None;
+        if !remaining {
+            self.recompute_craft(recipes, state_of);
+        } else {
+            self.grindstone = Some(screen);
+            self.refresh_grindstone(state_of);
+        }
+    }
+
+    /// 打开铁砧：先关闭其他本地站台并退回其中的物品。
+    fn open_anvil(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else if self.furnace.is_some() {
+            self.return_furnace();
+            if self.furnace.is_some() { return; }
+        } else if self.stonecutter.is_some() {
+            self.return_stonecutter(recipes, state_of);
+            if self.stonecutter.is_some() { return; }
+        } else if self.smithing.is_some() {
+            self.return_smithing(recipes, state_of);
+            if self.smithing.is_some() { return; }
+        } else if self.crafter.is_some() {
+            self.return_crafter(recipes, state_of);
+            if self.crafter.is_some() { return; }
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.grindstone.is_some() {
             return;
         }
         self.anvil = Some(vec![None; 3]);
@@ -1093,7 +1231,7 @@ impl LocalInventory {
 
     /// 打开 3x3 合成台（先退回 2x2 合成格里的物品）。
     fn open_table(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.table.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
+        if self.table.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() { return; }
         self.return_furnace();
         if self.furnace.is_some() { return; }
         self.return_craft(recipes, state_of);
@@ -1218,7 +1356,7 @@ impl LocalInventory {
 
     /// 打开单机合成器：先退回其他站台打开着的格子物品。
     fn open_crafter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
+        if self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() { return; }
         if self.table.is_some() { self.return_table(recipes, state_of); }
         if self.furnace.is_some() { self.return_furnace(); }
         if self.stonecutter.is_some() { self.return_stonecutter(recipes, state_of); }
@@ -1347,7 +1485,7 @@ impl LocalInventory {
 
     /// 打开切石机（先退回当前合成格/工作台/熔炉界面里的物品）。
     fn open_stonecutter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.stonecutter.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
+        if self.stonecutter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1467,7 +1605,7 @@ impl LocalInventory {
 
     /// 打开锻造台（先退回当前打开的其他本地容器/合成格中的物品）。
     fn open_smithing(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.smithing.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
+        if self.smithing.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1574,7 +1712,7 @@ impl LocalInventory {
 
     /// 打开熔炉（先退回当前合成格/工作台里的物品，退回失败则保持原界面）。
     fn open_furnace(&mut self, kind: craft::CookingStation, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.furnace.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
+        if self.furnace.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1739,7 +1877,7 @@ impl LocalInventory {
 
     /// 打开箱子（先退回当前合成格/工作台/熔炉里的物品，仍需保持原界面时放弃打开）。
     fn open_chest(&mut self, contents: Vec<Option<LocalStack>>, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.chest.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
+        if self.chest.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1858,6 +1996,77 @@ fn local_bookshelf_power(world: &xycl_game::world::World, table: &xycl_render::b
         }
     }
     count
+}
+
+
+fn local_grindstone_is_curse(id: &str) -> bool {
+    id == "minecraft:binding_curse" || id == "minecraft:vanishing_curse"
+}
+
+fn local_grindstone_input_ok(stack: &LocalStack) -> bool {
+    local_tool_max_damage(&stack.item).is_some() || !stack.components.enchantments.is_empty()
+}
+
+/// 26.4 GrindstoneMenu.computeResult（简化：两件合并仅支持可损坏的同名工具）。
+fn local_grindstone_result(input: Option<&LocalStack>, additional: Option<&LocalStack>, state_of: &dyn Fn(&str) -> u32) -> Option<LocalStack> {
+    if input.is_none() && additional.is_none() { return None; }
+    if input.map_or(false, |s| s.count > 1) || additional.map_or(false, |s| s.count > 1) { return None; }
+    let merged = match (input, additional) {
+        (Some(a), Some(b)) => {
+            if a.item != b.item { return None; }
+            let max = local_tool_max_damage(&a.item)?;
+            if max <= 1 { return None; }
+            let remaining1 = (max - a.damage.max(0)).max(0);
+            let remaining2 = (max - b.damage.max(0)).max(0);
+            let remaining = (remaining1 + remaining2 + max * 5 / 100).min(max);
+            let mut result = a.clone();
+            result.count = 1;
+            result.damage = max - remaining;
+            let mut curses: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+            for (id, level) in a.components.enchantments.iter().chain(b.components.enchantments.iter()) {
+                if local_grindstone_is_curse(id) {
+                    let slot = curses.entry(id.clone()).or_insert(0);
+                    *slot = (*slot).max(*level);
+                }
+            }
+            result.components.enchantments = curses.into_iter().collect();
+            result
+        }
+        (Some(a), None) | (None, Some(a)) => {
+            if a.components.enchantments.is_empty() { return None; }
+            let mut result = a.clone();
+            result.count = 1;
+            result.components.enchantments = a.components.enchantments.iter()
+                .filter(|(id, _)| local_grindstone_is_curse(id))
+                .cloned()
+                .collect();
+            result
+        }
+        (None, None) => return None,
+    };
+    let mut result = merged;
+    if result.item == "minecraft:enchanted_book" && result.components.enchantments.is_empty() {
+        result.item = "minecraft:book".to_string();
+        result.state = state_of("minecraft:book");
+    }
+    Some(result)
+}
+
+/// 取走砂轮结果时按被移除的非法附魔最低花费奖励经验：ceil(S/2) + rand(0..ceil(S/2))。
+fn local_grindstone_xp(input: Option<&LocalStack>, additional: Option<&LocalStack>, seed: i64) -> i64 {
+    let mut amount: i64 = 0;
+    for stack in [input, additional].into_iter().flatten() {
+        for (id, level) in &stack.components.enchantments {
+            if local_grindstone_is_curse(id) { continue; }
+            if let Some(def) = enchant::find(id) {
+                amount += (def.min_base + def.min_per * (*level - 1).max(0)).max(0) as i64;
+            }
+        }
+    }
+    if amount <= 0 { return 0; }
+    let half = (amount + 1) / 2;
+    let rolled = ((seed as u64).wrapping_mul(6364136223846793005).wrapping_add(0x9E3779B97F4A7C15) >> 33) as i64 % half.max(1);
+    half + rolled
 }
 
 fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Option<(String, String, i32)>) {
@@ -1983,6 +2192,19 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
             (2, inv.enchanting_costs[2] as i16),
         ];
         ("container.enchant", enchanting.len() + 36, 0)
+    } else if let Some(grindstone) = &inv.grindstone {
+        for (i, s) in grindstone.iter().enumerate() {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
+            if let Some(st) = s {
+                slots.push(((i - 6) as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        menu = 16;
+        ("container.grindstone_title", grindstone.len() + 36, 0)
     } else if let Some(table) = &inv.table {
         for (i, s) in table.iter().enumerate() {
             if let Some(st) = s {
@@ -5107,6 +5329,8 @@ fn run_local_loop(
                     inventory.click_anvil(slot, mode, &item_state);
                 } else if inventory.enchanting_open() {
                     inventory.click_enchanting(slot, mode);
+                } else if inventory.grindstone_open() {
+                    inventory.click_grindstone(slot, mode, &mut local_xp, &item_state);
                 } else {
                     inventory.click_craft(slot, mode, &recipes, &item_state);
                 }
@@ -5152,6 +5376,8 @@ fn run_local_loop(
                 inventory.return_anvil(&recipes, &item_state);
             } else if inventory.enchanting_open() {
                 inventory.return_enchanting(&recipes, &item_state);
+            } else if inventory.grindstone_open() {
+                inventory.return_grindstone(&recipes, &item_state);
             } else {
                 inventory.return_craft(&recipes, &item_state);
             }
@@ -5460,6 +5686,7 @@ fn run_local_loop(
                 let is_crafter = hit_name == Some("minecraft:crafter");
                 let is_anvil = matches!(hit_name, Some("minecraft:anvil") | Some("minecraft:chipped_anvil") | Some("minecraft:damaged_anvil"));
                 let is_enchanting = hit_name == Some("minecraft:enchanting_table");
+                let is_grindstone = matches!(hit_name, Some("minecraft:grindstone"));
                 let is_bed = hit_name.map(|name| name.ends_with("_bed")).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
@@ -5470,7 +5697,7 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_bed && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_bed && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -5494,6 +5721,9 @@ fn run_local_loop(
                 }
                 if inventory.enchanting_open() && !is_enchanting && !is_bed {
                     inventory.return_enchanting(&recipes, &item_state);
+                }
+                if inventory.grindstone_open() && !is_grindstone && !is_bed {
+                    inventory.return_grindstone(&recipes, &item_state);
                 }
                 if is_chest && !inventory.chest_open() {
                     let pos = [hx, hy, hz];
@@ -5521,9 +5751,12 @@ fn run_local_loop(
                 if is_anvil && !inventory.anvil_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() {
                     inventory.open_anvil(&recipes, &item_state);
                 }
-                if is_enchanting && !inventory.enchanting_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() {
+                if is_enchanting && !inventory.enchanting_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.grindstone_open() {
                     let power = local_bookshelf_power(&world, &table, [hx, hy, hz]);
                     inventory.open_enchanting(power, &recipes, &item_state);
+                }
+                if is_grindstone && !inventory.grindstone_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() {
+                    inventory.open_grindstone(&recipes, &item_state);
                 }
                 if is_bed && !player_dead {
                     let message = if local_sleep(&mut day_time) { "已睡到天亮" } else { "只能在夜晚睡觉" };
@@ -5798,6 +6031,7 @@ fn run_local_loop(
         inventory.return_table(&recipes, &item_state);
         inventory.return_anvil(&recipes, &item_state);
         inventory.return_enchanting(&recipes, &item_state);
+        inventory.return_grindstone(&recipes, &item_state);
         inventory.return_furnace();
         inventory.return_stonecutter(&recipes, &item_state);
         inventory.return_smithing(&recipes, &item_state);
@@ -5958,6 +6192,9 @@ fn local_drop_open_containers(inventory: &mut LocalInventory, drops: &mut xycl_g
         stacks.extend(enchanting.into_iter().flatten());
         inventory.enchanting_costs = [0; 3];
         inventory.enchanting_power = 0;
+    }
+    if let Some(grindstone) = inventory.grindstone.take() {
+        stacks.extend(grindstone.into_iter().take(2).flatten());
     }
     for (offset, stack) in stacks.into_iter().enumerate() {
         if stack.count <= 0 || stack.item.is_empty() { continue; }
@@ -7156,11 +7393,12 @@ mod tests {
         crafter[9] = Some(s("beacon", 1, 0));
         inv.crafter = Some(crafter);
         inv.anvil = Some(vec![Some(s("diamond_sword", 1, 2)), Some(s("dirt", 7, 0)), Some(s("diamond", 1, 0))]);
+        inv.grindstone = Some(vec![Some(s("diamond_sword", 1, 5)), Some(s("diamond_sword", 1, 6)), Some(s("diamond_sword", 1, 0))]);
         let mut drops = xycl_game::drops::LocalDrops::new();
         let chest_was_open = local_drop_open_containers(&mut inv, &mut drops, [2.5, 64.0, 3.5]);
         assert!(chest_was_open);
-        assert!(inv.chest.is_none() && inv.table.is_none() && inv.furnace.is_none() && inv.stonecutter.is_none() && inv.smithing.is_none() && inv.crafter.is_none() && inv.anvil.is_none());
-        assert_eq!(drops.entities.len(), 21);
+        assert!(inv.chest.is_none() && inv.table.is_none() && inv.furnace.is_none() && inv.stonecutter.is_none() && inv.smithing.is_none() && inv.crafter.is_none() && inv.anvil.is_none() && inv.grindstone.is_none());
+        assert_eq!(drops.entities.len(), 23);
         let mut names: Vec<String> = Vec::new();
         for (id, e) in &drops.entities {
             let (item_id, _) = e.item.unwrap();
@@ -7172,6 +7410,7 @@ mod tests {
         }
         assert!(!names.iter().any(|n| n == "minecraft:oak_planks" || n == "minecraft:stone_bricks" || n == "minecraft:netherite_sword" || n == "minecraft:beacon"));
         assert_eq!(names.iter().filter(|n| *n == "minecraft:redstone").count(), 9);
+        assert_eq!(names.iter().filter(|n| *n == "minecraft:diamond_sword").count(), 4);
         let mut fresh = LocalInventory::new(&[]);
         assert!(!local_drop_open_containers(&mut fresh, &mut drops, [2.5, 64.0, 3.5]));
     }
@@ -8529,6 +8768,100 @@ mod tests {
         assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:enchanted_book"));
         assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:lapis_lazuli" && s.count == 9));
         assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:diamond_sword"));
+    }
+
+    #[test]
+    fn local_grindstone_removes_enchantments_merges_tools_and_awards_xp() {
+        use xycl_game::drops::LocalItemComponents as C;
+        let recipes = crate::craft::Recipes::default();
+        let state_of = |item: &str| if item == "minecraft:book" { 7 } else { 0u32 };
+        let stack = |item: &str, count: i32, damage: i32, enchants: Vec<(&str, i32)>| LocalStack {
+            item: format!("minecraft:{item}"), state: 0, count, damage,
+            components: C { enchantments: enchants.into_iter().map(|(id, level)| (id.to_string(), level)).collect(), ..Default::default() },
+        };
+        let mut inv = LocalInventory::new(&[]);
+        let mut xp = local_xp_total_for_level(5);
+
+        // 不可损坏且无附魔的物品不能放入输入格。
+        inv.cursor = Some(stack("dirt", 4, 0, vec![]));
+        inv.open_grindstone(&recipes, &state_of);
+        inv.click_grindstone(0, 0, &mut xp, &state_of);
+        assert!(inv.grindstone.as_ref().unwrap()[0].is_none());
+        assert_eq!(inv.cursor.as_ref().unwrap().item, "minecraft:dirt");
+        inv.click_grindstone(2, 0, &mut xp, &state_of);
+        assert_eq!(inv.cursor.as_ref().unwrap().item, "minecraft:dirt");
+        inv.cursor = None;
+
+        // 两把带附魔的钻石剑：耐久合并，只保留诅咒。
+        let max = 1561;
+        let left = stack("diamond_sword", 1, 1000, vec![("minecraft:sharpness", 2), ("minecraft:binding_curse", 1)]);
+        let right = stack("diamond_sword", 1, 1500, vec![("minecraft:sharpness", 3), ("minecraft:unbreaking", 1), ("minecraft:vanishing_curse", 1)]);
+        inv.grindstone.as_mut().unwrap()[0] = Some(left.clone());
+        inv.grindstone.as_mut().unwrap()[1] = Some(right.clone());
+        inv.refresh_grindstone(&state_of);
+        let result = inv.grindstone.as_ref().unwrap()[2].clone().unwrap();
+        assert_eq!(result.damage, max - ((max - 1000) + (max - 1500) + max * 5 / 100));
+        assert_eq!(result.components.enchantments, vec![("minecraft:binding_curse".to_string(), 1), ("minecraft:vanishing_curse".to_string(), 1)]);
+        assert_eq!(result.count, 1);
+
+        let mut amount = 0i64;
+        for (id, level) in [("minecraft:sharpness", 2), ("minecraft:sharpness", 3), ("minecraft:unbreaking", 1)] {
+            let def = enchant::find(id).unwrap();
+            amount += (def.min_base + def.min_per * (level - 1)) as i64;
+        }
+        let half = (amount + 1) / 2;
+        let before = xp;
+        inv.click_grindstone(2, 0, &mut xp, &state_of);
+        let gained = xp - before;
+        assert!(gained >= half && gained < half * 2);
+        assert_eq!(gained, local_grindstone_xp(Some(&left), Some(&right), before));
+        let taken = inv.cursor.clone().unwrap();
+        assert_eq!(taken.components.enchantments.len(), 2);
+        assert!(inv.grindstone.as_ref().unwrap()[0].is_none() && inv.grindstone.as_ref().unwrap()[1].is_none());
+        inv.cursor = None;
+
+        // 单格附魔书：去附魔后变回普通书（保留自定义名称）。
+        let mut book = stack("enchanted_book", 1, 0, vec![("minecraft:mending", 1)]);
+        book.state = 9;
+        book.components.name = Some("附魔书".to_string());
+        inv.grindstone.as_mut().unwrap()[0] = Some(book);
+        inv.refresh_grindstone(&state_of);
+        let result = inv.grindstone.as_ref().unwrap()[2].clone().unwrap();
+        assert_eq!(result.item, "minecraft:book");
+        assert_eq!(result.state, 7);
+        assert!(result.components.enchantments.is_empty());
+        assert_eq!(result.components.name.as_deref(), Some("附魔书"));
+
+        // 单格无附魔工具不出结果；关闭后物品原样退回背包。
+        inv.grindstone.as_mut().unwrap()[0] = Some(stack("iron_pickaxe", 1, 5, vec![]));
+        inv.grindstone.as_mut().unwrap()[1] = None;
+        inv.refresh_grindstone(&state_of);
+        assert!(inv.grindstone.as_ref().unwrap()[2].is_none());
+        inv.return_grindstone(&recipes, &state_of);
+        assert!(!inv.grindstone_open());
+        assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:iron_pickaxe" && s.damage == 5 && s.components.enchantments.is_empty()));
+
+        // 单格有附魔的工具去附魔后保留原工具与耐久；shift 取走结果进入背包。
+        inv.open_grindstone(&recipes, &state_of);
+        inv.grindstone.as_mut().unwrap()[1] = Some(stack("iron_pickaxe", 1, 12, vec![("minecraft:efficiency", 2), ("minecraft:vanishing_curse", 1)]));
+        inv.refresh_grindstone(&state_of);
+        let result = inv.grindstone.as_ref().unwrap()[2].clone().unwrap();
+        assert_eq!((result.item.as_str(), result.damage), ("minecraft:iron_pickaxe", 12));
+        assert_eq!(result.components.enchantments, vec![("minecraft:vanishing_curse".to_string(), 1)]);
+        let before = xp;
+        inv.click_grindstone(2, 1, &mut xp, &state_of);
+        assert!(xp > before);
+        assert!(inv.grindstone.as_ref().unwrap()[2].is_none());
+        assert!(inv.grindstone.as_ref().unwrap()[0].is_none() && inv.grindstone.as_ref().unwrap()[1].is_none());
+        assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:iron_pickaxe" && s.damage == 12 && s.components.enchantments == vec![("minecraft:vanishing_curse".to_string(), 1)]));
+
+        // 关闭砂轮：带附魔的输入格原样放回背包（不去附魔）。
+        let enchanted = stack("iron_pickaxe", 1, 9, vec![("minecraft:efficiency", 2)]);
+        inv.grindstone.as_mut().unwrap()[0] = Some(enchanted.clone());
+        inv.refresh_grindstone(&state_of);
+        inv.return_grindstone(&recipes, &state_of);
+        assert!(!inv.grindstone_open());
+        assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:iron_pickaxe" && s.damage == 9 && s.components.enchantments == enchanted.components.enchantments));
     }
 
     #[test]
