@@ -236,6 +236,9 @@ struct LocalSave {
     /// 单机天气：kind（0 晴 / 1 雨 / 2 雷雨）、雨量/雷量（0..=1）、剩余刻数与随机种子。
     #[serde(default)]
     weather: LocalWeatherSave,
+    /// 单机重生点（/spawnpoint 设置）；旧存档缺省使用世界出生点。
+    #[serde(default)]
+    spawn: Option<[f64; 3]>,
 }
 
 fn default_local_food() -> i32 {
@@ -1743,6 +1746,19 @@ fn parse_local_weather(text: &str, weather: &mut LocalWeatherSave) -> String {
     format!("天气已设为{}，持续 {} 秒", label, (duration / 20.0).round() as i64)
 }
 
+/// 解析 `/spawnpoint [x y z]`：空参数返回 Ok(None) 表示查询，三坐标返回新重生点。
+fn parse_local_spawnpoint(rest: &str, origin: [f64; 3]) -> Result<Option<[f64; 3]>, String> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.is_empty() { return Ok(None); }
+    if parts.len() != 3 { return Err("用法: /spawnpoint [x y z]".to_string()); }
+    let (Some(x), Some(y), Some(z)) = (
+        parse_local_coord(parts[0], origin[0]),
+        parse_local_coord(parts[1], origin[1]),
+        parse_local_coord(parts[2], origin[2]),
+    ) else { return Err("坐标必须是数字或 ~偏移".to_string()); };
+    Ok(Some([x.clamp(-2.999e7, 2.999e7), y.clamp(-64.0, 320.0), z.clamp(-2.999e7, 2.999e7)]))
+}
+
 /// 单机命令：不发送网络包，直接修改本地玩家/背包/时间，返回要显示的聊天行。
 fn local_command(
     text: &str,
@@ -1755,7 +1771,7 @@ fn local_command(
     let mut parts = text.trim().split_whitespace();
     let Some(name) = parts.next() else { return String::new(); };
     match name {
-        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /kill".to_string(),
+        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /kill".to_string(),
         "give" => {
             let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
             let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
@@ -4005,7 +4021,7 @@ fn run_local_loop(
         diamond: table.find_state("minecraft:diamond_ore", &[]).unwrap_or(0),
         redstone: table.find_state("minecraft:redstone_ore", &[]).unwrap_or(0),
     };
-    let (mut world, spawn) = match &java_save {
+    let (mut world, world_spawn) = match &java_save {
         Some(java) => (xycl_game::world::World::default(), java.spawn),
         None => {
             let local = LocalWorld::new_with_ores(ids, ores, 2);
@@ -4013,6 +4029,13 @@ fn run_local_loop(
             (local.world, spawn)
         }
     };
+    let mut local_spawn: Option<[f64; 3]> = save.spawn.filter(|p| p.iter().all(|v| v.is_finite()));
+    if let Some(p) = local_spawn.as_mut() {
+        p[0] = p[0].clamp(-2.999e7, 2.999e7);
+        p[1] = p[1].clamp(-64.0, 320.0);
+        p[2] = p[2].clamp(-2.999e7, 2.999e7);
+    }
+    let mut spawn = local_spawn.unwrap_or(world_spawn);
     // Spawn a handful of passive mobs around the spawn point that wander on the terrain.
     let mob_kinds: Vec<i32> = xycl_game::mobs::MOB_IDS
         .iter()
@@ -4134,6 +4157,7 @@ fn run_local_loop(
                         let summon_tail = command.strip_prefix("summon").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let weather_tail = command.strip_prefix("weather").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let kill_tail = command.strip_prefix("kill").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                        let spawnpoint_tail = command.strip_prefix("spawnpoint").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let response = if let Some(rest) = summon_tail {
                             match parse_local_summon(rest, player.position) {
                                 Ok((kind, pos)) => {
@@ -4166,6 +4190,16 @@ fn run_local_loop(
                                 let eye = player.eye_position();
                                 play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
                                 "玩家已死亡".to_string()
+                            }
+                        } else if let Some(rest) = spawnpoint_tail {
+                            match parse_local_spawnpoint(rest, player.position) {
+                                Ok(Some(pos)) => {
+                                    spawn = pos;
+                                    local_spawn = Some(pos);
+                                    format!("已将重生点设置为 {:.2} {:.2} {:.2}", pos[0], pos[1], pos[2])
+                                }
+                                Ok(None) => format!("当前重生点: {:.2} {:.2} {:.2}", spawn[0], spawn[1], spawn[2]),
+                                Err(message) => message,
                             }
                         } else {
                             local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &item_state)
@@ -4769,7 +4803,7 @@ fn run_local_loop(
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn);
                 last_autosave = Instant::now();
             }
         }
@@ -4875,7 +4909,7 @@ fn run_local_loop(
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
         let drop_save = local_drops_snapshot(&local_drops);
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn);
     }
     Ok(())
 }
@@ -5015,7 +5049,7 @@ fn local_drops_from_save(saved: &[LocalDropSave]) -> xycl_game::drops::LocalDrop
     drops
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -5030,6 +5064,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         creative,
         drops: drops.to_vec(),
         weather: weather.clone(),
+        spawn: spawn.map(|p| [p[0].clamp(-2.999e7, 2.999e7), p[1].clamp(-64.0, 320.0), p[2].clamp(-2.999e7, 2.999e7)]),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -5889,7 +5924,7 @@ mod tests {
             pickup_delay: 0.25,
         }];
         let weather = LocalWeatherSave { kind: 2, rain: 0.7, thunder: 0.25, ticks: 1234.0, seed: 99 };
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]));
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -5902,6 +5937,7 @@ mod tests {
         assert_eq!(parsed.chests, chests);
         assert_eq!(parsed.drops, drops);
         assert_eq!(parsed.weather, weather);
+        assert_eq!(parsed.spawn, Some([2.5, 72.0, 3.5]));
         assert_eq!(parsed.food, 13);
         assert!((parsed.health - 7.5).abs() < 1e-4);
         assert!((parsed.day_time - 7000.0).abs() < 1e-4);
@@ -5915,6 +5951,7 @@ mod tests {
         assert!(!parsed_legacy.creative);
         assert!(parsed_legacy.drops.is_empty());
         assert_eq!(parsed_legacy.weather, LocalWeatherSave::default());
+        assert_eq!(parsed_legacy.spawn, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6426,6 +6463,17 @@ mod tests {
         assert!(reply.contains("未知或尚未支持的本地命令: /bogus"), "reply={reply}");
         let reply = local_command("help", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert!(reply.contains("/give") && reply.contains("/tp") && reply.contains("/time") && reply.contains("/gamemode"));
+        assert!(reply.contains("/kill") && reply.contains("/spawnpoint"), "reply={reply}");
+    }
+
+    #[test]
+    fn parse_local_spawnpoint_validates_relative_coordinates() {
+        assert_eq!(parse_local_spawnpoint("", [1.0, 64.0, 2.0]), Ok(None));
+        assert_eq!(parse_local_spawnpoint("~2 70 ~-4", [1.0, 64.0, 2.0]), Ok(Some([3.0, 70.0, -2.0])));
+        assert_eq!(parse_local_spawnpoint("10 999 -3", [0.0; 3]), Ok(Some([10.0, 320.0, -3.0])));
+        assert_eq!(parse_local_spawnpoint("10 -999 -3", [0.0; 3]), Ok(Some([10.0, -64.0, -3.0])));
+        assert!(parse_local_spawnpoint("1 2", [0.0; 3]).unwrap_err().contains("用法"));
+        assert!(parse_local_spawnpoint("1 x 3", [0.0; 3]).unwrap_err().contains("坐标"));
     }
 
     #[test]
