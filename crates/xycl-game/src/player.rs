@@ -114,6 +114,20 @@ impl Player {
         fluid: &dyn Fn(i32, i32, i32) -> u8,
         flying: bool,
     ) {
+        self.tick_with_fluid_flight_and_effects(dt, input, solid, fluid, flying, 1.0, 1.0);
+    }
+
+    /// Same as [`Player::tick_with_fluid_and_flight`], with potion-driven speed and jump multipliers.
+    pub fn tick_with_fluid_flight_and_effects(
+        &mut self,
+        dt: f64,
+        input: &PlayerInput,
+        solid: &dyn Fn(i32, i32, i32) -> bool,
+        fluid: &dyn Fn(i32, i32, i32) -> u8,
+        flying: bool,
+        speed_multiplier: f64,
+        jump_multiplier: f64,
+    ) {
         let dt = dt.clamp(0.0, 0.1);
         let mut body_fluid = 0u8;
         {
@@ -151,7 +165,7 @@ impl Player {
             dir_z /= len;
         }
         let sprinting = input.sprint && input.forward;
-        let speed = if flying {
+        let speed = (if flying {
             if sprinting { 21.84 } else { 10.92 }
         } else if input.sneak {
             SNEAK_SPEED
@@ -159,7 +173,7 @@ impl Player {
             SPRINT_SPEED
         } else {
             WALK_SPEED
-        };
+        }) * speed_multiplier;
         if flying {
             self.velocity[0] += (dir_x * speed - self.velocity[0]) * 0.35;
             self.velocity[2] += (dir_z * speed - self.velocity[2]) * 0.35;
@@ -181,7 +195,7 @@ impl Player {
             self.velocity[0] += (dir_x * speed - self.velocity[0]) * accel;
             self.velocity[2] += (dir_z * speed - self.velocity[2]) * accel;
             if input.jump && self.on_ground {
-                self.velocity[1] = JUMP_VELOCITY;
+                self.velocity[1] = JUMP_VELOCITY * jump_multiplier;
                 self.on_ground = false;
             }
             self.velocity[1] = (self.velocity[1] - GRAVITY * dt).max(-60.0);

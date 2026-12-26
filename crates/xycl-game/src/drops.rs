@@ -21,6 +21,9 @@ pub struct LocalItemComponents {
     /// (enchantment id, level) pairs kept sorted by id.
     #[serde(default)]
     pub enchantments: Vec<(String, i32)>,
+    /// Potion id carried by potion items (for example `minecraft:strength`).
+    #[serde(default)]
+    pub potion: Option<String>,
 }
 
 /// Per-entity metadata that `Entity` itself does not carry (block state, age, pickup delay).

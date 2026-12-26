@@ -105,6 +105,16 @@ pub struct ImbueRecipe {
     pub count: i32,
 }
 
+/// 酿造台配方：输入药水 + 原料 → 输出药水。
+#[derive(Clone, Debug)]
+pub struct BrewingRecipe {
+    pub input: String,
+    pub input_potion: Option<String>,
+    pub reagent: String,
+    pub output: String,
+    pub output_potion: Option<String>,
+}
+
 /// 配方书条目：只暴露放置到合成网格所需的形状与原料。
 #[derive(Clone, Debug)]
 pub struct BookRecipe {
@@ -133,6 +143,7 @@ pub struct Recipes {
     transmute: Vec<TransmuteRecipe>,
     dye: Vec<DyeRecipe>,
     imbue: Vec<ImbueRecipe>,
+    brewing: Vec<BrewingRecipe>,
     tags: HashMap<String, HashSet<String>>,
 }
 
@@ -145,6 +156,24 @@ impl Recipes {
     pub fn transmute_count(&self) -> usize { self.transmute.len() }
     pub fn dye_count(&self) -> usize { self.dye.len() }
     pub fn imbue_count(&self) -> usize { self.imbue.len() }
+    pub fn brewing_count(&self) -> usize { self.brewing.len() }
+
+    /// Whether `item` is used as the reagent of at least one brewing recipe.
+    pub fn is_brewing_reagent(&self, item: &str) -> bool {
+        self.brewing.iter().any(|r| r.reagent == item)
+    }
+
+    /// Match a brewing recipe for a potion item (with optional potion component) and reagent.
+    /// Returns (result item id, result potion id).
+    pub fn brew(&self, input: &str, input_potion: Option<&str>, reagent: &str) -> Option<(String, Option<String>)> {
+        self.brewing.iter().find(|r| {
+            r.input == input && r.reagent == reagent && match (r.input_potion.as_deref(), input_potion) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            }
+        }).map(|r| (r.output.clone(), r.output_potion.clone()))
+    }
 
     /// 判断一个原料是否匹配物品（含标签与候选数组）。
     pub fn ingredient_matches(&self, ingredient: &Ingredient, item: &str) -> bool {
@@ -323,6 +352,7 @@ impl Recipes {
         let mut transmute = Vec::new();
         let mut dye = Vec::new();
         let mut imbue = Vec::new();
+        let mut brewing = Vec::new();
         for (_, text) in recipes {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { continue };
             let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("").rsplit(':').next().unwrap_or("");
@@ -372,11 +402,23 @@ impl Recipes {
                     let Some((result, count)) = parse_result(&v) else { continue };
                     imbue.push(ImbueRecipe { source, material, result, count });
                 }
+                "brewing" => { if let Some(r) = parse_brewing(&v) { brewing.push(r); } }
                 _ => {}
             }
         }
-        Recipes { shaped, shapeless, smelting, stonecutting, smithing, transmute, dye, imbue, tags: item_tags }
+        Recipes { shaped, shapeless, smelting, stonecutting, smithing, transmute, dye, imbue, brewing, tags: item_tags }
     }
+}
+
+fn parse_brewing(v: &serde_json::Value) -> Option<BrewingRecipe> {
+    let input = v.get("input")?;
+    let reagent = v.get("reagent")?.get("item")?.as_str()?.to_string();
+    let output = v.get("output")?;
+    let input_item = input.get("item")?.as_str()?.to_string();
+    let output_item = output.get("id")?.as_str()?.to_string();
+    let input_potion = input.get("potion_contents").and_then(|p| p.get("potions")).and_then(|p| p.as_str().or_else(|| p.get(0).and_then(|s| s.as_str()))).map(str::to_string);
+    let output_potion = output.get("components").and_then(|c| c.get("minecraft:potion_contents")).and_then(|p| p.get("potion")).and_then(|p| p.as_str()).map(str::to_string);
+    Some(BrewingRecipe { input: input_item, input_potion, reagent, output: output_item, output_potion })
 }
 
 fn parse_smelting(v: &serde_json::Value, station: CookingStation) -> Option<SmeltingRecipe> {
