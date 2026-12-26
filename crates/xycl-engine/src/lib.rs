@@ -3370,6 +3370,7 @@ fn run_local_loop(
     let mut prev_pos = player.position;
     let mut local_fuel_ticks = 0.0f64;
     let anim_start = Instant::now();
+    let mut last_autosave = Instant::now();
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
         let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
@@ -3813,6 +3814,12 @@ fn run_local_loop(
         let mut overlay = last_crack_verts.clone();
         overlay.extend(xycl_render::mesh::build_particle_mesh(local_particles.particles(), atlas, yaw, pitch));
         renderer.upload_overlay(gpu, &overlay);
+        if last_autosave.elapsed() >= Duration::from_secs(30) {
+            if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
+                save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health);
+                last_autosave = Instant::now();
+            }
+        }
         let outline = raycast(&world, eye, dir, 5.0).map(|(x, y, z, _)| [x, y, z]);
         if outline != last_outline {
             last_outline = outline;
@@ -3916,6 +3923,37 @@ fn run_local_loop(
 }
 
 /// 将单机世界（玩家位置/视角、方块修改与背包）写入 JSON 存档。
+
+/// 快照单机存档内容。光标上拿着物品时返回 None，避免把光标物品从存档里丢掉。
+fn local_save_snapshot(
+    inventory: &LocalInventory,
+    local_chests: &std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+    open_chest_pos: Option<[i32; 3]>,
+) -> Option<(Vec<LocalSaveStack>, Vec<LocalChestSave>)> {
+    if inventory.cursor.is_some() {
+        return None;
+    }
+    let to_save = |slots: &[Option<LocalStack>]| -> Vec<LocalSaveStack> {
+        slots.iter().enumerate().filter_map(|(i, s)| {
+            s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64 })
+        }).collect()
+    };
+    let inv_save = to_save(&inventory.slots);
+    let mut chest_save: Vec<LocalChestSave> = local_chests.iter().filter_map(|(pos, contents)| {
+        let slots = to_save(contents);
+        if slots.is_empty() { None } else { Some(LocalChestSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, slots }) }
+    }).collect();
+    if let Some(pos) = open_chest_pos {
+        if let Some(contents) = inventory.chest.as_ref() {
+            let slots = to_save(contents);
+            if !slots.is_empty() {
+                chest_save.push(LocalChestSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, slots });
+            }
+        }
+    }
+    chest_save.sort_by_key(|c| (c.x, c.y, c.z));
+    Some((inv_save, chest_save))
+}
 
 fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32) {
     if let Some(parent) = path.parent() {
@@ -4701,6 +4739,32 @@ mod tests {
         assert_eq!(parsed_legacy.food, 20);
         assert_eq!(parsed_legacy.health, 20.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_save_snapshot_keeps_held_chest_and_skips_cursor() {
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 10, count: 64 });
+        let mut closed = vec![None; 27];
+        closed[4] = Some(LocalStack { item: "minecraft:bread".to_string(), state: 0, count: 3 });
+        let mut chests = std::collections::HashMap::new();
+        chests.insert([1, 70, 2], closed);
+        let mut open = vec![None; 27];
+        open[9] = Some(LocalStack { item: "minecraft:apple".to_string(), state: 0, count: 2 });
+        inv.chest = Some(open);
+        let (inv_save, chest_save) = local_save_snapshot(&inv, &chests, Some([5, 70, 6])).unwrap();
+        assert_eq!(inv_save.len(), 1);
+        assert_eq!(inv_save[0].slot, 36);
+        assert_eq!(inv_save[0].item, "minecraft:dirt");
+        assert_eq!(chest_save.len(), 2);
+        assert_eq!((chest_save[0].x, chest_save[0].y, chest_save[0].z), (1, 70, 2));
+        assert_eq!(chest_save[0].slots[0].item, "minecraft:bread");
+        assert_eq!((chest_save[1].x, chest_save[1].y, chest_save[1].z), (5, 70, 6));
+        assert_eq!(chest_save[1].slots[0].slot, 9);
+        assert_eq!(chest_save[1].slots[0].item, "minecraft:apple");
+        // 光标拿着物品时跳过快照，避免存档丢失光标上的物品。
+        inv.cursor = Some(LocalStack { item: "minecraft:stone".to_string(), state: 0, count: 1 });
+        assert!(local_save_snapshot(&inv, &chests, Some([5, 70, 6])).is_none());
     }
 
     #[test]
