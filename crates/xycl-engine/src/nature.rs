@@ -132,6 +132,17 @@ pub fn tick_block(
     let [x, y, z] = pos;
     let state = world.block_state(x, y, z);
     let Some(name) = table.block_name(state) else { return; };
+    if crate::crops::is_crop(name) {
+        if !crate::crops::on_farmland(world, table, pos) {
+            if world.set_block_state(x, y, z, 0) {
+                out.changes.push((x, y, z, 0));
+                out.drops.push((x, y, z, crate::crops::seed_for_crop(name).to_string()));
+            }
+        } else if let Some(next) = crate::crops::random_tick(world, table, pos, rng) {
+            out.changes.push((x, y, z, next));
+        }
+        return;
+    }
     if is_leaves(name) {
         if leaf_persistent(table, state) || log_within(world, table, pos, LEAF_LOG_DISTANCE) {
             return;

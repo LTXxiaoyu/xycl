@@ -25,6 +25,7 @@ mod fluid;
 mod maps;
 mod doors;
 mod nature;
+mod crops;
 mod fire;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -5998,6 +5999,7 @@ fn local_block_hardness(block: &str) -> f32 {
         return f32::INFINITY;
     }
     if matches!(s, "obsidian" | "crying_obsidian" | "respawn_anchor") { return 50.0; }
+    if matches!(s, "wheat" | "carrots" | "potatoes" | "beetroots") { return 0.0; }
     if s == "ancient_debris" { return 30.0; }
     if s == "ender_chest" { return 22.5; }
     if matches!(s, "anvil" | "chipped_anvil" | "damaged_anvil") { return 5.0; }
@@ -6764,7 +6766,8 @@ fn block_sound_kind(block: &str) -> &'static str {
     if n.contains("grass") || n.contains("leaves") || n.contains("moss") || n.contains("fern") || n.contains("vine")
         || n.contains("bamboo") || n.contains("wheat") || n.contains("crop") || n.contains("flower")
         || n.contains("sapling") || n.contains("sugar") || n.contains("kelp") || n.contains("seagrass")
-        || n.contains("lily") || n.contains("roots") || n.contains("petals")
+        || n.contains("lily") || n.contains("roots") || n.contains("petals") || n.contains("carrot")
+        || n.contains("potato") || n.contains("beetroot")
     {
         "grass"
     } else if n.contains("dirt") || n.contains("clay") || n.contains("gravel") || n.contains("mud") || n.contains("soul") {
@@ -8353,6 +8356,38 @@ fn run_local_loop(
                                 used_on_block = true;
                             }
                         }
+                    } else if item == "minecraft:bone_meal" {
+                        if crops::is_crop(table.block_name(world.block_state(hx, hy, hz)).unwrap_or("")) {
+                            if let Some(state) = crops::bonemeal(&mut world, &table, [hx, hy, hz], &mut local_nature_rng) {
+                                record_edit(&mut edits, hx, hy, hz, state);
+                                let listener = [eye[0], eye[1], eye[2]];
+                                play_local_sound(&mut sound_registry, "minecraft:item.bone_meal.use", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                                local_particles.spawn_burst([hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.3, 0.95, 0.35], 12, 1.2, Some("particle/generic_4"));
+                                if !local_creative {
+                                    inventory.consume_held(local_held);
+                                }
+                                uses += 1;
+                                used_on_block = true;
+                            }
+                        }
+                    } else if let Some(_crop) = crops::seed_crop(item) {
+                        if world.block_state(tx, ty, tz) == 0
+                            && table.block_name(world.block_state(tx, ty - 1, tz)) == Some("minecraft:farmland")
+                        {
+                            if let Some(state) = crops::plant_state(&table, item) {
+                                if world.set_block_state(tx, ty, tz, state) {
+                                    xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                                    record_edit(&mut edits, tx, ty, tz, state);
+                                    let listener = [eye[0], eye[1], eye[2]];
+                                    play_local_sound(&mut sound_registry, "minecraft:item.crop.plant", [tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], listener, 1.0, 1.0);
+                                    if !local_creative {
+                                        inventory.consume_held(local_held);
+                                    }
+                                    uses += 1;
+                                    used_on_block = true;
+                                }
+                            }
+                        }
                     }
                 }
                 if !used_on_block && (is_lever || is_button || is_diode) {
@@ -8757,7 +8792,15 @@ fn run_local_loop(
                                     }
                                 }
                             }
-                            if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
+                            if !local_creative && local_gamerules.block_drops && crops::is_crop(name) {
+                                let fortune = local_held_enchantment(&inventory, local_held, "minecraft:fortune");
+                                let crop_age = crops::age(&table, broken);
+                                for (item, count) in crops::drops(name, crop_age, fortune, &mut local_nature_rng) {
+                                    if count > 0 {
+                                        local_drops.spawn(item, table.find_state(item, &[]).unwrap_or(0), count, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                    }
+                                }
+                            } else if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
                                 local_xp = local_xp.saturating_add(local_block_xp(name)).min(1_000_000_000);
                                 let silk = local_held_enchantment(&inventory, local_held, "minecraft:silk_touch") > 0;
                                 let fortune = local_held_enchantment(&inventory, local_held, "minecraft:fortune");
