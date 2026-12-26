@@ -1931,7 +1931,7 @@ fn local_recipe_list_json(book: &[craft::BookRecipe], recipes: &craft::Recipes, 
             serde_json::json!({
                 "id": r.id,
                 "flags": 0,
-                "category": 0,
+                "category": r.category,
                 "group": serde_json::Value::Null,
                 "kind": r.kind,
                 "result": { "id": r.result, "name": friendly_item_name(&r.result), "count": r.count },
@@ -1985,6 +1985,8 @@ fn recipe_list_json(client: &GameClient) -> String {
     use xycl_game::recipe::RecipeDisplay;
     let filtering = client.recipe_book().categories[0].1;
     let mut recipes: Vec<serde_json::Value> = client.recipe_book_entries().values().filter_map(|entry| {
+        // 客户端配方书只打开合成书（类型 0），其分类为 0..=3；熔炉/切石/锻造条目不能出现在这里。
+        if !(0..=3).contains(&entry.display.category) { return None; }
         if filtering {
             if let Some(requirements) = &entry.display.crafting_requirements {
                 if !recipe_can_craft(client, requirements) { return None; }

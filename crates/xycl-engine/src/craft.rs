@@ -29,6 +29,8 @@ struct ShapedRecipe {
     pattern: Vec<Vec<Option<Ingredient>>>,
     result: String,
     count: i32,
+    /// 配方书分类：0 建筑、1 红石、2 装备、3 杂项。
+    category: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +38,7 @@ struct ShapelessRecipe {
     ingredients: Vec<Ingredient>,
     result: String,
     count: i32,
+    category: u8,
 }
 
 /// 烹饪站种类：决定可用的烧炼配方（数据包中的 smelting / blasting / smoking）。
@@ -113,6 +116,8 @@ pub struct BookRecipe {
     pub height: i32,
     pub result: String,
     pub count: i32,
+    /// 配方书分类：0 建筑、1 红石、2 装备、3 杂项。
+    pub category: u8,
     /// 有序配方按 `width * height` 行优先；无序配方为原料列表（逐个占用格子）。
     pub cells: Vec<Option<Ingredient>>,
 }
@@ -158,6 +163,7 @@ impl Recipes {
                 height: r.height as i32,
                 result: r.result.clone(),
                 count: r.count,
+                category: r.category,
                 cells: r.pattern.iter().flat_map(|row| row.iter().cloned()).collect(),
             });
         }
@@ -170,6 +176,7 @@ impl Recipes {
                 height: 0,
                 result: r.result.clone(),
                 count: r.count,
+                category: r.category,
                 cells: r.ingredients.iter().cloned().map(Some).collect(),
             });
         }
@@ -810,6 +817,7 @@ fn ingredient_from_value(v: &serde_json::Value) -> Option<Ingredient> {
 
 fn parse_shaped(v: &serde_json::Value) -> Option<ShapedRecipe> {
     let (result, count) = parse_result(v)?;
+    let category = recipe_category(v);
     let key = v.get("key")?.as_object()?;
     let rows: Vec<&str> = v.get("pattern")?.as_array()?.iter().filter_map(|r| r.as_str()).collect();
     let height = rows.len();
@@ -824,15 +832,26 @@ fn parse_shaped(v: &serde_json::Value) -> Option<ShapedRecipe> {
             pattern[y][x] = Some(ing);
         }
     }
-    Some(ShapedRecipe { width, height, pattern, result, count })
+    Some(ShapedRecipe { width, height, pattern, result, count, category })
 }
 
 fn parse_shapeless(v: &serde_json::Value) -> Option<ShapelessRecipe> {
     let (result, count) = parse_result(v)?;
+    let category = recipe_category(v);
     let list = v.get("ingredients")?.as_array()?;
     if list.is_empty() || list.len() > 9 { return None; }
     let ingredients: Vec<Ingredient> = list.iter().map(ingredient_from_value).collect::<Option<Vec<_>>>()?;
-    Some(ShapelessRecipe { ingredients, result, count })
+    Some(ShapelessRecipe { ingredients, result, count, category })
+}
+
+/// 26.4 配方 JSON 的 `category` 字符串；缺省为杂项。
+fn recipe_category(v: &serde_json::Value) -> u8 {
+    match v.get("category").and_then(|c| c.as_str()) {
+        Some("building") => 0,
+        Some("redstone") => 1,
+        Some("equipment") => 2,
+        _ => 3,
+    }
 }
 
 enum RawTagEntry {
@@ -1018,6 +1037,10 @@ mod tests {
         assert!(book3.iter().any(|b| b.result == "minecraft:crafting_table" && b.width == 2 && b.height == 2));
         assert!(book3.iter().any(|b| b.result == "minecraft:iron_pickaxe" && b.width == 3 && b.height == 3));
         assert!(!book2.iter().any(|b| b.result == "minecraft:iron_pickaxe"));
+        assert_eq!(book2.iter().find(|b| b.result == "minecraft:oak_planks").map(|b| b.category), Some(0));
+        assert_eq!(book2.iter().find(|b| b.result == "minecraft:redstone_torch").map(|b| b.category), Some(1));
+        assert_eq!(book3.iter().find(|b| b.result == "minecraft:iron_pickaxe").map(|b| b.category), Some(2));
+        assert_eq!(book3.iter().find(|b| b.result == "minecraft:bread").map(|b| b.category), Some(3));
         assert_eq!(cooking_fuel_ticks("minecraft:coal"), 1600);
         assert_eq!(cooking_fuel_ticks("minecraft:coal_block"), 16000);
         assert_eq!(cooking_fuel_ticks("minecraft:oak_planks"), 300);

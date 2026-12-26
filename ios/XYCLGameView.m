@@ -432,6 +432,20 @@ static CGRect XYCLRecipeFilterRect(CGRect panel) {
     return CGRectMake(CGRectGetMaxX(panel) - 96.0, CGRectGetMinY(panel) + 8.0, 84.0, 30.0);
 }
 
+static CGRect XYCLRecipeCategoryRect(CGRect panel) {
+    return CGRectMake(CGRectGetMaxX(panel) - 188.0, CGRectGetMinY(panel) + 8.0, 84.0, 30.0);
+}
+
+static NSString *XYCLRecipeCategoryTitle(NSInteger category) {
+    switch (category) {
+        case 0: return @"建筑";
+        case 1: return @"红石";
+        case 2: return @"装备";
+        case 3: return @"杂项";
+        default: return @"全部分类";
+    }
+}
+
 static CGRect XYCLRecipeSearchRect(CGRect panel) {
     CGFloat width = MAX(CGRectGetWidth(panel) - 246.0, 48.0);
     return CGRectMake(CGRectGetMinX(panel) + 96.0, CGRectGetMaxY(panel) - 38.0, width, 30.0);
@@ -629,6 +643,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, assign) NSInteger recipeListRevision;
 @property (nonatomic, assign) NSInteger recipeListLoadedRevision;
 @property (nonatomic, assign) BOOL recipeFiltering;
+@property (nonatomic, assign) NSInteger recipeCategory;
 @property (nonatomic, strong) UIView *tradeButton;
 @property (nonatomic, assign) BOOL showTradeBook;
 @property (nonatomic, copy) NSArray<NSDictionary *> *tradesList;
@@ -688,6 +703,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         _recipeLoadedRevision = -1;
     _recipeListRevision = 0;
     _recipeListLoadedRevision = -1;
+    _recipeCategory = -1;
         _advancementLoadedRevision = -1;
         _advancementSelection = -1;
         _mapServerId = -1;
@@ -1209,6 +1225,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.recipeListRevision = 0;
     self.recipeListLoadedRevision = -1;
     self.recipePage = 0;
+    self.recipeCategory = -1;
     self.recipesList = @[];
     self.recipeAllList = @[];
     self.recipeSearchText = @"";
@@ -1644,13 +1661,18 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 - (void)applyRecipeSearch {
     NSArray *all = self.recipeAllList ?: @[];
     NSString *query = [self.recipeSearchText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
-    if (query.length == 0) {
+    if (query.length == 0 && self.recipeCategory < 0) {
         self.recipesList = all;
     } else {
         NSMutableArray *filtered = [NSMutableArray array];
         for (id item in all) {
             if (![item isKindOfClass:[NSDictionary class]]) continue;
             NSDictionary *recipe = (NSDictionary *)item;
+            if (self.recipeCategory >= 0) {
+                NSNumber *category = [recipe[@"category"] isKindOfClass:[NSNumber class]] ? recipe[@"category"] : nil;
+                if (!category || [category integerValue] != self.recipeCategory) continue;
+            }
+            if (query.length == 0) { [filtered addObject:recipe]; continue; }
             NSDictionary *result = [recipe[@"result"] isKindOfClass:[NSDictionary class]] ? recipe[@"result"] : nil;
             NSString *name = [result[@"name"] isKindOfClass:[NSString class]] ? result[@"name"] : @"";
             NSString *ident = [result[@"id"] isKindOfClass:[NSString class]] ? result[@"id"] : @"";
@@ -1862,6 +1884,13 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         xycl_game_recipe_book_set(0, 1, self.recipeFiltering ? 1 : 0);
         self.recipePage = 0;
         self.hud.recipeFiltering = self.recipeFiltering;
+        return;
+    }
+    if (CGRectContainsPoint(XYCLRecipeCategoryRect(panel), p)) {
+        NSInteger next = self.recipeCategory + 1;
+        self.recipeCategory = next > 3 ? -1 : next;
+        self.recipePage = 0;
+        [self applyRecipeSearch];
         return;
     }
     CGRect cells[XYCLRecipePerPage];
@@ -3083,9 +3112,10 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
             NSForegroundColorAttributeName: [UIColor whiteColor]
         };
         NSString *recipeTitle = [NSString stringWithFormat:@"配方书 %ld 项%@", (long)recipeTotal, self.recipeFiltering ? @"（仅显示可合成）" : @""];
-        [recipeTitle drawInRect:CGRectMake(CGRectGetMinX(recipePanel) + 96.0, CGRectGetMinY(recipePanel) + 12.0, CGRectGetWidth(recipePanel) - 204.0, 22.0) withAttributes:recipeTitleAttrs];
+        [recipeTitle drawInRect:CGRectMake(CGRectGetMinX(recipePanel) + 96.0, CGRectGetMinY(recipePanel) + 12.0, MAX(CGRectGetWidth(recipePanel) - 296.0, 1.0), 22.0) withAttributes:recipeTitleAttrs];
         XYCLDrawPanelButton(XYCLRecipeCloseRect(recipePanel), @"关闭");
         XYCLDrawPanelButton(XYCLRecipeFilterRect(recipePanel), self.recipeFiltering ? @"仅可合成" : @"全部配方");
+        XYCLDrawPanelButton(XYCLRecipeCategoryRect(recipePanel), XYCLRecipeCategoryTitle(self.recipeCategory));
         XYCLDrawPanelButton(XYCLRecipePrevRect(recipePanel), @"上一页");
         XYCLDrawPanelButton(XYCLRecipeNextRect(recipePanel), @"下一页");
         NSString *recipePageText = [NSString stringWithFormat:@"%ld / %ld", (long)(recipeCurrent + 1), (long)recipePages];
