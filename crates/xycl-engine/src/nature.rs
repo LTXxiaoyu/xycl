@@ -143,6 +143,20 @@ pub fn tick_block(
         }
         return;
     }
+    if crate::crops::is_stem(name) {
+        for (cx, cy, cz, next) in crate::crops::stem_random_tick(world, table, pos, rng) {
+            out.changes.push((cx, cy, cz, next));
+        }
+        return;
+    }
+    if crate::crops::is_attached_stem(name) {
+        if let Some((p, next)) = crate::crops::attached_stem_revert(world, table, pos) {
+            if world.set_block_state(p[0], p[1], p[2], next) {
+                out.changes.push((p[0], p[1], p[2], next));
+            }
+        }
+        return;
+    }
     if is_leaves(name) {
         if leaf_persistent(table, state) || log_within(world, table, pos, LEAF_LOG_DISTANCE) {
             return;
