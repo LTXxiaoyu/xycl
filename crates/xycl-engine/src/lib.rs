@@ -2851,6 +2851,45 @@ fn local_block_drop(block: &str) -> Option<&'static str> {
     }
 }
 
+/// 单机简化饥饿：每 30 秒消耗 1 点饥饿值；饥饿值 >= 18 时每 4 秒回复 1 点生命；
+/// 饥饿值为 0 时每 4 秒流失 1 点生命（最低保留 1 点，不致死）。
+fn local_food_tick(
+    food: &mut i32, health: &mut f32, food_ticks: &mut f64,
+    regen_ticks: &mut f64, starve_ticks: &mut f64, dt: f64,
+) {
+    *food_ticks += dt;
+    while *food_ticks >= 30.0 {
+        *food_ticks -= 30.0;
+        if *food > 0 { *food -= 1; }
+    }
+    if *food >= 18 && *health < 20.0 {
+        *regen_ticks += dt;
+        while *regen_ticks >= 4.0 {
+            *regen_ticks -= 4.0;
+            *health = (*health + 1.0).min(20.0);
+        }
+        *starve_ticks = 0.0;
+    } else if *food == 0 && *health > 1.0 {
+        *starve_ticks += dt;
+        while *starve_ticks >= 4.0 {
+            *starve_ticks -= 4.0;
+            *health = (*health - 1.0).max(1.0);
+        }
+        *regen_ticks = 0.0;
+    } else {
+        *regen_ticks = 0.0;
+        *starve_ticks = 0.0;
+    }
+}
+
+/// 吃一个食物：饥饿值未满时恢复 `food_nutrition(item)`，返回是否吃掉了物品。
+fn local_eat(food: &mut i32, item: &str) -> bool {
+    let Some(restore) = craft::food_nutrition(item) else { return false };
+    if *food >= 20 { return false; }
+    *food = (*food + restore).min(20);
+    true
+}
+
 fn block_sound_kind(block: &str) -> &'static str {
     let n = block.rsplit(':').next().unwrap_or(block);
     if n.contains("grass") || n.contains("leaves") || n.contains("moss") || n.contains("fern") || n.contains("vine")
@@ -3330,31 +3369,7 @@ fn run_local_loop(
                 }
             }
             if !player_dead {
-                // 单机简化饥饿：每 30 秒消耗 1 点饥饿值；饥饿值 >= 18 时每 4 秒回复 1 点生命；
-                // 饥饿值为 0 时每 4 秒流失 1 点生命（最低保留 1 点，不致死）。
-                local_food_ticks += dt;
-                while local_food_ticks >= 30.0 {
-                    local_food_ticks -= 30.0;
-                    if local_food > 0 { local_food -= 1; }
-                }
-                if local_food >= 18 && local_health < 20.0 {
-                    local_regen_ticks += dt;
-                    while local_regen_ticks >= 4.0 {
-                        local_regen_ticks -= 4.0;
-                        local_health = (local_health + 1.0).min(20.0);
-                    }
-                    local_starve_ticks = 0.0;
-                } else if local_food == 0 && local_health > 1.0 {
-                    local_starve_ticks += dt;
-                    while local_starve_ticks >= 4.0 {
-                        local_starve_ticks -= 4.0;
-                        local_health = (local_health - 1.0).max(1.0);
-                    }
-                    local_regen_ticks = 0.0;
-                } else {
-                    local_regen_ticks = 0.0;
-                    local_starve_ticks = 0.0;
-                }
+                local_food_tick(&mut local_food, &mut local_health, &mut local_food_ticks, &mut local_regen_ticks, &mut local_starve_ticks, dt);
             }
             let entity_verts = xycl_render::entity::build_entity_mesh(
                 &local_mobs.entities,
@@ -3441,14 +3456,11 @@ fn run_local_loop(
                 }
             } else if let Some(st) = inventory.held(local_held).cloned() {
                 // 对着空气按“放”键：如果手持食物且饥饿值未满，吃一个并恢复饥饿值。
-                if let Some(restore) = craft::food_nutrition(&st.item) {
-                    if local_food < 20 && st.count > 0 {
-                        local_food = (local_food + restore).min(20);
-                        local_food_ticks = 0.0;
-                        inventory.consume_held(local_held);
-                        let eye = player.eye_position();
-                        play_local_sound(&mut sound_registry, "minecraft:entity.player.burp", eye, eye, 1.0, 1.0);
-                    }
+                if st.count > 0 && local_eat(&mut local_food, &st.item) {
+                    local_food_ticks = 0.0;
+                    inventory.consume_held(local_held);
+                    let eye = player.eye_position();
+                    play_local_sound(&mut sound_registry, "minecraft:entity.player.burp", eye, eye, 1.0, 1.0);
                 }
             }
         }
@@ -4808,6 +4820,32 @@ mod tests {
         let contents = inv.take_chest().unwrap();
         assert!(!inv.chest_open());
         assert_eq!(contents[26].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:cobblestone", 12)));
+    }
+
+    #[test]
+    fn local_hunger_drains_regens_starves_and_eats_food() {
+        let mut food = 20;
+        let mut health = 20.0f32;
+        let (mut food_ticks, mut regen_ticks, mut starve_ticks) = (0.0, 0.0, 0.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, 30.0);
+        assert_eq!(food, 19);
+        food = 18;
+        health = 10.0;
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, 4.0);
+        assert_eq!((food, health), (18, 11.0));
+        food = 0;
+        health = 2.0;
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, 8.0);
+        assert_eq!((food, health), (0, 1.0));
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, 8.0);
+        assert_eq!(health, 1.0);
+        food = 10;
+        assert!(local_eat(&mut food, "minecraft:cooked_beef"));
+        assert_eq!(food, 18);
+        assert!(!local_eat(&mut food, "minecraft:stone"));
+        food = 20;
+        assert!(!local_eat(&mut food, "minecraft:bread"));
+        assert_eq!(food, 20);
     }
 
     #[test]
