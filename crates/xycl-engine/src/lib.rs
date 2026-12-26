@@ -296,6 +296,8 @@ struct LocalMobSave {
     yaw: f32,
     #[serde(default)]
     summoned: bool,
+    #[serde(default)]
+    health: f32,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -5588,6 +5590,25 @@ fn local_looting_bonus(level: i32, roll: u64) -> i32 {
     if level <= 0 { 0 } else { (roll % (level.clamp(1, 255) as u64 + 1)) as i32 }
 }
 
+/// 26.4 `#minecraft:undead` 实体标签（用于亡灵杀手增伤）。
+fn local_mob_is_undead(short: &str) -> bool {
+    matches!(short, "zombie" | "husk" | "drowned" | "skeleton" | "stray" | "wither_skeleton" | "bogged" | "phantom" | "zombie_villager" | "zombie_horse" | "skeleton_horse" | "zombified_piglin" | "zoglin" | "wither" | "camel_husk" | "zombie_nautilus" | "frostbite" | "parched")
+}
+
+/// 26.4 `#minecraft:arthropod` 实体标签（用于节肢杀手增伤）。
+fn local_mob_is_arthropod(short: &str) -> bool {
+    matches!(short, "bee" | "endermite" | "silverfish" | "spider" | "cave_spider")
+}
+
+/// 单机近战伤害：空手 1 点；锋利每级 +0.5（首级 +1，26.4 `minecraft:damage` 数据）；
+/// 亡灵杀手/节肢杀手对对应实体标签每级 +2.5（首级即 2.5）。
+fn local_melee_damage(sharpness: i32, smite: i32, bane: i32, target: &str) -> f32 {
+    let mut damage = 1.0 + if sharpness > 0 { 0.5 * sharpness as f32 + 0.5 } else { 0.0 };
+    if smite > 0 && local_mob_is_undead(target) { damage += 2.5 * smite as f32; }
+    if bane > 0 && local_mob_is_arthropod(target) { damage += 2.5 * bane as f32; }
+    damage
+}
+
 /// 时运额外掉落：仅对原版矿石/荧光石类方块生效，使用坐标哈希决定 0..=level 的额外数量。
 fn local_fortune_extra(block: &str, level: i32, hx: i32, hy: i32, hz: i32) -> i32 {
     if level <= 0 { return 0; }
@@ -7143,9 +7164,24 @@ fn run_local_loop(
         if mine {
             // Attack the nearest local mob in the crosshair before mining blocks.
             let attacked = if let Some(id) = local_entity_target(&local_mobs.entities, eye, dir, 4.0) {
-                if let Some(entity) = local_mobs.entities.remove(&id) {
-                    let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
-                    let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
+                let kind_name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("minecraft:pig");
+                let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                let damage = local_melee_damage(
+                    local_held_enchantment(&inventory, local_held, "minecraft:sharpness"),
+                    local_held_enchantment(&inventory, local_held, "minecraft:smite"),
+                    local_held_enchantment(&inventory, local_held, "minecraft:bane_of_arthropods"),
+                    short,
+                );
+                if !local_mobs.damage(id, damage) {
+                    if let Some(entity) = local_mobs.entities.get(&id) {
+                        let listener = [eye[0], eye[1], eye[2]];
+                        play_local_sound(&mut sound_registry, "minecraft:entity.player.attack.strong", [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
+                        local_particles.spawn_burst([entity.pos[0], entity.pos[1] + 0.9, entity.pos[2]], [1.0, 0.3, 0.3], 8, 1.2, Some("particle/damage"));
+                    }
+                    true
+                } else if let Some(entity) = local_mobs.entities.remove(&id) {
+                    local_mobs.health.remove(&id);
                     let (drop, event) = match short {
                         "cow" => (Some("minecraft:beef"), "minecraft:entity.cow.death"),
                         "sheep" => (Some("minecraft:white_wool"), "minecraft:entity.sheep.death"),
@@ -7328,7 +7364,7 @@ fn run_local_loop(
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles), inventory.enchanting_seed as i64, &local_effects);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects);
                 last_autosave = Instant::now();
             }
         }
@@ -7440,7 +7476,7 @@ fn run_local_loop(
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
         let drop_save = local_drops_snapshot(&local_drops);
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles), inventory.enchanting_seed as i64, &local_effects);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects);
     }
     Ok(())
 }
@@ -7648,13 +7684,15 @@ fn local_drops_from_save(saved: &[LocalDropSave]) -> xycl_game::drops::LocalDrop
 }
 
 /// 把单机生物实体转换为存档条目（按 id 排序，跳过非有限坐标/朝向）。
-fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Entity>, summoned: &std::collections::HashSet<i32>) -> Vec<LocalMobSave> {
+fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Entity>, summoned: &std::collections::HashSet<i32>, health: &std::collections::HashMap<i32, f32>) -> Vec<LocalMobSave> {
     let mut ids: Vec<i32> = entities.keys().copied().collect();
     ids.sort_unstable();
     ids.into_iter().filter_map(|id| {
         let e = entities.get(&id)?;
         if !e.pos.iter().all(|v| v.is_finite()) || !e.yaw.is_finite() { return None; }
-        Some(LocalMobSave { kind: e.kind, pos: e.pos, yaw: e.yaw, summoned: summoned.contains(&id) })
+        let max = xycl_game::mobs::mob_max_health(e.kind);
+        let hp = health.get(&id).copied().filter(|h| h.is_finite() && *h > 0.0).map(|h| h.min(max)).unwrap_or(max);
+        Some(LocalMobSave { kind: e.kind, pos: e.pos, yaw: e.yaw, summoned: summoned.contains(&id), health: hp })
     }).collect()
 }
 
@@ -7670,6 +7708,9 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
             e.goal_yaw = s.yaw;
             e.head_yaw = s.yaw;
             e.goal_head_yaw = s.yaw;
+        }
+        if s.health.is_finite() && s.health > 0.0 {
+            mobs.health.insert(id, s.health.min(xycl_game::mobs::mob_max_health(s.kind)));
         }
         if s.summoned { summoned.insert(id); }
     }
@@ -8676,8 +8717,8 @@ mod tests {
         }];
         let weather = LocalWeatherSave { kind: 2, rain: 0.7, thunder: 0.25, ticks: 1234.0, seed: 99 };
         let mobs = vec![
-            LocalMobSave { kind: 1, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false },
-            LocalMobSave { kind: 2, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true },
+            LocalMobSave { kind: 1, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false, health: 10.0 },
+            LocalMobSave { kind: 2, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true, health: 20.0 },
         ];
         let effects = vec![("minecraft:speed".to_string(), 1, 200)];
         save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects);
@@ -8725,17 +8766,19 @@ mod tests {
         let pig = xycl_game::builtin::entity_type_id("minecraft:pig").unwrap() as i32;
         let zombie = xycl_game::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
         let saved = vec![
-            LocalMobSave { kind: pig, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false },
-            LocalMobSave { kind: zombie, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true },
-            LocalMobSave { kind: pig, pos: [f64::NAN, 66.0, 0.0], yaw: 0.0, summoned: false },
-            LocalMobSave { kind: 999_999, pos: [0.0, 66.0, 0.0], yaw: 0.0, summoned: false },
+            LocalMobSave { kind: pig, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false, health: 10.0 },
+            LocalMobSave { kind: zombie, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true, health: 5.0 },
+            LocalMobSave { kind: pig, pos: [f64::NAN, 66.0, 0.0], yaw: 0.0, summoned: false, health: 0.0 },
+            LocalMobSave { kind: 999_999, pos: [0.0, 66.0, 0.0], yaw: 0.0, summoned: false, health: 0.0 },
         ];
         let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
         let mut summoned = std::collections::HashSet::new();
         local_mobs_restore(&mut mobs, &saved, &mut summoned);
         assert_eq!(mobs.entities.len(), 2);
         assert_eq!(summoned.len(), 1);
-        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned);
+        assert!(mobs.health.values().any(|v| (*v - 10.0).abs() < 1e-6));
+        assert!(mobs.health.values().any(|v| (*v - 5.0).abs() < 1e-6));
+        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned, &mobs.health);
         assert_eq!(snapshot, saved[..2].to_vec());
         assert!(snapshot[1].summoned);
         assert!(!snapshot[0].summoned);
@@ -10926,6 +10969,33 @@ mod tests {
         inventory.slots[36] = Some(LocalStack { item: "minecraft:bow".to_string(), count: 1, ..Default::default() });
         let reply = local_enchant_command("power 4", &mut inventory, 0);
         assert!(reply.contains("power 4 级"), "{reply}");
+    }
+
+    #[test]
+    fn local_melee_damage_and_mob_health_scale_with_weapon_enchantments() {
+        assert_eq!(local_melee_damage(0, 0, 0, "zombie"), 1.0);
+        assert_eq!(local_melee_damage(1, 0, 0, "zombie"), 2.0);
+        assert_eq!(local_melee_damage(3, 0, 0, "zombie"), 3.0);
+        assert_eq!(local_melee_damage(0, 2, 0, "zombie"), 6.0);
+        assert_eq!(local_melee_damage(0, 2, 0, "spider"), 1.0);
+        assert_eq!(local_melee_damage(0, 0, 3, "spider"), 8.5);
+        assert_eq!(local_melee_damage(0, 0, 3, "zombie"), 1.0);
+        assert_eq!(local_melee_damage(2, 1, 1, "drowned"), 1.0 + 1.5 + 2.5);
+        assert!(local_mob_is_undead("phantom") && local_mob_is_undead("drowned") && !local_mob_is_undead("pig"));
+        assert!(local_mob_is_arthropod("bee") && local_mob_is_arthropod("silverfish") && !local_mob_is_arthropod("cow"));
+        let pig = xycl_game::builtin::entity_type_id("minecraft:pig").unwrap() as i32;
+        assert_eq!(xycl_game::mobs::mob_max_health(pig), 10.0);
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let id = mobs.spawn_at(pig, [0.5, 65.0, 0.5]);
+        assert_eq!(mobs.health.get(&id), Some(&10.0));
+        assert!(!mobs.damage(id, 3.0));
+        assert_eq!(mobs.health.get(&id), Some(&7.0));
+        assert_eq!(mobs.entities.get(&id).map(|e| e.hurt_ticks), Some(10));
+        assert!(!mobs.damage(id, 6.5));
+        assert!(mobs.damage(id, 0.5));
+        assert_eq!(mobs.health.get(&id), Some(&0.0));
+        assert!(!mobs.damage(id, f32::NAN));
+        assert!(!mobs.damage(999_999, 1.0));
     }
 
     #[test]

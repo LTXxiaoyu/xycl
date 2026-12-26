@@ -31,6 +31,24 @@ pub const HOSTILE_IDS: &[&str] = &[
     "minecraft:creeper",
 ];
 
+/// Simplified 26.4 max health per entity type, used by single-player melee combat.
+pub fn mob_max_health(kind: i32) -> f32 {
+    let name = crate::builtin::entity_type_name(kind as u32).unwrap_or("");
+    match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "chicken" => 4.0,
+        "rabbit" => 3.0,
+        "parrot" => 6.0,
+        "sheep" | "wolf" => 8.0,
+        "pig" | "cow" | "fox" | "cat" | "ocelot" | "goat" => 10.0,
+        "spider" | "cave_spider" => 16.0,
+        "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "camel" => 20.0,
+        "zombie" | "husk" | "drowned" | "skeleton" | "creeper" | "panda" => 20.0,
+        "polar_bear" => 30.0,
+        "iron_golem" => 100.0,
+        _ => 20.0,
+    }
+}
+
 /// True for locally simulated mob kinds that chase and hit the player at night.
 pub fn is_hostile_kind(kind: i32) -> bool {
     matches!(
@@ -51,6 +69,8 @@ fn xorshift(state: &mut u64) -> u64 {
 /// Mobs plus their steering timers; positions are feet positions on top of terrain.
 pub struct LocalMobs {
     pub entities: HashMap<i32, Entity>,
+    /// Remaining health per mob id; mobs are removed from `entities` when this reaches zero.
+    pub health: HashMap<i32, f32>,
     timers: HashMap<i32, f32>,
     attack_timers: HashMap<i32, f32>,
     rng: u64,
@@ -63,10 +83,11 @@ impl LocalMobs {
     pub fn spawn(origin: [f64; 3], kinds: &[i32], count: usize, seed: u64) -> Self {
         let mut rng = seed;
         let mut entities = HashMap::new();
+        let mut health = HashMap::new();
         let mut timers = HashMap::new();
         let mut spawned = 0usize;
         if kinds.is_empty() {
-            return Self { entities, timers, attack_timers: HashMap::new(), rng, origin };
+            return Self { entities, health: HashMap::new(), timers, attack_timers: HashMap::new(), rng, origin };
         }
         for _ in 0..count.saturating_mul(6) {
             if spawned >= count { break; }
@@ -83,9 +104,10 @@ impl LocalMobs {
                 yaw, goal_yaw: yaw, pitch: 0.0, goal_pitch: 0.0, head_yaw: yaw, goal_head_yaw: yaw, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6], ..Default::default()
             });
             timers.insert(id, (xorshift(&mut rng) % 30) as f32 / 10.0);
+            health.insert(id, mob_max_health(kind));
             spawned += 1;
         }
-        Self { entities, timers, attack_timers: HashMap::new(), rng, origin }
+        Self { entities, health, timers, attack_timers: HashMap::new(), rng, origin }
     }
 
     /// Spawn hostile mobs (zombies by default) that chase the player at night.
@@ -121,9 +143,21 @@ impl LocalMobs {
             on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0,
             swing_offhand: false, item: None, equipment: [None; 6], ..Default::default()
         });
+        self.health.insert(id, mob_max_health(kind));
         self.timers.insert(id, 1.0);
         self.attack_timers.remove(&id);
         id
+    }
+
+    /// Apply melee damage to a mob, returning true when its health drops to zero.
+    pub fn damage(&mut self, id: i32, amount: f32) -> bool {
+        if !amount.is_finite() || amount <= 0.0 { return false; }
+        let Some(entity) = self.entities.get_mut(&id) else { return false; };
+        let max = mob_max_health(entity.kind);
+        let hp = self.health.entry(id).or_insert(max);
+        *hp = (*hp - amount).max(0.0);
+        entity.hurt_ticks = 10;
+        *hp <= 0.0
     }
 
     /// Advance steering and movement by `dt` seconds. Mobs turn around when the next step
