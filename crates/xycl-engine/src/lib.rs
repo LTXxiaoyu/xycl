@@ -14,6 +14,7 @@ use xycl_render::models::BlockModels;
 pub mod sound;
 pub mod skins;
 mod craft;
+mod enchant;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -248,6 +249,9 @@ struct LocalSave {
     /// 单机生物实体（类型、位置、朝向与是否由 /summon 召唤）；旧存档缺省为空。
     #[serde(default)]
     mobs: Vec<LocalMobSave>,
+    /// 单机附魔种子（决定附魔台三个栏位的等级花费与附魔结果）；旧存档缺省为 0（装载时取默认种子）。
+    #[serde(default)]
+    enchant_seed: i64,
 }
 
 fn default_local_food() -> i32 {
@@ -451,6 +455,14 @@ struct LocalInventory {
     anvil_renamed: bool,
     /// 当前铁砧结果是否消耗右输入格。
     anvil_uses_right: bool,
+    /// 打开的 26.4 附魔台：槽 0 物品、槽 1 青金石。
+    enchanting: Option<Vec<Option<LocalStack>>>,
+    /// 三个附魔栏位的等级花费（0 表示不可选）。
+    enchanting_costs: [i32; 3],
+    /// 附魔台周围的书架数量（最多 15 参与计算）。
+    enchanting_power: i32,
+    /// 玩家的附魔种子（原版 XpSeed）。
+    enchanting_seed: u64,
 }
 
 impl LocalStack {
@@ -466,7 +478,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64, ..Default::default()});
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: false }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: false, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -724,9 +736,153 @@ impl LocalInventory {
 
     fn anvil_open(&self) -> bool { self.anvil.is_some() }
 
+    fn enchanting_open(&self) -> bool { self.enchanting.is_some() }
+
+    /// 按物品附魔能力与书架数量重算三个附魔栏位的等级花费；不可附魔物品花费全为 0。
+    fn refresh_enchanting(&mut self) {
+        let costs = match self.enchanting.as_ref().and_then(|screen| screen.first()).and_then(|slot| slot.as_ref()) {
+            Some(stack) if enchant::is_enchantable(&stack.item, &stack.components.enchantments) => {
+                match enchant::item_enchantability(&stack.item) {
+                    Some(ench) => enchant::roll_offers(self.enchanting_seed, ench, self.enchanting_power),
+                    None => [0; 3],
+                }
+            }
+            _ => [0; 3],
+        };
+        self.enchanting_costs = costs;
+    }
+
+    /// 打开附魔台：先关闭其他本地站台并退回其中的物品。
+    fn open_enchanting(&mut self, power: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.enchanting.is_some() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else if self.furnace.is_some() {
+            self.return_furnace();
+            if self.furnace.is_some() { return; }
+        } else if self.stonecutter.is_some() {
+            self.return_stonecutter(recipes, state_of);
+            if self.stonecutter.is_some() { return; }
+        } else if self.smithing.is_some() {
+            self.return_smithing(recipes, state_of);
+            if self.smithing.is_some() { return; }
+        } else if self.crafter.is_some() {
+            self.return_crafter(recipes, state_of);
+            if self.crafter.is_some() { return; }
+        } else if self.anvil.is_some() {
+            self.return_anvil(recipes, state_of);
+            if self.anvil.is_some() { return; }
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() {
+            return;
+        }
+        self.enchanting = Some(vec![None; 2]);
+        self.enchanting_power = power.clamp(0, 15);
+        self.enchanting_costs = [0; 3];
+        self.refresh_enchanting();
+    }
+
+    /// 附魔台点击：0 物品、1 青金石、2..=37 映射背包 9..=44。
+    fn click_enchanting(&mut self, slot: i32, mode: i32) {
+        if (2..=37).contains(&slot) {
+            self.click(slot + 7, mode);
+            self.refresh_enchanting();
+            return;
+        }
+        if !(0..=1).contains(&slot) { return; }
+        let Some(mut screen) = self.enchanting.take() else { return; };
+        let idx = slot as usize;
+        match mode {
+            0 => Self::stack_click(&mut self.cursor, &mut screen[idx]),
+            1 => {
+                if let Some(stack) = screen[idx].take() {
+                    if self.can_fit_stack(&stack) {
+                        self.add_stack(&stack);
+                    } else {
+                        screen[idx] = Some(stack);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.enchanting = Some(screen);
+        self.refresh_enchanting();
+    }
+
+    /// 点击附魔台栏位按钮（0..=2）：检查青金石与等级、生成附魔并扣除青金石/等级/重掷种子。
+    fn click_enchanting_button(&mut self, button: i32, xp: &mut i64, creative: bool, state_of: &dyn Fn(&str) -> u32) {
+        if !(0..=2).contains(&button) { return; }
+        let cost = self.enchanting_costs[button as usize];
+        if cost <= 0 { return; }
+        let level_cost = button + 1;
+        let (level, _) = local_xp_progress(*xp);
+        let lapis_ok = match self.enchanting.as_ref().and_then(|screen| screen.get(1)).and_then(|slot| slot.as_ref()) {
+            Some(stack) => stack.item == "minecraft:lapis_lazuli" && stack.count >= level_cost,
+            None => false,
+        };
+        if !creative && (!lapis_ok || level < level_cost || level < cost) { return; }
+        let Some(left) = self.enchanting.as_ref().and_then(|screen| screen.first()).and_then(|slot| slot.clone()) else { return; };
+        if !enchant::is_enchantable(&left.item, &left.components.enchantments) { return; }
+        let list = enchant::enchant_list(self.enchanting_seed, &left.item, button as usize, cost);
+        if list.is_empty() { return; }
+        let is_book = left.item == "minecraft:book";
+        let result_item = if is_book { "minecraft:enchanted_book".to_string() } else { left.item.clone() };
+        let mut result = left.clone();
+        result.item = result_item.clone();
+        result.state = state_of(&result_item);
+        result.count = 1;
+        let mut merged: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+        for (id, lvl) in &left.components.enchantments { merged.insert(id.clone(), *lvl); }
+        for (id, lvl) in &list { merged.insert(id.clone(), *lvl); }
+        result.components.enchantments = merged.into_iter().collect();
+        if !creative {
+            let new_level = (level - level_cost).max(0);
+            *xp = if level >= level_cost { local_xp_total_for_level(new_level) } else { 0 };
+        }
+        let new_seed = enchant::next_seed(self.enchanting_seed, button as usize, cost);
+        if let Some(screen) = self.enchanting.as_mut() {
+            screen[0] = Some(result);
+            if !creative {
+                if let Some(slot) = screen[1].as_mut() {
+                    slot.count -= level_cost;
+                    if slot.count <= 0 { screen[1] = None; }
+                }
+            }
+        }
+        self.enchanting_seed = new_seed;
+        self.refresh_enchanting();
+    }
+
+    /// 关闭附魔台：物品与青金石放回背包；全部放回后关闭界面并恢复 2x2 合成。
+    fn return_enchanting(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut screen) = self.enchanting.take() else { return; };
+        let mut remaining = false;
+        for input in screen.iter_mut() {
+            if let Some(stack) = input.take() {
+                if self.can_fit_stack(&stack) {
+                    self.add_stack(&stack);
+                } else {
+                    *input = Some(stack);
+                    remaining = true;
+                }
+            }
+        }
+        if !remaining {
+            self.enchanting_costs = [0; 3];
+            self.enchanting_power = 0;
+            self.recompute_craft(recipes, state_of);
+        } else {
+            self.enchanting = Some(screen);
+            self.refresh_enchanting();
+        }
+    }
+
     /// 打开铁砧：先关闭其他本地站台并退回其中的物品。
     fn open_anvil(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.anvil.is_some() { return; }
+        if self.anvil.is_some() || self.enchanting.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -937,7 +1093,7 @@ impl LocalInventory {
 
     /// 打开 3x3 合成台（先退回 2x2 合成格里的物品）。
     fn open_table(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.table.is_some() || self.anvil.is_some() { return; }
+        if self.table.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
         self.return_furnace();
         if self.furnace.is_some() { return; }
         self.return_craft(recipes, state_of);
@@ -1062,7 +1218,7 @@ impl LocalInventory {
 
     /// 打开单机合成器：先退回其他站台打开着的格子物品。
     fn open_crafter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.crafter.is_some() || self.anvil.is_some() { return; }
+        if self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
         if self.table.is_some() { self.return_table(recipes, state_of); }
         if self.furnace.is_some() { self.return_furnace(); }
         if self.stonecutter.is_some() { self.return_stonecutter(recipes, state_of); }
@@ -1191,7 +1347,7 @@ impl LocalInventory {
 
     /// 打开切石机（先退回当前合成格/工作台/熔炉界面里的物品）。
     fn open_stonecutter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.stonecutter.is_some() || self.anvil.is_some() { return; }
+        if self.stonecutter.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1311,7 +1467,7 @@ impl LocalInventory {
 
     /// 打开锻造台（先退回当前打开的其他本地容器/合成格中的物品）。
     fn open_smithing(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.smithing.is_some() || self.anvil.is_some() { return; }
+        if self.smithing.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1418,7 +1574,7 @@ impl LocalInventory {
 
     /// 打开熔炉（先退回当前合成格/工作台里的物品，退回失败则保持原界面）。
     fn open_furnace(&mut self, kind: craft::CookingStation, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.furnace.is_some() || self.anvil.is_some() { return; }
+        if self.furnace.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1583,7 +1739,7 @@ impl LocalInventory {
 
     /// 打开箱子（先退回当前合成格/工作台/熔炉里的物品，仍需保持原界面时放弃打开）。
     fn open_chest(&mut self, contents: Vec<Option<LocalStack>>, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.chest.is_some() || self.anvil.is_some() { return; }
+        if self.chest.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1683,6 +1839,25 @@ impl LocalInventory {
         }
         left
     }
+}
+
+/// 统计 26.4 附魔台周围有效书架数量（书架位于台座 ±2 水平、0..=1 高度；书架与台座之间的方块可替换）。
+fn local_bookshelf_power(world: &xycl_game::world::World, table: &xycl_render::blockstate::BlockStateTable, pos: [i32; 3]) -> i32 {
+    let mut count = 0;
+    for dy in 0..=1 {
+        for dx in -2i32..=2 {
+            for dz in -2i32..=2 {
+                if dx.abs() != 2 && dz.abs() != 2 { continue; }
+                let (sx, sy, sz) = (pos[0] + dx, pos[1] + dy, pos[2] + dz);
+                if table.block_name(world.block_state(sx, sy, sz)) != Some("minecraft:bookshelf") { continue; }
+                let gap_name = table.block_name(world.block_state(pos[0] + dx / 2, sy, pos[2] + dz / 2));
+                if gap_name.map(enchant::is_replaceable).unwrap_or(false) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
 }
 
 fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Option<(String, String, i32)>) {
@@ -1790,6 +1965,24 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
         }
         menu = 9;
         ("container.anvil", anvil.len() + 36, 0)
+    } else if let Some(enchanting) = &inv.enchanting {
+        for (i, s) in enchanting.iter().enumerate() {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
+            if let Some(st) = s {
+                slots.push(((i - 7) as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        menu = 14;
+        properties = vec![
+            (0, inv.enchanting_costs[0] as i16),
+            (1, inv.enchanting_costs[1] as i16),
+            (2, inv.enchanting_costs[2] as i16),
+        ];
+        ("container.enchant", enchanting.len() + 36, 0)
     } else if let Some(table) = &inv.table {
         for (i, s) in table.iter().enumerate() {
             if let Some(st) = s {
@@ -4634,6 +4827,7 @@ fn run_local_loop(
         }
     }
     inventory.recompute_craft(&recipes, &item_state);
+    inventory.enchanting_seed = if save.enchant_seed == 0 { enchant::DEFAULT_SEED } else { save.enchant_seed as u64 };
     let mut local_chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
     for chest in &save.chests {
         let mut slots: Vec<Option<LocalStack>> = vec![None; 27];
@@ -4911,6 +5105,8 @@ fn run_local_loop(
                     inventory.click_smithing(slot, mode, &recipes, &item_state);
                 } else if inventory.anvil_open() {
                     inventory.click_anvil(slot, mode, &item_state);
+                } else if inventory.enchanting_open() {
+                    inventory.click_enchanting(slot, mode);
                 } else {
                     inventory.click_craft(slot, mode, &recipes, &item_state);
                 }
@@ -4954,6 +5150,8 @@ fn run_local_loop(
                 inventory.return_smithing(&recipes, &item_state);
             } else if inventory.anvil_open() {
                 inventory.return_anvil(&recipes, &item_state);
+            } else if inventory.enchanting_open() {
+                inventory.return_enchanting(&recipes, &item_state);
             } else {
                 inventory.return_craft(&recipes, &item_state);
             }
@@ -4962,6 +5160,9 @@ fn run_local_loop(
             let actions: Vec<ContainerAction> = queue.drain(..).collect();
             for action in actions {
                 match action {
+                    ContainerAction::Button(button) if inventory.enchanting_open() => {
+                        inventory.click_enchanting_button(button, &mut local_xp, local_creative, &item_state);
+                    }
                     ContainerAction::Button(button) if inventory.stonecutter_open() => {
                         inventory.select_stonecutter(button, &recipes, &item_state);
                     }
@@ -5258,6 +5459,7 @@ fn run_local_loop(
                 let is_smithing = hit_name == Some("minecraft:smithing_table");
                 let is_crafter = hit_name == Some("minecraft:crafter");
                 let is_anvil = matches!(hit_name, Some("minecraft:anvil") | Some("minecraft:chipped_anvil") | Some("minecraft:damaged_anvil"));
+                let is_enchanting = hit_name == Some("minecraft:enchanting_table");
                 let is_bed = hit_name.map(|name| name.ends_with("_bed")).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
@@ -5268,7 +5470,7 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_bed && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_bed && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -5289,6 +5491,9 @@ fn run_local_loop(
                 }
                 if inventory.anvil_open() && !is_anvil && !is_bed {
                     inventory.return_anvil(&recipes, &item_state);
+                }
+                if inventory.enchanting_open() && !is_enchanting && !is_bed {
+                    inventory.return_enchanting(&recipes, &item_state);
                 }
                 if is_chest && !inventory.chest_open() {
                     let pos = [hx, hy, hz];
@@ -5315,6 +5520,10 @@ fn run_local_loop(
                 }
                 if is_anvil && !inventory.anvil_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() {
                     inventory.open_anvil(&recipes, &item_state);
+                }
+                if is_enchanting && !inventory.enchanting_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() {
+                    let power = local_bookshelf_power(&world, &table, [hx, hy, hz]);
+                    inventory.open_enchanting(power, &recipes, &item_state);
                 }
                 if is_bed && !player_dead {
                     let message = if local_sleep(&mut day_time) { "已睡到天亮" } else { "只能在夜晚睡觉" };
@@ -5502,7 +5711,7 @@ fn run_local_loop(
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles));
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles), inventory.enchanting_seed as i64);
                 last_autosave = Instant::now();
             }
         }
@@ -5588,6 +5797,7 @@ fn run_local_loop(
     {
         inventory.return_table(&recipes, &item_state);
         inventory.return_anvil(&recipes, &item_state);
+        inventory.return_enchanting(&recipes, &item_state);
         inventory.return_furnace();
         inventory.return_stonecutter(&recipes, &item_state);
         inventory.return_smithing(&recipes, &item_state);
@@ -5609,7 +5819,7 @@ fn run_local_loop(
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
         let drop_save = local_drops_snapshot(&local_drops);
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles));
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles), inventory.enchanting_seed as i64);
     }
     Ok(())
 }
@@ -5744,6 +5954,11 @@ fn local_drop_open_containers(inventory: &mut LocalInventory, drops: &mut xycl_g
         inventory.anvil_renamed = false;
         inventory.anvil_uses_right = false;
     }
+    if let Some(enchanting) = inventory.enchanting.take() {
+        stacks.extend(enchanting.into_iter().flatten());
+        inventory.enchanting_costs = [0; 3];
+        inventory.enchanting_power = 0;
+    }
     for (offset, stack) in stacks.into_iter().enumerate() {
         if stack.count <= 0 || stack.item.is_empty() { continue; }
         let index = 47 + offset;
@@ -5822,7 +6037,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -5840,6 +6055,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         spawn: spawn.map(|p| [p[0].clamp(-2.999e7, 2.999e7), p[1].clamp(-64.0, 320.0), p[2].clamp(-2.999e7, 2.999e7)]),
         xp: xp.max(0),
         mobs: mobs.to_vec(),
+        enchant_seed: enchant_seed.max(0),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -6711,10 +6927,13 @@ mod tests {
             LocalMobSave { kind: 1, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false },
             LocalMobSave { kind: 2, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true },
         ];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
+        assert_eq!(parsed.enchant_seed, 987654321);
+        let legacy_save: LocalSave = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_save.enchant_seed, 0);
         assert_eq!(parsed.player, [1.5, 70.0, -2.5, 45.0, -10.0]);
         assert_eq!(parsed.inventory, inventory);
         let legacy_stack: LocalSaveStack = serde_json::from_str("{\"slot\":0,\"item\":\"minecraft:dirt\",\"state\":0,\"count\":1}").unwrap();
@@ -8248,5 +8467,94 @@ mod tests {
         let mut drops = xycl_game::drops::LocalDrops::new();
         local_drop_held(&mut inv, &mut drops, 0, 0.0, 0.0, [0.0, 64.0, 0.0], false).unwrap();
         assert!(drops.meta.values().any(|m| m.components == comps));
+    }
+
+    #[test]
+    fn local_enchanting_uses_levels_lapis_and_reseeds() {
+        use xycl_game::drops::LocalItemComponents as C;
+        let recipes = crate::craft::Recipes::default();
+        let state_of = |item: &str| if item == "minecraft:enchanted_book" { 2 } else { 0u32 };
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[9] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 0, count: 1, damage: 0, components: C::default() });
+        inv.slots[10] = Some(LocalStack { item: "minecraft:lapis_lazuli".into(), state: 0, count: 10, damage: 0, components: C::default() });
+        inv.open_enchanting(15, &recipes, &state_of);
+        assert!(inv.enchanting_open());
+        assert_eq!(inv.enchanting_costs, [0; 3]);
+        inv.click_enchanting(2, 0);
+        inv.click_enchanting(0, 0);
+        inv.click_enchanting(3, 0);
+        inv.click_enchanting(1, 0);
+        assert!(inv.cursor.is_none());
+        assert!(inv.enchanting_costs[0] >= 1 && inv.enchanting_costs[1] >= 2 && inv.enchanting_costs[2] >= 30);
+        let mut xp = local_xp_total_for_level(20);
+        let seed = inv.enchanting_seed;
+        inv.click_enchanting_button(0, &mut xp, false, &state_of);
+        let sword = inv.enchanting.as_ref().unwrap()[0].clone().unwrap();
+        assert!(!sword.components.enchantments.is_empty());
+        assert_eq!(sword.item, "minecraft:diamond_sword");
+        assert_eq!(xp, local_xp_total_for_level(19));
+        assert_eq!(inv.enchanting.as_ref().unwrap()[1].as_ref().unwrap().count, 9);
+        assert_eq!(inv.enchanting_costs, [0; 3]);
+        assert_ne!(inv.enchanting_seed, seed);
+
+        // 已附魔的剑不可再附魔，花费保持全 0。
+        let spent_xp = xp;
+        inv.click_enchanting_button(0, &mut xp, false, &state_of);
+        assert_eq!(xp, spent_xp);
+
+        // 换成一本书：创造模式绕过青金石/等级检查并生成附魔书。
+        inv.click_enchanting(0, 0);
+        inv.click_enchanting(2, 0);
+        inv.slots[11] = Some(LocalStack { item: "minecraft:book".into(), state: 0, count: 2, damage: 0, components: C::default() });
+        inv.click_enchanting(4, 0);
+        inv.click_enchanting(0, 0);
+        assert!(inv.enchanting_costs[2] >= 30);
+        let lapis_before = inv.enchanting.as_ref().unwrap()[1].as_ref().unwrap().count;
+        let xp_before = xp;
+        let seed_before = inv.enchanting_seed;
+        inv.click_enchanting_button(2, &mut xp, true, &state_of);
+        let book = inv.enchanting.as_ref().unwrap()[0].clone().unwrap();
+        assert_eq!(book.item, "minecraft:enchanted_book");
+        assert_eq!(book.state, 2);
+        assert_eq!(book.components.enchantments.len(), 1);
+        assert_eq!(xp, xp_before);
+        assert_eq!(inv.enchanting.as_ref().unwrap()[1].as_ref().unwrap().count, lapis_before);
+        assert_ne!(inv.enchanting_seed, seed_before);
+
+        // 关闭附魔台会把物品与青金石退回背包并清空花费。
+        inv.return_enchanting(&recipes, &state_of);
+        assert!(!inv.enchanting_open());
+        assert_eq!(inv.enchanting_costs, [0; 3]);
+        assert_eq!(inv.enchanting_power, 0);
+        assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:enchanted_book"));
+        assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:lapis_lazuli" && s.count == 9));
+        assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:diamond_sword"));
+    }
+
+    #[test]
+    fn bookshelf_power_counts_valid_shelves_and_blocks_obstructed_ones() {
+        let table = xycl_render::blockstate::BlockStateTable::load();
+        let shelf = table.find_state("minecraft:bookshelf", &[]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let mut world = xycl_game::world::World::default();
+        let sections = (0..24).map(|_| xycl_game::world::ChunkSection {
+            non_empty_blocks: 0, fluid_count: 0,
+            states: xycl_game::world::PalettedContainer::from_values(&[0; 4096]),
+            biomes: xycl_game::world::PalettedContainer::from_values(&[0]),
+        }).collect();
+        world.insert_chunk(xycl_game::world::Chunk {
+            x: 0, z: 0, heightmaps: std::collections::HashMap::new(), sections,
+            block_entities: Vec::new(), light: None,
+            sky_light: vec![None; 24], block_light: vec![None; 24],
+        });
+        world.set_block_state(8, 64, 8, table.find_state("minecraft:enchanting_table", &[]).unwrap());
+        world.set_block_state(10, 64, 8, shelf);
+        world.set_block_state(6, 64, 8, shelf);
+        world.set_block_state(8, 64, 10, shelf);
+        world.set_block_state(8, 64, 9, stone);
+        world.set_block_state(10, 65, 8, shelf);
+        assert_eq!(local_bookshelf_power(&world, table, [8, 64, 8]), 3);
+        world.set_block_state(9, 64, 8, stone);
+        assert_eq!(local_bookshelf_power(&world, table, [8, 64, 8]), 2);
     }
 }

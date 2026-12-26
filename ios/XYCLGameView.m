@@ -170,8 +170,8 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 5; s <= 31; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 32; s <= 40; s++) [order addObject:@(s)];
-    } else if (server && menu == 14) {
-        // 在线附魔台：槽 0 物品、槽 1 青金石，背包从槽 2 开始
+    } else if ((server || local) && menu == 14) {
+        // 在线与单机附魔台：槽 0 物品、槽 1 青金石，背包从槽 2 开始
         [order addObjectsFromArray:@[@0, @1, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 2; s <= 28; s++) [order addObject:@(s)];
