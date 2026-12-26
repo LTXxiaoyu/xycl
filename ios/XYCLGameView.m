@@ -431,6 +431,11 @@ static CGRect XYCLRecipeFilterRect(CGRect panel) {
     return CGRectMake(CGRectGetMaxX(panel) - 96.0, CGRectGetMinY(panel) + 8.0, 84.0, 30.0);
 }
 
+static CGRect XYCLRecipeSearchRect(CGRect panel) {
+    CGFloat width = MAX(CGRectGetWidth(panel) - 246.0, 48.0);
+    return CGRectMake(CGRectGetMinX(panel) + 96.0, CGRectGetMaxY(panel) - 38.0, width, 30.0);
+}
+
 static void XYCLRecipeCells(CGRect panel, CGRect *cells) {
     CGFloat pad = 12.0;
     CGFloat gap = 6.0;
@@ -659,6 +664,9 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, assign) NSInteger commandSuggestionStart;
 @property (nonatomic, assign) NSInteger commandSuggestionLength;
 @property (nonatomic, copy) NSArray<NSDictionary *> *commandSuggestions;
+@property (nonatomic, strong) UITextField *recipeSearchField;
+@property (nonatomic, copy) NSArray *recipeAllList;
+@property (nonatomic, copy) NSString *recipeSearchText;
 @end
 
 @implementation XYCLGameView
@@ -686,6 +694,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         _commandLoadedRevision = -1;
         _commandServerRevision = 0;
         _commandSuggestions = @[];
+        _recipeAllList = @[];
+        _recipeSearchText = @"";
         NSData *reqData = requestPath ? [NSData dataWithContentsOfFile:requestPath] : nil;
         if (reqData) {
             id req = [NSJSONSerialization JSONObjectWithData:reqData options:0 error:nil];
@@ -765,6 +775,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         if (self.showRecipeBook) {
             self.showRecipeBook = NO;
             self.hud.recipeBookOpen = NO;
+            self.recipeSearchField.hidden = YES;
+            [self.recipeSearchField resignFirstResponder];
         }
         if (self.showTradeBook) {
             self.showTradeBook = NO;
@@ -1037,6 +1049,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.sprintButton = [self makeRoundButton:@"跑" size:kActionSize];
     [self addSubview:self.sprintButton];
     [self buildChatBar];
+    [self buildRecipeSearchField];
 }
 
 /// 原生聊天/命令输入栏：输入框 + 发送/取消 + 横向排布的服务端补全建议。
@@ -1091,6 +1104,26 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     scroll.backgroundColor = [UIColor clearColor];
     [panel addSubview:scroll];
     self.chatSuggestionScroll = scroll;
+}
+
+- (void)buildRecipeSearchField {
+    UITextField *field = [[UITextField alloc] initWithFrame:CGRectZero];
+    field.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    field.textColor = [UIColor whiteColor];
+    field.tintColor = [UIColor whiteColor];
+    field.font = [UIFont systemFontOfSize:13.0];
+    field.layer.cornerRadius = 6.0;
+    field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    field.autocorrectionType = UITextAutocorrectionTypeNo;
+    field.returnKeyType = UIReturnKeySearch;
+    field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    field.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"搜索配方"
+                                                                  attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.35]}];
+    field.delegate = self;
+    [field addTarget:self action:@selector(recipeSearchChanged:) forControlEvents:UIControlEventEditingChanged];
+    field.hidden = YES;
+    [self addSubview:field];
+    self.recipeSearchField = field;
 }
 
 - (UIView *)makeRoundButton:(NSString *)text size:(CGFloat)size {
@@ -1157,6 +1190,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.chatSendButton.frame = CGRectMake(8.0 + fieldWidth + gap, 6.0, sendWidth, 38.0);
     self.chatCancelButton.frame = CGRectMake(8.0 + fieldWidth + gap + sendWidth + gap, 6.0, cancelWidth, 38.0);
     self.chatSuggestionScroll.frame = CGRectMake(8.0, 50.0, chatWidth - 16.0, 36.0);
+    self.recipeSearchField.frame = XYCLRecipeSearchRect(XYCLRecipePanelRect(self.bounds.size));
+    [self bringSubviewToFront:self.recipeSearchField];
     [self bringSubviewToFront:self.chatPanel];
 }
 
@@ -1168,6 +1203,11 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.recipeListLoadedRevision = -1;
     self.recipePage = 0;
     self.recipesList = @[];
+    self.recipeAllList = @[];
+    self.recipeSearchText = @"";
+    self.recipeSearchField.text = @"";
+    self.recipeSearchField.hidden = YES;
+    [self.recipeSearchField resignFirstResponder];
     self.hud.recipeBookOpen = NO;
     self.hud.recipeEntries = @[];
     self.hud.recipePage = 0;
@@ -1249,6 +1289,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 
 - (void)stop {
     self.showRecipeBook = NO;
+    self.recipeSearchField.hidden = YES;
+    [self.recipeSearchField resignFirstResponder];
     self.hud.recipeBookOpen = NO;
     self.showTradeBook = NO;
     self.tradeServerAvailable = NO;
@@ -1585,8 +1627,52 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     }
 }
 
+- (void)recipeSearchChanged:(UITextField *)field {
+    self.recipeSearchText = field.text ?: @"";
+    self.recipePage = 0;
+    [self applyRecipeSearch];
+}
+
+- (void)applyRecipeSearch {
+    NSArray *all = self.recipeAllList ?: @[];
+    NSString *query = [self.recipeSearchText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+    if (query.length == 0) {
+        self.recipesList = all;
+    } else {
+        NSMutableArray *filtered = [NSMutableArray array];
+        for (id item in all) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *recipe = (NSDictionary *)item;
+            NSDictionary *result = [recipe[@"result"] isKindOfClass:[NSDictionary class]] ? recipe[@"result"] : nil;
+            NSString *name = [result[@"name"] isKindOfClass:[NSString class]] ? result[@"name"] : @"";
+            NSString *ident = [result[@"id"] isKindOfClass:[NSString class]] ? result[@"id"] : @"";
+            NSString *kind = [recipe[@"kind"] isKindOfClass:[NSString class]] ? recipe[@"kind"] : @"";
+            if ([name.lowercaseString containsString:query] || [ident.lowercaseString containsString:query] || [kind.lowercaseString containsString:query]) {
+                [filtered addObject:recipe];
+            }
+        }
+        self.recipesList = filtered;
+    }
+    [self syncRecipeHud];
+}
+
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    if (textField == self.recipeSearchField) {
+        [textField resignFirstResponder];
+        return YES;
+    }
     [self submitChatInput];
+    return YES;
+}
+
+- (BOOL)textFieldShouldClear:(UITextField *)textField {
+    if (textField == self.recipeSearchField) {
+        self.recipeSearchText = @"";
+        self.recipePage = 0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self applyRecipeSearch];
+        });
+    }
     return YES;
 }
 
@@ -1686,10 +1772,10 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
     if (![parsed isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *obj = (NSDictionary *)parsed;
-    self.recipesList = [obj[@"recipes"] isKindOfClass:[NSArray class]] ? obj[@"recipes"] : @[];
+    self.recipeAllList = [obj[@"recipes"] isKindOfClass:[NSArray class]] ? obj[@"recipes"] : @[];
     self.recipeLoadedRevision = [obj[@"revision"] isKindOfClass:[NSNumber class]] ? [obj[@"revision"] integerValue] : self.recipeServerRevision;
     self.recipeListLoadedRevision = self.recipeListRevision;
-    [self syncRecipeHud];
+    [self applyRecipeSearch];
 }
 
 - (void)syncRecipeHud {
@@ -1713,10 +1799,16 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
             self.hud.inventoryOpen = YES;
         }
         self.recipePage = 0;
+        self.recipeSearchField.text = self.recipeSearchText;
+        self.recipeSearchField.frame = XYCLRecipeSearchRect(XYCLRecipePanelRect(self.bounds.size));
+        self.recipeSearchField.hidden = NO;
+        [self bringSubviewToFront:self.recipeSearchField];
         xycl_game_recipe_book_set(0, 1, self.recipeFiltering ? 1 : 0);
         if (self.recipeServerRevision != self.recipeLoadedRevision || self.recipeListRevision != self.recipeListLoadedRevision) [self refreshRecipes];
     } else {
         xycl_game_recipe_book_set(0, 0, self.recipeFiltering ? 1 : 0);
+        self.recipeSearchField.hidden = YES;
+        [self.recipeSearchField resignFirstResponder];
     }
     self.hud.recipeBookOpen = self.showRecipeBook;
     self.hud.recipeEntries = self.recipesList;
@@ -1728,10 +1820,13 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if (!self.showRecipeBook) return;
     self.showRecipeBook = NO;
     xycl_game_recipe_book_set(0, 0, self.recipeFiltering ? 1 : 0);
+    self.recipeSearchField.hidden = YES;
+    [self.recipeSearchField resignFirstResponder];
     self.hud.recipeBookOpen = NO;
 }
 
 - (void)handleRecipeTouch:(CGPoint)p {
+    [self.recipeSearchField resignFirstResponder];
     CGRect panel = XYCLRecipePanelRect(self.bounds.size);
     if (CGRectContainsPoint(XYCLRecipeCloseRect(panel), p)) {
         [self closeRecipeBook];
@@ -2981,7 +3076,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         XYCLDrawPanelButton(XYCLRecipePrevRect(recipePanel), @"上一页");
         XYCLDrawPanelButton(XYCLRecipeNextRect(recipePanel), @"下一页");
         NSString *recipePageText = [NSString stringWithFormat:@"%ld / %ld", (long)(recipeCurrent + 1), (long)recipePages];
-        XYCLDrawCenteredText(recipePageText, CGRectMake(CGRectGetMidX(recipePanel) - 60.0, CGRectGetMaxY(recipePanel) - 38.0, 120.0, 30.0), @{
+        XYCLDrawCenteredText(recipePageText, CGRectMake(CGRectGetMaxX(recipePanel) - 150.0, CGRectGetMaxY(recipePanel) - 38.0, 60.0, 30.0), @{
             NSFontAttributeName: [UIFont systemFontOfSize:14.0],
             NSForegroundColorAttributeName: [UIColor colorWithWhite:0.9 alpha:1.0]
         });
