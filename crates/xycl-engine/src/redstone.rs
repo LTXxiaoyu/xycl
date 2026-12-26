@@ -1,12 +1,17 @@
 //! Single-player redstone: a simplified adjacent-power model.
 //!
 //! Supported parts: levers, buttons, redstone torches (their current `lit` state),
-//! redstone blocks, redstone wire (power 0..=15 with a one-per-wire decay), and
+//! redstone blocks, redstone wire (power 0..=15 with a one-per-wire decay),
 //! redstone lamps, doors, trapdoors and fence gates (open while adjacent to power;
-//! iron doors/trapdoors can only be opened this way). Redstone torches are not
-//! inverted or burned out, wires only connect horizontally (side), and directional
-//! or delayed components (repeaters, comparators, pistons, observers, dispensers)
-//! are not simulated.
+//! iron doors/trapdoors can only be opened this way), repeaters (1..=4 tick delays
+//! of 2..=8 game ticks, locked while a side diode points at them) and comparators
+//! (compare/subtract modes selected by clicking, two-tick delay). Diode output is
+//! simplified to a boolean 15 signal: container signal strength, held item frames
+//! and comparator block-entity output are not modelled, and diodes do not power
+//! the block they are placed on. Redstone torches are not inverted or burned out,
+//! wires only connect horizontally except along a diode's axis, and pistons,
+//! observers and dispensers are not simulated. Delayed ticks are kept in
+//! `World::scheduled_ticks` and are not saved to disk.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use xycl_game::world::World;
@@ -21,10 +26,34 @@ pub enum Click {
     Lever { powered: bool },
     Button { ticks: i32, wooden: bool },
     Consumed,
+    /// A repeater was rotated to the next delay (1..=4).
+    Repeater { delay: u8 },
+    /// A comparator was toggled; `subtract` is true when it now subtracts.
+    Comparator { subtract: bool },
 }
 
 fn prop_true(table: &BlockStateTable, state: u32, key: &str) -> bool {
     parse_props(table.variant_key(state)).get(key).copied() == Some("true")
+}
+
+fn prop_i32(table: &BlockStateTable, state: u32, key: &str) -> i32 {
+    parse_props(table.variant_key(state)).get(key).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn facing_vec(table: &BlockStateTable, state: u32) -> [i32; 3] {
+    match parse_props(table.variant_key(state)).get("facing").copied().unwrap_or("north") {
+        "south" => [0, 0, 1],
+        "west" => [-1, 0, 0],
+        "east" => [1, 0, 0],
+        "up" => [0, 1, 0],
+        "down" => [0, -1, 0],
+        _ => [0, 0, -1],
+    }
+}
+
+/// Repeaters and comparators.
+pub fn is_diode_name(name: &str) -> bool {
+    matches!(name, "minecraft:repeater" | "minecraft:comparator")
 }
 
 pub fn is_button_name(name: &str) -> bool {
@@ -63,10 +92,11 @@ pub fn source_power(table: &BlockStateTable, state: u32) -> i32 {
     }
 }
 
-/// Placement state for a block item: levers and buttons start unpowered, lamps unlit.
+/// Placement state for a block item: levers, buttons and diodes start unpowered,
+/// lamps unlit.
 pub fn default_placement(table: &BlockStateTable, state: u32) -> u32 {
     let Some(name) = table.block_name(state) else { return state; };
-    if name == "minecraft:lever" || is_button_name(name) {
+    if name == "minecraft:lever" || is_button_name(name) || is_diode_name(name) {
         table.state_with(state, &[("powered", "false")]).unwrap_or(state)
     } else if name == "minecraft:redstone_lamp" {
         table.state_with(state, &[("lit", "false")]).unwrap_or(state)
@@ -75,7 +105,27 @@ pub fn default_placement(table: &BlockStateTable, state: u32) -> u32 {
     }
 }
 
-/// Handles a use-click on a lever or button. Returns `None` when the block is neither.
+/// Diode facing when placed by a player looking along `yaw_degrees` (the diode
+/// faces the player, like the vanilla placement rule). Other blocks keep `state`.
+pub fn orient_placement(table: &BlockStateTable, state: u32, yaw_degrees: f32) -> u32 {
+    let Some(name) = table.block_name(state) else { return state; };
+    if !is_diode_name(name) {
+        return state;
+    }
+    let rad = yaw_degrees.to_radians();
+    let forward = [rad.sin(), -rad.cos()];
+    let facing = if forward[0].abs() > forward[1].abs() {
+        if forward[0] > 0.0 { "east" } else { "west" }
+    } else if forward[1] > 0.0 {
+        "south"
+    } else {
+        "north"
+    };
+    table.state_with(state, &[("facing", facing)]).unwrap_or(state)
+}
+
+/// Handles a use-click on a lever, button, repeater or comparator.
+/// Returns `None` when the block is none of those or the change failed.
 pub fn click(world: &mut World, table: &BlockStateTable, pos: [i32; 3]) -> Option<Click> {
     let state = world.block_state(pos[0], pos[1], pos[2]);
     let name = table.block_name(state)?;
@@ -95,6 +145,24 @@ pub fn click(world: &mut World, table: &BlockStateTable, pos: [i32; 3]) -> Optio
         let next = table.state_with(state, &[("powered", "true")])?;
         if world.set_block_state(pos[0], pos[1], pos[2], next) {
             return Some(Click::Button { ticks: if wooden { 30 } else { 20 }, wooden });
+        }
+        return None;
+    }
+    if name == "minecraft:repeater" {
+        let delay = prop_i32(table, state, "delay").clamp(1, 4) as u8;
+        let next_delay = if delay >= 4 { 1 } else { delay + 1 };
+        let text = next_delay.to_string();
+        let next = table.state_with(state, &[("delay", text.as_str())])?;
+        if world.set_block_state(pos[0], pos[1], pos[2], next) {
+            return Some(Click::Repeater { delay: next_delay });
+        }
+        return None;
+    }
+    if name == "minecraft:comparator" {
+        let subtract = parse_props(table.variant_key(state)).get("mode").copied() == Some("subtract");
+        let next = table.state_with(state, &[("mode", if subtract { "compare" } else { "subtract" })])?;
+        if world.set_block_state(pos[0], pos[1], pos[2], next) {
+            return Some(Click::Comparator { subtract: !subtract });
         }
         return None;
     }
@@ -120,13 +188,173 @@ fn is_wire(state: u32, table: &BlockStateTable) -> bool {
     table.block_name(state) == Some("minecraft:redstone_wire")
 }
 
-/// Recomputes wires and lamps around `seeds`. Returns every changed state
+/// Whether a wire next to `state` (direction `toward`) connects to it. Repeaters
+/// and comparators only connect along their facing axis.
+fn wire_connects_to(table: &BlockStateTable, state: u32, toward: [i32; 3]) -> bool {
+    let Some(name) = table.block_name(state) else { return false; };
+    if is_diode_name(name) {
+        let f = facing_vec(table, state);
+        return (toward[0] == f[0] && toward[2] == f[2]) || (toward[0] == -f[0] && toward[2] == -f[2]);
+    }
+    is_connector(name)
+}
+
+/// Vanilla wire emission: never upwards, always downwards, and horizontally only
+/// through a side that is connected.
+fn wire_emits_to(table: &BlockStateTable, state: u32, toward: [i32; 3]) -> bool {
+    if toward == [0, 1, 0] {
+        return false;
+    }
+    if toward == [0, -1, 0] {
+        return true;
+    }
+    let key = match (toward[0], toward[2]) {
+        (0, -1) => "north",
+        (0, 1) => "south",
+        (-1, 0) => "west",
+        (1, 0) => "east",
+        _ => return false,
+    };
+    parse_props(table.variant_key(state)).get(key).copied() == Some("side")
+}
+
+/// Signal emitted by the block at `src` toward a neighbour at `src + toward`.
+fn emitted_now(world: &World, table: &BlockStateTable, src: [i32; 3], toward: [i32; 3]) -> i32 {
+    let state = world.block_state(src[0], src[1], src[2]);
+    let Some(name) = table.block_name(state) else { return 0; };
+    if name == "minecraft:redstone_wire" {
+        if wire_emits_to(table, state, toward) {
+            prop_i32(table, state, "power")
+        } else {
+            0
+        }
+    } else if is_diode_name(name) {
+        if !prop_true(table, state, "powered") {
+            return 0;
+        }
+        let f = facing_vec(table, state);
+        if toward[0] == -f[0] && toward[1] == -f[1] && toward[2] == -f[2] { 15 } else { 0 }
+    } else {
+        source_power(table, state)
+    }
+}
+
+/// Signal arriving at a diode from its facing side (its input).
+fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u32) -> i32 {
+    let f = facing_vec(table, state);
+    let src = [pos[0] + f[0], pos[1] + f[1], pos[2] + f[2]];
+    emitted_now(world, table, src, [-f[0], -f[1], -f[2]])
+}
+
+fn control_input(world: &World, table: &BlockStateTable, neighbor: [i32; 3], away: [i32; 3], only_diodes: bool) -> i32 {
+    let toward_diode = [-away[0], -away[1], -away[2]];
+    let state = world.block_state(neighbor[0], neighbor[1], neighbor[2]);
+    let Some(name) = table.block_name(state) else { return 0; };
+    if only_diodes && !is_diode_name(name) {
+        return 0;
+    }
+    emitted_now(world, table, neighbor, toward_diode)
+}
+
+/// Strongest signal from a side diode or (for comparators) any side signal source.
+fn side_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u32, only_diodes: bool) -> i32 {
+    let f = facing_vec(table, state);
+    let cw = [-f[2], 0, f[0]];
+    let ccw = [f[2], 0, -f[0]];
+    let a = control_input(world, table, [pos[0] + cw[0], pos[1] + cw[1], pos[2] + cw[2]], cw, only_diodes);
+    let b = control_input(world, table, [pos[0] + ccw[0], pos[1] + ccw[1], pos[2] + ccw[2]], ccw, only_diodes);
+    a.max(b)
+}
+
+fn should_turn_on(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u32) -> bool {
+    let input = input_signal(world, table, pos, state);
+    if input == 0 {
+        return false;
+    }
+    if table.block_name(state) == Some("minecraft:repeater") {
+        return true;
+    }
+    let side = side_signal(world, table, pos, state, false);
+    let subtract = parse_props(table.variant_key(state)).get("mode").copied() == Some("subtract");
+    input > side || (input == side && !subtract)
+}
+
+fn diode_delay(table: &BlockStateTable, state: u32) -> u64 {
+    if table.block_name(state) == Some("minecraft:repeater") {
+        (prop_i32(table, state, "delay").clamp(1, 4) * 2) as u64
+    } else {
+        2
+    }
+}
+
+fn schedule(world: &mut World, pos: [i32; 3], delay: u64) {
+    if world.scheduled_ticks.iter().any(|&(_, p)| p == pos) {
+        return;
+    }
+    let due = world.game_time.saturating_add(delay);
+    world.scheduled_ticks.push((due, pos));
+}
+
+/// Processes due scheduled diode ticks around `seeds` and recomputes wires,
+/// diodes, lamps, doors, trapdoors and fence gates. Returns every changed state
 /// (`(x, y, z, state)`), including wire shape updates with unchanged power.
 pub fn update(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i32)]) -> Vec<(i32, i32, i32, u32)> {
-    if seeds.is_empty() {
-        return Vec::new();
+    let mut changes: Vec<(i32, i32, i32, u32)> = Vec::new();
+    let mut fired: Vec<[i32; 3]> = Vec::new();
+    let now = world.game_time;
+    let pending = std::mem::take(&mut world.scheduled_ticks);
+    let mut due: Vec<[i32; 3]> = Vec::new();
+    for (at, pos) in pending {
+        if at <= now {
+            due.push(pos);
+        } else {
+            world.scheduled_ticks.push((at, pos));
+        }
     }
-    let seed_positions: Vec<[i32; 3]> = seeds.iter().map(|&(x, y, z)| [x, y, z]).collect();
+    due.sort_unstable();
+    due.dedup();
+    for p in due {
+        let state = world.block_state(p[0], p[1], p[2]);
+        let Some(name) = table.block_name(state) else { continue; };
+        if !is_diode_name(name) {
+            continue;
+        }
+        if name == "minecraft:repeater" && prop_true(table, state, "locked") {
+            continue;
+        }
+        let on = prop_true(table, state, "powered");
+        let should = should_turn_on(world, table, p, state);
+        if on && !should {
+            if let Some(next) = table.state_with(state, &[("powered", "false")]) {
+                if next != state && world.set_block_state(p[0], p[1], p[2], next) {
+                    changes.push((p[0], p[1], p[2], next));
+                    fired.push(p);
+                }
+            }
+        } else if !on {
+            if let Some(next) = table.state_with(state, &[("powered", "true")]) {
+                if next != state && world.set_block_state(p[0], p[1], p[2], next) {
+                    changes.push((p[0], p[1], p[2], next));
+                    fired.push(p);
+                    if !should {
+                        schedule(world, p, diode_delay(table, state));
+                    }
+                }
+            }
+        }
+    }
+    let mut seed_positions: Vec<[i32; 3]> = seeds.iter().map(|&(x, y, z)| [x, y, z]).collect();
+    for &p in &fired {
+        seed_positions.push(p);
+        for d in DIRECTIONS {
+            seed_positions.push([p[0] + d[0], p[1] + d[1], p[2] + d[2]]);
+        }
+    }
+    seed_positions.sort_unstable();
+    seed_positions.dedup();
+    if seed_positions.is_empty() {
+        return changes;
+    }
     let mut wires: HashSet<[i32; 3]> = HashSet::new();
     let mut queue: VecDeque<[i32; 3]> = VecDeque::new();
     for &seed in &seed_positions {
@@ -169,7 +397,7 @@ pub fn update(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i3
                         best = best.max(wp - 1);
                     }
                 } else {
-                    best = best.max(source_power(table, s));
+                    best = best.max(emitted_now(world, table, q, [-d[0], -d[1], -d[2]]));
                 }
             }
             let best = best.clamp(0, 15);
@@ -183,7 +411,6 @@ pub fn update(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i3
             break;
         }
     }
-    let mut changes: Vec<(i32, i32, i32, u32)> = Vec::new();
     let mut wire_positions: Vec<[i32; 3]> = wires.iter().copied().collect();
     wire_positions.sort_unstable();
     for p in &wire_positions {
@@ -192,7 +419,7 @@ pub fn update(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i3
         for (dir, d) in SIDES {
             let q = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
             let s = world.block_state(q[0], q[1], q[2]);
-            let connect = table.block_name(s).map(is_connector).unwrap_or(false);
+            let connect = wire_connects_to(table, s, d);
             props.push((dir.to_string(), if connect { "side".to_string() } else { "none".to_string() }));
         }
         props.push(("power".to_string(), power.get(p).copied().unwrap_or(0).to_string()));
@@ -214,6 +441,38 @@ pub fn update(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i3
             consumers.insert([seed[0] + d[0], seed[1] + d[1], seed[2] + d[2]]);
         }
     }
+    let mut diodes: Vec<[i32; 3]> = consumers.iter().copied().collect();
+    diodes.sort_unstable();
+    diodes.dedup();
+    for p in diodes {
+        let state = world.block_state(p[0], p[1], p[2]);
+        let Some(name) = table.block_name(state) else { continue; };
+        if !is_diode_name(name) {
+            continue;
+        }
+        if name == "minecraft:repeater" {
+            let locked = side_signal(world, table, p, state, true) > 0;
+            if locked != prop_true(table, state, "locked") {
+                if let Some(next) = table.state_with(state, &[("locked", if locked { "true" } else { "false" })]) {
+                    if next != state && world.set_block_state(p[0], p[1], p[2], next) {
+                        changes.push((p[0], p[1], p[2], next));
+                    }
+                }
+            }
+        }
+        let state = world.block_state(p[0], p[1], p[2]);
+        if !is_diode_name(table.block_name(state).unwrap_or("")) {
+            continue;
+        }
+        if name == "minecraft:repeater" && prop_true(table, state, "locked") {
+            continue;
+        }
+        let on = prop_true(table, state, "powered");
+        let should = should_turn_on(world, table, p, state);
+        if on != should {
+            schedule(world, p, diode_delay(table, state));
+        }
+    }
     // Doors, trapdoors and fence gates open while a neighbour (or, for a door,
     // either half) is powered by a wire or a source. This also lets iron doors
     // and iron trapdoors, which ignore hand interaction, be opened by redstone.
@@ -222,9 +481,9 @@ pub fn update(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i3
             let q = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
             let s = world.block_state(q[0], q[1], q[2]);
             if is_wire(s, table) {
-                power.get(&q).copied().unwrap_or(0) > 0
+                power.get(&q).copied().unwrap_or_else(|| prop_i32(table, s, "power")) > 0
             } else {
-                source_power(table, s) > 0
+                emitted_now(world, table, q, [-d[0], -d[1], -d[2]]) > 0
             }
         })
     };
@@ -271,15 +530,7 @@ pub fn update(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i3
         if table.block_name(current) != Some("minecraft:redstone_lamp") {
             continue;
         }
-        let powered = DIRECTIONS.iter().any(|d| {
-            let q = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
-            let s = world.block_state(q[0], q[1], q[2]);
-            if is_wire(s, table) {
-                power.get(&q).copied().unwrap_or(0) > 0
-            } else {
-                source_power(table, s) > 0
-            }
-        });
+        let powered = signal(world, p);
         let desired = if powered { "true" } else { "false" };
         if prop_true(table, current, "lit") != powered {
             if let Some(state) = table.state_with(current, &[("lit", desired)]) {

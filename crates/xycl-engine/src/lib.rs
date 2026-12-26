@@ -7030,9 +7030,10 @@ fn run_local_loop(
     let mut local_fishing_ticks = 0.0f64;
     let mut local_fishing_rng: u64 = 0x2545_F491_4F6C_DD1D;
     let mut local_fishing: Option<fishing::FishingBobber> = None;
-    let mut local_button_timers: Vec<((i32, i32, i32), f64)> = Vec::new();
-    let mut local_fuel_ticks = 0.0f64;
-    let mut local_fluid_ticks = 0.0f64;
+        let mut local_button_timers: Vec<((i32, i32, i32), f64)> = Vec::new();
+        let mut local_fuel_ticks = 0.0f64;
+        let mut local_fluid_ticks = 0.0f64;
+        let mut local_redstone_tick_accum = 0.0f64;
     let fluid_ids = fluid::FluidIds::new(&table);
     let mut local_maps: Vec<maps::LocalMap> = save.maps.clone();
     let mut local_map_ticks = 0.0f64;
@@ -8167,9 +8168,10 @@ fn run_local_loop(
                 let is_loom = hit_name == Some("minecraft:loom");
                 let is_cartography = hit_name == Some("minecraft:cartography_table");
                 let is_bed = hit_name.map(|name| name.ends_with("_bed")).unwrap_or(false);
-                let is_lever = hit_name == Some("minecraft:lever");
-                let is_button = hit_name.map(redstone::is_button_name).unwrap_or(false);
-                let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
+        let is_lever = hit_name == Some("minecraft:lever");
+        let is_button = hit_name.map(redstone::is_button_name).unwrap_or(false);
+        let is_diode = hit_name == Some("minecraft:repeater") || hit_name == Some("minecraft:comparator");
+        let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
                 let px = player.position[0];
@@ -8286,7 +8288,7 @@ fn run_local_loop(
                         }
                     }
                 }
-                if !used_on_block && (is_lever || is_button) {
+                if !used_on_block && (is_lever || is_button || is_diode) {
                     let mut handled = false;
                     match redstone::click(&mut world, &table, [hx, hy, hz]) {
                         Some(redstone::Click::Lever { powered }) => {
@@ -8304,6 +8306,14 @@ fn run_local_loop(
                         }
                         Some(redstone::Click::Consumed) => {
                             handled = true;
+                        }
+                        Some(redstone::Click::Repeater { delay }) => {
+                            handled = true;
+                            play_local_sound(&mut sound_registry, "minecraft:block.repeater.click", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], eye, 0.3, 0.6 + delay as f32 * 0.1);
+                        }
+                        Some(redstone::Click::Comparator { subtract }) => {
+                            handled = true;
+                            play_local_sound(&mut sound_registry, "minecraft:block.comparator.click", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], eye, 0.3, if subtract { 0.55 } else { 0.5 });
                         }
                         None => {}
                     }
@@ -8329,7 +8339,7 @@ fn run_local_loop(
                 }
                 if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
-                        let place_state = redstone::default_placement(&table, st.state);
+                        let place_state = redstone::orient_placement(&table, redstone::default_placement(&table, st.state), yaw);
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                             if !local_creative {
@@ -8710,6 +8720,12 @@ fn run_local_loop(
                 let event = if wooden { "minecraft:block.wooden_button.click_off" } else { "minecraft:block.stone_button.click_off" };
                 play_local_sound(&mut sound_registry, event, [p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5], player.eye_position(), 0.3, 0.5);
             }
+        }
+        local_redstone_tick_accum += dt * 20.0;
+        while local_redstone_tick_accum >= 1.0 {
+            local_redstone_tick_accum -= 1.0;
+            world.game_time = world.game_time.saturating_add(1);
+            let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[]);
         }
         if let Some(fluid_ids) = &fluid_ids {
             local_fluid_ticks += dt * 20.0;
@@ -13603,6 +13619,139 @@ mod tests {
         assert_eq!(prop(&world, [3, 69, 2], "open").as_deref(), Some("false"));
         assert_eq!(prop(&world, [7, 70, 2], "open").as_deref(), Some("false"));
         assert_eq!(prop(&world, [7, 71, 2], "open").as_deref(), Some("false"));
+    }
+
+    #[test]
+    fn local_repeaters_and_comparators_follow_delays_locking_and_compare_modes() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let lever = table.state_with(table.find_state("minecraft:lever", &[]).unwrap(), &[("powered", "false")]).unwrap();
+        let wire = table.find_state("minecraft:redstone_wire", &[]).unwrap();
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        let lit_at = |world: &xycl_game::world::World, p: [i32; 3]| -> bool {
+            prop(world, p, "lit").as_deref() == Some("true")
+        };
+        let power_at = |world: &xycl_game::world::World, p: [i32; 3]| -> i32 {
+            prop(world, p, "power").and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        let tick = |world: &mut xycl_game::world::World, n: usize| {
+            for _ in 0..n {
+                world.game_time += 1;
+                let _ = redstone::update(world, table, &[]);
+            }
+        };
+        // A repeater facing west takes its input from the west and outputs east.
+        let repeater = table.find_state("minecraft:repeater", &[("facing", "west"), ("delay", "1"), ("powered", "false")]).unwrap();
+        world.set_block_state(1, 70, 4, lever);
+        world.set_block_state(2, 70, 4, wire);
+        world.set_block_state(3, 70, 4, repeater);
+        world.set_block_state(4, 70, 4, wire);
+        world.set_block_state(5, 70, 4, lamp);
+        let _ = redstone::update(&mut world, table, &[(1, 70, 4)]);
+        assert_eq!(redstone::click(&mut world, table, [1, 70, 4]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(1, 70, 4)]);
+        assert_eq!(power_at(&world, [2, 70, 4]), 15);
+        assert_eq!(prop(&world, [3, 70, 4], "powered").as_deref(), Some("false"));
+        tick(&mut world, 1);
+        assert_eq!(prop(&world, [3, 70, 4], "powered").as_deref(), Some("false"));
+        tick(&mut world, 1);
+        assert_eq!(prop(&world, [3, 70, 4], "powered").as_deref(), Some("true"));
+        assert_eq!(power_at(&world, [4, 70, 4]), 15);
+        assert!(lit_at(&world, [5, 70, 4]));
+        // Clicking cycles delay 1 -> 2 -> 3 -> 4 -> 1; delay 2 means four ticks.
+        assert_eq!(redstone::click(&mut world, table, [3, 70, 4]), Some(redstone::Click::Repeater { delay: 2 }));
+        assert_eq!(redstone::click(&mut world, table, [3, 70, 4]), Some(redstone::Click::Repeater { delay: 3 }));
+        assert_eq!(redstone::click(&mut world, table, [3, 70, 4]), Some(redstone::Click::Repeater { delay: 4 }));
+        assert_eq!(redstone::click(&mut world, table, [3, 70, 4]), Some(redstone::Click::Repeater { delay: 1 }));
+        assert_eq!(redstone::click(&mut world, table, [3, 70, 4]), Some(redstone::Click::Repeater { delay: 2 }));
+        let _ = redstone::update(&mut world, table, &[(3, 70, 4)]);
+        assert_eq!(redstone::click(&mut world, table, [1, 70, 4]), Some(redstone::Click::Lever { powered: false }));
+        let _ = redstone::update(&mut world, table, &[(1, 70, 4)]);
+        tick(&mut world, 3);
+        assert_eq!(prop(&world, [3, 70, 4], "powered").as_deref(), Some("true"));
+        tick(&mut world, 1);
+        assert_eq!(prop(&world, [3, 70, 4], "powered").as_deref(), Some("false"));
+        assert!(!lit_at(&world, [5, 70, 4]));
+        // A wire beside a repeater (not on its axis) does not connect to it.
+        world.set_block_state(3, 70, 5, wire);
+        let _ = redstone::update(&mut world, table, &[(3, 70, 4)]);
+        assert_eq!(prop(&world, [3, 70, 5], "north").as_deref(), Some("none"));
+        // Comparator facing west: input from the west, side lever on its north side.
+        let comparator = table.find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]).unwrap();
+        world.set_block_state(1, 74, 8, lever);
+        world.set_block_state(2, 74, 8, wire);
+        world.set_block_state(3, 74, 8, comparator);
+        world.set_block_state(4, 74, 8, wire);
+        world.set_block_state(5, 74, 8, lamp);
+        world.set_block_state(3, 74, 7, lever);
+        assert_eq!(redstone::click(&mut world, table, [1, 74, 8]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(1, 74, 8)]);
+        tick(&mut world, 1);
+        assert_eq!(prop(&world, [3, 74, 8], "powered").as_deref(), Some("false"));
+        tick(&mut world, 1);
+        assert_eq!(prop(&world, [3, 74, 8], "powered").as_deref(), Some("true"));
+        assert_eq!(power_at(&world, [4, 74, 8]), 15);
+        assert!(lit_at(&world, [5, 74, 8]));
+        // Compare mode keeps the output on when the side equals the input.
+        assert_eq!(redstone::click(&mut world, table, [3, 74, 7]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(3, 74, 7)]);
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [3, 74, 8], "powered").as_deref(), Some("true"));
+        // Switching to subtract mode turns it off when side == input.
+        assert_eq!(redstone::click(&mut world, table, [3, 74, 8]), Some(redstone::Click::Comparator { subtract: true }));
+        let _ = redstone::update(&mut world, table, &[(3, 74, 8)]);
+        tick(&mut world, 1);
+        assert_eq!(prop(&world, [3, 74, 8], "powered").as_deref(), Some("true"));
+        tick(&mut world, 1);
+        assert_eq!(prop(&world, [3, 74, 8], "powered").as_deref(), Some("false"));
+        assert!(!lit_at(&world, [5, 74, 8]));
+        // Subtract with the side off: input 15 turns the output back on.
+        assert_eq!(redstone::click(&mut world, table, [3, 74, 7]), Some(redstone::Click::Lever { powered: false }));
+        let _ = redstone::update(&mut world, table, &[(3, 74, 7)]);
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [3, 74, 8], "powered").as_deref(), Some("true"));
+        assert!(lit_at(&world, [5, 74, 8]));
+        // Subtract with side == input stays off.
+        assert_eq!(redstone::click(&mut world, table, [3, 74, 7]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(3, 74, 7)]);
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [3, 74, 8], "powered").as_deref(), Some("false"));
+        // A side repeater pointing into a repeater locks it (holds its state).
+        let side_r = table.find_state("minecraft:repeater", &[("facing", "south"), ("delay", "1"), ("powered", "false")]).unwrap();
+        let main_r = table.find_state("minecraft:repeater", &[("facing", "west"), ("delay", "1"), ("powered", "false")]).unwrap();
+        world.set_block_state(1, 78, 8, lever);
+        world.set_block_state(2, 78, 8, wire);
+        world.set_block_state(3, 78, 8, main_r);
+        world.set_block_state(4, 78, 8, wire);
+        world.set_block_state(5, 78, 8, lamp);
+        world.set_block_state(3, 78, 9, side_r);
+        world.set_block_state(3, 78, 10, wire);
+        world.set_block_state(3, 78, 11, lever);
+        assert_eq!(redstone::click(&mut world, table, [3, 78, 11]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(3, 78, 11)]);
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [3, 78, 9], "powered").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [3, 78, 8], "locked").as_deref(), Some("true"));
+        // Main input turns on, but the locked repeater holds its unpowered state.
+        assert_eq!(redstone::click(&mut world, table, [1, 78, 8]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(1, 78, 8)]);
+        tick(&mut world, 6);
+        assert_eq!(prop(&world, [3, 78, 8], "powered").as_deref(), Some("false"));
+        assert!(!lit_at(&world, [5, 78, 8]));
+        // Unlocking lets the pending input propagate after the configured delay.
+        assert_eq!(redstone::click(&mut world, table, [3, 78, 11]), Some(redstone::Click::Lever { powered: false }));
+        let _ = redstone::update(&mut world, table, &[(3, 78, 11)]);
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [3, 78, 9], "powered").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [3, 78, 8], "locked").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [3, 78, 8], "powered").as_deref(), Some("false"));
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [3, 78, 8], "powered").as_deref(), Some("true"));
+        assert!(lit_at(&world, [5, 78, 8]));
     }
 
     #[test]

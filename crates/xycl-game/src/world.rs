@@ -184,11 +184,24 @@ pub struct World {
     pub section_count: usize,
     /// Chunks whose geometry or lighting changed since the last `take_dirty`.
     pub dirty: HashSet<(i32, i32)>,
+    /// Pending scheduled block updates: `(due game time in ticks, position)`.
+    /// The local engine advances `game_time` and runs these for delayed redstone.
+    pub scheduled_ticks: Vec<(u64, [i32; 3])>,
+    /// Game time in ticks; advanced by the engine for scheduled block updates.
+    pub game_time: u64,
 }
 
 impl Default for World {
     fn default() -> Self {
-        Self { chunks: HashMap::new(), center: None, radius: None, section_count: DEFAULT_SECTIONS, dirty: HashSet::new() }
+        Self {
+            chunks: HashMap::new(),
+            center: None,
+            radius: None,
+            section_count: DEFAULT_SECTIONS,
+            dirty: HashSet::new(),
+            scheduled_ticks: Vec::new(),
+            game_time: 0,
+        }
     }
 }
 
