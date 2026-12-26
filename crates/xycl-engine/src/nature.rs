@@ -129,9 +129,42 @@ pub fn tick_block(
     rng: &mut NatureRng,
     out: &mut NatureOutcome,
 ) {
+    tick_block_inner(world, table, pos, rng, out, None);
+}
+
+/// Random tick with the current precipitation, used for cauldron filling.
+pub fn tick_block_with_weather(
+    world: &mut World,
+    table: &BlockStateTable,
+    pos: [i32; 3],
+    rng: &mut NatureRng,
+    out: &mut NatureOutcome,
+    precipitation: Option<crate::cauldron::Precipitation>,
+) {
+    tick_block_inner(world, table, pos, rng, out, precipitation);
+}
+
+fn tick_block_inner(
+    world: &mut World,
+    table: &BlockStateTable,
+    pos: [i32; 3],
+    rng: &mut NatureRng,
+    out: &mut NatureOutcome,
+    precipitation: Option<crate::cauldron::Precipitation>,
+) {
     let [x, y, z] = pos;
     let state = world.block_state(x, y, z);
     let Some(name) = table.block_name(state) else { return; };
+    if crate::cauldron::is_cauldron(name) {
+        if let Some(precip) = precipitation {
+            if let Some(next) = crate::cauldron::precipitation_tick(table, state, precip, rng) {
+                if world.set_block_state(x, y, z, next) {
+                    out.changes.push((x, y, z, next));
+                }
+            }
+        }
+        return;
+    }
     if crate::crops::is_crop(name) {
         if !crate::crops::on_farmland(world, table, pos) {
             if world.set_block_state(x, y, z, 0) {
@@ -251,13 +284,25 @@ pub fn section_tick(
     section_y: i32,
     rng: &mut NatureRng,
 ) -> NatureOutcome {
+    section_tick_with_weather(world, table, chunk_x, chunk_z, section_y, rng, None)
+}
+
+pub fn section_tick_with_weather(
+    world: &mut World,
+    table: &BlockStateTable,
+    chunk_x: i32,
+    chunk_z: i32,
+    section_y: i32,
+    rng: &mut NatureRng,
+    precipitation: Option<crate::cauldron::Precipitation>,
+) -> NatureOutcome {
     let mut out = NatureOutcome::default();
     if !(0..24).contains(&section_y) { return out; }
     for _ in 0..RANDOM_TICKS_PER_SECTION {
         let x = chunk_x * 16 + (rng.next_u32() & 15) as i32;
         let z = chunk_z * 16 + (rng.next_u32() & 15) as i32;
         let y = section_y * 16 - 64 + (rng.next_u32() & 15) as i32;
-        tick_block(world, table, [x, y, z], rng, &mut out);
+        tick_block_with_weather(world, table, [x, y, z], rng, &mut out, precipitation);
     }
     out
 }
@@ -270,6 +315,16 @@ pub fn tick_near(
     center: [i32; 3],
     rng: &mut NatureRng,
 ) -> NatureOutcome {
+    tick_near_with_weather(world, table, center, rng, None)
+}
+
+pub fn tick_near_with_weather(
+    world: &mut World,
+    table: &BlockStateTable,
+    center: [i32; 3],
+    rng: &mut NatureRng,
+    precipitation: Option<crate::cauldron::Precipitation>,
+) -> NatureOutcome {
     let mut out = NatureOutcome::default();
     let chunk_x = center[0].div_euclid(16);
     let chunk_z = center[2].div_euclid(16);
@@ -277,7 +332,7 @@ pub fn tick_near(
     for cx in chunk_x - 1..=chunk_x + 1 {
         for cz in chunk_z - 1..=chunk_z + 1 {
             for sy in (section - 2).max(0)..=(section + 2).min(23) {
-                let part = section_tick(world, table, cx, cz, sy, rng);
+                let part = section_tick_with_weather(world, table, cx, cz, sy, rng, precipitation);
                 out.changes.extend(part.changes);
                 out.drops.extend(part.drops);
             }

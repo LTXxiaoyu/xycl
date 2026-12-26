@@ -294,6 +294,9 @@ fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u3
         if table.block_name(src_state) == Some("minecraft:composter") {
             return crate::composter::level(table, src_state).unwrap_or(0).min(15) as i32;
         }
+        if table.block_name(src_state).map(crate::cauldron::is_cauldron).unwrap_or(false) {
+            return crate::cauldron::analog_signal(table, src_state);
+        }
         if let Some(&signal) = world.container_signals.get(&src) {
             return signal.clamp(0, 15);
         }

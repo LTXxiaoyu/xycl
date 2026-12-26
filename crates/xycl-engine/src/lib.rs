@@ -30,6 +30,7 @@ mod saplings;
 mod fire;
 mod composter;
 mod campfire;
+mod cauldron;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -6075,6 +6076,7 @@ fn local_block_drop(block: &str) -> Option<&'static str> {
     let short = block.strip_prefix("minecraft:").unwrap_or(block);
     match short {
         "stone" => Some("minecraft:cobblestone"),
+        "water_cauldron" | "lava_cauldron" | "powder_snow_cauldron" => Some("minecraft:cauldron"),
         "grass_block" => Some("minecraft:dirt"),
         "coal_ore" | "deepslate_coal_ore" => Some("minecraft:coal"),
         "iron_ore" | "deepslate_iron_ore" => Some("minecraft:raw_iron"),
@@ -6086,6 +6088,38 @@ fn local_block_drop(block: &str) -> Option<&'static str> {
         "redstone_wire" => Some("minecraft:redstone"),
         "oak_leaves" => Some("minecraft:oak_sapling"),
         _ => None,
+    }
+}
+
+/// Applies a cauldron interaction result to the held hotbar slot (26.4
+/// `createFilledResult`): survival bucket/bottle uses replace the item when the
+/// stack empties, otherwise the container is added to the inventory (dropped at
+/// the player's feet when full). Creative bucket uses keep the held item.
+fn local_cauldron_apply_held(
+    inventory: &mut LocalInventory,
+    hotbar: i32,
+    change: cauldron::HeldChange,
+    drops: &mut xycl_game::drops::LocalDrops,
+    player_pos: [f64; 3],
+) {
+    if !(0..9).contains(&hotbar) { return; }
+    let index = 36 + hotbar as usize;
+    match change {
+        cauldron::HeldChange::Keep => {}
+        cauldron::HeldChange::Replace(stack) => inventory.slots[index] = Some(stack),
+        cauldron::HeldChange::ConsumeOne(stack) => {
+            let count = inventory.slots[index].as_ref().map(|s| s.count).unwrap_or(0);
+            if count <= 1 {
+                inventory.slots[index] = Some(stack);
+            } else {
+                if let Some(current) = inventory.slots[index].as_mut() { current.count -= 1; }
+                let spare = LocalStack { count: 1, ..stack };
+                let leftover = inventory.add_stack(&spare);
+                if leftover > 0 {
+                    drops.spawn(&spare.item, spare.state, leftover, player_pos, [0.0, 0.2, 0.0]);
+                }
+            }
+        }
     }
 }
 
@@ -6108,6 +6142,7 @@ fn local_block_hardness(block: &str) -> f32 {
         | "pumpkin_stem" | "melon_stem" | "attached_pumpkin_stem" | "attached_melon_stem") { return 0.0; }
     if s == "ancient_debris" { return 30.0; }
     if s == "ender_chest" { return 22.5; }
+    if s == "cauldron" || s.ends_with("_cauldron") { return 2.0; }
     if matches!(s, "anvil" | "chipped_anvil" | "damaged_anvil") { return 5.0; }
     if s == "deepslate" || s == "reinforced_deepslate" { return 3.0; }
     if s.contains("ore") { return if s.starts_with("deepslate_") { 4.5 } else { 3.0 }; }
@@ -6193,7 +6228,7 @@ fn local_block_tool(block: &str) -> &'static str {
         || s.contains("diorite") || s.contains("andesite") || s.contains("basalt") || s.contains("blackstone")
         || s.contains("brick") || s.contains("terracotta") || s.contains("furnace") || s.contains("anvil")
         || s.contains("obsidian") || s.contains("netherrack") || s.contains("quartz") || s.contains("prismarine")
-        || s.contains("purpur") || s.contains("concrete")
+        || s.contains("purpur") || s.contains("concrete") || s.contains("cauldron")
         || (s.contains("_block") && (s.contains("iron") || s.contains("gold") || s.contains("diamond")
             || s.contains("emerald") || s.contains("lapis") || s.contains("redstone") || s.contains("copper")
             || s.contains("netherite") || s.contains("coal") || s.contains("raw_")))
@@ -8363,6 +8398,7 @@ fn run_local_loop(
         let is_button = hit_name.map(redstone::is_button_name).unwrap_or(false);
         let is_diode = hit_name == Some("minecraft:repeater") || hit_name == Some("minecraft:comparator");
         let is_composter = hit_name == Some("minecraft:composter");
+        let is_cauldron = hit_name.map(cauldron::is_cauldron).unwrap_or(false);
         let is_campfire = hit_name.map(campfire::is_campfire).unwrap_or(false);
         let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
@@ -8382,6 +8418,30 @@ fn run_local_loop(
                 {
                     used_on_block = true;
                     uses += 1;
+                }
+                if !used_on_block && is_cauldron {
+                    let block_state = world.block_state(hx, hy, hz);
+                    let above_is_water = table.block_name(world.block_state(hx, hy + 1, hz)) == Some("minecraft:water");
+                    let held_stack = inventory.held(local_held).cloned();
+                    if let Some(result) = cauldron::interact(&table, block_state, held_stack.as_ref(), local_creative, above_is_water) {
+                        let mut changed = false;
+                        if result.new_state != block_state && world.set_block_state(hx, hy, hz, result.new_state) {
+                            xycl_game::light::relight_region(&mut world, hx.div_euclid(16), hz.div_euclid(16), 1, &|state| local_light_props(state, &table, &solid_states));
+                            record_edit(&mut edits, hx, hy, hz, result.new_state);
+                            changed = true;
+                        }
+                        if (0..9).contains(&local_held) {
+                            local_cauldron_apply_held(&mut inventory, local_held, result.held, &mut local_drops, player.position);
+                        }
+                        if let Some(sound) = result.sound {
+                            play_local_sound(&mut sound_registry, sound, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [eye[0], eye[1], eye[2]], 1.0, 1.0);
+                        }
+                        if changed {
+                            let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                        }
+                        uses += 1;
+                        used_on_block = true;
+                    }
                 }
                 if !used_on_block && is_composter {
                     if let Some(level) = composter::level(&table, world.block_state(hx, hy, hz)) {
@@ -9217,7 +9277,12 @@ fn run_local_loop(
             let px = player.position[0].floor() as i32;
             let py = player.position[1].floor() as i32;
             let pz = player.position[2].floor() as i32;
-            let nature_out = nature::tick_near(&mut world, &table, [px, py, pz], &mut local_nature_rng);
+            let precipitation = if local_weather.kind > 0 && local_weather.rain > 0.0 {
+                Some(cauldron::Precipitation::Rain)
+            } else {
+                None
+            };
+            let nature_out = nature::tick_near_with_weather(&mut world, &table, [px, py, pz], &mut local_nature_rng, precipitation);
             if !nature_out.changes.is_empty() {
                 merge_local_edits(&mut edits, &nature_out.changes);
                 let mut chunks: Vec<(i32, i32)> = Vec::new();
@@ -16005,6 +16070,95 @@ mod tests {
         assert_eq!(world.comparator_outputs.get(&[2, 74, 4]), Some(&8));
         assert_eq!(power_at(&world, [3, 74, 4]), 8);
     }
+
+    #[test]
+    fn local_cauldrons_feed_comparators_and_replace_used_bottles() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let power_at = |world: &xycl_game::world::World, p: [i32; 3]| -> i32 {
+            prop(world, p, "power").and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        let lit_at = |world: &xycl_game::world::World, p: [i32; 3]| -> bool {
+            prop(world, p, "lit").as_deref() == Some("true")
+        };
+        let tick = |world: &mut xycl_game::world::World, n: usize| {
+            for _ in 0..n {
+                world.game_time += 1;
+                let _ = redstone::update(world, table, &[]);
+            }
+        };
+        let water3 = table.find_state("minecraft:water_cauldron", &[("level", "3")]).unwrap();
+        world.set_block_state(1, 74, 4, water3);
+        world.set_block_state(2, 74, 4, table.find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]).unwrap());
+        world.set_block_state(3, 74, 4, table.find_state("minecraft:redstone_wire", &[]).unwrap());
+        world.set_block_state(4, 74, 4, table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap());
+        let _ = redstone::update(&mut world, table, &[(1, 74, 4)]);
+        tick(&mut world, 2);
+        assert_eq!(world.comparator_outputs.get(&[2, 74, 4]), Some(&3));
+        assert_eq!(power_at(&world, [3, 74, 4]), 3);
+        assert!(lit_at(&world, [4, 74, 4]));
+        // A glass bottle lowers the level to 2, and the comparator follows after two ticks.
+        let bottle = LocalStack { item: "minecraft:glass_bottle".into(), count: 1, ..Default::default() };
+        let result = cauldron::interact(table, water3, Some(&bottle), false, false).unwrap();
+        assert!(world.set_block_state(1, 74, 4, result.new_state));
+        let _ = redstone::update(&mut world, table, &[(1, 74, 4)]);
+        tick(&mut world, 2);
+        assert_eq!(world.comparator_outputs.get(&[2, 74, 4]), Some(&2));
+        assert_eq!(power_at(&world, [3, 74, 4]), 2);
+        // Emptying the cauldron turns the comparator and lamp off.
+        world.set_block_state(1, 74, 4, table.find_state("minecraft:cauldron", &[]).unwrap());
+        let _ = redstone::update(&mut world, table, &[(1, 74, 4)]);
+        tick(&mut world, 2);
+        assert_eq!(prop(&world, [2, 74, 4], "powered").as_deref(), Some("false"));
+        assert_eq!(power_at(&world, [3, 74, 4]), 0);
+        assert!(!lit_at(&world, [4, 74, 4]));
+        // Lava reads 3 and a level-1 powder snow cauldron reads 1.
+        world.set_block_state(1, 74, 4, table.find_state("minecraft:lava_cauldron", &[]).unwrap());
+        let _ = redstone::update(&mut world, table, &[(1, 74, 4)]);
+        tick(&mut world, 2);
+        assert_eq!(world.comparator_outputs.get(&[2, 74, 4]), Some(&3));
+        assert_eq!(power_at(&world, [3, 74, 4]), 3);
+        assert!(lit_at(&world, [4, 74, 4]));
+        world.set_block_state(1, 74, 4, table.find_state("minecraft:powder_snow_cauldron", &[("level", "1")]).unwrap());
+        let _ = redstone::update(&mut world, table, &[(1, 74, 4)]);
+        tick(&mut world, 2);
+        assert_eq!(world.comparator_outputs.get(&[2, 74, 4]), Some(&1));
+        assert_eq!(power_at(&world, [3, 74, 4]), 1);
+        // Held result application: a single bottle/bucket is replaced, stacked
+        // banners lose one and the cleaned banner goes to the inventory.
+        let mut inventory = LocalInventory::new(&[]);
+        let mut drops = xycl_game::drops::LocalDrops::default();
+        let potion = LocalStack { item: "minecraft:potion".into(), count: 1, components: LocalComponents { potion: Some("minecraft:water".into()), ..Default::default() }, ..Default::default() };
+        let empty = table.find_state("minecraft:cauldron", &[]).unwrap();
+        let result = cauldron::interact(table, empty, Some(&potion), false, false).unwrap();
+        local_cauldron_apply_held(&mut inventory, 0, result.held, &mut drops, [0.0, 0.0, 0.0]);
+        assert_eq!(inventory.held(0).unwrap().item, "minecraft:glass_bottle");
+        let mut banner = LocalStack { item: "minecraft:white_banner".into(), count: 3, ..Default::default() };
+        banner.components.banner_patterns.push(("minecraft:stripe_top".into(), 1));
+        inventory.slots[36] = Some(banner.clone());
+        let water1 = table.find_state("minecraft:water_cauldron", &[("level", "1")]).unwrap();
+        let result = cauldron::interact(table, water1, Some(&banner), false, false).unwrap();
+        local_cauldron_apply_held(&mut inventory, 0, result.held, &mut drops, [0.0, 0.0, 0.0]);
+        assert_eq!(inventory.held(0).unwrap().count, 2);
+        let spare = (37..=44).find_map(|i| inventory.slots[i].as_ref()).unwrap();
+        assert_eq!(spare.item, "minecraft:white_banner");
+        assert!(spare.components.banner_patterns.is_empty());
+        let mut one = LocalStack { item: "minecraft:white_banner".into(), count: 1, ..Default::default() };
+        one.components.banner_patterns.push(("minecraft:stripe_top".into(), 1));
+        let mut inventory = LocalInventory::new(&[]);
+        inventory.slots[36] = Some(one);
+        let result = cauldron::interact(table, water1, Some(inventory.held(0).unwrap()), false, false).unwrap();
+        local_cauldron_apply_held(&mut inventory, 0, result.held, &mut drops, [0.0, 0.0, 0.0]);
+        let cleaned = inventory.held(0).unwrap();
+        assert_eq!(cleaned.item, "minecraft:white_banner");
+        assert_eq!(cleaned.count, 1);
+        assert!(cleaned.components.banner_patterns.is_empty());
+    }
+
     #[test]
     fn local_hoppers_feed_composters_and_extract_bone_meal() {
         let (table, mut world, solids) = beacon_test_world();
