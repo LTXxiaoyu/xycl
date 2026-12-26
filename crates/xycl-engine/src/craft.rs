@@ -47,6 +47,7 @@ pub enum CookingStation {
     Furnace,
     BlastFurnace,
     Smoker,
+    Campfire,
 }
 
 /// 烧炼配方（熔炉、高炉或烟熏炉）。
@@ -362,6 +363,7 @@ impl Recipes {
                 "smelting" => { if let Some(r) = parse_smelting(&v, CookingStation::Furnace) { smelting.push(r); } }
                 "blasting" => { if let Some(r) = parse_smelting(&v, CookingStation::BlastFurnace) { smelting.push(r); } }
                 "smoking" => { if let Some(r) = parse_smelting(&v, CookingStation::Smoker) { smelting.push(r); } }
+                "campfire_cooking" => { if let Some(r) = parse_smelting(&v, CookingStation::Campfire) { smelting.push(r); } }
                 "stonecutting" => {
                     let Some(ingredient) = v.get("ingredient").and_then(ingredient_from_value) else { continue };
                     let Some((result, count)) = parse_result(&v) else { continue };

@@ -29,6 +29,7 @@ mod crops;
 mod saplings;
 mod fire;
 mod composter;
+mod campfire;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -292,6 +293,9 @@ struct LocalSave {
     /// 单机地图（制图台与手持地图）；旧存档缺省为空。
     #[serde(default)]
     maps: Vec<maps::LocalMap>,
+    /// 单机营火（四槽食物、烹饪进度与总时长）；旧存档缺省为空。
+    #[serde(default)]
+    campfires: Vec<LocalCampfireSave>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -428,6 +432,55 @@ struct LocalChestSave {
     y: i64,
     z: i64,
     slots: Vec<LocalSaveStack>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+struct LocalCampfireSave {
+    x: i64,
+    y: i64,
+    z: i64,
+    #[serde(default)]
+    slots: Vec<LocalSaveStack>,
+    #[serde(default)]
+    progress: Vec<i32>,
+    #[serde(default)]
+    total: Vec<i32>,
+}
+
+/// 单机营火：四个食物槽、烹饪进度与总时长（26.4 CampfireBlockEntity）。
+#[derive(Clone)]
+struct LocalCampfire {
+    slots: Vec<Option<LocalStack>>,
+    progress: [i32; campfire::SLOTS],
+    total: [i32; campfire::SLOTS],
+}
+
+impl LocalCampfire {
+    fn new() -> Self {
+        Self { slots: vec![None; campfire::SLOTS], progress: [0; campfire::SLOTS], total: [0; campfire::SLOTS] }
+    }
+
+    fn from_save(save: &LocalCampfireSave) -> Self {
+        let mut campfire = Self::new();
+        for s in &save.slots {
+            if (0..campfire::SLOTS as i64).contains(&s.slot) {
+                campfire.slots[s.slot as usize] = Some(LocalStack { item: s.item.clone(), state: s.state as u32, count: s.count as i32, damage: s.damage.clamp(0, i32::MAX as i64) as i32, components: s.components.clone() });
+            }
+        }
+        for slot in 0..campfire::SLOTS {
+            campfire.progress[slot] = save.progress.get(slot).copied().unwrap_or(0).max(0);
+            campfire.total[slot] = save.total.get(slot).copied().unwrap_or(0).max(0);
+        }
+        campfire
+    }
+
+    fn to_save(&self, pos: [i32; 3]) -> Option<LocalCampfireSave> {
+        let slots: Vec<LocalSaveStack> = self.slots.iter().enumerate().filter_map(|(i, s)| {
+            s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
+        }).collect();
+        if slots.is_empty() { return None; }
+        Some(LocalCampfireSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, slots, progress: self.progress.to_vec(), total: self.total.to_vec() })
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -3281,6 +3334,7 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
             craft::CookingStation::BlastFurnace => 11,
             craft::CookingStation::Smoker => 23,
             craft::CookingStation::Furnace => 15,
+            craft::CookingStation::Campfire => 15,
         };
         properties = vec![
             (0, inv.furnace_burn as i16),
@@ -3292,6 +3346,7 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
             craft::CookingStation::BlastFurnace => "container.blast_furnace",
             craft::CookingStation::Smoker => "container.smoker",
             craft::CookingStation::Furnace => "container.furnace",
+            craft::CookingStation::Campfire => "container.campfire",
         };
         (title, furnace.len() + 36, 0)
     } else if let Some(cutter) = &inv.stonecutter {
@@ -6973,6 +7028,10 @@ fn run_local_loop(
         }
         local_chests.insert([chest.x as i32, chest.y as i32, chest.z as i32], slots);
     }
+    let mut local_campfires: std::collections::HashMap<[i32; 3], LocalCampfire> = std::collections::HashMap::new();
+    for camp in &save.campfires {
+        local_campfires.insert([camp.x as i32, camp.y as i32, camp.z as i32], LocalCampfire::from_save(camp));
+    }
     let mut open_chest_pos: Option<[i32; 3]> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let ores = OreIds {
@@ -8247,6 +8306,7 @@ fn run_local_loop(
         let is_button = hit_name.map(redstone::is_button_name).unwrap_or(false);
         let is_diode = hit_name == Some("minecraft:repeater") || hit_name == Some("minecraft:comparator");
         let is_composter = hit_name == Some("minecraft:composter");
+        let is_campfire = hit_name.map(campfire::is_campfire).unwrap_or(false);
         let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
@@ -8304,6 +8364,59 @@ fn run_local_loop(
                                 }
                                 used_on_block = true;
                             }
+                        }
+                    }
+                }
+                if !used_on_block && is_campfire {
+                    let pos = [hx, hy, hz];
+                    let lit = campfire::is_lit(&table, world.block_state(hx, hy, hz));
+                    let listener = [eye[0], eye[1], eye[2]];
+                    // 26.4 CampfireBlock.useItemOn：可烹饪物品先放入第一个空槽；铲子熄灭火；打火石/火焰弹点燃。
+                    let held_cook = held_item.as_deref().and_then(|item| recipes.smelt_at(item, craft::CookingStation::Campfire).map(|r| r.cooking_time));
+                    if let Some(cooking_time) = held_cook {
+                        let entry = local_campfires.entry(pos).or_insert_with(LocalCampfire::new);
+                        if let Some(slot) = entry.slots.iter().position(|s| s.is_none()) {
+                            entry.slots[slot] = inventory.held(local_held).cloned();
+                            entry.progress[slot] = 0;
+                            entry.total[slot] = cooking_time.max(1);
+                            if !local_creative {
+                                inventory.consume_held(local_held);
+                            }
+                            uses += 1;
+                        }
+                        // 原版即使营火未点燃或四槽已满也消耗这次点击并使用该物品。
+                        used_on_block = true;
+                    } else if lit && held_item.as_deref().map(campfire::is_shovel).unwrap_or(false) {
+                        if campfire::set_lit(&mut world, &table, pos, false) {
+                            record_edit(&mut edits, hx, hy, hz, world.block_state(hx, hy, hz));
+                            play_local_sound(&mut sound_registry, "minecraft:entity.generic.extinguish_fire", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                            if !local_creative {
+                                if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                    local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                    while local_chat.len() > 50 { local_chat.remove(0); }
+                                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                }
+                            }
+                            uses += 1;
+                            used_on_block = true;
+                        }
+                    } else if !lit && matches!(held_item.as_deref(), Some("minecraft:flint_and_steel") | Some("minecraft:fire_charge")) {
+                        if campfire::set_lit(&mut world, &table, pos, true) {
+                            record_edit(&mut edits, hx, hy, hz, world.block_state(hx, hy, hz));
+                            let fire_charge = held_item.as_deref() == Some("minecraft:fire_charge");
+                            let sound = if fire_charge { "minecraft:item.firecharge.use" } else { "minecraft:item.flintandsteel.use" };
+                            play_local_sound(&mut sound_registry, sound, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                            if !local_creative {
+                                if fire_charge {
+                                    inventory.consume_held(local_held);
+                                } else if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                    local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                    while local_chat.len() > 50 { local_chat.remove(0); }
+                                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                }
+                            }
+                            uses += 1;
+                            used_on_block = true;
                         }
                     }
                 }
@@ -8511,6 +8624,12 @@ fn run_local_loop(
                             // HopperBlock.getStateForPlacement：FACING 为点击面反方向，轴为 Y 时朝下；默认 ENABLED。
                             let facing = if off.1 != 0 { "down" } else if off.0 == 1 { "west" } else if off.0 == -1 { "east" } else if off.2 == 1 { "north" } else { "south" };
                             place_state = table.state_with(place_state, &[("facing", facing), ("enabled", "true")]).unwrap_or(place_state);
+                        }
+                        if table.block_name(place_state).map(campfire::is_campfire).unwrap_or(false) {
+                            // 26.4 CampfireBlock.getStateForPlacement：FACING 为玩家水平朝向（引擎 yaw 0 朝南），默认点燃。
+                            if let Some(placed) = campfire::placement_state(&table, &st.item, yaw) {
+                                place_state = placed;
+                            }
                         }
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
                             if table.block_name(place_state) == Some("minecraft:hopper") {
@@ -8879,6 +8998,15 @@ fn run_local_loop(
                                     }
                                 }
                             }
+                            if campfire::is_campfire(name) {
+                                if let Some(entry) = local_campfires.remove(&[hx, hy, hz]) {
+                                    for stack in entry.slots.into_iter().flatten() {
+                                        if stack.count > 0 {
+                                            local_drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components.clone(), [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
+                                        }
+                                    }
+                                }
+                            }
                             if !local_creative && crops::is_crop(name) {
                                 if local_gamerules.block_drops {
                                     let fortune = local_held_enchantment(&inventory, local_held, "minecraft:fortune");
@@ -9048,6 +9176,50 @@ fn run_local_loop(
                     play_local_sound(&mut sound_registry, "minecraft:entity.tnt.primed", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], player.eye_position(), 1.0, 1.0);
                 }
             }
+            // 营火：点燃时每个有物品的槽位 +1 刻（到 total 刻后掉出烹饪结果并清空）；熄灭时每刻 -2 刻。
+            let mut campfire_remove: Vec<[i32; 3]> = Vec::new();
+            let mut campfire_done: Vec<([i32; 3], Vec<LocalStack>)> = Vec::new();
+            for (&pos, entry) in local_campfires.iter_mut() {
+                let state = world.block_state(pos[0], pos[1], pos[2]);
+                if !table.block_name(state).map(campfire::is_campfire).unwrap_or(false) {
+                    campfire_remove.push(pos);
+                    continue;
+                }
+                let lit = campfire::is_lit(&table, state);
+                let mut occupied = [false; campfire::SLOTS];
+                for slot in 0..campfire::SLOTS {
+                    occupied[slot] = entry.slots[slot].is_some();
+                }
+                let done = campfire::tick(&mut entry.progress, &entry.total, occupied, lit);
+                if !done.is_empty() {
+                    let mut out = Vec::new();
+                    for slot in done {
+                        if let Some(stack) = entry.slots[slot].take() {
+                            out.push(stack);
+                        }
+                        entry.progress[slot] = 0;
+                        entry.total[slot] = 0;
+                    }
+                    campfire_done.push((pos, out));
+                }
+            }
+            for pos in campfire_remove {
+                if let Some(entry) = local_campfires.remove(&pos) {
+                    for stack in entry.slots.into_iter().flatten() {
+                        local_drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components.clone(), [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], [0.0, 0.1, 0.0]);
+                    }
+                }
+            }
+            for (pos, stacks) in campfire_done {
+                for stack in stacks {
+                    let (item, count) = match recipes.smelt_at(&stack.item, craft::CookingStation::Campfire) {
+                        Some(r) => (r.result.clone(), r.count),
+                        None => (stack.item.clone(), stack.count),
+                    };
+                    let state = table.find_state(&item, &[]).unwrap_or(0);
+                    local_drops.spawn_with_components(&item, state, count, 0, LocalComponents::default(), [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], [0.0, 0.1, 0.0]);
+                }
+            }
         }
         if let Some(fluid_ids) = &fluid_ids {
             local_fluid_ticks += dt * 20.0;
@@ -9150,7 +9322,9 @@ fn run_local_loop(
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps);
+                        let mut campfire_save: Vec<LocalCampfireSave> = local_campfires.iter().filter_map(|(pos, c)| c.to_save(*pos)).collect();
+                        campfire_save.sort_by_key(|c| (c.x, c.y, c.z));
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save);
                 last_autosave = Instant::now();
             }
         }
@@ -9263,7 +9437,9 @@ fn run_local_loop(
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
         let drop_save = local_drops_snapshot(&local_drops);
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps);
+        let mut campfire_save: Vec<LocalCampfireSave> = local_campfires.iter().filter_map(|(pos, c)| c.to_save(*pos)).collect();
+        campfire_save.sort_by_key(|c| (c.x, c.y, c.z));
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save);
     }
     Ok(())
 }
@@ -10359,7 +10535,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -10383,6 +10559,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         tnts: tnts.to_vec(),
         gamerules: gamerules.clone(),
         maps: maps.to_vec(),
+        campfires: campfires.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -11442,7 +11619,8 @@ mod tests {
         ];
         let effects = vec![("minecraft:speed".to_string(), 1, 200)];
         let saved_maps = vec![maps::LocalMap::fresh(3, 10, -20, 1)];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps);
+        let campfire_saves = vec![LocalCampfireSave { x: 1, y: 2, z: 3, slots: vec![LocalSaveStack { slot: 0, item: "minecraft:potato".to_string(), state: 0, count: 1, ..Default::default() }], progress: vec![123, 0, 0, 0], total: vec![600, 0, 0, 0] }];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -11466,6 +11644,8 @@ mod tests {
         assert_eq!(parsed.xp, 42);
         assert_eq!(parsed.maps, saved_maps);
         assert!(legacy_save.maps.is_empty());
+        assert_eq!(parsed.campfires, campfire_saves);
+        assert!(legacy_save.campfires.is_empty());
         assert_eq!(parsed.mobs, mobs);
         assert_eq!(parsed.food, 13);
         assert!((parsed.health - 7.5).abs() < 1e-4);
@@ -15310,5 +15490,57 @@ mod tests {
             assert_eq!(fire::flammable(name), Some((ignite, burn)), "{name}");
         }
         assert_eq!(fire::flammable("minecraft:stone"), None);
+    }
+
+    #[test]
+    fn local_campfires_use_campfire_cooking_recipes_and_store_food_and_progress() {
+        let path = std::path::Path::new("D:/启动器工作区/minecraft-26.4/client.jar");
+        if !path.is_file() { return; }
+        let recipes = craft::load_from_jar(path).expect("load jar");
+        let potato = recipes.smelt_at("minecraft:potato", craft::CookingStation::Campfire).expect("potato campfire recipe");
+        assert_eq!(potato.result, "minecraft:baked_potato");
+        assert_eq!(potato.cooking_time, 600);
+        assert_eq!(recipes.smelt_at("minecraft:beef", craft::CookingStation::Campfire).unwrap().result, "minecraft:cooked_beef");
+        assert!(recipes.smelt_at("minecraft:oak_planks", craft::CookingStation::Campfire).is_none());
+        assert!(recipes.smelt_at("minecraft:potato", craft::CookingStation::Furnace).is_some());
+
+        let (table, mut world, _solids) = beacon_test_world();
+        let placed = campfire::placement_state(&table, "minecraft:campfire", 0.0).unwrap();
+        assert!(world.set_block_state(4, 70, 4, placed));
+        assert!(campfire::is_lit(&table, placed));
+
+        let mut fire_place = LocalCampfire::new();
+        fire_place.slots[2] = Some(LocalStack { item: "minecraft:potato".into(), state: 0, count: 1, damage: 0, components: Default::default() });
+        fire_place.total[2] = potato.cooking_time;
+        let mut finished = Vec::new();
+        for _ in 0..600 {
+            let done = campfire::tick(&mut fire_place.progress, &fire_place.total, [false, false, true, false], true);
+            if !done.is_empty() {
+                finished = done;
+                break;
+            }
+        }
+        assert_eq!(finished, vec![2]);
+        assert_eq!(fire_place.progress[2], 600);
+        let stack = fire_place.slots[2].take().unwrap();
+        let cooked = recipes.smelt_at(&stack.item, craft::CookingStation::Campfire).unwrap();
+        assert_eq!(cooked.result, "minecraft:baked_potato");
+
+        // 铲子熄灭 / 打火石点燃对应 lit 属性切换（26.4 blockstate 只有 facing/lit）。
+        assert!(campfire::set_lit(&mut world, &table, [4, 70, 4], false));
+        assert!(!campfire::is_lit(&table, world.block_state(4, 70, 4)));
+        assert!(campfire::set_lit(&mut world, &table, [4, 70, 4], true));
+        assert!(campfire::is_lit(&table, world.block_state(4, 70, 4)));
+
+        // 食物、进度与总时长随 LocalSave 持久化。
+        fire_place.slots[0] = Some(LocalStack { item: "minecraft:beef".into(), state: 0, count: 1, damage: 0, components: Default::default() });
+        fire_place.progress[0] = 42;
+        fire_place.total[0] = 600;
+        let saved = fire_place.to_save([4, 70, 4]).unwrap();
+        let restored = LocalCampfire::from_save(&saved);
+        assert_eq!(restored.progress[0], 42);
+        assert_eq!(restored.total[0], 600);
+        assert_eq!(restored.slots[0].as_ref().map(|s| s.item.as_str()), Some("minecraft:beef"));
+        assert!(restored.slots[2].is_none());
     }
 }
