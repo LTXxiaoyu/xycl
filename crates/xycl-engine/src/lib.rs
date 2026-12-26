@@ -5736,11 +5736,12 @@ struct LocalEnvironment {
     fire_ticks: f64,
     lava_ticks: f64,
     fire_damage_ticks: f64,
+    air_roll: u64,
 }
 
 impl Default for LocalEnvironment {
     fn default() -> Self {
-        Self { air: 300.0, fire_ticks: 0.0, lava_ticks: 0.0, fire_damage_ticks: 0.0 }
+        Self { air: 300.0, fire_ticks: 0.0, lava_ticks: 0.0, fire_damage_ticks: 0.0, air_roll: 0x243F_6A88_85A3_08D3 }
     }
 }
 
@@ -5750,7 +5751,7 @@ impl LocalEnvironment {
     /// 每帧推进环境伤害，返回本帧应扣除的伤害点数（1 点 = 半颗心）。
     /// 头在水中 300 刻后每秒 2 点溺水；接触岩浆每 0.5 秒 4 点并点燃 15 秒；
     /// 离水后着火每秒 1 点，入水或创造立即熄灭；抗火免疫岩浆/着火伤害。
-    fn tick(&mut self, dt: f64, head_fluid: u8, feet_fluid: u8, fire_resistant: bool, creative: bool) -> f32 {
+    fn tick(&mut self, dt: f64, head_fluid: u8, feet_fluid: u8, fire_resistant: bool, creative: bool, respiration: i32, water_breathing: bool) -> f32 {
         let ticks = (dt.max(0.0) * 20.0).min(10.0);
         let mut damage = 0.0f32;
         let in_water = head_fluid == 1 || feet_fluid == 1;
@@ -5765,13 +5766,27 @@ impl LocalEnvironment {
             self.lava_ticks = 0.0;
         }
         if head_fluid == 1 && !in_lava {
-            self.air -= ticks;
-            if self.air <= -20.0 {
-                damage += 2.0;
-                self.air = 0.0;
+            if water_breathing {
+                self.air = (self.air + ticks * 4.0).min(300.0);
+            } else {
+                let mut remaining = ticks.floor() as i32;
+                while remaining > 0 {
+                    remaining -= 1;
+                    if respiration > 0 {
+                        self.air_roll = self.air_roll.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        if (self.air_roll >> 33) % (respiration as u64 + 1) != 0 {
+                            continue;
+                        }
+                    }
+                    self.air -= 1.0;
+                    if self.air <= -20.0 {
+                        damage += 2.0;
+                        self.air = 0.0;
+                    }
+                }
             }
         } else {
-            self.air = 300.0;
+            self.air = (self.air + ticks * 4.0).min(300.0);
         }
         if in_lava {
             if fire_resistant {
@@ -6828,7 +6843,9 @@ fn run_local_loop(
         }
         if !player_dead {
             let fire_resistant = potion::amplifier(&local_effects, "fire_resistance").is_some();
-            let env_damage = local_environment.tick(dt, head_kind, feet_kind, fire_resistant, local_creative);
+            let respiration = local_held_enchantment(&inventory, local_held, "minecraft:respiration");
+            let water_breathing = potion::amplifier(&local_effects, "minecraft:water_breathing").is_some();
+            let env_damage = local_environment.tick(dt, head_kind, feet_kind, fire_resistant, local_creative, respiration, water_breathing);
             if env_damage > 0.0 {
                 let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
                 local_health = (local_health - env_damage * potion::damage_multiplier(&local_effects) as f32 * protection).max(0.0);
@@ -8419,52 +8436,64 @@ mod tests {
         use super::LocalEnvironment;
         let mut env = LocalEnvironment::default();
         let mut total = 0.0f32;
-        for _ in 0..300 { total += env.tick(0.05, 1, 1, false, false); }
+        for _ in 0..300 { total += env.tick(0.05, 1, 1, false, false, 0, false); }
         assert_eq!(total, 0.0, "first 15 seconds underwater are safe");
-        for _ in 0..20 { total += env.tick(0.05, 1, 1, false, false); }
+        for _ in 0..20 { total += env.tick(0.05, 1, 1, false, false, 0, false); }
         assert_eq!(total, 2.0, "drowning deals 2 after air runs out");
         assert_eq!(env.air, 0.0);
         total = 0.0;
-        for _ in 0..40 { total += env.tick(0.05, 1, 1, false, false); }
+        for _ in 0..40 { total += env.tick(0.05, 1, 1, false, false, 0, false); }
         assert_eq!(total, 4.0, "drowning repeats every second");
-        env.tick(0.05, 0, 0, false, false);
+        env.tick(0.05, 0, 0, false, false, 0, false);
+        assert_eq!(env.air, 4.0, "surfacing refills 4 air per tick");
+        for _ in 0..75 { env.tick(0.05, 0, 0, false, false, 0, false); }
         assert_eq!(env.air, 300.0);
 
         let mut lava = LocalEnvironment::default();
         let mut total = 0.0f32;
-        for _ in 0..2 { total += lava.tick(0.5, 2, 2, false, false); }
+        for _ in 0..2 { total += lava.tick(0.5, 2, 2, false, false, 0, false); }
         assert_eq!(total, 8.0);
         assert_eq!(lava.fire_ticks, 300.0);
         let mut burning = 0.0f32;
-        for _ in 0..20 { burning += lava.tick(0.5, 0, 0, false, false); }
+        for _ in 0..20 { burning += lava.tick(0.5, 0, 0, false, false, 0, false); }
         assert_eq!(burning, 10.0);
         assert_eq!(lava.fire_ticks, 100.0);
 
         let mut water = LocalEnvironment::default();
-        assert_eq!(water.tick(0.5, 2, 2, false, false), 4.0);
+        assert_eq!(water.tick(0.5, 2, 2, false, false, 0, false), 4.0);
         assert_eq!(water.fire_ticks, 300.0);
-        assert_eq!(water.tick(0.5, 1, 1, false, false), 0.0);
+        assert_eq!(water.tick(0.5, 1, 1, false, false, 0, false), 0.0);
         assert_eq!(water.fire_ticks, 0.0);
-        for _ in 0..20 { assert_eq!(water.tick(0.5, 0, 0, false, false), 0.0); }
+        for _ in 0..20 { assert_eq!(water.tick(0.5, 0, 0, false, false, 0, false), 0.0); }
 
         let mut resist = LocalEnvironment::default();
-        for _ in 0..10 { assert_eq!(resist.tick(0.5, 2, 2, true, false), 0.0); }
+        for _ in 0..10 { assert_eq!(resist.tick(0.5, 2, 2, true, false, 0, false), 0.0); }
         assert_eq!(resist.fire_ticks, 0.0);
         resist.fire_ticks = 100.0;
-        assert_eq!(resist.tick(0.5, 0, 0, true, false), 0.0);
+        assert_eq!(resist.tick(0.5, 0, 0, true, false, 0, false), 0.0);
         assert_eq!(resist.fire_ticks, 90.0);
         let mut burn = LocalEnvironment::default();
         burn.fire_ticks = 100.0;
         let mut dmg = 0.0f32;
-        for _ in 0..10 { dmg += burn.tick(0.5, 0, 0, false, false); }
+        for _ in 0..10 { dmg += burn.tick(0.5, 0, 0, false, false, 0, false); }
         assert_eq!(dmg, 5.0);
 
         let mut creative = LocalEnvironment::default();
-        for _ in 0..10 { assert_eq!(creative.tick(0.5, 2, 2, false, true), 0.0); }
+        for _ in 0..10 { assert_eq!(creative.tick(0.5, 2, 2, false, true, 0, false), 0.0); }
         assert_eq!(creative.fire_ticks, 0.0);
         assert_eq!(creative.air, 300.0);
-        for _ in 0..400 { assert_eq!(creative.tick(0.05, 1, 1, false, true), 0.0); }
+        for _ in 0..400 { assert_eq!(creative.tick(0.05, 1, 1, false, true, 0, false), 0.0); }
         assert_eq!(creative.air, 300.0);
+
+        let mut respiration = LocalEnvironment::default();
+        for _ in 0..300 { assert_eq!(respiration.tick(0.05, 1, 1, false, false, 10, false), 0.0); }
+        assert!(respiration.air > 250.0 && respiration.air < 300.0, "respiration slows air loss: {}", respiration.air);
+        let mut wb = LocalEnvironment::default();
+        wb.air = 100.0;
+        assert_eq!(wb.tick(0.5, 1, 1, false, false, 0, true), 0.0);
+        assert_eq!(wb.air, 140.0);
+        assert_eq!(wb.tick(0.5, 1, 1, false, false, 0, true), 0.0);
+        assert_eq!(wb.air, 180.0);
     }
 
     #[test]
