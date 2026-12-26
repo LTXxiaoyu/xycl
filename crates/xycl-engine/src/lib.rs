@@ -1010,7 +1010,8 @@ fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, 
         let slots = open.slots.iter().enumerate().filter(|(_, st)| !st.is_empty()).map(|(i, st)| stack_entry(i as i32, st)).collect();
         let mut properties: Vec<(i16, i16)> = open.properties.iter().map(|(k, v)| (*k, *v)).collect();
         properties.sort_unstable();
-        Some(ContainerScreen { id: open.id, title: open.title.clone(), count: open.slots.len(), slots, menu: open.menu_type, properties, local: false, craft_width: 0 })
+        let craft_width = if open.menu_type == 13 { 3 } else { 0 };
+        Some(ContainerScreen { id: open.id, title: open.title.clone(), count: open.slots.len(), slots, menu: open.menu_type, properties, local: false, craft_width })
     } else {
         let mut slots = Vec::new();
         for inv in 0..=40 {
