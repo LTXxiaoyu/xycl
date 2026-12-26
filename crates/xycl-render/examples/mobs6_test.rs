@@ -56,7 +56,7 @@ fn main() {
     let mut entities = HashMap::new();
     let mut add = |id: i32, name: &str, x: f64, z: f64, yaw: f32| {
         let gy = surface(&local.world, table, x.floor() as i32, z.floor() as i32) as f64;
-        entities.insert(id, Entity { id, uuid: [id as u8; 16], kind: kind_id(name), pos: [x, gy, z], goal_pos: [x, gy, z], velocity: [0.3, 0.0, 0.0], yaw, goal_yaw: yaw, pitch: 0.0, goal_pitch: 0.0, head_yaw: yaw, goal_head_yaw: yaw, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
+        entities.insert(id, Entity { id, uuid: [id as u8; 16], kind: kind_id(name), pos: [x, gy, z], goal_pos: [x, gy, z], velocity: [0.3, 0.0, 0.0], yaw, goal_yaw: yaw, pitch: 0.0, goal_pitch: 0.0, head_yaw: yaw, goal_head_yaw: yaw, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6], ..Default::default() });
     };
     add(1, "minecraft:camel", -9.0, 5.0, 180.0);
     add(2, "minecraft:armor_stand", -7.2, 5.0, 180.0);

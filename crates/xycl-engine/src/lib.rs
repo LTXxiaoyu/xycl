@@ -6393,7 +6393,7 @@ mod tests {
             id: 7, uuid: [7; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5],
             velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0,
             head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0,
-            shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6],
+            shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6], ..Default::default()
         });
         let eye = [0.5, 65.0, 4.5];
         assert_eq!(local_entity_target(&entities, eye, [0.0, 0.0, -1.0], 5.0), Some(7));

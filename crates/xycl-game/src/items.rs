@@ -247,6 +247,96 @@ fn read_property_map(r: &mut Reader<'_>) -> Result<()> {
     for _ in 0..read_count(r)? {
         let _name = r.read_utf(32767)?;
         let _value = r.read_utf(32767)?;
+        if r.read_bool()? {
+            let _signature = r.read_utf(1024)?;
+        }
+    }
+    Ok(())
+}
+
+/// ResolvableProfile.STREAM_CODEC: a complete GameProfile (uuid, name, properties)
+/// or a partial profile (optional name/uuid plus properties).
+pub(crate) fn read_resolvable_profile(r: &mut Reader<'_>) -> Result<()> {
+    if r.read_bool()? {
+        let _uuid = r.read_uuid()?;
+        let _name = r.read_utf(16)?;
+        read_property_map(r)?;
+    } else {
+        if r.read_bool()? { let _name = r.read_utf(16)?; }
+        if r.read_bool()? { let _uuid = r.read_uuid()?; }
+        read_property_map(r)?;
+    }
+    Ok(())
+}
+
+/// PlayerSkin.Patch: three optional texture identifiers and an optional slim flag.
+pub(crate) fn read_player_skin_patch(r: &mut Reader<'_>) -> Result<()> {
+    for _ in 0..3 {
+        if r.read_bool()? { let _texture = r.read_utf(32767)?; }
+    }
+    if r.read_bool()? { let _slim = r.read_bool()?; }
+    Ok(())
+}
+
+/// Particle.STREAM_CODEC (EntityDataSerializers 16/17): VarInt particle type id plus
+/// type-specific payload. `depth` limits nested item particles.
+pub(crate) fn read_particle(r: &mut Reader<'_>, depth: u32) -> Result<()> {
+    if depth > 8 {
+        return Err(Error::Protocol("particle nesting too deep".into()));
+    }
+    let id = r.read_varint()?;
+    let name = crate::builtin::particle_type_name(id as u32)
+        .ok_or_else(|| Error::Protocol(format!("unknown particle type {id}")))?;
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    match name {
+        "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => {
+            let _state = r.read_varint()?;
+        }
+        "geyser" | "geyser_plume" | "current_down" | "bubble_column_up" => {
+            let _water = r.read_i32()?;
+        }
+        "geyser_base" | "geyser_poof" => {
+            let _water = r.read_i32()?;
+            let _impulse = r.read_f32()?;
+        }
+        "dragon_breath" => { let _power = r.read_f32()?; }
+        "dust" => {
+            let _color = r.read_i32()?;
+            let _scale = r.read_f32()?;
+        }
+        "dust_color_transition" => {
+            let _from = r.read_i32()?;
+            let _to = r.read_i32()?;
+            let _scale = r.read_f32()?;
+        }
+        "effect" | "instant_effect" => {
+            let _color = r.read_i32()?;
+            let _power = r.read_f32()?;
+        }
+        "entity_effect" | "tinted_leaves" | "flash" => { let _color = r.read_i32()?; }
+        "sculk_charge" => { let _roll = r.read_f32()?; }
+        "item" => { read_stack_template(r, depth + 1)?; }
+        "vibration" => {
+            let source = r.read_varint()?;
+            match source {
+                0 => { let _pos = r.read_i64()?; }
+                1 => {
+                    let _entity = r.read_varint()?;
+                    let _offset = r.read_f32()?;
+                }
+                _ => return Err(Error::Protocol(format!("unknown position source {source}"))),
+            }
+            let _arrival = r.read_varint()?;
+        }
+        "trail" => {
+            let _x = r.read_f64()?;
+            let _y = r.read_f64()?;
+            let _z = r.read_f64()?;
+            let _color = r.read_i32()?;
+            let _duration = r.read_varint()?;
+        }
+        "shriek" => { let _delay = r.read_varint()?; }
+        _ => {}
     }
     Ok(())
 }
@@ -544,19 +634,8 @@ fn read_component_value(r: &mut Reader<'_>, type_id: i32, stack: &mut ItemStack,
         }
         // profile: ResolvableProfile + PlayerSkin.Patch
         73 => {
-            if r.read_bool()? {
-                let _uuid = r.read_uuid()?;
-                let _name = r.read_utf(16)?;
-                read_property_map(r)?;
-            } else {
-                if r.read_bool()? { let _name = r.read_utf(16)?; }
-                if r.read_bool()? { let _uuid = r.read_uuid()?; }
-                read_property_map(r)?;
-            }
-            for _ in 0..3 {
-                if r.read_bool()? { let _texture = r.read_utf(32767)?; }
-            }
-            if r.read_bool()? { let _slim = r.read_bool()?; }
+            read_resolvable_profile(r)?;
+            read_player_skin_patch(r)?;
         }
         // banner_patterns: BannerPatternLayers (list of (Holder<BannerPattern>, DyeColor))
         75 => {
@@ -915,7 +994,7 @@ mod tests {
             for i in 0..16u8 { w.u8(i); }
             w.utf("Steve");
             w.varint(1); w.utf("textures"); w.utf("abc");
-            w.bool(false); w.bool(false); w.bool(false); w.bool(false);
+            w.bool(false); w.bool(false); w.bool(false); w.bool(false); w.bool(false);
         });
         stack_with(73, &|w| {
             w.bool(false); w.bool(true); w.utf("Alex"); w.bool(false);

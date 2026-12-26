@@ -58,7 +58,7 @@ fn main() {
         let z: f64 = 7.5;
         let gy = height_at(x.floor() as i32, z.floor() as i32) as f64 + 1.0;
         let id = i as i32 + 1;
-        entities.insert(id, Entity { id, uuid: [id as u8; 16], kind: kind_id(kind), pos: [x, gy, z], goal_pos: [x, gy, z], velocity: [0.25; 3].map(|v| v * if i % 2 == 0 { 1.0 } else { -1.0 }), yaw: 180.0, goal_yaw: 180.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 180.0, goal_head_yaw: 180.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
+        entities.insert(id, Entity { id, uuid: [id as u8; 16], kind: kind_id(kind), pos: [x, gy, z], goal_pos: [x, gy, z], velocity: [0.25; 3].map(|v| v * if i % 2 == 0 { 1.0 } else { -1.0 }), yaw: 180.0, goal_yaw: 180.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 180.0, goal_head_yaw: 180.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6], ..Default::default() });
     }
     let gpu = Gpu::new().expect("gpu");
     let mut renderer = WorldRenderer::new(&gpu, &atlas, wgpu::TextureFormat::Rgba8UnormSrgb);

@@ -3,7 +3,7 @@ use crate::error::Result;
 use crate::io::Reader;
 use std::collections::HashMap;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Entity {
     pub id: i32,
     pub uuid: [u8; 16],
@@ -35,6 +35,12 @@ pub struct Entity {
     /// Equipment from ClientboundSetEquipment, indexed by EquipmentSlot ordinal:
     /// 0 mainhand, 1 offhand, 2 feet, 3 legs, 4 chest, 5 head. (item registry id, count)
     pub equipment: [Option<(u32, i32)>; 6],
+    /// Index 16 serializer 8 (AgeableMob/zombie baby flag).
+    pub baby: bool,
+    /// AbstractCubeMob size (Slime/MagmaCube index 18, serializer 1), clamped to 1..=127.
+    pub slime_size: Option<i32>,
+    /// Sheep wool byte (index 18, serializer 0): low nibble is DyeColor id, 0x10 = sheared.
+    pub sheep_wool: Option<u8>,
 }
 
 #[derive(Default)]
@@ -116,8 +122,7 @@ impl Entities {
         self.map.insert(id, Entity {
             id, uuid, kind, pos: [x, y, z], goal_pos: [x, y, z], velocity,
             yaw, goal_yaw: yaw, pitch, goal_pitch: pitch, head_yaw, goal_head_yaw: head_yaw,
-            on_ground: false, hurt_ticks: 0, death_ticks: 0,
-            shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6],
+            ..Default::default()
         });
         Ok(())
     }
@@ -311,10 +316,13 @@ impl Entities {
 
     /// ClientboundSetEntityData (play id 102): int entity id, then entries of
     /// u8 index (0xFF terminates), VarInt serializer id and serializer value.
-    /// Index 0 is the entity shared-flags byte; index 8 on item entities is the held
-    /// ItemStack (serializer 7). Unknown serializers stop parsing the rest of the packet.
+    /// Decodes all 44 26.4 EntityDataSerializers. Index 0 is the shared-flags byte,
+    /// index 8 is the item entity's ItemStack, index 16 the baby flag, index 18 the
+    /// sheep wool byte or cube mob size. Unknown serializers stop parsing the packet.
     pub fn set_entity_data(&mut self, r: &mut Reader<'_>) -> Result<()> {
         let id = r.read_varint()?;
+        let kind_name = self.map.get(&id)
+            .and_then(|e| crate::builtin::entity_type_name(e.kind as u32));
         loop {
             let index = r.read_u8()?;
             if index == 0xFF { break; }
@@ -324,27 +332,67 @@ impl Entities {
                     let flags = r.read_u8()?;
                     if index == 0 {
                         if let Some(e) = self.map.get_mut(&id) { e.shared_flags = flags; }
+                    } else if index == 18 && kind_name == Some("minecraft:sheep") {
+                        if let Some(e) = self.map.get_mut(&id) { e.sheep_wool = Some(flags); }
                     }
                 }
-                1 | 12 | 14 | 15 | 19 | 20 | 42 | 43 => { r.read_varint()?; }
+                1 => {
+                    let value = r.read_varint()?;
+                    if index == 18 && matches!(kind_name, Some("minecraft:slime") | Some("minecraft:magma_cube")) {
+                        if let Some(e) = self.map.get_mut(&id) { e.slime_size = Some(value.clamp(1, 127)); }
+                    }
+                }
+                12 | 14 | 15 | 19 | 20 | 42 | 43 => { r.read_varint()?; }
                 2 => { r.read_varlong()?; }
                 3 => { r.read_f32()?; }
                 4 => { r.read_utf(32767)?; }
+                5 => { crate::nbt::read_component(r)?; }
+                6 => {
+                    if r.read_bool()? { crate::nbt::read_component(r)?; }
+                }
                 7 => {
-                    if index == 8 {
-                        match crate::items::read_item_stack(r) {
-                            Ok(stack) => {
+                    match crate::items::read_item_stack(r) {
+                        Ok(stack) => {
+                            if index == 8 {
                                 if let Some(e) = self.map.get_mut(&id) {
                                     e.item = if stack.is_empty() { None } else { Some((stack.item_id as u32, stack.count)) };
                                 }
                             }
-                            Err(_) => break,
                         }
-                    } else {
-                        break;
+                        Err(_) => break,
                     }
                 }
-                8 => { r.read_bool()?; }
+                8 => {
+                    let value = r.read_bool()?;
+                    if index == 16 {
+                        if let Some(e) = self.map.get_mut(&id) { e.baby = value; }
+                    }
+                }
+                9 => { let _ = (r.read_f32()?, r.read_f32()?, r.read_f32()?); }
+                10 => { r.read_i64()?; }
+                11 => { if r.read_bool()? { r.read_i64()?; } }
+                13 => { if r.read_bool()? { let _ = r.read_uuid()?; } }
+                16 => { if crate::items::read_particle(r, 0).is_err() { break; } }
+                17 => {
+                    let count = r.read_varint()?;
+                    if !(0..=65536).contains(&count) { break; }
+                    let mut failed = false;
+                    for _ in 0..count {
+                        if crate::items::read_particle(r, 0).is_err() { failed = true; break; }
+                    }
+                    if failed { break; }
+                }
+                18 => { r.read_varint()?; r.read_varint()?; r.read_varint()?; }
+                21..=32 | 34..=38 => { r.read_varint()?; }
+                33 => {
+                    if r.read_bool()? { r.read_utf(32767)?; r.read_i64()?; }
+                }
+                39 => { let _ = (r.read_f32()?, r.read_f32()?, r.read_f32()?); }
+                40 => { let _ = (r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?); }
+                41 => {
+                    if crate::items::read_resolvable_profile(r).is_err() { break; }
+                    if crate::items::read_player_skin_patch(r).is_err() { break; }
+                }
                 _ => break,
             }
         }
@@ -674,5 +722,94 @@ mod tests {
         assert_eq!(e.equipment[2], Some((6, 1)));
         assert_eq!(e.equipment[5], None);
         assert_eq!(e.equipment[0], None);
+    }
+
+    fn add_packet_kind(kind: u32) -> Vec<u8> {
+        let mut b = vec![1u8];
+        b.extend_from_slice(&[7u8; 16]);
+        let mut w = crate::io::Writer::new();
+        w.varint(kind as i32);
+        b.extend_from_slice(&w.into_vec());
+        b.extend_from_slice(&1.0f64.to_be_bytes());
+        b.extend_from_slice(&2.0f64.to_be_bytes());
+        b.extend_from_slice(&3.0f64.to_be_bytes());
+        b.push(0);
+        b.push(64);
+        b.push(64);
+        b.push(0xC0);
+        b.push(0);
+        b
+    }
+
+    #[test]
+    fn entity_data_reads_sheep_wool_and_cube_mob_size() {
+        let mut ents = Entities::default();
+        let pkt = add_packet_kind(crate::builtin::entity_type_id("minecraft:sheep").unwrap());
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        // index 18, byte serializer: color 10 with the sheared bit set
+        ents.set_entity_data(&mut Reader::new(&[1u8, 18, 0, 0x1A, 255])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().sheep_wool, Some(0x1A));
+        ents.set_entity_data(&mut Reader::new(&[1u8, 18, 0, 0x03, 255])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().sheep_wool, Some(0x03));
+
+        // index 18 on a non-sheep entity is a plain byte and must not touch wool
+        let mut bat = Entities::default();
+        bat.add(&mut Reader::new(&add_packet())).unwrap();
+        bat.set_entity_data(&mut Reader::new(&[1u8, 18, 0, 0x2A, 255])).unwrap();
+        assert_eq!(bat.map.get(&1).unwrap().sheep_wool, None);
+
+        let mut slime = Entities::default();
+        let pkt = add_packet_kind(crate::builtin::entity_type_id("minecraft:slime").unwrap());
+        slime.add(&mut Reader::new(&pkt)).unwrap();
+        slime.set_entity_data(&mut Reader::new(&[1u8, 18, 1, 3, 255])).unwrap();
+        assert_eq!(slime.map.get(&1).unwrap().slime_size, Some(3));
+        // 200 clamps to 127, 0 clamps to the minimum size 1
+        slime.set_entity_data(&mut Reader::new(&[1u8, 18, 1, 200, 1, 255])).unwrap();
+        assert_eq!(slime.map.get(&1).unwrap().slime_size, Some(127));
+        slime.set_entity_data(&mut Reader::new(&[1u8, 18, 1, 0, 255])).unwrap();
+        assert_eq!(slime.map.get(&1).unwrap().slime_size, Some(1));
+
+        let mut magma = Entities::default();
+        let pkt = add_packet_kind(crate::builtin::entity_type_id("minecraft:magma_cube").unwrap());
+        magma.add(&mut Reader::new(&pkt)).unwrap();
+        magma.set_entity_data(&mut Reader::new(&[1u8, 18, 1, 2, 255])).unwrap();
+        assert_eq!(magma.map.get(&1).unwrap().slime_size, Some(2));
+    }
+
+    #[test]
+    fn entity_data_reads_baby_flag_and_optional_uuid() {
+        let mut ents = Entities::default();
+        let pkt = add_packet_kind(crate::builtin::entity_type_id("minecraft:zombie").unwrap());
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        let mut data = vec![1u8, 16, 8, 1, 20, 13, 1];
+        data.extend_from_slice(&[0xAB; 16]);
+        data.extend_from_slice(&[21, 13, 0, 0, 0, 0x21, 255]);
+        ents.set_entity_data(&mut Reader::new(&data)).unwrap();
+        let e = ents.map.get(&1).unwrap();
+        assert!(e.baby);
+        assert_eq!(e.shared_flags, 0x21);
+        ents.set_entity_data(&mut Reader::new(&[1u8, 16, 8, 0, 255])).unwrap();
+        assert!(!ents.map.get(&1).unwrap().baby);
+    }
+
+    #[test]
+    fn entity_data_skips_particles_and_resolvable_profiles() {
+        let mut ents = Entities::default();
+        let pkt = add_packet();
+        ents.add(&mut Reader::new(&pkt)).unwrap();
+        // single particle (angry_villager id 0 has no payload) then flags
+        ents.set_entity_data(&mut Reader::new(&[1u8, 20, 16, 0, 0, 0, 0x05, 255])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().shared_flags, 0x05);
+        // a list of two simple particles then flags
+        ents.set_entity_data(&mut Reader::new(&[1u8, 20, 17, 2, 0, 0, 0, 0, 0x77, 255])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().shared_flags, 0x77);
+        // ResolvableProfile Partial (no name, no uuid, empty properties) + empty skin patch
+        ents.set_entity_data(&mut Reader::new(&[
+            1u8, 20, 41, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x33, 255,
+        ])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().shared_flags, 0x33);
+        // unknown serializer stops parsing without touching the earlier entries
+        ents.set_entity_data(&mut Reader::new(&[1u8, 0, 0, 0x11, 30, 99, 7, 255])).unwrap();
+        assert_eq!(ents.map.get(&1).unwrap().shared_flags, 0x11);
     }
 }

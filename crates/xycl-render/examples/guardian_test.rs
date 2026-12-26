@@ -50,7 +50,7 @@ fn main() {
         let z: f64 = 5.0;
         let gy = surface(&local.world, table, x.floor() as i32, z.floor() as i32) as f64;
         let id = i as i32 + 1;
-        entities.insert(id, Entity { id, uuid: [id as u8; 16], kind, pos: [x, gy, z], goal_pos: [x, gy, z], velocity: [0.0; 3], yaw: 180.0, goal_yaw: 180.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 180.0, goal_head_yaw: 180.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
+        entities.insert(id, Entity { id, uuid: [id as u8; 16], kind, pos: [x, gy, z], goal_pos: [x, gy, z], velocity: [0.0; 3], yaw: 180.0, goal_yaw: 180.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 180.0, goal_head_yaw: 180.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6], ..Default::default() });
     }
     let verts = build_entity_mesh(&entities, &|k| ENTITY_TYPE_NAMES.get(k as usize).map(|s| s.to_string()), &entity_atlas, &local.world, 0.3);
     println!("guardian verts={}", verts.len());

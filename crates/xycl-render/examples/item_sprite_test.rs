@@ -46,7 +46,7 @@ fn main() {
             pos: [x, gy, z], goal_pos: [x, gy, z], velocity: [0.0; 3],
             yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0,
             on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false,
-            item: Some((id, 1)), equipment: [None; 6],
+            item: Some((id, 1)), equipment: [None; 6], ..Default::default()
         });
     }
     // A player holding a sword in the main hand and a shield in the offhand.

@@ -66,6 +66,26 @@ impl EntityAtlas {
             }
             cells.insert(kind.to_string(), Cell { cx, cy, tw: w, th: h });
         }
+        // Sheep variants: baby body, adult wool and baby wool.
+        for (key, file) in [
+            ("sheep:baby", "entity/sheep/sheep_baby.png"),
+            ("sheep:wool", "entity/sheep/sheep_wool.png"),
+            ("sheep:wool_baby", "entity/sheep/sheep_wool_baby.png"),
+        ] {
+            let Some(bytes) = assets.read(&format!("assets/minecraft/textures/{file}")) else { continue };
+            let Some((w, h, rgba)) = decode_png(&bytes) else { continue };
+            if next_cell >= COLS * ROWS { break; }
+            let cx = (next_cell % COLS) * CELL;
+            let cy = (next_cell / COLS) * CELL;
+            next_cell += 1;
+            let skin = fit_skin(w, h, &rgba);
+            for y in 0..CELL {
+                let dst = (((cy + y) * width + cx) * 4) as usize;
+                let src_row = (y * CELL * 4) as usize;
+                pixels[dst..dst + (CELL * 4) as usize].copy_from_slice(&skin[src_row..src_row + (CELL * 4) as usize]);
+            }
+            cells.insert(key.to_string(), Cell { cx, cy, tw: w, th: h });
+        }
         // Solid white cell for tinted fallback boxes.
         let (wx, wy) = ((next_cell % COLS) * CELL, (next_cell / COLS) * CELL);
         for y in 0..CELL {
@@ -526,6 +546,33 @@ fn sheep_parts() -> Vec<Part> {
     ]
 }
 
+/// Adult sheep wool layer (SheepFurModel with the 0.6/1.75/0.5 cube deformations).
+fn sheep_wool_parts() -> Vec<Part> {
+    let leg = |mirror: bool| {
+        if mirror { bxm(0.0, 16.0, -2.5, -6.5, -2.5, 5.0, 7.0, 5.0) } else { bx(0.0, 16.0, -2.5, -6.5, -2.5, 5.0, 7.0, 5.0) }
+    };
+    vec![
+        part([0.0, 18.0, 8.0], vec![bx(0.0, 0.0, -3.6, -2.6, -2.6, 7.2, 7.2, 7.2)], Anim::Head),
+        part_rot([0.0, 19.0, -2.0], [PI / 2.0, 0.0, 0.0], vec![bx(28.0, 8.0, -5.75, -7.75, -0.75, 11.5, 19.5, 9.5)], Anim::None),
+        part([-3.0, 12.0, -7.0], vec![leg(true)], Anim::Limb { phase: 0.0 }),
+        part([3.0, 12.0, -7.0], vec![leg(false)], Anim::Limb { phase: PI }),
+        part([-3.0, 12.0, 5.0], vec![leg(true)], Anim::Limb { phase: PI }),
+        part([3.0, 12.0, 5.0], vec![leg(false)], Anim::Limb { phase: 0.0 }),
+    ]
+}
+
+/// Baby sheep body; the baby wool layer reuses this geometry with sheep_wool_baby.
+fn baby_sheep_parts() -> Vec<Part> {
+    vec![
+        part([0.0, 7.0, -0.5], vec![bx(0.0, 10.0, -3.0, -2.0, -4.5, 6.0, 4.0, 9.0)], Anim::None),
+        part([0.0, 8.5, 2.5], vec![bx(0.0, 0.0, -2.5, -0.5, -1.5, 5.0, 5.0, 5.0)], Anim::Head),
+        part([-2.0, 5.0, -3.0], vec![bx(0.0, 23.0, -1.0, -5.0, -1.0, 2.0, 5.0, 2.0)], Anim::Limb { phase: 0.0 }),
+        part([2.0, 5.0, -3.0], vec![bx(24.0, 12.0, -1.0, -5.0, -1.0, 2.0, 5.0, 2.0)], Anim::Limb { phase: PI }),
+        part([-2.0, 5.0, 2.0], vec![bx(8.0, 23.0, -1.0, -5.0, -1.0, 2.0, 5.0, 2.0)], Anim::Limb { phase: PI }),
+        part([2.0, 5.0, 2.0], vec![bx(24.0, 5.0, -1.0, -5.0, -1.0, 2.0, 5.0, 2.0)], Anim::Limb { phase: 0.0 }),
+    ]
+}
+
 fn chicken_parts() -> Vec<Part> {
     vec![
         part([0.0, 9.0, 4.0], vec![
@@ -575,8 +622,8 @@ fn spider_parts() -> Vec<Part> {
 }
 
 fn slime_parts() -> Vec<Part> {
-    // Slime cube (size 1) drawn at 2x from the inner-layer texture with eyes and mouth on the front.
-    vec![part_scale([0.0, 46.0, 0.0], 2.0, vec![
+    // SlimeModel inner cube at size 1; the renderer scales the whole model by the slime size.
+    vec![part_scale([0.0, 24.0, 0.0], 1.0, vec![
         bx(0.0, 16.0, -3.0, -23.0, -3.0, 6.0, 6.0, 6.0),
         bx(32.0, 0.0, -3.25, -20.0, 1.5, 2.0, 2.0, 2.0),
         bx(32.0, 4.0, 1.25, -20.0, 1.5, 2.0, 2.0, 2.0),
@@ -2238,50 +2285,90 @@ pub fn build_entity_mesh(
             let amp = (speed * 1.4).min(0.8);
             let walk = time * 7.0 * speed.max(0.15);
             let def = model_for(key).unwrap();
-            let uv_key = if kind.as_deref() == Some("minecraft:player") {
+            let kind_key = kind.as_deref().unwrap_or("");
+            let player = kind_key == "minecraft:player";
+            let mut uv_key = if player {
                 atlas.player_skin_key(e.uuid).unwrap_or(key)
             } else {
                 key
             };
-            let parts = if kind.as_deref() == Some("minecraft:player") && uv_key.starts_with("player_slim:") {
-                humanoid_parts_slim()
+            let baby_sheep = if kind_key == "minecraft:sheep" && e.baby { Some(baby_sheep_parts()) } else { None };
+            if baby_sheep.is_some() && atlas.has("sheep:baby") { uv_key = "sheep:baby"; }
+            let slim_parts = if player && uv_key.starts_with("player_slim:") { Some(humanoid_parts_slim()) } else { None };
+            let parts: &[Part] = if let Some(p) = &slim_parts {
+                p
+            } else if let Some(p) = &baby_sheep {
+                p
             } else {
-                def.parts
+                &def.parts
             };
-            for p in &parts {
-                let mut rot = p.rot;
-                match p.anim {
-                    Anim::None => {}
-                    Anim::Head => {
-                        rot[0] += e.pitch.to_radians();
-                        rot[1] += (e.head_yaw - e.yaw).to_radians();
+            let is_cube = matches!(kind_key, "minecraft:slime" | "minecraft:magma_cube");
+            let model_scale = if is_cube {
+                e.slime_size.unwrap_or(1).clamp(1, 127) as f32
+            } else if e.baby && kind_key != "minecraft:sheep" {
+                0.5
+            } else {
+                1.0
+            };
+            let draw_layer = |out: &mut Vec<Vertex>, parts: &[Part], uv_key: &str, color: [f32; 3], model_scale: f32| {
+                for p in parts {
+                    let mut rot = p.rot;
+                    match p.anim {
+                        Anim::None => {}
+                        Anim::Head => {
+                            rot[0] += e.pitch.to_radians();
+                            rot[1] += (e.head_yaw - e.yaw).to_radians();
+                        }
+                        Anim::Limb { phase } => { rot[0] += (walk + phase).cos() * amp; }
+                        Anim::Spider { side, phase } => {
+                            rot[1] += side * (walk * 2.0 + phase).cos() * 0.25 * amp;
+                            rot[2] += side * (walk * 2.0 + phase).sin().abs() * 0.35 * amp;
+                        }
                     }
-                    Anim::Limb { phase } => { rot[0] += (walk + phase).cos() * amp; }
-                    Anim::Spider { side, phase } => {
-                        rot[1] += side * (walk * 2.0 + phase).cos() * 0.25 * amp;
-                        rot[2] += side * (walk * 2.0 + phase).sin().abs() * 0.35 * amp;
+                    if e.swing_ticks > 0
+                        && ((p.arm == 1 && !e.swing_offhand) || (p.arm == 2 && e.swing_offhand))
+                    {
+                        let p0 = 1.0 - e.swing_ticks as f32 / 6.0;
+                        rot[0] -= (p0 * std::f32::consts::PI).sin() * 1.1;
+                    }
+                    let pivot = p.pivot;
+                    let scale = p.scale;
+                    let xf = |q: [f32; 3]| -> [f32; 3] {
+                        let r = rotate_local(q, rot);
+                        let px = (r[0] * scale + pivot[0]) * model_scale / 16.0;
+                        let py = (r[1] * scale + pivot[1]) * model_scale / 16.0;
+                        let pz = (r[2] * scale + pivot[2]) * model_scale / 16.0;
+                        let dx = px * c - pz * s;
+                        let dz = px * s + pz * c;
+                        let (tx, ty) = tilt_xy(dx, py);
+                        [x + tx, y + ty, z + dz]
+                    };
+                    for b in &p.boxes {
+                        push_box(out, b, uv_key, atlas, color, light, &xf);
                     }
                 }
-                if e.swing_ticks > 0
-                    && ((p.arm == 1 && !e.swing_offhand) || (p.arm == 2 && e.swing_offhand))
-                {
-                    let p0 = 1.0 - e.swing_ticks as f32 / 6.0;
-                    rot[0] -= (p0 * std::f32::consts::PI).sin() * 1.1;
-                }
-                let pivot = p.pivot;
-                let scale = p.scale;
-                let xf = |q: [f32; 3]| -> [f32; 3] {
-                    let r = rotate_local(q, rot);
-                    let px = (r[0] * scale + pivot[0]) / 16.0;
-                    let py = (r[1] * scale + pivot[1]) / 16.0;
-                    let pz = (r[2] * scale + pivot[2]) / 16.0;
-                    let dx = px * c - pz * s;
-                    let dz = px * s + pz * c;
-                    let (tx, ty) = tilt_xy(dx, py);
-                    [x + tx, y + ty, z + dz]
-                };
-                for b in &p.boxes {
-                    push_box(&mut out, b, uv_key, atlas, base_color, light, &xf);
+            };
+            draw_layer(&mut out, parts, uv_key, base_color, model_scale);
+            if kind_key == "minecraft:sheep" {
+                if let Some(wool) = e.sheep_wool {
+                    if wool & 0x10 == 0 {
+                        let dye = DYE_COLORS[(wool & 0x0F) as usize];
+                        let color = [
+                            dye[0] as f32 / 255.0 * base_color[0],
+                            dye[1] as f32 / 255.0 * base_color[1],
+                            dye[2] as f32 / 255.0 * base_color[2],
+                        ];
+                        if e.baby {
+                            if atlas.has("sheep:wool_baby") {
+                                if let Some(p) = &baby_sheep {
+                                    draw_layer(&mut out, p, "sheep:wool_baby", color, 1.0);
+                                }
+                            }
+                        } else if atlas.has("sheep:wool") {
+                            let wool_parts = sheep_wool_parts();
+                            draw_layer(&mut out, &wool_parts, "sheep:wool", color, 1.0);
+                        }
+                    }
                 }
             }
         } else {
@@ -2568,7 +2655,7 @@ mod tests {
         assert_eq!(&atlas.pixels[(52 * 128 + 95) * 4..][..4], &[255, 0, 0, 255]);
         assert_ne!(atlas.skin_uv(&key, 8.0, 8.0), atlas.skin_uv("minecraft:player", 8.0, 8.0));
         let mut entities = HashMap::new();
-        entities.insert(1, Entity { id: 1, uuid, kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
+        entities.insert(1, Entity { id: 1, uuid, kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6], ..Default::default() });
         let verts = build_entity_mesh(&entities, &|_| Some("minecraft:player".to_string()), &atlas, &World::default(), 0.0);
         assert!(!verts.is_empty());
         assert!(verts.iter().all(|v| v.uv[0] >= 64.0 / 128.0 && v.uv[0] <= 128.0 / 128.0), "all player vertices sample the skin cell");
@@ -2586,7 +2673,7 @@ mod tests {
         assert!(slim_atlas.add_player_skin(slim_uuid, 64, 64, &vec![255u8; 64 * 64 * 4], true));
         assert!(slim_atlas.player_skin_key(slim_uuid).unwrap().starts_with("player_slim:"));
         let mut slim_entities = HashMap::new();
-        slim_entities.insert(1, Entity { id: 1, uuid: slim_uuid, kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
+        slim_entities.insert(1, Entity { id: 1, uuid: slim_uuid, kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6], ..Default::default() });
         let slim_verts = build_entity_mesh(&slim_entities, &|_| Some("minecraft:player".to_string()), &slim_atlas, &World::default(), 0.0);
         let span = |vs: &[Vertex]| -> f32 { vs.iter().map(|v| v.pos[0]).fold(0.0f32, f32::max) - vs.iter().map(|v| v.pos[0]).fold(1.0f32, f32::min) };
         assert!(span(&slim_verts) < span(&verts), "slim arms are narrower than wide arms");
@@ -2610,7 +2697,7 @@ mod tests {
     #[test]
     fn build_entity_mesh_produces_faces() {
         let mut entities = HashMap::new();
-        entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
+        entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6], ..Default::default() });
         let world = World::default();
         let atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [("minecraft:zombie".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
         let verts = build_entity_mesh(&entities, &|_| Some("minecraft:zombie".to_string()), &atlas, &world, 0.0);
@@ -2626,7 +2713,7 @@ mod tests {
             assert_eq!(count, boxes, "{kind} box count");
             let atlas = EntityAtlas { player_skins: HashMap::new(), next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4], cells: [(kind.to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect() };
             let mut entities = HashMap::new();
-            entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6] });
+            entities.insert(1, Entity { id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5], goal_pos: [0.5, 64.0, 0.5], velocity: [0.0; 3], yaw: 0.0, goal_yaw: 0.0, pitch: 0.0, goal_pitch: 0.0, head_yaw: 0.0, goal_head_yaw: 0.0, on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0, swing_offhand: false, item: None, equipment: [None; 6], ..Default::default() });
             let verts = build_entity_mesh(&entities, &|_| Some(kind.to_string()), &atlas, &World::default(), 0.0);
             assert_eq!(verts.len(), boxes * 36, "{kind} verts");
         }
@@ -2699,5 +2786,67 @@ mod tests {
         let verts = build_block_entity_mesh(&world, &atlas, table, &|_, _, _| 0.0);
         // Standing: pole + bar + flag; wall: bar + flag.
         assert_eq!(verts.len(), (3 + 2) * 36);
+    }
+
+    #[test]
+    fn sheep_wool_and_baby_slime_variants_build_expected_meshes() {
+        let cell = |key: &str, i: u32| (key.to_string(), Cell { cx: i * 64, cy: 0, tw: 64, th: 64 });
+        let atlas = EntityAtlas {
+            player_skins: HashMap::new(),
+            next_cell: 6,
+            width: 6 * 64,
+            height: 64,
+            pixels: vec![0; 6 * 64 * 64 * 4],
+            cells: [
+                cell("minecraft:sheep", 0),
+                cell("sheep:baby", 1),
+                cell("sheep:wool", 2),
+                cell("sheep:wool_baby", 3),
+                cell("minecraft:slime", 4),
+                cell("minecraft:zombie", 5),
+            ].into_iter().collect(),
+        };
+        let build = |kind: &str, baby: bool, wool: Option<u8>, size: Option<i32>| -> Vec<Vertex> {
+            let mut entities = HashMap::new();
+            entities.insert(1, Entity {
+                id: 1, uuid: [1; 16], kind: 0, pos: [0.5, 64.0, 0.5],
+                baby, sheep_wool: wool, slime_size: size, ..Default::default()
+            });
+            let kind = kind.to_string();
+            build_entity_mesh(&entities, &|_| Some(kind.clone()), &atlas, &World::default(), 0.0)
+        };
+        let no_wool = build("minecraft:sheep", false, None, None);
+        assert_eq!(no_wool.len(), 6 * 36);
+        let blue_wool = build("minecraft:sheep", false, Some(11), None);
+        assert_eq!(blue_wool.len(), 12 * 36, "adult sheep adds the wool layer");
+        assert!(blue_wool.iter().any(|v| v.uv[0] >= 2.0 / 6.0 && v.uv[0] < 3.0 / 6.0), "wool samples sheep:wool");
+        let sheared = build("minecraft:sheep", false, Some(0x10), None);
+        assert_eq!(sheared.len(), 6 * 36, "sheared sheep skips the wool layer");
+        let baby = build("minecraft:sheep", true, None, None);
+        assert_eq!(baby.len(), 6 * 36);
+        assert!(baby.iter().all(|v| v.uv[0] >= 1.0 / 6.0 && v.uv[0] <= 2.0 / 6.0), "baby sheep samples sheep:baby");
+        let baby_red = build("minecraft:sheep", true, Some(14), None);
+        assert_eq!(baby_red.len(), 12 * 36);
+        let wool_verts: Vec<&Vertex> = baby_red.iter().filter(|v| v.uv[0] >= 3.0 / 6.0 && v.uv[0] <= 4.0 / 6.0).collect();
+        assert!(!wool_verts.is_empty(), "baby wool samples sheep:wool_baby");
+        for v in wool_verts {
+            assert!((v.color[0] - 176.0 / 255.0).abs() < 1e-3 && (v.color[1] - 46.0 / 255.0).abs() < 1e-3, "red wool tint, got {:?}", v.color);
+        }
+        let span_y = |verts: &[Vertex]| -> f32 {
+            let hi = verts.iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
+            let lo = verts.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min);
+            hi - lo
+        };
+        let small = build("minecraft:slime", false, None, None);
+        let big = build("minecraft:slime", false, None, Some(3));
+        assert_eq!(small.len(), 4 * 36);
+        assert_eq!(big.len(), small.len());
+        let (s, b) = (span_y(&small), span_y(&big));
+        assert!((b / s - 3.0).abs() < 1e-3, "slime size scales the mesh: {s} -> {b}");
+        assert!(small.iter().all(|v| v.uv[0] >= 4.0 / 6.0 && v.uv[0] <= 5.0 / 6.0), "slime samples its own cell");
+        let adult = build("minecraft:zombie", false, None, None);
+        let child = build("minecraft:zombie", true, None, None);
+        assert_eq!(adult.len(), child.len());
+        assert!((span_y(&child) / span_y(&adult) - 0.5).abs() < 1e-3, "generic baby mobs render at half scale");
     }
 }

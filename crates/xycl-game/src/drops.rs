@@ -78,7 +78,7 @@ impl LocalDrops {
             swing_ticks: 0,
             swing_offhand: false,
             item: Some((item_id, count)),
-            equipment: [None; 6],
+            equipment: [None; 6], ..Default::default()
         });
         self.meta.insert(id, DropMeta { state, damage: damage.max(0), age: 0.0, pickup_delay: ITEM_PICKUP_DELAY });
         id
