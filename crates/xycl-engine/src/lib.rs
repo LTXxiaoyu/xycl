@@ -277,6 +277,8 @@ struct LocalInventory {
     stonecutter_list: Vec<(String, i32)>,
     stonecutter_selected: i32,
     stonecutter_input: Option<String>,
+    /// 打开的锻造台：槽 0 模板、1 基底、2 附加材料、3 结果（由配方计算）。
+    smithing: Option<Vec<Option<LocalStack>>>,
 }
 
 impl LocalInventory {
@@ -285,7 +287,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64 });
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -701,6 +703,125 @@ impl LocalInventory {
         }
     }
 
+    fn smithing_open(&self) -> bool { self.smithing.is_some() }
+
+    /// 按 26.4 锻造台规则重算结果槽：模板/基底/附加材料齐全且匹配变换配方时产出结果（数量通常为 1）。
+    fn refresh_smithing(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(screen) = self.smithing.as_mut() else { return; };
+        let names: Vec<Option<&str>> = screen[..3].iter().map(|s| s.as_ref().map(|st| st.item.as_str())).collect();
+        let result = recipes
+            .smith(names[0], names[1], names[2])
+            .map(|(item, count)| LocalStack { state: state_of(&item), item, count });
+        screen[3] = result;
+    }
+
+    /// 打开锻造台（先退回当前打开的其他本地容器/合成格中的物品）。
+    fn open_smithing(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.smithing.is_some() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else if self.furnace.is_some() {
+            self.return_furnace();
+        } else if self.stonecutter.is_some() {
+            self.return_stonecutter(recipes, state_of);
+            if self.stonecutter.is_some() { return; }
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        self.smithing = Some(vec![None; 4]);
+    }
+
+    /// 锻造台点击：0..=2 原料、3 结果（取走消耗三件原料各 1 个）、4..=39 映射背包 9..=44。
+    fn click_smithing(&mut self, slot: i32, mode: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if (4..=39).contains(&slot) {
+            self.click(slot + 5, mode);
+            self.refresh_smithing(recipes, state_of);
+            return;
+        }
+        if !(0..=3).contains(&slot) { return; }
+        let Some(mut screen) = self.smithing.take() else { return; };
+        let slot = slot as usize;
+        match slot {
+            0..=2 => match mode {
+                0 => Self::stack_click(&mut self.cursor, &mut screen[slot]),
+                1 => {
+                    if let Some(stack) = screen[slot].take() {
+                        if self.can_fit(&stack.item, stack.state, stack.count) {
+                            self.add(&stack.item, stack.state, stack.count);
+                        } else {
+                            screen[slot] = Some(stack);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {
+                let consume = |screen: &mut Vec<Option<LocalStack>>| {
+                    for input in screen.iter_mut().take(3) {
+                        if let Some(st) = input {
+                            st.count -= 1;
+                            if st.count <= 0 { *input = None; }
+                        }
+                    }
+                };
+                match mode {
+                    0 => {
+                        if let Some(result) = screen[3].clone() {
+                            let take = match &mut self.cursor {
+                                None => { self.cursor = Some(result); true }
+                                Some(c) => {
+                                    if c.item == result.item && c.state == result.state && c.count + result.count <= 64 {
+                                        c.count += result.count;
+                                        true
+                                    } else { false }
+                                }
+                            };
+                            if take { consume(&mut screen); }
+                        }
+                    }
+                    1 => {
+                        loop {
+                            let Some(result) = screen[3].clone() else { break };
+                            if !self.can_fit(&result.item, result.state, result.count) { break; }
+                            self.add(&result.item, result.state, result.count);
+                            consume(&mut screen);
+                            self.smithing = Some(screen);
+                            self.refresh_smithing(recipes, state_of);
+                            let Some(refreshed) = self.smithing.take() else { return };
+                            screen = refreshed;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.smithing = Some(screen);
+        self.refresh_smithing(recipes, state_of);
+    }
+
+    /// 关闭锻造台：原料放回背包；全部放回后关闭界面并恢复 2x2 合成。
+    fn return_smithing(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut screen) = self.smithing.take() else { return; };
+        let mut remaining = false;
+        for input in screen.iter_mut().take(3) {
+            if let Some(stack) = input.take() {
+                if self.can_fit(&stack.item, stack.state, stack.count) {
+                    self.add(&stack.item, stack.state, stack.count);
+                } else {
+                    *input = Some(stack);
+                    remaining = true;
+                }
+            }
+        }
+        screen[3] = None;
+        if !remaining {
+            self.recompute_craft(recipes, state_of);
+        } else {
+            self.smithing = Some(screen);
+        }
+    }
+
     /// 打开熔炉（先退回当前合成格/工作台里的物品，退回失败则保持原界面）。
     fn open_furnace(&mut self, kind: craft::CookingStation, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
         if self.furnace.is_some() { return; }
@@ -1016,6 +1137,19 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
         menu = 25;
         properties = vec![(0, inv.stonecutter_selected as i16)];
         ("container.stonecutter", cutter.len() + 36, 0)
+    } else if let Some(smith) = &inv.smithing {
+        for (i, s) in smith.iter().enumerate() {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
+            if let Some(st) = s {
+                slots.push(((i - 5) as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        menu = 22;
+        ("container.smithing", smith.len() + 36, 0)
     } else if let Some(table) = &inv.table {
         for (i, s) in table.iter().enumerate() {
             if let Some(st) = s {
@@ -3032,6 +3166,8 @@ fn run_local_loop(
                     inventory.click_furnace(slot, mode);
                 } else if inventory.stonecutter_open() {
                     inventory.click_stonecutter(slot, mode, &recipes, &item_state);
+                } else if inventory.smithing_open() {
+                    inventory.click_smithing(slot, mode, &recipes, &item_state);
                 } else {
                     inventory.click_craft(slot, mode, &recipes, &item_state);
                 }
@@ -3051,6 +3187,8 @@ fn run_local_loop(
                 inventory.return_furnace();
             } else if inventory.stonecutter_open() {
                 inventory.return_stonecutter(&recipes, &item_state);
+            } else if inventory.smithing_open() {
+                inventory.return_smithing(&recipes, &item_state);
             } else {
                 inventory.return_craft(&recipes, &item_state);
             }
@@ -3218,6 +3356,7 @@ fn run_local_loop(
                 let is_furnace = cooking_station.is_some();
                 let is_chest = matches!(hit_name, Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel"));
                 let is_stonecutter = hit_name == Some("minecraft:stonecutter");
+                let is_smithing = hit_name == Some("minecraft:smithing_table");
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
                 let px = player.position[0];
@@ -3227,7 +3366,7 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -3259,6 +3398,9 @@ fn run_local_loop(
                 }
                 if is_stonecutter && !inventory.stonecutter_open() && !inventory.chest_open() {
                     inventory.open_stonecutter(&recipes, &item_state);
+                }
+                if is_smithing && !inventory.smithing_open() && !inventory.chest_open() {
+                    inventory.open_smithing(&recipes, &item_state);
                 }
             }
         }
@@ -3464,6 +3606,7 @@ fn run_local_loop(
         inventory.return_table(&recipes, &item_state);
         inventory.return_furnace();
         inventory.return_stonecutter(&recipes, &item_state);
+        inventory.return_smithing(&recipes, &item_state);
         inventory.return_cursor();
         if let Some(pos) = open_chest_pos.take() {
             if let Some(contents) = inventory.take_chest() {
@@ -4383,6 +4526,58 @@ mod tests {
         inv.return_stonecutter(&recipes, &state_of);
         assert!(inv.stonecutter.is_none());
         assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:stone" && s.count == 15)));
+    }
+
+    #[test]
+    fn local_smithing_table_transforms_with_template_base_and_addition() {
+        let recipes = craft::Recipes::from_json(&[
+            ("a".to_string(), r##"{"type":"minecraft:smithing_transform","template":"minecraft:netherite_upgrade_smithing_template","base":"minecraft:diamond_axe","addition":"minecraft:netherite_ingot","result":{"id":"minecraft:netherite_axe"}}"##.to_string()),
+        ], &[]);
+        let state_of = |item: &str| match item {
+            "minecraft:netherite_upgrade_smithing_template" => 10,
+            "minecraft:diamond_axe" => 11,
+            "minecraft:netherite_ingot" => 12,
+            "minecraft:netherite_axe" => 13,
+            _ => 0,
+        };
+        assert_eq!(recipes.smithing_count(), 1);
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[9] = Some(LocalStack { item: "minecraft:netherite_upgrade_smithing_template".into(), state: 10, count: 2 });
+        inv.slots[10] = Some(LocalStack { item: "minecraft:diamond_axe".into(), state: 11, count: 1 });
+        inv.slots[11] = Some(LocalStack { item: "minecraft:netherite_ingot".into(), state: 12, count: 3 });
+        inv.slots[12] = Some(LocalStack { item: "minecraft:diamond_axe".into(), state: 11, count: 1 });
+        inv.open_smithing(&recipes, &state_of);
+        assert!(inv.smithing_open());
+        // 屏幕槽 4/5/6 映射到背包 9/10/11：依次放入模板、钻石斧、下界合金锭。
+        inv.click_smithing(4, 0, &recipes, &state_of);
+        inv.click_smithing(0, 0, &recipes, &state_of);
+        inv.click_smithing(5, 0, &recipes, &state_of);
+        inv.click_smithing(1, 0, &recipes, &state_of);
+        inv.click_smithing(6, 0, &recipes, &state_of);
+        inv.click_smithing(2, 0, &recipes, &state_of);
+        assert!(inv.cursor.is_none());
+        let screen = local_screen_snapshot(&inv).0.unwrap();
+        assert_eq!(screen.menu, 22);
+        assert_eq!(screen.title, "container.smithing");
+        assert_eq!(screen.count, 40);
+        assert!(screen.slots.iter().any(|(slot, item, _, count)| *slot == 3 && item == "minecraft:netherite_axe" && *count == 1));
+        // 结果槽快速移动：直接进背包并消耗三件原料各 1 个。
+        inv.click_smithing(3, 1, &recipes, &state_of);
+        let inv_has_axe = (9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:netherite_axe"));
+        assert!(inv_has_axe);
+        let inputs: Vec<Option<i32>> = inv.smithing.as_ref().unwrap()[..3].iter().map(|s| s.as_ref().map(|s| s.count)).collect();
+        assert_eq!(inputs, vec![Some(1), None, Some(2)]);
+        // 再放一把钻石斧并取走结果：结果进光标，剩余模板/锭各减 1。
+        inv.click_smithing(7, 0, &recipes, &state_of);
+        inv.click_smithing(1, 0, &recipes, &state_of);
+        inv.click_smithing(3, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.state, s.count)), Some(("minecraft:netherite_axe", 13, 1)));
+        let inputs: Vec<Option<i32>> = inv.smithing.as_ref().unwrap()[..3].iter().map(|s| s.as_ref().map(|s| s.count)).collect();
+        assert_eq!(inputs, vec![None, None, Some(1)]);
+        // 关闭锻造台：剩余原料退回背包，界面关闭。
+        inv.return_smithing(&recipes, &state_of);
+        assert!(inv.smithing.is_none());
+        assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:netherite_ingot" && s.count == 1)));
     }
 
     #[test]

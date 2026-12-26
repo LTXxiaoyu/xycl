@@ -1,4 +1,4 @@
-//! 单机合成配方：从客户端 jar 内原版数据包读取 crafting_shaped / crafting_shapeless 配方与物品标签。
+//! 单机配方：从客户端 jar 内原版数据包读取合成、烧炼、切石与锻造台配方及物品标签。
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
@@ -65,6 +65,16 @@ pub struct StonecuttingRecipe {
     pub count: i32,
 }
 
+/// 锻造台变换配方（模板、基底、 addition 三件原料与结果）。
+#[derive(Clone, Debug)]
+pub struct SmithingRecipe {
+    pub template: Ingredient,
+    pub base: Ingredient,
+    pub addition: Ingredient,
+    pub result: String,
+    pub count: i32,
+}
+
 /// 已加载的合成/熔炼配方集合。
 #[derive(Default)]
 pub struct Recipes {
@@ -72,6 +82,7 @@ pub struct Recipes {
     shapeless: Vec<ShapelessRecipe>,
     smelting: Vec<SmeltingRecipe>,
     stonecutting: Vec<StonecuttingRecipe>,
+    smithing: Vec<SmithingRecipe>,
     tags: HashMap<String, HashSet<String>>,
 }
 
@@ -80,6 +91,7 @@ impl Recipes {
     pub fn shapeless_count(&self) -> usize { self.shapeless.len() }
     pub fn smelting_count(&self) -> usize { self.smelting.len() }
     pub fn stonecutting_count(&self) -> usize { self.stonecutting.len() }
+    pub fn smithing_count(&self) -> usize { self.smithing.len() }
 
     /// 按输入物品寻找第一条匹配的熔炼配方。
     pub fn smelt(&self, item: &str) -> Option<&SmeltingRecipe> {
@@ -98,6 +110,16 @@ impl Recipes {
             .filter(|r| r.ingredient.matches(item, &self.tags))
             .map(|r| (r.result.clone(), r.count))
             .collect()
+    }
+
+    /// 按模板/基底/addition 匹配第一条锻造台变换配方（三者都需非空）。
+    pub fn smith(&self, template: Option<&str>, base: Option<&str>, addition: Option<&str>) -> Option<(String, i32)> {
+        let (template, base, addition) = (template?, base?, addition?);
+        self.smithing.iter().find(|r| {
+            r.template.matches(template, &self.tags)
+                && r.base.matches(base, &self.tags)
+                && r.addition.matches(addition, &self.tags)
+        }).map(|r| (r.result.clone(), r.count))
     }
 
     /// 在工作台网格（行优先，`width * height` 个格）中匹配第一个配方，返回 (物品 id, 数量)。
@@ -173,6 +195,7 @@ impl Recipes {
         let mut shapeless = Vec::new();
         let mut smelting = Vec::new();
         let mut stonecutting = Vec::new();
+        let mut smithing = Vec::new();
         for (_, text) in recipes {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { continue };
             let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("").rsplit(':').next().unwrap_or("");
@@ -187,10 +210,19 @@ impl Recipes {
                     let Some((result, count)) = parse_result(&v) else { continue };
                     stonecutting.push(StonecuttingRecipe { ingredient, result, count });
                 }
+                "smithing_transform" => {
+                    let (Some(template), Some(base), Some(addition)) = (
+                        v.get("template").and_then(ingredient_from_value),
+                        v.get("base").and_then(ingredient_from_value),
+                        v.get("addition").and_then(ingredient_from_value),
+                    ) else { continue };
+                    let Some((result, count)) = parse_result(&v) else { continue };
+                    smithing.push(SmithingRecipe { template, base, addition, result, count });
+                }
                 _ => {}
             }
         }
-        Recipes { shaped, shapeless, smelting, stonecutting, tags: item_tags }
+        Recipes { shaped, shapeless, smelting, stonecutting, smithing, tags: item_tags }
     }
 }
 
@@ -767,6 +799,12 @@ mod tests {
         assert!((iron.experience - 0.7).abs() < 1e-4);
         assert_eq!(r.smelt("minecraft:oak_log").map(|s| s.result.as_str()), Some("minecraft:charcoal"));
         assert_eq!(r.smelt("minecraft:stone").map(|s| s.result.as_str()), Some("minecraft:smooth_stone"));
+        assert!(r.smithing_count() >= 12, "smithing={}", r.smithing_count());
+        assert_eq!(
+            r.smith(Some("minecraft:netherite_upgrade_smithing_template"), Some("minecraft:diamond_axe"), Some("minecraft:netherite_ingot")),
+            Some(("minecraft:netherite_axe".to_string(), 1))
+        );
+        assert!(r.smith(Some("minecraft:netherite_upgrade_smithing_template"), Some("minecraft:oak_planks"), Some("minecraft:netherite_ingot")).is_none());
         assert!(r.smelt("minecraft:diamond").is_none());
         assert_eq!(cooking_fuel_ticks("minecraft:coal"), 1600);
         assert_eq!(cooking_fuel_ticks("minecraft:coal_block"), 16000);
@@ -811,5 +849,23 @@ mod tests {
         assert!(r.smelt_at("minecraft:raw_iron", CookingStation::Smoker).is_none());
         assert_eq!(r.smelt_at("minecraft:beef", CookingStation::Smoker).map(|s| (s.result.as_str(), s.cooking_time)), Some(("minecraft:cooked_beef", 100)));
         assert!(r.smelt_at("minecraft:beef", CookingStation::BlastFurnace).is_none());
+    }
+
+    #[test]
+    fn smithing_transform_matches_template_base_and_addition() {
+        let recipes = vec![
+            ("a.json".to_string(), r##"{"type":"minecraft:smithing_transform","template":"minecraft:netherite_upgrade_smithing_template","base":"minecraft:diamond_axe","addition":"#minecraft:netherite_tool_materials","result":{"id":"minecraft:netherite_axe"}}"##.to_string()),
+            ("b.json".to_string(), r##"{"type":"minecraft:smithing_trim","template":"minecraft:bolt_armor_trim_smithing_template","base":"#minecraft:trimmable_armor","addition":"#minecraft:trim_materials","pattern":"minecraft:bolt"}"##.to_string()),
+        ];
+        let tags = vec![("data/minecraft/tags/item/netherite_tool_materials.json".to_string(), r##"{"values":["minecraft:netherite_ingot"]}"##.to_string())];
+        let r = Recipes::from_json(&recipes, &tags);
+        assert_eq!(r.smithing_count(), 1, "trim recipes are not transforms");
+        assert_eq!(
+            r.smith(Some("minecraft:netherite_upgrade_smithing_template"), Some("minecraft:diamond_axe"), Some("minecraft:netherite_ingot")),
+            Some(("minecraft:netherite_axe".to_string(), 1))
+        );
+        assert!(r.smith(Some("minecraft:netherite_upgrade_smithing_template"), Some("minecraft:diamond_sword"), Some("minecraft:netherite_ingot")).is_none());
+        assert!(r.smith(Some("minecraft:netherite_upgrade_smithing_template"), Some("minecraft:diamond_axe"), Some("minecraft:iron_ingot")).is_none());
+        assert!(r.smith(None, Some("minecraft:diamond_axe"), Some("minecraft:netherite_ingot")).is_none());
     }
 }

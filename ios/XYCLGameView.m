@@ -132,6 +132,13 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 10; s <= 36; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 37; s <= 45; s++) [order addObject:@(s)];
+    } else if (local && menu == 22) {
+        // 本地锻造台：槽 0 模板、1 基底、2 附加材料、3 结果，背包映射到屏幕槽 4..=39
+        [order addObjectsFromArray:@[@0, @1, @2, @(-1), @3, @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 4; s <= 30; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 31; s <= 39; s++) [order addObject:@(s)];
     } else if (local && menu == 25) {
         // 本地切石机：槽 0 输入、1 结果，背包映射到屏幕槽 2..=37
         [order addObjectsFromArray:@[@0, @1, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
