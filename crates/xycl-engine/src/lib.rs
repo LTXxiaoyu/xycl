@@ -9208,7 +9208,7 @@ fn run_local_loop(
                     *cooldown -= 1;
                     continue;
                 }
-                let moved = local_hopper_tick(&world, &table, &solid_states, pos, &mut local_chests, &mut local_drops, open_chest_pos);
+                let moved = local_hopper_tick(&mut world, &table, &solid_states, pos, &mut local_chests, &mut local_drops, open_chest_pos, &mut local_nature_rng, &mut edits);
                 if moved {
                     *cooldown = 8;
                 }
@@ -10188,13 +10188,15 @@ fn local_container_move(slots: &mut [Option<LocalStack>], mut stack: LocalStack,
 /// 打开中的界面容器不参与移动（由调用方保证不移动玩家正在查看的容器）。
 /// 返回是否发生了移动；调用方据此设置 8 刻冷却。
 fn local_hopper_tick(
-    world: &xycl_game::world::World,
+    world: &mut xycl_game::world::World,
     table: &xycl_render::blockstate::BlockStateTable,
     solid_states: &[bool],
     pos: [i32; 3],
     chests: &mut std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
     drops: &mut xycl_game::drops::LocalDrops,
     open: Option<[i32; 3]>,
+    rng: &mut nature::NatureRng,
+    edits: &mut Vec<[i64; 4]>,
 ) -> bool {
     let state = world.block_state(pos[0], pos[1], pos[2]);
     if table.block_name(state) != Some("minecraft:hopper") { return false; }
@@ -10224,6 +10226,32 @@ fn local_hopper_tick(
                 }
             }
             local_put_container(chests, target, target_slots);
+        } else if facing == [0, -1, 0] {
+            // 26.4 ComposterBlock.InputContainer：只能从上方（漏斗朝下）放入，level < 7，每层消耗 1 个可堆肥物品。
+            if let Some(level) = crate::composter::level(table, target_state) {
+                if level < crate::composter::MAX_LEVEL {
+                    for slot in hopper_slots.iter_mut() {
+                        let Some(stack) = slot.as_ref() else { continue; };
+                        if stack.count <= 0 || crate::composter::compost_chance(&stack.item).is_none() { continue; }
+                        let item = stack.item.clone();
+                        let mut changes = Vec::new();
+                        if crate::composter::fill(world, table, target, &item, rng, &mut changes).is_some() {
+                            if let Some(s) = slot {
+                                s.count -= 1;
+                                if s.count <= 0 { *slot = None; }
+                            }
+                            for &(x, y, z, state) in &changes {
+                                record_edit(edits, x, y, z, state);
+                            }
+                            if !changes.is_empty() {
+                                let _ = local_redstone_refresh(world, table, solid_states, edits, &[(target[0], target[1], target[2])]);
+                            }
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     // 2) 自身仍有空间时从上方容器/掉落物吸入 1 个物品（或一整堆）。
@@ -10252,6 +10280,23 @@ fn local_hopper_tick(
                     }
                 }
                 local_put_container(chests, above, source_slots);
+            }
+        } else if let Some(level) = crate::composter::level(table, above_state) {
+            // 26.4 ComposterBlock.OutputContainer：只有 ready(8) 可从下方抽取 1 个骨粉；低等级堆肥桶阻挡掉落物吸取。
+            if level == crate::composter::READY_LEVEL && open != Some(above) {
+                let mut trial = hopper_slots.clone();
+                let meal = LocalStack { item: "minecraft:bone_meal".into(), state: 0, count: 1, ..Default::default() };
+                if local_container_move(&mut trial, meal, 1) == 1 {
+                    let mut changes = Vec::new();
+                    if crate::composter::extract(world, table, above, &mut changes) {
+                        hopper_slots = trial;
+                        for &(x, y, z, state) in &changes {
+                            record_edit(edits, x, y, z, state);
+                        }
+                        let _ = local_redstone_refresh(world, table, solid_states, edits, &[(above[0], above[1], above[2])]);
+                        changed = true;
+                    }
+                }
             }
         } else {
             // 上方没有容器时，只要上方方块不是实心（Hopper.SUCK_AABB 区域）就吸取掉落物。
@@ -15447,10 +15492,10 @@ mod tests {
         hopper_slots[0] = Some(stack("minecraft:stone", 10));
         chests.insert([5, 70, 5], hopper_slots);
         // 打开中的容器不参与移动。
-        assert!(!local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, Some([5, 70, 5])));
+        assert!(!local_hopper_tick(&mut world, table, &solids, [5, 70, 5], &mut chests, &mut drops, Some([5, 70, 5]), &mut nature::NatureRng::new(1), &mut Vec::new()));
         assert_eq!(chests.get(&[5, 70, 5]).unwrap()[0].as_ref().unwrap().count, 10);
         // 推入：一次移动 1 个。
-        assert!(local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None));
+        assert!(local_hopper_tick(&mut world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None, &mut nature::NatureRng::new(1), &mut Vec::new()));
         assert_eq!(chests.get(&[5, 70, 5]).unwrap()[0].as_ref().unwrap().count, 9);
         assert_eq!(chests.get(&[6, 70, 5]).unwrap()[0].as_ref().unwrap().count, 1);
         // 上方箱子：同刻推入 1 个并吸入 1 个。
@@ -15458,7 +15503,7 @@ mod tests {
         let mut top = vec![None; 27];
         top[3] = Some(stack("minecraft:dirt", 4));
         chests.insert([5, 71, 5], top);
-        assert!(local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None));
+        assert!(local_hopper_tick(&mut world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None, &mut nature::NatureRng::new(1), &mut Vec::new()));
         let h = chests.get(&[5, 70, 5]).unwrap();
         assert_eq!(h[0].as_ref().unwrap().count, 8);
         assert!(h.iter().flatten().any(|s| s.item == "minecraft:dirt" && s.count == 1));
@@ -15467,24 +15512,24 @@ mod tests {
         // 关闭的漏斗（enabled=false）不推不吸。
         world.set_block_state(5, 70, 5, hopper_off);
         world.set_block_state(5, 71, 5, 0);
-        assert!(!local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None));
+        assert!(!local_hopper_tick(&mut world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None, &mut nature::NatureRng::new(1), &mut Vec::new()));
         world.set_block_state(5, 70, 5, hopper);
         // 上方无容器时吸取吸入口内的掉落物整堆（x∈[2,3], y∈[70.6875,72], z∈[10,11]）。
         world.set_block_state(2, 70, 10, hopper);
         let id = drops.spawn("minecraft:emerald", 0, 3, [2.5, 71.0, 10.5], [0.0, 0.0, 0.0]);
         assert!(id > 0);
-        assert!(local_hopper_tick(&world, table, &solids, [2, 70, 10], &mut chests, &mut drops, None));
+        assert!(local_hopper_tick(&mut world, table, &solids, [2, 70, 10], &mut chests, &mut drops, None, &mut nature::NatureRng::new(1), &mut Vec::new()));
         assert!(drops.entities.is_empty());
         let h = chests.get(&[2, 70, 10]).unwrap();
         assert!(h.iter().flatten().any(|s| s.item == "minecraft:emerald" && s.count == 3));
         // 上方是实心方块时无法吸取掉落物；漏斗自身无物品可推，返回 false。
         world.set_block_state(2, 71, 10, stone);
         let _ = drops.spawn("minecraft:emerald", 0, 2, [2.5, 71.0, 10.5], [0.0, 0.0, 0.0]);
-        assert!(!local_hopper_tick(&world, table, &solids, [2, 70, 10], &mut chests, &mut drops, None));
+        assert!(!local_hopper_tick(&mut world, table, &solids, [2, 70, 10], &mut chests, &mut drops, None, &mut nature::NatureRng::new(1), &mut Vec::new()));
         assert_eq!(drops.entities.len(), 1);
         assert_eq!(chests.get(&[2, 70, 10]).unwrap().iter().flatten().map(|s| s.count).sum::<i32>(), 3);
         // 目标容器正被玩家打开时不推出（物品留在漏斗中）。
-        assert!(!local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, Some([6, 70, 5])));
+        assert!(!local_hopper_tick(&mut world, table, &solids, [5, 70, 5], &mut chests, &mut drops, Some([6, 70, 5]), &mut nature::NatureRng::new(1), &mut Vec::new()));
         assert_eq!(chests.get(&[6, 70, 5]).unwrap()[0].as_ref().unwrap().count, 2);
     }
 
@@ -15777,11 +15822,11 @@ mod tests {
         let mut hopper_slots = vec![None; 5];
         hopper_slots[0] = Some(stack("minecraft:stone", 10));
         chests.insert([5, 70, 5], hopper_slots);
-        assert!(local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None));
+        assert!(local_hopper_tick(&mut world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None, &mut nature::NatureRng::new(1), &mut Vec::new()));
         assert_eq!(chests.get(&[5, 70, 5]).unwrap()[0].as_ref().unwrap().count, 9);
         let box_slots = chests.get(&[6, 70, 5]).unwrap();
         assert!(box_slots.iter().flatten().any(|s| s.item == "minecraft:stone" && s.count == 1));
-        assert!(local_hopper_tick(&world, table, &solids, [6, 69, 5], &mut chests, &mut drops, None));
+        assert!(local_hopper_tick(&mut world, table, &solids, [6, 69, 5], &mut chests, &mut drops, None, &mut nature::NatureRng::new(1), &mut Vec::new()));
         let pulled = chests.get(&[6, 69, 5]).unwrap();
         assert!(pulled.iter().flatten().any(|s| s.item == "minecraft:stone" && s.count == 1));
         assert!(chests.get(&[6, 70, 5]).is_none());
@@ -15959,5 +16004,85 @@ mod tests {
         tick(&mut world, 2);
         assert_eq!(world.comparator_outputs.get(&[2, 74, 4]), Some(&8));
         assert_eq!(power_at(&world, [3, 74, 4]), 8);
+    }
+    #[test]
+    fn local_hoppers_feed_composters_and_extract_bone_meal() {
+        let (table, mut world, solids) = beacon_test_world();
+        let down = table.find_state("minecraft:hopper", &[("facing", "down"), ("enabled", "true")]).unwrap();
+        let up = down;
+        let side = table.find_state("minecraft:hopper", &[("facing", "east"), ("enabled", "true")]).unwrap();
+        let compost = |level: u32| {
+            let text = level.to_string();
+            table.find_state("minecraft:composter", &[("level", text.as_str())]).unwrap()
+        };
+        let stack = |item: &str, count: i32| LocalStack { item: item.into(), state: 0, count, ..Default::default() };
+        let mut chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut rng = nature::NatureRng::new(7);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        // 朝下的漏斗把可堆肥物品送进正下方的堆肥桶：每层消耗 1 个，失败掷骰也消耗。
+        world.set_block_state(2, 70, 5, compost(0));
+        world.set_block_state(2, 71, 5, down);
+        let mut hopper_slots = vec![None; 5];
+        hopper_slots[0] = Some(stack("minecraft:oak_sapling", 20));
+        chests.insert([2, 71, 5], hopper_slots);
+        assert!(local_hopper_tick(&mut world, &table, &solids, [2, 71, 5], &mut chests, &mut drops, None, &mut rng, &mut edits));
+        assert_eq!(crate::composter::level(&table, world.block_state(2, 70, 5)), Some(1));
+        assert_eq!(chests.get(&[2, 71, 5]).unwrap()[0].as_ref().unwrap().count, 19);
+        assert!(edits.iter().any(|e| e[0] == 2 && e[1] == 70 && e[2] == 5 && e[3] == world.block_state(2, 70, 5) as i64));
+        let mut level = 1;
+        let mut expected_count = 19;
+        while level < 7 {
+            assert!(local_hopper_tick(&mut world, &table, &solids, [2, 71, 5], &mut chests, &mut drops, None, &mut rng, &mut edits));
+            expected_count -= 1;
+            assert_eq!(chests.get(&[2, 71, 5]).unwrap()[0].as_ref().unwrap().count, expected_count);
+            let next = crate::composter::level(&table, world.block_state(2, 70, 5)).unwrap();
+            assert!(next == level || next == level + 1);
+            level = next;
+        }
+        // 7 级堆肥桶是 EmptyContainer：不再接收，也不消耗物品。
+        assert!(!local_hopper_tick(&mut world, &table, &solids, [2, 71, 5], &mut chests, &mut drops, None, &mut rng, &mut edits));
+        assert_eq!(chests.get(&[2, 71, 5]).unwrap()[0].as_ref().unwrap().count, expected_count);
+        // ready(8) 的堆肥桶从下方被漏斗抽取 1 个骨粉并清空。
+        world.set_block_state(2, 70, 5, compost(8));
+        world.set_block_state(2, 69, 5, up);
+        chests.insert([2, 69, 5], vec![None; 5]);
+        assert!(local_hopper_tick(&mut world, &table, &solids, [2, 69, 5], &mut chests, &mut drops, None, &mut rng, &mut edits));
+        assert_eq!(crate::composter::level(&table, world.block_state(2, 70, 5)), Some(0));
+        assert!(chests.get(&[2, 69, 5]).unwrap().iter().flatten().any(|s| s.item == "minecraft:bone_meal" && s.count == 1));
+        // 不可堆肥物品不会被送入。
+        world.set_block_state(8, 70, 5, compost(0));
+        world.set_block_state(8, 71, 5, down);
+        let mut stone_slots = vec![None; 5];
+        stone_slots[0] = Some(stack("minecraft:stone", 2));
+        chests.insert([8, 71, 5], stone_slots);
+        assert!(!local_hopper_tick(&mut world, &table, &solids, [8, 71, 5], &mut chests, &mut drops, None, &mut rng, &mut edits));
+        assert_eq!(crate::composter::level(&table, world.block_state(8, 70, 5)), Some(0));
+        assert_eq!(chests.get(&[8, 71, 5]).unwrap()[0].as_ref().unwrap().count, 2);
+        // 侧面推入不合法（InputContainer 只接受 UP 面）。
+        world.set_block_state(8, 70, 10, compost(0));
+        world.set_block_state(7, 70, 10, side);
+        let mut sapling_slots = vec![None; 5];
+        sapling_slots[0] = Some(stack("minecraft:oak_sapling", 2));
+        chests.insert([7, 70, 10], sapling_slots);
+        assert!(!local_hopper_tick(&mut world, &table, &solids, [7, 70, 10], &mut chests, &mut drops, None, &mut rng, &mut edits));
+        assert_eq!(crate::composter::level(&table, world.block_state(8, 70, 10)), Some(0));
+        assert_eq!(chests.get(&[7, 70, 10]).unwrap()[0].as_ref().unwrap().count, 2);
+        // 7 级堆肥桶拒绝上方漏斗，即便物品可堆肥。
+        world.set_block_state(12, 70, 5, compost(7));
+        world.set_block_state(12, 71, 5, down);
+        let mut seven_slots = vec![None; 5];
+        seven_slots[0] = Some(stack("minecraft:apple", 2));
+        chests.insert([12, 71, 5], seven_slots);
+        assert!(!local_hopper_tick(&mut world, &table, &solids, [12, 71, 5], &mut chests, &mut drops, None, &mut rng, &mut edits));
+        assert_eq!(crate::composter::level(&table, world.block_state(12, 70, 5)), Some(7));
+        assert_eq!(chests.get(&[12, 71, 5]).unwrap()[0].as_ref().unwrap().count, 2);
+        // 未 ready 的堆肥桶占据上方容器位置，阻挡掉落物吸取。
+        world.set_block_state(12, 70, 10, compost(3));
+        world.set_block_state(12, 69, 10, up);
+        chests.insert([12, 69, 10], vec![None; 5]);
+        let _ = drops.spawn("minecraft:emerald", 0, 2, [12.5, 71.0, 10.5], [0.0, 0.0, 0.0]);
+        assert!(!local_hopper_tick(&mut world, &table, &solids, [12, 69, 10], &mut chests, &mut drops, None, &mut rng, &mut edits));
+        assert_eq!(drops.entities.len(), 1);
     }
 }
