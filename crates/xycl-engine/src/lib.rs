@@ -230,6 +230,9 @@ struct LocalSave {
     /// 单机游戏模式：true = 创造，false = 生存；旧存档缺省为生存。
     #[serde(default)]
     creative: bool,
+    /// 单机掉落物实体（物品名、方块状态、数量、位置、速度、年龄与拾取延迟）。
+    #[serde(default)]
+    drops: Vec<LocalDropSave>,
 }
 
 fn default_local_food() -> i32 {
@@ -258,6 +261,17 @@ struct LocalChestSave {
     y: i64,
     z: i64,
     slots: Vec<LocalSaveStack>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+struct LocalDropSave {
+    item: String,
+    state: i64,
+    count: i64,
+    pos: [f64; 3],
+    velocity: [f64; 3],
+    age: f64,
+    pickup_delay: f64,
 }
 
 fn local_save_path(game_dir: &str) -> std::path::PathBuf {
@@ -3838,7 +3852,7 @@ fn run_local_loop(
     let mut local_starve_ticks = 0.0f64;
     let mut player_dead = false;
     let mut respawn_at: Option<Instant> = None;
-    let mut local_drops = xycl_game::drops::LocalDrops::new();
+    let mut local_drops = local_drops_from_save(&save.drops);
     let mut player = Player::new(spawn, 0.0, 0.0);
     if save.player[0] != 0.0 || save.player[1] != 0.0 || save.player[2] != 0.0 {
         player.position = [save.player[0], save.player[1], save.player[2]];
@@ -4513,7 +4527,8 @@ fn run_local_loop(
         renderer.upload_overlay(gpu, &overlay);
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative);
+                        let drop_save = local_drops_snapshot(&local_drops);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save);
                 last_autosave = Instant::now();
             }
         }
@@ -4615,7 +4630,8 @@ fn run_local_loop(
             if slots.is_empty() { None } else { Some(LocalChestSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, slots }) }
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative);
+        let drop_save = local_drops_snapshot(&local_drops);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save);
     }
     Ok(())
 }
@@ -4653,7 +4669,43 @@ fn local_save_snapshot(
     Some((inv_save, chest_save))
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool) {
+fn local_drops_snapshot(drops: &xycl_game::drops::LocalDrops) -> Vec<LocalDropSave> {
+    let mut ids: Vec<i32> = drops.entities.keys().copied().collect();
+    ids.sort_unstable();
+    ids.into_iter().filter_map(|id| {
+        let e = drops.entities.get(&id)?;
+        let meta = drops.meta.get(&id)?;
+        let (item_id, count) = e.item?;
+        if count <= 0 {
+            return None;
+        }
+        let item = xycl_game::builtin::item_name(item_id)?.to_string();
+        Some(LocalDropSave {
+            item,
+            state: meta.state as i64,
+            count: count as i64,
+            pos: e.pos,
+            velocity: e.velocity,
+            age: meta.age,
+            pickup_delay: meta.pickup_delay,
+        })
+    }).collect()
+}
+
+fn local_drops_from_save(saved: &[LocalDropSave]) -> xycl_game::drops::LocalDrops {
+    let mut drops = xycl_game::drops::LocalDrops::new();
+    for d in saved {
+        let count = d.count.clamp(1, i32::MAX as i64) as i32;
+        let id = drops.spawn(&d.item, d.state.max(0) as u32, count, d.pos, d.velocity);
+        if let Some(meta) = drops.meta.get_mut(&id) {
+            meta.age = if d.age.is_finite() { d.age.clamp(0.0, 299.0) } else { 0.0 };
+            meta.pickup_delay = if d.pickup_delay.is_finite() { d.pickup_delay.clamp(0.0, 5.0) } else { 0.0 };
+        }
+    }
+    drops
+}
+
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -4666,6 +4718,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         health: if health.is_finite() { health.clamp(1.0, 20.0) } else { 20.0 },
         day_time: if day_time.is_finite() { day_time.rem_euclid(24000.0) } else { 6000.0 },
         creative,
+        drops: drops.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -5514,13 +5567,23 @@ mod tests {
             x: 2, y: 69, z: -4,
             slots: vec![LocalSaveStack { slot: 3, item: "minecraft:bread".to_string(), state: 0, count: 5 }],
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true);
+        let drops = vec![LocalDropSave {
+            item: "minecraft:stone".to_string(),
+            state: 3,
+            count: 5,
+            pos: [3.5, 64.0, 4.5],
+            velocity: [0.0, 1.5, 0.0],
+            age: 12.5,
+            pickup_delay: 0.25,
+        }];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
         assert_eq!(parsed.player, [1.5, 70.0, -2.5, 45.0, -10.0]);
         assert_eq!(parsed.inventory, inventory);
         assert_eq!(parsed.chests, chests);
+        assert_eq!(parsed.drops, drops);
         assert_eq!(parsed.food, 13);
         assert!((parsed.health - 7.5).abs() < 1e-4);
         assert!((parsed.day_time - 7000.0).abs() < 1e-4);
@@ -5532,7 +5595,43 @@ mod tests {
         assert_eq!(parsed_legacy.health, 20.0);
         assert_eq!(parsed_legacy.day_time, 6000.0);
         assert!(!parsed_legacy.creative);
+        assert!(parsed_legacy.drops.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_drops_snapshot_and_restore_keep_entity_state() {
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let id = drops.spawn("minecraft:stone", 7, 3, [1.5, 64.0, 2.5], [0.25, 0.0, -0.5]);
+        let meta = drops.meta.get_mut(&id).unwrap();
+        meta.age = 42.0;
+        meta.pickup_delay = 0.0;
+        drops.spawn("minecraft:not_an_item", 0, 1, [0.0; 3], [0.0; 3]);
+        let saved = local_drops_snapshot(&drops);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].item, "minecraft:stone");
+        assert_eq!((saved[0].state, saved[0].count), (7, 3));
+        assert_eq!(saved[0].pos, [1.5, 64.0, 2.5]);
+        assert_eq!(saved[0].velocity, [0.25, 0.0, -0.5]);
+        let restored = local_drops_from_save(&saved);
+        assert_eq!(restored.entities.len(), 1);
+        let e = restored.entities.values().next().unwrap();
+        assert_eq!(e.item, Some((xycl_game::builtin::item_id("minecraft:stone").unwrap(), 3)));
+        assert_eq!(e.pos, [1.5, 64.0, 2.5]);
+        let meta = restored.meta.values().next().unwrap();
+        assert_eq!(meta.state, 7);
+        assert_eq!(meta.age, 42.0);
+        assert_eq!(meta.pickup_delay, 0.0);
+        // Out-of-range saved values are clamped instead of producing unusable entities.
+        let clamped = local_drops_from_save(&[
+            LocalDropSave { item: "minecraft:dirt".to_string(), state: -5, count: 0, pos: [0.0; 3], velocity: [0.0; 3], age: f64::NAN, pickup_delay: 99.0 },
+            LocalDropSave { item: "minecraft:not_an_item".to_string(), state: 0, count: 1, pos: [0.0; 3], velocity: [0.0; 3], age: 0.0, pickup_delay: 0.0 },
+        ]);
+        assert_eq!(clamped.entities.len(), 1);
+        let meta = clamped.meta.values().next().unwrap();
+        assert_eq!(meta.state, 0);
+        assert_eq!(meta.age, 0.0);
+        assert_eq!(meta.pickup_delay, 5.0);
     }
 
     #[test]
