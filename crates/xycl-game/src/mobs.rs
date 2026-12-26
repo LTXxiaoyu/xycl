@@ -108,6 +108,24 @@ impl LocalMobs {
         mobs
     }
 
+    /// Spawn a single mob at an exact position (used by the single-player `/summon` command).
+    /// The id is chosen above every existing id so it never overwrites a wandering or night mob.
+    /// The steering origin moves to the summon position so the new mob can wander around it.
+    pub fn spawn_at(&mut self, kind: i32, pos: [f64; 3]) -> i32 {
+        let id = self.entities.keys().copied().max().unwrap_or(9_999).max(9_999) + 1;
+        let yaw = (xorshift(&mut self.rng) % 360) as f32;
+        self.origin = pos;
+        self.entities.insert(id, Entity {
+            id, uuid: [id as u8; 16], kind, pos, goal_pos: pos, velocity: [0.0; 3],
+            yaw, goal_yaw: yaw, pitch: 0.0, goal_pitch: 0.0, head_yaw: yaw, goal_head_yaw: yaw,
+            on_ground: true, hurt_ticks: 0, death_ticks: 0, shared_flags: 0, swing_ticks: 0,
+            swing_offhand: false, item: None, equipment: [None; 6],
+        });
+        self.timers.insert(id, 1.0);
+        self.attack_timers.remove(&id);
+        id
+    }
+
     /// Advance steering and movement by `dt` seconds. Mobs turn around when the next step
     /// would enter water, climb/drop more than half a block, leave the 40-block area or hit blocks.
     pub fn tick(&mut self, dt: f64, world: &World) {
@@ -252,5 +270,30 @@ mod tests {
                 assert!(!is_hostile_kind(id as i32), "{name} should not be hostile");
             }
         }
+    }
+
+    #[test]
+    fn spawn_at_adds_a_mob_at_the_exact_position_with_a_unique_id() {
+        let ids = crate::local::TerrainIds {
+            stone: 1, dirt: 10, grass: 9, sand: 121, log: 140, leaves: 270, water: 89, snow: 8, gravel: 10,
+        };
+        let local = LocalWorld::new(ids, 2);
+        let spawn = local.spawn_point();
+        let pig = crate::builtin::entity_type_id("minecraft:pig").unwrap() as i32;
+        let zombie = crate::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
+        let mut mobs = LocalMobs::spawn(spawn, &[pig], 3, 99);
+        let before: Vec<i32> = mobs.entities.keys().copied().collect();
+        let pos = [spawn[0] + 2.5, spawn[1], spawn[2] - 3.5];
+        let a = mobs.spawn_at(zombie, pos);
+        let b = mobs.spawn_at(zombie, [pos[0] + 1.0, pos[1], pos[2]]);
+        assert_ne!(a, b);
+        assert!(!before.contains(&a) && !before.contains(&b));
+        assert_eq!(mobs.entities[&a].kind, zombie);
+        assert_eq!(mobs.entities[&a].pos, pos);
+        assert_eq!(mobs.entities[&a].goal_pos, pos);
+        assert_eq!(mobs.entities[&b].pos, [pos[0] + 1.0, pos[1], pos[2]]);
+        assert_eq!(mobs.origin, [pos[0] + 1.0, pos[1], pos[2]]);
+        mobs.tick(0.05, &local.world);
+        assert!(mobs.entities.contains_key(&a) && mobs.entities.contains_key(&b));
     }
 }

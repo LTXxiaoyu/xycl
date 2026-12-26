@@ -1590,6 +1590,26 @@ fn parse_local_coord(token: &str, current: f64) -> Option<f64> {
     token.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// 解析单机 `/summon <生物> [x y z]`，只接受本地模拟支持的生物（`mobs::MOB_IDS` 与 `HOSTILE_IDS`）。
+/// 省略坐标时使用 `origin`（玩家脚下）；坐标支持 `~` 偏移并限制在世界边界与建筑高度内。
+fn parse_local_summon(text: &str, origin: [f64; 3]) -> Result<(i32, [f64; 3]), String> {
+    let mut parts = text.split_whitespace();
+    let Some(raw) = parts.next() else { return Err("用法: /summon <生物> [x y z]".to_string()); };
+    let name = if raw.contains(':') { raw.to_string() } else { format!("minecraft:{raw}") };
+    let allowed = xycl_game::mobs::MOB_IDS.iter().chain(xycl_game::mobs::HOSTILE_IDS.iter()).any(|k| *k == name);
+    let some_kind = if allowed { xycl_game::builtin::entity_type_id(&name) } else { None };
+    let Some(kind) = some_kind else { return Err(format!("未知生物: {raw}")); };
+    let coords: Vec<&str> = parts.collect();
+    if coords.is_empty() {
+        return Ok((kind as i32, origin));
+    }
+    if coords.len() != 3 { return Err("用法: /summon <生物> [x y z]".to_string()); }
+    let Some(x) = parse_local_coord(coords[0], origin[0]) else { return Err("坐标必须是数字或 ~偏移".to_string()); };
+    let Some(y) = parse_local_coord(coords[1], origin[1]) else { return Err("坐标必须是数字或 ~偏移".to_string()); };
+    let Some(z) = parse_local_coord(coords[2], origin[2]) else { return Err("坐标必须是数字或 ~偏移".to_string()); };
+    Ok((kind as i32, [x.clamp(-2.999e7, 2.999e7), y.clamp(-64.0, 320.0), z.clamp(-2.999e7, 2.999e7)]))
+}
+
 /// 单机命令：不发送网络包，直接修改本地玩家/背包/时间，返回要显示的聊天行。
 fn local_command(
     text: &str,
@@ -1602,7 +1622,7 @@ fn local_command(
     let mut parts = text.trim().split_whitespace();
     let Some(name) = parts.next() else { return String::new(); };
     match name {
-        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative".to_string(),
+        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z]".to_string(),
         "give" => {
             let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
             let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
@@ -3799,6 +3819,8 @@ fn run_local_loop(
         .collect();
     let mob_count = if java_save.is_some() { 0 } else { 14 };
     let mut local_mobs = xycl_game::mobs::LocalMobs::spawn(spawn, &mob_kinds, mob_count, 0x5EED_1234_ABCD_9876);
+    // Hostile mobs summoned by command survive the daylight cull that clears night spawns.
+    let mut summoned_hostiles: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let hostile_kinds: Vec<i32> = xycl_game::mobs::HOSTILE_IDS
         .iter()
         .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
@@ -3876,7 +3898,7 @@ fn run_local_loop(
                     local_mobs.entities.extend(night.entities.drain());
                 }
             } else if time_of_day < 12000 && has_hostile {
-                local_mobs.entities.retain(|_, e| !xycl_game::mobs::is_hostile_kind(e.kind));
+                local_mobs.entities.retain(|id, e| !xycl_game::mobs::is_hostile_kind(e.kind) || summoned_hostiles.contains(id));
             }
         }
         if last_recenter.elapsed() >= Duration::from_millis(500) {
@@ -3897,7 +3919,20 @@ fn run_local_loop(
             if !messages.is_empty() {
                 for message in messages {
                     if let Some(command) = message.strip_prefix('/') {
-                        let response = local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &item_state);
+                        let summon_tail = command.strip_prefix("summon").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                        let response = if let Some(rest) = summon_tail {
+                            match parse_local_summon(rest, player.position) {
+                                Ok((kind, pos)) => {
+                                    let id = local_mobs.spawn_at(kind, pos);
+                                    if xycl_game::mobs::is_hostile_kind(kind) { summoned_hostiles.insert(id); }
+                                    let name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("生物");
+                                    format!("已在 {:.2} {:.2} {:.2} 召唤 {}", pos[0], pos[1], pos[2], name.trim_start_matches("minecraft:"))
+                                }
+                                Err(message) => message,
+                            }
+                        } else {
+                            local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &item_state)
+                        };
                         for line in response.lines() {
                             if !line.is_empty() { local_chat.push(line.to_string()); }
                         }
@@ -5350,6 +5385,27 @@ mod tests {
         assert!(!flying);
         assert!(local_flight_toggle(&mut flying, &mut last, base + Duration::from_millis(1800)));
         assert!(flying);
+    }
+
+    #[test]
+    fn parse_local_summon_accepts_short_names_and_relative_coordinates() {
+        use super::parse_local_summon;
+        let origin = [5.0, 70.0, -3.0];
+        let pig = xycl_game::builtin::entity_type_id("minecraft:pig").expect("pig") as i32;
+        let zombie = xycl_game::builtin::entity_type_id("minecraft:zombie").expect("zombie") as i32;
+        let (kind, pos) = parse_local_summon("pig", origin).expect("default position");
+        assert_eq!(kind, pig);
+        assert_eq!(pos, origin);
+        let (kind, pos) = parse_local_summon("minecraft:zombie ~1 80 ~-2", origin).expect("relative position");
+        assert_eq!(kind, zombie);
+        assert_eq!(pos, [6.0, 80.0, -5.0]);
+        let (_, pos) = parse_local_summon("cow 1 -500 3", origin).expect("clamped y");
+        assert_eq!(pos, [1.0, -64.0, 3.0]);
+        assert!(parse_local_summon("", origin).is_err());
+        assert!(parse_local_summon("blaze", origin).is_err());
+        assert!(parse_local_summon("pig 1 2", origin).is_err());
+        assert!(parse_local_summon("pig 1 abc 3", origin).is_err());
+        assert!(parse_local_summon("pig 1 2 3 4", origin).is_err());
     }
 
     #[test]
