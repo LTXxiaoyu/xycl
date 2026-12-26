@@ -690,6 +690,52 @@ fn parse_result(v: &serde_json::Value) -> Option<(String, i32)> {
     Some((id, count as i32))
 }
 
+/// 26.4 常见食物的饥饿值（`FoodProperties.nutrition`，单机简化用法）。
+pub fn food_nutrition(item: &str) -> Option<i32> {
+    let nutrition = match item {
+        "minecraft:apple" => 4,
+        "minecraft:baked_potato" => 5,
+        "minecraft:beef" => 3,
+        "minecraft:beetroot" => 1,
+        "minecraft:beetroot_soup" => 6,
+        "minecraft:bread" => 5,
+        "minecraft:carrot" => 3,
+        "minecraft:chicken" => 2,
+        "minecraft:chorus_fruit" => 4,
+        "minecraft:cod" => 2,
+        "minecraft:cooked_beef" => 8,
+        "minecraft:cooked_chicken" => 6,
+        "minecraft:cooked_cod" => 5,
+        "minecraft:cooked_mutton" => 6,
+        "minecraft:cooked_porkchop" => 8,
+        "minecraft:cooked_rabbit" => 5,
+        "minecraft:cooked_salmon" => 6,
+        "minecraft:cookie" => 2,
+        "minecraft:dried_kelp" => 1,
+        "minecraft:enchanted_golden_apple" => 4,
+        "minecraft:golden_apple" => 4,
+        "minecraft:golden_carrot" => 6,
+        "minecraft:honey_bottle" => 6,
+        "minecraft:melon_slice" => 2,
+        "minecraft:mushroom_stew" => 6,
+        "minecraft:mutton" => 2,
+        "minecraft:porkchop" => 3,
+        "minecraft:potato" => 1,
+        "minecraft:pufferfish" => 1,
+        "minecraft:pumpkin_pie" => 8,
+        "minecraft:rabbit" => 3,
+        "minecraft:rabbit_stew" => 10,
+        "minecraft:rotten_flesh" => 4,
+        "minecraft:salmon" => 2,
+        "minecraft:spider_eye" => 2,
+        "minecraft:suspicious_stew" => 6,
+        "minecraft:sweet_berries" => 2,
+        "minecraft:tropical_fish" => 1,
+        _ => return None,
+    };
+    Some(nutrition)
+}
+
 fn ingredient_from_value(v: &serde_json::Value) -> Option<Ingredient> {
     match v {
         serde_json::Value::String(s) => Some(if let Some(tag) = s.strip_prefix('#') {
@@ -920,6 +966,17 @@ mod tests {
         assert_eq!(cooking_fuel_ticks("minecraft:white_banner"), 300);
         assert_eq!(cooking_fuel_ticks("minecraft:oak_boat"), 1200);
         assert_eq!(cooking_fuel_ticks("minecraft:stone"), 0);
+    }
+
+    #[test]
+    fn food_nutrition_table_matches_common_foods() {
+        assert_eq!(food_nutrition("minecraft:cooked_beef"), Some(8));
+        assert_eq!(food_nutrition("minecraft:bread"), Some(5));
+        assert_eq!(food_nutrition("minecraft:rotten_flesh"), Some(4));
+        assert_eq!(food_nutrition("minecraft:rabbit_stew"), Some(10));
+        assert_eq!(food_nutrition("minecraft:golden_apple"), Some(4));
+        assert_eq!(food_nutrition("minecraft:stone"), None);
+        assert_eq!(food_nutrition("minecraft:oak_planks"), None);
     }
 
     #[test]

@@ -3079,6 +3079,10 @@ fn run_local_loop(
         .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
         .collect();
     let mut local_health = 20.0f32;
+    let mut local_food = 20i32;
+    let mut local_food_ticks = 0.0f64;
+    let mut local_regen_ticks = 0.0f64;
+    let mut local_starve_ticks = 0.0f64;
     let mut player_dead = false;
     let mut respawn_at: Option<Instant> = None;
     let mut player = Player::new(spawn, 0.0, 0.0);
@@ -3317,8 +3321,39 @@ fn run_local_loop(
                 if player_dead && Instant::now() >= deadline {
                     player = xycl_game::Player::new(spawn, 0.0, 0.0);
                     local_health = 20.0;
+                    local_food = 20;
+                    local_food_ticks = 0.0;
+                    local_regen_ticks = 0.0;
+                    local_starve_ticks = 0.0;
                     player_dead = false;
                     respawn_at = None;
+                }
+            }
+            if !player_dead {
+                // 单机简化饥饿：每 30 秒消耗 1 点饥饿值；饥饿值 >= 18 时每 4 秒回复 1 点生命；
+                // 饥饿值为 0 时每 4 秒流失 1 点生命（最低保留 1 点，不致死）。
+                local_food_ticks += dt;
+                while local_food_ticks >= 30.0 {
+                    local_food_ticks -= 30.0;
+                    if local_food > 0 { local_food -= 1; }
+                }
+                if local_food >= 18 && local_health < 20.0 {
+                    local_regen_ticks += dt;
+                    while local_regen_ticks >= 4.0 {
+                        local_regen_ticks -= 4.0;
+                        local_health = (local_health + 1.0).min(20.0);
+                    }
+                    local_starve_ticks = 0.0;
+                } else if local_food == 0 && local_health > 1.0 {
+                    local_starve_ticks += dt;
+                    while local_starve_ticks >= 4.0 {
+                        local_starve_ticks -= 4.0;
+                        local_health = (local_health - 1.0).max(1.0);
+                    }
+                    local_regen_ticks = 0.0;
+                } else {
+                    local_regen_ticks = 0.0;
+                    local_starve_ticks = 0.0;
                 }
             }
             let entity_verts = xycl_render::entity::build_entity_mesh(
@@ -3403,6 +3438,17 @@ fn run_local_loop(
                 }
                 if is_smithing && !inventory.smithing_open() && !inventory.chest_open() {
                     inventory.open_smithing(&recipes, &item_state);
+                }
+            } else if let Some(st) = inventory.held(local_held).cloned() {
+                // 对着空气按“放”键：如果手持食物且饥饿值未满，吃一个并恢复饥饿值。
+                if let Some(restore) = craft::food_nutrition(&st.item) {
+                    if local_food < 20 && st.count > 0 {
+                        local_food = (local_food + restore).min(20);
+                        local_food_ticks = 0.0;
+                        inventory.consume_held(local_held);
+                        let eye = player.eye_position();
+                        play_local_sound(&mut sound_registry, "minecraft:entity.player.burp", eye, eye, 1.0, 1.0);
+                    }
                 }
             }
         }
@@ -3506,6 +3552,7 @@ fn run_local_loop(
             s.uses = uses;
             s.destroyed = destroyed;
             s.health = local_health;
+            s.food = local_food;
             s.dead = player_dead;
             if player_dead {
                 if s.death_message.is_empty() { s.death_message = "你被僵尸击杀了".to_string(); }
