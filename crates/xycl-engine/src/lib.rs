@@ -20,6 +20,7 @@ mod food;
 mod potion;
 mod fishing;
 mod redstone;
+mod fluid;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -5605,6 +5606,16 @@ fn stream_java_world(
 /// 单机模式：本地生成地形、玩家物理与挖掘/放置，不依赖服务器。
 #[allow(clippy::too_many_arguments)]
 /// Map a block name to the vanilla `block.<kind>` sound event family used for break/place/step sounds.
+/// Bucket pickup result for a fluid block state; only sources (level 0) can be scooped.
+fn local_bucket_fill_item(table: &xycl_render::blockstate::BlockStateTable, state: u32) -> Option<&'static str> {
+    let item = match table.block_name(state)? {
+        "minecraft:water" => "minecraft:water_bucket",
+        "minecraft:lava" => "minecraft:lava_bucket",
+        _ => return None,
+    };
+    let level = xycl_render::blockstate::parse_props(table.variant_key(state)).get("level").copied().unwrap_or("0");
+    if level == "0" { Some(item) } else { None }
+}
 /// Item dropped when a block is broken in single-player (None means drop the block item itself).
 fn local_block_drop(block: &str) -> Option<&'static str> {
     let short = block.strip_prefix("minecraft:").unwrap_or(block);
@@ -6732,6 +6743,8 @@ fn run_local_loop(
     let mut local_fishing: Option<fishing::FishingBobber> = None;
     let mut local_button_timers: Vec<((i32, i32, i32), f64)> = Vec::new();
     let mut local_fuel_ticks = 0.0f64;
+    let mut local_fluid_ticks = 0.0f64;
+    let fluid_ids = fluid::FluidIds::new(&table);
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
     let mut local_chat: Vec<String> = Vec::new();
@@ -7936,7 +7949,7 @@ fn run_local_loop(
                     } else if item == "minecraft:water_bucket" || item == "minecraft:lava_bucket" {
                         if world.block_state(tx, ty, tz) == 0 {
                             let (fluid, sound) = if item == "minecraft:water_bucket" { ("minecraft:water", "minecraft:item.bucket.empty_water") } else { ("minecraft:lava", "minecraft:item.bucket.empty_lava") };
-                            if let Some(state) = table.find_state(fluid, &[]) {
+                            if let Some(state) = table.find_state(fluid, &[("level", "0")]) {
                                 if world.set_block_state(tx, ty, tz, state) {
                                     xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                                     record_edit(&mut edits, tx, ty, tz, state);
@@ -7951,12 +7964,12 @@ fn run_local_loop(
                             }
                         }
                     } else if item == "minecraft:bucket" {
-                        let clicked = table.block_name(world.block_state(hx, hy, hz));
-                        if matches!(clicked, Some("minecraft:water") | Some("minecraft:lava")) {
-                            if world.block_state(hx, hy, hz) != 0 && world.set_block_state(hx, hy, hz, 0) {
+                        let clicked_state = world.block_state(hx, hy, hz);
+                        if let Some(filled) = local_bucket_fill_item(&table, clicked_state) {
+                            if world.set_block_state(hx, hy, hz, 0) {
                                 xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                                 record_edit(&mut edits, hx, hy, hz, 0);
-                                let (filled, sound) = if clicked == Some("minecraft:water") { ("minecraft:water_bucket", "minecraft:item.bucket.fill_water") } else { ("minecraft:lava_bucket", "minecraft:item.bucket.fill_lava") };
+                                let sound = if filled == "minecraft:water_bucket" { "minecraft:item.bucket.fill_water" } else { "minecraft:item.bucket.fill_lava" };
                                 let listener = [eye[0], eye[1], eye[2]];
                                 play_local_sound(&mut sound_registry, sound, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
                                 if !local_creative && (0..9).contains(&local_held) {
@@ -8361,6 +8374,31 @@ fn run_local_loop(
                 let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[pos]);
                 let event = if wooden { "minecraft:block.wooden_button.click_off" } else { "minecraft:block.stone_button.click_off" };
                 play_local_sound(&mut sound_registry, event, [p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5], player.eye_position(), 0.3, 0.5);
+            }
+        }
+        if let Some(fluid_ids) = &fluid_ids {
+            local_fluid_ticks += dt * 20.0;
+            while local_fluid_ticks >= 5.0 {
+                local_fluid_ticks -= 5.0;
+                let bx = player.position[0].floor() as i32;
+                let by = player.position[1].floor() as i32;
+                let bz = player.position[2].floor() as i32;
+                let min = [bx - 16, (by - 16).max(-64), bz - 16];
+                let max = [bx + 16, (by + 16).min(319), bz + 16];
+                let changes = fluid::tick(&mut world, &table, &solid_states, fluid_ids, min, max, 12);
+                if !changes.is_empty() {
+                    merge_local_edits(&mut edits, &changes);
+                    let mut chunks: Vec<(i32, i32)> = Vec::new();
+                    for &(x, _, z, _) in &changes {
+                        let chunk = (x.div_euclid(16), z.div_euclid(16));
+                        if !chunks.contains(&chunk) {
+                            chunks.push(chunk);
+                        }
+                    }
+                    for (cx, cz) in chunks {
+                        xycl_game::light::relight_region(&mut world, cx, cz, 1, &|state| local_light_props(state, &table, &solid_states));
+                    }
+                }
             }
         }
         let use_charge = match local_charging {
@@ -13255,5 +13293,20 @@ mod tests {
         assert_eq!(open_chest_pos, None);
         assert!(chests.is_empty());
         assert_eq!(drops.entities.len(), 4);
+    }
+
+    #[test]
+    fn bucket_pickup_only_accepts_source_fluid_blocks() {
+        let table = xycl_render::blockstate::BlockStateTable::load();
+        let water = table.find_state("minecraft:water", &[("level", "0")]).unwrap();
+        let flowing = table.find_state("minecraft:water", &[("level", "3")]).unwrap();
+        let lava = table.find_state("minecraft:lava", &[("level", "0")]).unwrap();
+        let flowing_lava = table.find_state("minecraft:lava", &[("level", "8")]).unwrap();
+        assert_eq!(local_bucket_fill_item(&table, water), Some("minecraft:water_bucket"));
+        assert_eq!(local_bucket_fill_item(&table, lava), Some("minecraft:lava_bucket"));
+        assert_eq!(local_bucket_fill_item(&table, flowing), None);
+        assert_eq!(local_bucket_fill_item(&table, flowing_lava), None);
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        assert_eq!(local_bucket_fill_item(&table, stone), None);
     }
 }
