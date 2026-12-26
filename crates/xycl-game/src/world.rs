@@ -206,6 +206,8 @@ pub struct World {
     pub container_signals: HashMap<[i32; 3], i32>,
     /// Output strength of powered comparators, keyed by comparator position.
     pub comparator_outputs: HashMap<[i32; 3], i32>,
+    /// Comparator strength of jukeboxes currently playing a record, keyed by position.
+    pub jukebox_signals: HashMap<[i32; 3], i32>,
 }
 
 impl Default for World {
@@ -225,6 +227,7 @@ impl Default for World {
             composter_ready: Vec::new(),
             container_signals: HashMap::new(),
             comparator_outputs: HashMap::new(),
+            jukebox_signals: HashMap::new(),
         }
     }
 }

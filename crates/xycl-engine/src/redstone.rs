@@ -7,8 +7,9 @@
 //! of 2..=8 game ticks, locked while a side diode points at them) and comparators
 //! (compare/subtract modes selected by clicking, two-tick delay). Repeater output
 //! is a boolean 15 signal; comparators read analog container strength from
-//! `World::container_signals` (filled by the engine) or a composter's level and
-//! emit `World::comparator_outputs`. Held item frames and comparator block-entity
+//! `World::container_signals` (filled by the engine), a composter's level, a
+//! cauldron's level or a playing jukebox's record strength from
+//! `World::jukebox_signals`, and emit `World::comparator_outputs`. Held item frames and comparator block-entity
 //! output are not modelled, and diodes do not power the block they are placed on.
 //! Redstone torches are not inverted or burned out,
 //! wires only connect horizontally except along a diode's axis; pistons extend
@@ -280,6 +281,9 @@ fn emitted_now(world: &World, table: &BlockStateTable, src: [i32; 3], toward: [i
         } else {
             0
         }
+    } else if name == "minecraft:jukebox" {
+        // 26.4 JukeboxBlock.ownSignal: a playing jukebox is a 15 signal source on every side.
+        if world.jukebox_signals.contains_key(&src) { 15 } else { 0 }
     } else {
         source_power(table, state)
     }
@@ -299,6 +303,12 @@ fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u3
         }
         if let Some(&signal) = world.container_signals.get(&src) {
             return signal.clamp(0, 15);
+        }
+        if let Some(&signal) = world.jukebox_signals.get(&src) {
+            return signal.clamp(0, 15);
+        }
+        if table.block_name(src_state) == Some("minecraft:jukebox") {
+            return 0;
         }
     }
     emitted_now(world, table, src, [-f[0], -f[1], -f[2]])

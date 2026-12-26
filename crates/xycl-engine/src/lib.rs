@@ -31,6 +31,7 @@ mod fire;
 mod composter;
 mod campfire;
 mod cauldron;
+mod jukebox;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -300,6 +301,9 @@ struct LocalSave {
     /// 单机末影箱（27 槽，玩家专属，不随方块位置变化）；旧存档缺省为空。
     #[serde(default)]
     ender_chest: Vec<LocalSaveStack>,
+    /// 单机唱片机（唱片、播放进度与播放列表游标）。
+    #[serde(default)]
+    jukeboxes: Vec<LocalJukeboxSave>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -485,6 +489,45 @@ impl LocalCampfire {
         if slots.is_empty() { return None; }
         Some(LocalCampfireSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, slots, progress: self.progress.to_vec(), total: self.total.to_vec() })
     }
+}
+
+/// 单机唱片机存档（位置、唱片、播放进度与播放列表游标）。
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+struct LocalJukeboxSave {
+    x: i64,
+    y: i64,
+    z: i64,
+    #[serde(default)]
+    stack: Option<LocalSaveStack>,
+    #[serde(default)]
+    song: Option<String>,
+    #[serde(default)]
+    ticks: i64,
+    #[serde(default)]
+    playlist_pos: i32,
+}
+
+fn local_jukebox_from_save(save: &LocalJukeboxSave) -> jukebox::Jukebox {
+    let stack = save.stack.as_ref().map(|st| LocalStack {
+        item: st.item.clone(),
+        state: st.state as u32,
+        count: st.count as i32,
+        damage: st.damage as i32,
+        components: st.components.clone(),
+    });
+    jukebox::Jukebox::from_parts(stack, save.song.clone(), save.ticks, save.playlist_pos)
+}
+
+fn local_jukebox_to_save(pos: [i32; 3], jukebox: &jukebox::Jukebox) -> LocalJukeboxSave {
+    let stack = jukebox.stack.as_ref().map(|st| LocalSaveStack {
+        slot: 0,
+        item: st.item.clone(),
+        state: st.state as i64,
+        count: st.count as i64,
+        damage: st.damage as i64,
+        components: st.components.clone(),
+    });
+    LocalJukeboxSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, stack, song: jukebox.song.clone(), ticks: jukebox.ticks, playlist_pos: jukebox.playlist_pos }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -7120,6 +7163,11 @@ fn run_local_loop(
     for camp in &save.campfires {
         local_campfires.insert([camp.x as i32, camp.y as i32, camp.z as i32], LocalCampfire::from_save(camp));
     }
+    let mut local_jukeboxes: std::collections::HashMap<[i32; 3], jukebox::Jukebox> = std::collections::HashMap::new();
+    for jukebox_save in &save.jukeboxes {
+        local_jukeboxes.insert([jukebox_save.x as i32, jukebox_save.y as i32, jukebox_save.z as i32], local_jukebox_from_save(jukebox_save));
+    }
+    let mut local_jukebox_scan: usize = 0;
     let mut open_chest_pos: Option<[i32; 3]> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let ores = OreIds {
@@ -8400,6 +8448,7 @@ fn run_local_loop(
         let is_composter = hit_name == Some("minecraft:composter");
         let is_cauldron = hit_name.map(cauldron::is_cauldron).unwrap_or(false);
         let is_campfire = hit_name.map(campfire::is_campfire).unwrap_or(false);
+        let is_jukebox = hit_name == Some("minecraft:jukebox");
         let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
@@ -8481,6 +8530,51 @@ fn run_local_loop(
                                 }
                                 used_on_block = true;
                             }
+                        }
+                    }
+                }
+                if !used_on_block && is_jukebox {
+                    let pos = [hx, hy, hz];
+                    let listener = [eye[0], eye[1], eye[2]];
+                    // 26.4 JukeboxBlock.useWithoutItem：有唱片时弹出唱片；空唱片机手持唱片则插入并开始播放。
+                    let popped = local_jukeboxes.get(&pos).and_then(|entry| entry.stack.clone());
+                    if let Some(stack) = popped {
+                        if let Some(entry) = local_jukeboxes.get_mut(&pos) {
+                            entry.stop();
+                            entry.stack = None;
+                        }
+                        // 26.4 popOutTheItem: playlist mode drops at block center y+2.2, otherwise y+1.01 with a 0.7 XZ offset.
+                        let playlist = table.block_name(world.block_state(hx, hy + 1, hz)).map(jukebox::is_playlist_container).unwrap_or(false);
+                        let drop_pos = if playlist {
+                            [hx as f64 + 0.5, hy as f64 + 2.2, hz as f64 + 0.5]
+                        } else {
+                            let ox = (local_nature_rng.next_u32() % 1000) as f64 / 1000.0 - 0.5;
+                            let oz = (local_nature_rng.next_u32() % 1000) as f64 / 1000.0 - 0.5;
+                            [hx as f64 + 0.5 + ox * 0.7, hy as f64 + 1.01, hz as f64 + 0.5 + oz * 0.7]
+                        };
+                        local_drops.spawn_with_components(&stack.item, stack.state, 1, stack.damage, stack.components.clone(), drop_pos, [0.0, 0.0, 0.0]);
+                        let seeds = local_sync_jukebox_signals(&mut world, &local_jukeboxes);
+                        if !seeds.is_empty() {
+                            let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
+                        }
+                        used_on_block = true;
+                    } else if let Some(stack) = inventory.held(local_held).cloned() {
+                        if jukebox::is_music_disc(&stack.item) {
+                            if !local_creative {
+                                inventory.consume_held(local_held);
+                            }
+                            let mut inserted = stack;
+                            inserted.count = 1;
+                            let entry = local_jukeboxes.entry(pos).or_insert_with(jukebox::Jukebox::new);
+                            if let Some(song) = entry.set_item(Some(inserted)) {
+                                play_local_sound(&mut sound_registry, &jukebox::sound_event(&song), [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 3.0, 1.0);
+                            }
+                            let seeds = local_sync_jukebox_signals(&mut world, &local_jukeboxes);
+                            if !seeds.is_empty() {
+                                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
+                            }
+                            uses += 1;
+                            used_on_block = true;
                         }
                     }
                 }
@@ -9139,6 +9233,13 @@ fn run_local_loop(
                                     }
                                 }
                             }
+                            if name == "minecraft:jukebox" {
+                                if let Some(entry) = local_jukeboxes.remove(&[hx, hy, hz]) {
+                                    if let Some(stack) = entry.stack {
+                                        local_drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components.clone(), [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
+                                    }
+                                }
+                            }
                             if !local_creative && crops::is_crop(name) {
                                 if local_gamerules.block_drops {
                                     let fortune = local_held_enchantment(&inventory, local_held, "minecraft:fortune");
@@ -9235,7 +9336,15 @@ fn run_local_loop(
         while local_redstone_tick_accum >= 1.0 {
             local_redstone_tick_accum -= 1.0;
             world.game_time = world.game_time.saturating_add(1);
-            let container_seeds = local_sync_container_signals(&mut world, &table, &local_chests);
+            while local_jukebox_scan < edits.len() {
+                let edit = edits[local_jukebox_scan];
+                local_jukebox_scan += 1;
+                if table.block_name(edit[3] as u32) == Some("minecraft:jukebox") {
+                    local_jukeboxes.entry([edit[0] as i32, edit[1] as i32, edit[2] as i32]).or_insert_with(jukebox::Jukebox::new);
+                }
+            }
+            let mut container_seeds = local_sync_container_signals(&mut world, &table, &local_chests);
+            container_seeds.extend(local_sync_jukebox_signals(&mut world, &local_jukeboxes));
             let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &container_seeds);
             let fired = std::mem::take(&mut world.dispenser_fired);
             for pos in fired {
@@ -9366,6 +9475,33 @@ fn run_local_loop(
                     local_drops.spawn_with_components(&item, state, count, 0, LocalComponents::default(), [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], [0.0, 0.1, 0.0]);
                 }
             }
+            let jukebox_positions: Vec<[i32; 3]> = local_jukeboxes.keys().copied().collect();
+            let mut jukebox_remove: Vec<[i32; 3]> = Vec::new();
+            for pos in jukebox_positions {
+                if world.get(pos[0] >> 4, pos[2] >> 4).is_none() {
+                    continue;
+                }
+                if table.block_name(world.block_state(pos[0], pos[1], pos[2])) != Some("minecraft:jukebox") {
+                    jukebox_remove.push(pos);
+                    continue;
+                }
+                let above = [pos[0], pos[1] + 1, pos[2]];
+                let chest = match table.block_name(world.block_state(above[0], above[1], above[2])) {
+                    Some(name) if jukebox::is_playlist_container(name) => local_chests.get_mut(&above),
+                    _ => None,
+                };
+                let outcome = match local_jukeboxes.get_mut(&pos) {
+                    Some(entry) => jukebox::tick(entry, chest),
+                    None => jukebox::Tick::Idle,
+                };
+                if let jukebox::Tick::Played(song) = outcome {
+                    let listener = [eye[0], eye[1], eye[2]];
+                    play_local_sound(&mut sound_registry, &jukebox::sound_event(&song), [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], listener, 3.0, 1.0);
+                }
+            }
+            for pos in jukebox_remove {
+                local_jukeboxes.remove(&pos);
+            }
         }
         if let Some(fluid_ids) = &fluid_ids {
             local_fluid_ticks += dt * 20.0;
@@ -9470,7 +9606,9 @@ fn run_local_loop(
                         let drop_save = local_drops_snapshot(&local_drops);
                         let mut campfire_save: Vec<LocalCampfireSave> = local_campfires.iter().filter_map(|(pos, c)| c.to_save(*pos)).collect();
                         campfire_save.sort_by_key(|c| (c.x, c.y, c.z));
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save);
+                        let mut jukebox_save: Vec<LocalJukeboxSave> = local_jukeboxes.iter().map(|(pos, jb)| local_jukebox_to_save(*pos, jb)).filter(|j| j.stack.is_some() || j.song.is_some()).collect();
+                        jukebox_save.sort_by_key(|j| (j.x, j.y, j.z));
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save);
                 last_autosave = Instant::now();
             }
         }
@@ -9590,10 +9728,12 @@ fn run_local_loop(
         let drop_save = local_drops_snapshot(&local_drops);
         let mut campfire_save: Vec<LocalCampfireSave> = local_campfires.iter().filter_map(|(pos, c)| c.to_save(*pos)).collect();
         campfire_save.sort_by_key(|c| (c.x, c.y, c.z));
+        let mut jukebox_save: Vec<LocalJukeboxSave> = local_jukeboxes.iter().map(|(pos, jb)| local_jukebox_to_save(*pos, jb)).filter(|j| j.stack.is_some() || j.song.is_some()).collect();
+        jukebox_save.sort_by_key(|j| (j.x, j.y, j.z));
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save);
     }
     Ok(())
 }
@@ -10129,6 +10269,35 @@ fn local_dispense(
 
 /// 单机可被漏斗存取的容器容量：箱子/木桶 27 格、发射器/投掷器 9 格、漏斗 5 格。
 /// 熔炉等站台不参与漏斗（单机熔炉目前不保存内容）。
+/// 广播唱片机对比较器的模拟信号：正在播放唱片时输出该唱片的比较器强度。
+fn local_sync_jukebox_signals(world: &mut xycl_game::world::World, jukeboxes: &std::collections::HashMap<[i32; 3], jukebox::Jukebox>) -> Vec<(i32, i32, i32)> {
+    let mut next: std::collections::HashMap<[i32; 3], i32> = std::collections::HashMap::new();
+    for (pos, entry) in jukeboxes {
+        if entry.song.is_none() {
+            continue;
+        }
+        let level = entry.comparator_output();
+        if level > 0 {
+            next.insert(*pos, level);
+        }
+    }
+    let mut changed: Vec<(i32, i32, i32)> = Vec::new();
+    for (pos, level) in &next {
+        if world.jukebox_signals.get(pos) != Some(level) {
+            changed.push((pos[0], pos[1], pos[2]));
+        }
+    }
+    for pos in world.jukebox_signals.keys() {
+        if !next.contains_key(pos) {
+            changed.push((pos[0], pos[1], pos[2]));
+        }
+    }
+    world.jukebox_signals = next;
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
 fn local_container_size(table: &xycl_render::blockstate::BlockStateTable, state: u32) -> Option<usize> {
     match table.block_name(state) {
         Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel") => Some(27),
@@ -10805,7 +10974,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -10831,6 +11000,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         maps: maps.to_vec(),
         campfires: campfires.to_vec(),
         ender_chest: ender_chest.to_vec(),
+        jukeboxes: jukeboxes.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -11892,7 +12062,8 @@ mod tests {
         let saved_maps = vec![maps::LocalMap::fresh(3, 10, -20, 1)];
         let campfire_saves = vec![LocalCampfireSave { x: 1, y: 2, z: 3, slots: vec![LocalSaveStack { slot: 0, item: "minecraft:potato".to_string(), state: 0, count: 1, ..Default::default() }], progress: vec![123, 0, 0, 0], total: vec![600, 0, 0, 0] }];
         let ender_saves = vec![LocalSaveStack { slot: 2, item: "minecraft:diamond".to_string(), state: 0, count: 5, ..Default::default() }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves);
+        let jukebox_saves = vec![LocalJukeboxSave { x: 4, y: 70, z: 5, stack: Some(LocalSaveStack { slot: 0, item: "minecraft:music_disc_13".to_string(), state: 0, count: 1, ..Default::default() }), song: Some("13".to_string()), ticks: 77, playlist_pos: 2 }];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -11900,8 +12071,10 @@ mod tests {
         assert_eq!(parsed.effects, effects);
         assert_eq!(parsed.absorption, 6.0);
         assert_eq!(parsed.ender_chest, ender_saves);
+        assert_eq!(parsed.jukeboxes, jukebox_saves);
         let legacy_save: LocalSave = serde_json::from_str("{}").unwrap();
         assert!(legacy_save.ender_chest.is_empty());
+        assert!(legacy_save.jukeboxes.is_empty());
         assert_eq!(legacy_save.enchant_seed, 0);
         assert!(legacy_save.effects.is_empty());
         assert_eq!(legacy_save.absorption, 0.0);
@@ -16238,5 +16411,122 @@ mod tests {
         let _ = drops.spawn("minecraft:emerald", 0, 2, [12.5, 71.0, 10.5], [0.0, 0.0, 0.0]);
         assert!(!local_hopper_tick(&mut world, &table, &solids, [12, 69, 10], &mut chests, &mut drops, None, &mut rng, &mut edits));
         assert_eq!(drops.entities.len(), 1);
+    }
+
+    #[test]
+    fn local_jukeboxes_feed_comparators_and_emit_strong_power_while_playing() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let jukebox_state = table.find_state("minecraft:jukebox", &[]).unwrap();
+        let comparator = table.find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]).unwrap();
+        let wire = table.find_state("minecraft:redstone_wire", &[]).unwrap();
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        // Playing jukebox at (1,70,4) -> comparator (2,70,4) facing west -> wire -> lamp.
+        world.set_block_state(1, 70, 4, jukebox_state);
+        world.set_block_state(2, 70, 4, comparator);
+        world.set_block_state(3, 70, 4, wire);
+        world.set_block_state(4, 70, 4, lamp);
+        // A second jukebox with a lamp directly on its side: playing emits strong power 15.
+        world.set_block_state(1, 74, 4, jukebox_state);
+        world.set_block_state(1, 74, 5, lamp);
+        let disc = |item: &str| LocalStack { item: item.into(), count: 1, ..Default::default() };
+        let mut jukeboxes: std::collections::HashMap<[i32; 3], jukebox::Jukebox> = std::collections::HashMap::new();
+        let mut entry = jukebox::Jukebox::new();
+        assert_eq!(entry.set_item(Some(disc("minecraft:music_disc_13"))), Some("13".to_string()));
+        assert_eq!(entry.comparator_output(), 1);
+        jukeboxes.insert([1, 70, 4], entry);
+        let mut entry = jukebox::Jukebox::new();
+        assert_eq!(entry.set_item(Some(disc("minecraft:music_disc_5"))), Some("5".to_string()));
+        jukeboxes.insert([1, 74, 4], entry);
+        let seeds = local_sync_jukebox_signals(&mut world, &jukeboxes);
+        assert_eq!(seeds, vec![(1, 70, 4), (1, 74, 4)]);
+        assert_eq!(world.jukebox_signals.get(&[1, 70, 4]), Some(&1));
+        assert_eq!(world.jukebox_signals.get(&[1, 74, 4]), Some(&15));
+        let _ = redstone::update(&mut world, table, &seeds);
+        for _ in 0..2 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+        }
+        assert_eq!(prop(&world, [2, 70, 4], "powered").as_deref(), Some("true"));
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&1));
+        assert_eq!(prop(&world, [3, 70, 4], "power").as_deref(), Some("1"));
+        assert_eq!(prop(&world, [4, 70, 4], "lit").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [1, 74, 5], "lit").as_deref(), Some("true"));
+        // Stopping playback clears both the analog and the strong signal.
+        jukeboxes.get_mut(&[1, 70, 4]).unwrap().stop();
+        jukeboxes.get_mut(&[1, 74, 4]).unwrap().stop();
+        let seeds = local_sync_jukebox_signals(&mut world, &jukeboxes);
+        assert_eq!(seeds, vec![(1, 70, 4), (1, 74, 4)]);
+        assert!(world.jukebox_signals.is_empty());
+        let _ = redstone::update(&mut world, table, &seeds);
+        for _ in 0..2 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+        }
+        assert_eq!(prop(&world, [2, 70, 4], "powered").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [3, 70, 4], "power").as_deref(), Some("0"));
+        assert_eq!(prop(&world, [4, 70, 4], "lit").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [1, 74, 5], "lit").as_deref(), Some("false"));
+    }
+
+    #[test]
+    fn local_jukebox_playlists_swap_discs_from_the_chest_above_and_save_progress() {
+        let (table, mut world, _solids) = beacon_test_world();
+        let jukebox_state = table.find_state("minecraft:jukebox", &[]).unwrap();
+        let chest_state = table.find_state("minecraft:chest", &[]).unwrap();
+        world.set_block_state(1, 70, 4, jukebox_state);
+        world.set_block_state(1, 71, 4, chest_state);
+        let disc = |item: &str| Some(LocalStack { item: item.into(), count: 1, ..Default::default() });
+        let mut chest = vec![None; 27];
+        chest[3] = disc("minecraft:music_disc_13");
+        chest[7] = disc("minecraft:music_disc_5");
+        chest[9] = disc("minecraft:stone");
+        let mut chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        chests.insert([1, 71, 4], chest);
+        let mut entry = jukebox::Jukebox::new();
+        // Empty jukebox under a playlist container pulls the first disc.
+        match jukebox::tick(&mut entry, chests.get_mut(&[1, 71, 4])) {
+            jukebox::Tick::Played(song) => assert_eq!(song, "13"),
+            _ => panic!("expected the chest's first disc to start playing"),
+        }
+        assert_eq!(entry.playlist_pos, 3);
+        assert_eq!(entry.stack.as_ref().unwrap().item, "minecraft:music_disc_13");
+        assert!(chests[&[1, 71, 4]][3].is_none());
+        let mut jukeboxes: std::collections::HashMap<[i32; 3], jukebox::Jukebox> = std::collections::HashMap::new();
+        jukeboxes.insert([1, 70, 4], entry.clone());
+        let seeds = local_sync_jukebox_signals(&mut world, &jukeboxes);
+        assert_eq!(seeds, vec![(1, 70, 4)]);
+        assert_eq!(world.jukebox_signals.get(&[1, 70, 4]), Some(&1));
+        // 178s song: 3560 ticks + 20 -> finishing in playlist mode swaps in the next disc immediately.
+        for _ in 0..3580 {
+            assert!(matches!(jukebox::tick(&mut entry, chests.get_mut(&[1, 71, 4])), jukebox::Tick::Idle));
+        }
+        match jukebox::tick(&mut entry, chests.get_mut(&[1, 71, 4])) {
+            jukebox::Tick::Played(song) => assert_eq!(song, "5"),
+            _ => panic!("expected the next playlist disc"),
+        }
+        assert_eq!(entry.playlist_pos, 7);
+        assert_eq!(chests[&[1, 71, 4]][7].as_ref().unwrap().item, "minecraft:music_disc_13");
+        assert_eq!(entry.comparator_output(), 15);
+        jukeboxes.insert([1, 70, 4], entry.clone());
+        let seeds = local_sync_jukebox_signals(&mut world, &jukeboxes);
+        assert_eq!(seeds, vec![(1, 70, 4)]);
+        assert_eq!(world.jukebox_signals.get(&[1, 70, 4]), Some(&15));
+        // Save/load keeps the disc, song, progress and playlist cursor.
+        entry.ticks = 77;
+        let saved = local_jukebox_to_save([1, 70, 4], &entry);
+        assert_eq!(saved.song.as_deref(), Some("5"));
+        assert_eq!(saved.ticks, 77);
+        assert_eq!(saved.playlist_pos, 7);
+        let loaded = local_jukebox_from_save(&saved);
+        assert_eq!(loaded.stack.as_ref().unwrap().item, "minecraft:music_disc_5");
+        assert_eq!(loaded.song.as_deref(), Some("5"));
+        assert_eq!(loaded.ticks, 77);
+        assert_eq!(loaded.playlist_pos, 7);
+        assert_eq!(loaded.comparator_output(), 15);
     }
 }
