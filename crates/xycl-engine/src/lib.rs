@@ -1,7 +1,7 @@
 //! 原生 26.4 客户端运行时：连接服务器、维护世界、上传网格并在 iOS CAMetalLayer 上渲染。
 #![recursion_limit = "256"]
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use xycl_game::{GameClient, PlayerInput};
@@ -202,6 +202,9 @@ static MOVE_INPUT: Mutex<(f32, f32, u32)> = Mutex::new((0.0, 0.0, 0));
 
 /// 交互输入：(按住挖掘, 待处理的一次使用/放置)。
 static ACTION_INPUT: Mutex<(bool, bool)> = Mutex::new((false, false));
+
+/// 丢弃输入：0 无、1 丢一个、2 丢整组。
+static DROP_REQUEST: AtomicU8 = AtomicU8::new(0);
 
 /// 单机存档：玩家位置/视角 + 相对确定性地形生成器的方块修改列表。
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -2816,6 +2819,12 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 }
             }
         }
+        let drop = DROP_REQUEST.swap(0, Ordering::SeqCst);
+        if drop != 0 && client.is_play() {
+            if let Err(e) = client.drop_item(drop == 2) {
+                log_line(&format!("drop item failed: {e}"));
+            }
+        }
         if let Ok(mut clicks) = CLICK_QUEUE.lock() {
             for (slot, button, mode) in clicks.drain(..) {
                 if client.open_container().is_none() && slot < 0 { continue; }
@@ -4306,6 +4315,14 @@ fn run_local_loop(
                 status_with(|s| { s.held_slot = local_held; });
             }
         }
+        let drop = DROP_REQUEST.swap(0, Ordering::SeqCst);
+        if drop != 0 && !player_dead {
+            if let Some((item, count)) = local_drop_held(&mut inventory, &mut local_drops, local_held, yaw as f64, pitch as f64, player.position, drop == 2) {
+                local_chat.push(format!("已丢弃 {} x{}", item.trim_start_matches("minecraft:"), count));
+                while local_chat.len() > 50 { local_chat.remove(0); }
+                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+            }
+        }
         if let Ok(mut q) = CLICK_QUEUE.lock() {
             let clicks: Vec<(i32, i32, i32)> = q.drain(..).collect();
             for (slot, _button, mode) in clicks {
@@ -5054,6 +5071,44 @@ fn local_drop_inventory(inventory: &mut LocalInventory, drops: &mut xycl_game::d
     }
 }
 
+/// 单机快捷栏丢弃：all=false 丢一个，all=true 丢掉整组。返回丢出的物品与数量。
+fn local_drop_held(
+    inventory: &mut LocalInventory,
+    drops: &mut xycl_game::drops::LocalDrops,
+    hotbar: i32,
+    yaw: f64,
+    pitch: f64,
+    pos: [f64; 3],
+    all: bool,
+) -> Option<(String, i32)> {
+    if !(0..9).contains(&hotbar) {
+        return None;
+    }
+    let index = 36 + hotbar as usize;
+    let dropped = {
+        let cell = inventory.slots.get_mut(index)?;
+        let stack = cell.as_mut()?;
+        if stack.count <= 0 || stack.item.is_empty() {
+            return None;
+        }
+        let take = if all { stack.count } else { 1 };
+        stack.count -= take;
+        let empty = stack.count <= 0;
+        let dropped = LocalStack { item: stack.item.clone(), state: stack.state, count: take, damage: stack.damage };
+        if empty {
+            *cell = None;
+        }
+        dropped
+    };
+    let yaw = yaw.to_radians();
+    let pitch = pitch.to_radians();
+    let dir = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+    let origin = [pos[0], pos[1] + xycl_game::player::EYE_HEIGHT - 0.3, pos[2]];
+    let velocity = [dir[0] * 0.3, dir[1] * 0.3 + 0.1, dir[2] * 0.3];
+    drops.spawn_with_damage(&dropped.item, dropped.state, dropped.count, dropped.damage.max(0), origin, velocity);
+    Some((dropped.item, dropped.count))
+}
+
 /// 死亡时把打开中的箱子/站台内物品也散落到死亡位置（跳过得出的合成结果格），并关闭界面。
 fn local_drop_open_containers(inventory: &mut LocalInventory, drops: &mut xycl_game::drops::LocalDrops, pos: [f64; 3]) -> bool {
     let mut stacks: Vec<LocalStack> = Vec::new();
@@ -5202,6 +5257,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if let Ok(mut cache) = COMMAND_CACHE.lock() { cache.clear(); }
     COMMAND_REQUEST_ID.store(1, Ordering::SeqCst);
     CLOSE_SCREEN.store(false, Ordering::SeqCst);
+    DROP_REQUEST.store(0, Ordering::SeqCst);
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
         s.uses = 0; s.destroyed = 0; s.health = 20.0; s.food = 20; s.held_slot = 0;
@@ -5403,6 +5459,12 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         },
     })
     .to_string())
+}
+
+/// 丢弃手持物品：all 非 0 丢整组，否则只丢一个。
+#[no_mangle]
+pub extern "C" fn xycl_game_drop_item(all: i32) {
+    DROP_REQUEST.store(if all != 0 { 2 } else { 1 }, Ordering::SeqCst);
 }
 
 /// 交互输入：action 0=松开挖掘，1=按住挖掘，2=使用/放置一次。
@@ -6163,6 +6225,36 @@ mod tests {
             ("minecraft:iron_pickaxe".to_string(), 0, 1, 7),
             ("minecraft:stone".to_string(), 5, 2, 0),
         ]);
+    }
+
+    #[test]
+    fn local_drop_held_drops_one_or_all_and_keeps_damage() {
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(LocalStack { item: "minecraft:iron_pickaxe".to_string(), state: 0, count: 1, damage: 17 });
+        inv.slots[37] = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 0, count: 10, damage: 0 });
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let (item, count) = local_drop_held(&mut inv, &mut drops, 1, 0.0, 0.0, [2.5, 64.0, 3.5], false).unwrap();
+        assert_eq!((item.as_str(), count), ("minecraft:dirt", 1));
+        assert_eq!(inv.slots[37].as_ref().unwrap().count, 9);
+        assert_eq!(drops.entities.len(), 1);
+        let (id, entity) = drops.entities.iter().next().unwrap();
+        let (item_id, dropped_count) = entity.item.unwrap();
+        assert_eq!(xycl_game::builtin::item_name(item_id), Some("minecraft:dirt"));
+        assert_eq!(dropped_count, 1);
+        assert_eq!(drops.meta.get(id).unwrap().damage, 0);
+        // 丢整组清空快捷栏槽位并保留工具伤害。
+        let (item, count) = local_drop_held(&mut inv, &mut drops, 0, 0.0, 0.0, [2.5, 64.0, 3.5], true).unwrap();
+        assert_eq!((item.as_str(), count), ("minecraft:iron_pickaxe", 1));
+        assert!(inv.slots[36].is_none());
+        assert!(drops.meta.values().any(|m| m.damage == 17));
+        let (item, count) = local_drop_held(&mut inv, &mut drops, 1, 0.0, 0.0, [2.5, 64.0, 3.5], true).unwrap();
+        assert_eq!((item.as_str(), count), ("minecraft:dirt", 9));
+        assert!(inv.slots[37].is_none());
+        assert_eq!(drops.entities.len(), 3);
+        // 空槽和越界快捷栏不产生物品。
+        assert!(local_drop_held(&mut inv, &mut drops, 1, 0.0, 0.0, [2.5, 64.0, 3.5], false).is_none());
+        assert!(local_drop_held(&mut inv, &mut drops, 9, 0.0, 0.0, [2.5, 64.0, 3.5], false).is_none());
+        assert_eq!(drops.entities.len(), 3);
     }
 
     #[test]

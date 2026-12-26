@@ -8,6 +8,7 @@ extern void xycl_game_stop(void);
 extern void xycl_game_touch(float dx, float dy, int fingers);
 extern void xycl_game_move(float forward, float strafe, uint32_t flags);
 extern void xycl_game_action(uint32_t action);
+extern void xycl_game_drop_item(int32_t all);
 extern void xycl_game_chat(const char *text);
 extern void xycl_game_select_slot(int32_t slot);
 extern void xycl_game_click(int32_t slot, int32_t button, int32_t mode);
@@ -601,6 +602,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, assign) BOOL sprinting;
 @property (nonatomic, strong) UIView *sneakButton;
 @property (nonatomic, strong) UIView *sprintButton;
+@property (nonatomic, strong) UIView *dropButton;
+@property (nonatomic, assign) NSTimeInterval lastDropTap;
 @property (nonatomic, copy) NSString *gameDirectory;
 @property (nonatomic, strong) UIImage *iconAtlas;
 @property (nonatomic, copy) NSDictionary *iconIndex;
@@ -1048,6 +1051,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     [self addSubview:self.sneakButton];
     self.sprintButton = [self makeRoundButton:@"跑" size:kActionSize];
     [self addSubview:self.sprintButton];
+    self.dropButton = [self makeRoundButton:@"丢" size:kActionSize];
+    [self addSubview:self.dropButton];
     [self buildChatBar];
     [self buildRecipeSearchField];
 }
@@ -1162,6 +1167,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     [self bringSubviewToFront:self.jumpButton];
     [self bringSubviewToFront:self.mineButton];
     [self bringSubviewToFront:self.useButton];
+    self.dropButton.center = CGPointMake(self.useButton.center.x - kActionSize - 10.0, self.useButton.center.y);
+    [self bringSubviewToFront:self.dropButton];
     self.chatButton.center = CGPointMake(size.width - margin - kActionSize / 2.0, safe.top + 24.0 + kActionSize / 2.0);
     [self bringSubviewToFront:self.chatButton];
     self.bagButton.center = CGPointMake(self.chatButton.center.x - kActionSize - 8.0, self.chatButton.center.y);
@@ -1267,6 +1274,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.sprinting = NO;
     self.sneakButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
     self.sprintButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    self.lastDropTap = 0.0;
     self.mineTouch = nil;
     [self pushMove];
     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
@@ -2407,6 +2415,11 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         } else if (!self.mineTouch && [self inButton:self.mineButton point:p]) {
             self.mineTouch = touch;
             xycl_game_action(1);
+        } else if ([self inButton:self.dropButton point:p]) {
+            NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+            BOOL dropAll = self.lastDropTap > 0.0 && now - self.lastDropTap <= 0.35;
+            self.lastDropTap = dropAll ? 0.0 : now;
+            xycl_game_drop_item(dropAll ? 1 : 0);
         } else if ([self inButton:self.useButton point:p]) {
             xycl_game_action(2);
         } else if ([self inButton:self.chatButton point:p]) {

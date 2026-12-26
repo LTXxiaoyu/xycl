@@ -221,6 +221,16 @@ pub fn encode_player_abilities(flying: bool) -> Vec<u8> {
     w.into_vec()
 }
 
+/// ServerboundPlayerActionPacket: action VarInt, packed BlockPos, face byte, sequence VarInt.
+pub fn encode_player_action(action: u8, pos: [i32; 3], face: u8, seq: i32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.varint(action as i32);
+    w.i64(block_pos_long(pos));
+    w.u8(face);
+    w.varint(seq);
+    w.into_vec()
+}
+
 /// ServerboundSetCreativeModeSlotPacket: short slot, optional ItemStack
 /// (count 0 for empty; otherwise count, item id, empty positive/negative patches).
 pub fn encode_set_creative_mode_slot(slot: i16, item_id: i32, count: i32) -> Result<Vec<u8>> {
@@ -564,6 +574,21 @@ mod tests {
         assert_eq!(encode_spectator_action(Some(4)).unwrap(), vec![5]);
         assert_eq!(encode_teleport_to_entity([7u8; 16]), vec![7u8; 16]);
         assert_eq!(encode_move_vehicle(1.0, 2.0, 3.0, 90.0, -45.0, true)[..8], 1.0f64.to_be_bytes());
+    }
+
+    #[test]
+    fn player_action_encoder_uses_26_4_action_ids() {
+        use crate::io::Reader;
+        for (action, expected) in [(4u8, 4i32), (5u8, 5i32)] {
+            let bytes = encode_player_action(action, [1, 2, 3], 0, 0);
+            assert_eq!(bytes.len(), 11);
+            let mut r = Reader::new(&bytes);
+            assert_eq!(r.read_varint().unwrap(), expected);
+            assert_eq!(r.read_i64().unwrap(), super::block_pos_long([1, 2, 3]));
+            assert_eq!(r.read_u8().unwrap(), 0);
+            assert_eq!(r.read_varint().unwrap(), 0);
+            assert_eq!(r.remaining(), 0);
+        }
     }
 
     #[test]

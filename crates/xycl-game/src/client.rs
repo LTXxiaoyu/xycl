@@ -279,6 +279,8 @@ pub const TICK_INTERVAL: Duration = Duration::from_millis(50);
 const ACTION_START_DESTROY_BLOCK: u8 = 0;
 const ACTION_ABORT_DESTROY_BLOCK: u8 = 2;
 const ACTION_STOP_DESTROY_BLOCK: u8 = 3;
+const ACTION_DROP_ALL_ITEMS: u8 = 4;
+const ACTION_DROP_ITEM: u8 = 5;
 
 /// Result of a voxel ray cast from the player's eye.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2168,6 +2170,24 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     /// the crosshair; releasing aborts the break.
     pub fn set_mining(&mut self, on: bool) { self.mining_held = on; }
 
+    /// Throw one item (all=false) or the whole selected stack (all=true).
+    /// The server drops the item without echoing anything back: `ServerPlayer.drop`
+    /// updates its remote-slot cache before the next broadcast, so the removal is
+    /// predicted locally the same way the vanilla client predicts it.
+    pub fn drop_item(&mut self, all: bool) -> Result<()> {
+        let action = if all { ACTION_DROP_ALL_ITEMS } else { ACTION_DROP_ITEM };
+        self.send_player_action(action, [0, 0, 0], 0, 0)?;
+        let slot = self.held_slot;
+        let remove = if let Some(stack) = self.inventory.get_mut(&slot) {
+            stack.count = if all { 0 } else { stack.count - 1 };
+            stack.count <= 0
+        } else {
+            false
+        };
+        if remove { self.inventory.remove(&slot); }
+        Ok(())
+    }
+
     /// Cast a ray from the eye along the look direction and return the first
     /// solid block within `reach` blocks.
     pub fn raycast(&self, reach: f64) -> Option<RayHit> {
@@ -2290,12 +2310,8 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     }
 
     fn send_player_action(&mut self, action: u8, pos: [i32; 3], face: u8, seq: i32) -> Result<()> {
-        let mut w = Writer::new();
-        w.varint(action as i32);
-        w.i64(block_pos_long(pos));
-        w.u8(face);
-        w.varint(seq);
-        self.conn.send_packet(SB_PLAY_PLAYER_ACTION, &w.into_vec())
+        let bytes = crate::serverbound::encode_player_action(action, pos, face, seq);
+        self.conn.send_packet(SB_PLAY_PLAYER_ACTION, &bytes)
     }
 
     fn tick_action(&mut self) -> Result<()> {
