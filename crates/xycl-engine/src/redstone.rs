@@ -46,6 +46,8 @@ pub enum Click {
     Repeater { delay: u8 },
     /// A comparator was toggled; `subtract` is true when it now subtracts.
     Comparator { subtract: bool },
+    /// A daylight detector was toggled; `inverted` is its new inverted state.
+    Daylight { inverted: bool },
 }
 
 fn prop_true(table: &BlockStateTable, state: u32, key: &str) -> bool {
@@ -261,6 +263,14 @@ pub fn click(world: &mut World, table: &BlockStateTable, pos: [i32; 3]) -> Optio
         }
         return None;
     }
+    if name == "minecraft:daylight_detector" {
+        let inverted = !prop_true(table, state, "inverted");
+        let next = table.state_with(state, &[("inverted", if inverted { "true" } else { "false" })])?;
+        if world.set_block_state(pos[0], pos[1], pos[2], next) {
+            return Some(Click::Daylight { inverted });
+        }
+        return None;
+    }
     None
 }
 
@@ -363,6 +373,9 @@ fn emitted_now(world: &World, table: &BlockStateTable, src: [i32; 3], toward: [i
     } else if name == "minecraft:lectern" {
         // 26.4 LecternBlock.ownSignal: the two-tick page-change pulse is a 15 source on every side.
         if world.lectern_powered.contains(&src) { 15 } else { 0 }
+    } else if name == "minecraft:daylight_detector" {
+        // 26.4 DaylightDetectorBlock.ownSignal: POWER on every side, stored out of band.
+        world.daylight_power.get(&src).copied().unwrap_or(0) as i32
     } else {
         source_power(table, state)
     }

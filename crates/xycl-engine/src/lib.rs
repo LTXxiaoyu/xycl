@@ -35,6 +35,7 @@ mod jukebox;
 mod lectern;
 mod note;
 mod plates;
+mod daylight;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -748,6 +749,39 @@ fn local_weather_step(weather: &mut LocalWeatherSave, ticks: f64) {
     }
     weather.rain = weather.rain.clamp(0.0, 1.0);
     weather.thunder = weather.thunder.clamp(0.0, 1.0);
+}
+
+/// 单机阳光探测器当前应输出的信号强度；该位置不是阳光探测器时返回 None。
+fn local_daylight_value(
+    world: &xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    pos: [i32; 3],
+    day_time: f64,
+    weather: &LocalWeatherSave,
+) -> Option<u8> {
+    let state = world.block_state(pos[0], pos[1], pos[2]);
+    if table.block_name(state) != Some("minecraft:daylight_detector") { return None; }
+    let inverted = xycl_render::blockstate::parse_props(table.variant_key(state)).get("inverted").copied() == Some("true");
+    let sky = world.light_at(pos[0], pos[1], pos[2]).0;
+    Some(daylight::power(day_time, sky, weather.rain, weather.thunder, inverted))
+}
+
+/// 按当前时间/光照/天气重算单个阳光探测器的旁路信号强度，返回信号是否改变。
+fn local_refresh_daylight(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    pos: [i32; 3],
+    day_time: f64,
+    weather: &LocalWeatherSave,
+) -> bool {
+    let Some(power) = local_daylight_value(world, table, pos, day_time, weather) else { return false; };
+    let old = world.daylight_power.get(&pos).copied().unwrap_or(0);
+    if power == 0 {
+        world.daylight_power.remove(&pos);
+    } else {
+        world.daylight_power.insert(pos, power);
+    }
+    old != power
 }
 
 fn local_save_path(game_dir: &str) -> std::path::PathBuf {
@@ -4118,6 +4152,8 @@ fn local_setblock(
     }
     composter::schedule_if_level_seven(world, table, pos);
     record_edit(edits, pos[0], pos[1], pos[2], state);
+    // 阳光探测器的信号强度来自旁路状态，/setblock 放置的探测器从 0 开始。
+    world.daylight_power.remove(&pos);
     if changed {
         xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|s| local_light_props(s, table, solids));
     }
@@ -4171,6 +4207,9 @@ fn local_fill(
         }
     }
     merge_local_edits(edits, &changes);
+    for &(x, y, z, _) in &changes {
+        world.daylight_power.remove(&[x, y, z]);
+    }
     for (cx, cz) in chunks {
         xycl_game::light::relight_region(world, cx, cz, 1, &|s| local_light_props(s, table, solids));
     }
@@ -7495,6 +7534,8 @@ fn run_local_loop(
     let mut local_plates: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32).map(plates::is_plate).unwrap_or(false)).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let mut local_plate_next: std::collections::HashMap<[i32; 3], u64> = std::collections::HashMap::new();
     let mut local_plate_scan: usize = 0;
+    let mut local_daylights: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32) == Some("minecraft:daylight_detector")).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
+    let mut local_daylight_scan: usize = 0;
     let ores = OreIds {
         coal: table.find_state("minecraft:coal_ore", &[]).unwrap_or(0),
         iron: table.find_state("minecraft:iron_ore", &[]).unwrap_or(0),
@@ -8838,6 +8879,7 @@ fn run_local_loop(
         let is_lever = hit_name == Some("minecraft:lever");
         let is_button = hit_name.map(redstone::is_button_name).unwrap_or(false);
         let is_diode = hit_name == Some("minecraft:repeater") || hit_name == Some("minecraft:comparator");
+        let is_daylight = hit_name == Some("minecraft:daylight_detector");
         let is_composter = hit_name == Some("minecraft:composter");
         let is_cauldron = hit_name.map(cauldron::is_cauldron).unwrap_or(false);
         let is_campfire = hit_name.map(campfire::is_campfire).unwrap_or(false);
@@ -9226,7 +9268,7 @@ fn run_local_loop(
                         }
                     }
                 }
-                if !used_on_block && (is_lever || is_button || is_diode) {
+                if !used_on_block && (is_lever || is_button || is_diode || is_daylight) {
                     let mut handled = false;
                     match redstone::click(&mut world, &table, [hx, hy, hz]) {
                         Some(redstone::Click::Lever { powered }) => {
@@ -9252,6 +9294,13 @@ fn run_local_loop(
                         Some(redstone::Click::Comparator { subtract }) => {
                             handled = true;
                             play_local_sound(&mut sound_registry, "minecraft:block.comparator.click", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], eye, 0.3, if subtract { 0.55 } else { 0.5 });
+                        }
+                        Some(redstone::Click::Daylight { .. }) => {
+                            handled = true;
+                            let pos = [hx, hy, hz];
+                            local_daylights.insert(pos);
+                            // 26.4 切换反转后立即 updateSignalStrength，再通知邻居。
+                            let _ = local_refresh_daylight(&mut world, &table, pos, day_time, &local_weather);
                         }
                         None => {}
                     }
@@ -9321,6 +9370,10 @@ fn run_local_loop(
                                 let instrument = note::instrument_at(&world, &table, [tx, ty, tz]);
                                 local_notes.insert([tx, ty, tz], note::NoteBlock::new(instrument));
                                 world.note_powered.remove(&[tx, ty, tz]);
+                            }
+                            if table.block_name(place_state) == Some("minecraft:daylight_detector") {
+                                world.daylight_power.remove(&[tx, ty, tz]);
+                                local_daylights.insert([tx, ty, tz]);
                             }
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                             if !local_creative {
@@ -9672,6 +9725,10 @@ fn run_local_loop(
                 };
                 if broken != 0 && mining_timer >= seconds as f64 && world.set_block_state(hx, hy, hz, 0) {
                         mining_timer = 0.0;
+                        if table.block_name(broken) == Some("minecraft:daylight_detector") {
+                            world.daylight_power.remove(&[hx, hy, hz]);
+                            local_daylights.remove(&[hx, hy, hz]);
+                        }
                         xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                         record_edit(&mut edits, hx, hy, hz, 0);
                         if let Some(broken_name) = table.block_name(broken) {
@@ -9888,6 +9945,13 @@ fn run_local_loop(
                 local_notes.remove(&pos);
                 world.note_powered.remove(&pos);
             }
+            while local_daylight_scan < edits.len() {
+                let edit = edits[local_daylight_scan];
+                local_daylight_scan += 1;
+                if table.block_name(edit[3] as u32) == Some("minecraft:daylight_detector") {
+                    local_daylights.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
+                }
+            }
             let mut container_seeds = local_sync_container_signals(&mut world, &table, &local_chests);
             container_seeds.extend(local_sync_jukebox_signals(&mut world, &local_jukeboxes));
             while local_plate_scan < edits.len() {
@@ -9905,6 +9969,22 @@ fn run_local_loop(
                     if let Some(name) = table.block_name(world.block_state(pos[0], pos[1], pos[2])) {
                         let event = plates::click_sound(name, pressed);
                         play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], player.eye_position(), 1.0, 1.0);
+                    }
+                }
+            }
+            if world.game_time % 20 == 0 {
+                // 26.4 DaylightDetectorBlock ticker：每 20 刻重算有天空光的维度中的探测器。
+                let daylight_positions: Vec<[i32; 3]> = local_daylights.iter().copied().collect();
+                for pos in daylight_positions {
+                    if table.block_name(world.block_state(pos[0], pos[1], pos[2])) != Some("minecraft:daylight_detector") {
+                        local_daylights.remove(&pos);
+                        if world.daylight_power.remove(&pos).is_some() {
+                            container_seeds.push((pos[0], pos[1], pos[2]));
+                        }
+                        continue;
+                    }
+                    if local_refresh_daylight(&mut world, &table, pos, day_time, &local_weather) {
+                        container_seeds.push((pos[0], pos[1], pos[2]));
                     }
                 }
             }
@@ -17548,4 +17628,56 @@ mod tests {
         assert_eq!(local_block_hardness("minecraft:redstone_wall_torch"), 0.0);
         assert_eq!(prop(&world, [7, 70, 4], "facing").as_deref(), Some("east"));
     }
+
+    #[test]
+    fn local_daylight_detector_follows_time_weather_and_inversion() {
+        let (table, mut world, _solids) = beacon_test_world();
+        let clear = LocalWeatherSave::default();
+        let detector = table.find_state("minecraft:daylight_detector", &[("inverted", "false")]).unwrap();
+        let inverted_state = table.find_state("minecraft:daylight_detector", &[("inverted", "true")]).unwrap();
+        let lamp_off = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        let lamp_on = table.find_state("minecraft:redstone_lamp", &[("lit", "true")]).unwrap();
+        let pos = [4, 70, 4];
+        let lamp = [5, 70, 4];
+        assert!(world.set_block_state(pos[0], pos[1], pos[2], detector));
+        assert!(world.set_block_state(lamp[0], lamp[1], lamp[2], lamp_off));
+        // beacon_test_world 的 0,0 区块没有天空光段，light_at 回退为 15。
+        assert_eq!(world.light_at(pos[0], pos[1], pos[2]).0, 15);
+        assert!(local_refresh_daylight(&mut world, &table, pos, 6000.0, &clear));
+        assert_eq!(world.daylight_power.get(&pos).copied(), Some(15));
+        let _ = redstone::update(&mut world, &table, &[(4, 70, 4)]);
+        assert_eq!(world.block_state(lamp[0], lamp[1], lamp[2]), lamp_on);
+        // 22:00 之后有效天空亮度低于太阳角要求，输出 0 并熄灭红石灯。
+        assert!(local_refresh_daylight(&mut world, &table, pos, 19000.0, &clear));
+        assert_eq!(world.daylight_power.get(&pos).copied().unwrap_or(0), 0);
+        let _ = redstone::update(&mut world, &table, &[(4, 70, 4)]);
+        assert_eq!(world.block_state(lamp[0], lamp[1], lamp[2]), lamp_off);
+        // 13:00 左右傍晚的太阳角让 4 级亮度降到 2。
+        assert!(local_refresh_daylight(&mut world, &table, pos, 13000.0, &clear));
+        assert_eq!(world.daylight_power.get(&pos).copied(), Some(2));
+        let _ = redstone::update(&mut world, &table, &[(4, 70, 4)]);
+        assert_eq!(world.block_state(lamp[0], lamp[1], lamp[2]), lamp_on);
+        // 雨天在正午把 15 级降到 12 级，灯仍然亮着。
+        let rain = LocalWeatherSave { rain: 1.0, ..LocalWeatherSave::default() };
+        assert!(local_refresh_daylight(&mut world, &table, pos, 6000.0, &rain));
+        assert_eq!(world.daylight_power.get(&pos).copied(), Some(12));
+        // 点击切换反转：26.4 的 updateSignalStrength 用 15 - target，不乘太阳角。
+        assert_eq!(redstone::click(&mut world, &table, pos), Some(redstone::Click::Daylight { inverted: true }));
+        assert_eq!(world.block_state(pos[0], pos[1], pos[2]), inverted_state);
+        assert!(local_refresh_daylight(&mut world, &table, pos, 6000.0, &clear));
+        assert_eq!(world.daylight_power.get(&pos).copied().unwrap_or(0), 0);
+        let _ = redstone::update(&mut world, &table, &[(4, 70, 4)]);
+        assert_eq!(world.block_state(lamp[0], lamp[1], lamp[2]), lamp_off);
+        assert!(local_refresh_daylight(&mut world, &table, pos, 13670.0, &clear));
+        assert_eq!(world.daylight_power.get(&pos).copied(), Some(11));
+        let _ = redstone::update(&mut world, &table, &[(4, 70, 4)]);
+        assert_eq!(world.block_state(lamp[0], lamp[1], lamp[2]), lamp_on);
+        assert_eq!(redstone::click(&mut world, &table, pos), Some(redstone::Click::Daylight { inverted: false }));
+        assert!(local_refresh_daylight(&mut world, &table, pos, 6000.0, &clear));
+        assert_eq!(world.daylight_power.get(&pos).copied(), Some(15));
+        // 非探测器位置不会写入信号表。
+        assert!(!local_refresh_daylight(&mut world, &table, lamp, 6000.0, &clear));
+        assert!(!world.daylight_power.contains_key(&lamp));
+    }
+
 }
