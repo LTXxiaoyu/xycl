@@ -227,6 +227,9 @@ struct LocalSave {
     /// 单机世界时间（0..24000 游戏刻）；旧存档缺省为 6000（正午前）。
     #[serde(default = "default_local_day_time")]
     day_time: f64,
+    /// 单机游戏模式：true = 创造，false = 生存；旧存档缺省为生存。
+    #[serde(default)]
+    creative: bool,
 }
 
 fn default_local_food() -> i32 {
@@ -1593,12 +1596,13 @@ fn local_command(
     player: &mut xycl_game::Player,
     inventory: &mut LocalInventory,
     day_time: &mut f64,
+    creative: &mut bool,
     item_state: &dyn Fn(&str) -> u32,
 ) -> String {
     let mut parts = text.trim().split_whitespace();
     let Some(name) = parts.next() else { return String::new(); };
     match name {
-        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>".to_string(),
+        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative".to_string(),
         "give" => {
             let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
             let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
@@ -1649,6 +1653,12 @@ fn local_command(
             let ticks = ticks.rem_euclid(24000);
             *day_time = ticks as f64;
             format!("已将时间设为 {ticks}")
+        }
+        "gamemode" | "gm" => {
+            let Some(value) = parts.next() else { return "用法: /gamemode survival|creative".to_string(); };
+            let Some(mode) = local_gamemode(value) else { return "用法: /gamemode survival|creative".to_string(); };
+            *creative = mode;
+            format!("游戏模式已切换为{}", if mode { "创造" } else { "生存" })
         }
         other => format!("未知或尚未支持的本地命令: /{other}（输入 /help 查看）"),
     }
@@ -3409,6 +3419,12 @@ fn local_mining_seconds(block: &str, held: Option<&str>) -> f32 {
     hardness * if harvest { 1.5 } else { 5.0 } / effective
 }
 
+/// 单机挖掘耗时（含创造模式）：创造模式瞬间破坏可破坏方块，基岩等无硬度上限方块仍不可破坏。
+fn local_mining_seconds_mode(block: &str, held: Option<&str>, creative: bool) -> f32 {
+    let seconds = local_mining_seconds(block, held);
+    if creative && seconds.is_finite() { 0.0 } else { seconds }
+}
+
 /// 没有对应镐时石质/金属类方块不会掉落物品。
 fn local_block_can_harvest(block: &str, held: Option<&str>) -> bool {
     if local_block_tool(block) != "pickaxe" { return true; }
@@ -3426,6 +3442,15 @@ fn local_sleep(day_time: &mut f64) -> bool {
     if !(12542.0..=23460.0).contains(&ticks) { return false; }
     *day_time += 24000.0 - ticks;
     true
+}
+
+/// 单机游戏模式参数：creative/c/1 → 创造，survival/s/0 → 生存。
+fn local_gamemode(value: &str) -> Option<bool> {
+    match value {
+        "creative" | "c" | "1" => Some(true),
+        "survival" | "s" | "0" => Some(false),
+        _ => None,
+    }
 }
 
 /// 单机简化重力方块（沙子、红沙、沙砾、可疑的沙/沙砾）：方块被破坏后让上方整列下落。
@@ -3754,6 +3779,7 @@ fn run_local_loop(
         .collect();
     let mut local_health = save.health.clamp(1.0, 20.0);
     let mut local_food = save.food.clamp(0, 20);
+    let mut local_creative = save.creative;
     let mut local_food_ticks = 0.0f64;
     let mut local_regen_ticks = 0.0f64;
     let mut local_starve_ticks = 0.0f64;
@@ -3842,7 +3868,7 @@ fn run_local_loop(
             if !messages.is_empty() {
                 for message in messages {
                     if let Some(command) = message.strip_prefix('/') {
-                        let response = local_command(command, &mut player, &mut inventory, &mut day_time, &item_state);
+                        let response = local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &item_state);
                         for line in response.lines() {
                             if !line.is_empty() { local_chat.push(line.to_string()); }
                         }
@@ -4044,7 +4070,7 @@ fn run_local_loop(
             let fz = player.position[2].floor() as i32;
             fluid_states.get(world.block_state(fx, fy, fz) as usize).copied().unwrap_or(0) != 0
         };
-        if player_dead || feet_fluid {
+        if player_dead || feet_fluid || local_creative {
             fall_peak = None;
         } else if player.on_ground {
             if let Some(peak) = fall_peak.take() {
@@ -4084,7 +4110,7 @@ fn run_local_loop(
         prev_pos = player.position;
         {
             let attacks = local_mobs.tick_with_target(dt, &world, Some(player.position));
-            if !player_dead && !attacks.is_empty() {
+            if !player_dead && !local_creative && !attacks.is_empty() {
                 local_health = (local_health - 3.0 * attacks.len() as f32).max(0.0);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
@@ -4105,7 +4131,7 @@ fn run_local_loop(
                     respawn_at = None;
                 }
             }
-            if !player_dead {
+            if !player_dead && !local_creative {
                 local_food_tick(&mut local_food, &mut local_health, &mut local_food_ticks, &mut local_regen_ticks, &mut local_starve_ticks, dt);
             }
             let entity_verts = xycl_render::entity::build_entity_mesh(
@@ -4161,7 +4187,9 @@ fn run_local_loop(
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
-                            inventory.consume_held(local_held);
+                            if !local_creative {
+                                inventory.consume_held(local_held);
+                            }
                             record_edit(&mut edits, tx, ty, tz, st.state);
                             settle_placed_falling_block(&mut world, &table, tx, ty, tz, &mut edits);
                             local_particles.spawn_burst([tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], [0.72, 0.72, 0.72], 6, 1.0, Some("particle/poof"));
@@ -4273,7 +4301,7 @@ fn run_local_loop(
                 }
                 let held_tool = inventory.held(local_held).map(|s| s.item.clone());
                 let seconds = if broken != 0 {
-                    local_mining_seconds(table.block_name(broken).unwrap_or(""), held_tool.as_deref())
+                    local_mining_seconds_mode(table.block_name(broken).unwrap_or(""), held_tool.as_deref(), local_creative)
                 } else {
                     f32::INFINITY
                 };
@@ -4296,7 +4324,7 @@ fn run_local_loop(
                                     }
                                 }
                             }
-                            if local_block_can_harvest(name, held_tool.as_deref()) {
+                            if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
                                 let drop_name = local_block_drop(name).unwrap_or(name);
                                 let item = if xycl_game::builtin::item_id(drop_name).is_some() {
                                     Some(drop_name)
@@ -4356,7 +4384,7 @@ fn run_local_loop(
         renderer.upload_overlay(gpu, &overlay);
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative);
                 last_autosave = Instant::now();
             }
         }
@@ -4458,7 +4486,7 @@ fn run_local_loop(
             if slots.is_empty() { None } else { Some(LocalChestSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, slots }) }
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative);
     }
     Ok(())
 }
@@ -4496,7 +4524,7 @@ fn local_save_snapshot(
     Some((inv_save, chest_save))
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -4508,6 +4536,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         food: food.clamp(0, 20),
         health: if health.is_finite() { health.clamp(1.0, 20.0) } else { 20.0 },
         day_time: if day_time.is_finite() { day_time.rem_euclid(24000.0) } else { 6000.0 },
+        creative,
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -5234,6 +5263,22 @@ mod tests {
     }
 
     #[test]
+    fn creative_mining_is_instant_but_keeps_bedrock_unbreakable() {
+        use super::{local_gamemode, local_mining_seconds_mode};
+        assert_eq!(local_gamemode("creative"), Some(true));
+        assert_eq!(local_gamemode("c"), Some(true));
+        assert_eq!(local_gamemode("1"), Some(true));
+        assert_eq!(local_gamemode("survival"), Some(false));
+        assert_eq!(local_gamemode("s"), Some(false));
+        assert_eq!(local_gamemode("0"), Some(false));
+        assert_eq!(local_gamemode("adventure"), None);
+        let stone = local_mining_seconds_mode("minecraft:stone", None, false);
+        assert!(stone.is_finite() && stone > 0.0);
+        assert_eq!(local_mining_seconds_mode("minecraft:stone", None, true), 0.0);
+        assert!(local_mining_seconds_mode("minecraft:bedrock", Some("minecraft:diamond_pickaxe"), true).is_infinite());
+    }
+
+    #[test]
     fn local_mining_times_follow_hardness_and_tools() {
         use super::{local_block_can_harvest as can, local_mining_seconds as secs};
         assert!((secs("minecraft:stone", Some("minecraft:iron_pickaxe")) - 0.375).abs() < 1e-4);
@@ -5296,7 +5341,7 @@ mod tests {
             x: 2, y: 69, z: -4,
             slots: vec![LocalSaveStack { slot: 3, item: "minecraft:bread".to_string(), state: 0, count: 5 }],
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -5306,12 +5351,14 @@ mod tests {
         assert_eq!(parsed.food, 13);
         assert!((parsed.health - 7.5).abs() < 1e-4);
         assert!((parsed.day_time - 7000.0).abs() < 1e-4);
+        assert!(parsed.creative);
         // 旧存档缺少 food 字段时按满饥饿值读回。
         let legacy = "{\"player\":[0,0,0,0,0],\"blocks\":[],\"inventory\":[],\"chests\":[]}";
         let parsed_legacy: LocalSave = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed_legacy.food, 20);
         assert_eq!(parsed_legacy.health, 20.0);
         assert_eq!(parsed_legacy.day_time, 6000.0);
+        assert!(!parsed_legacy.creative);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5547,37 +5594,49 @@ mod tests {
         let mut inventory = LocalInventory::new(&[]);
         let mut player = xycl_game::Player::new([0.0, 64.0, 0.0], 0.0, 0.0);
         let mut day_time = 6000.0f64;
+        let mut creative = false;
         let state_of = |_item: &str| 0u32;
-        let reply = local_command("give oak_planks 16", &mut player, &mut inventory, &mut day_time, &state_of);
+        let reply = local_command("give oak_planks 16", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert!(reply.contains("已给予 16 个 oak planks"), "reply={reply}");
         let total: i32 = inventory.slots.iter().flatten().filter(|s| s.item == "minecraft:oak_planks").map(|s| s.count).sum();
         assert_eq!(total, 16);
-        let reply = local_command("give minecraft:stick", &mut player, &mut inventory, &mut day_time, &state_of);
+        let reply = local_command("give minecraft:stick", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert!(reply.contains("已给予 1 个 stick"), "reply={reply}");
-        let reply = local_command("give not_an_item 3", &mut player, &mut inventory, &mut day_time, &state_of);
+        let reply = local_command("give not_an_item 3", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert!(reply.contains("未知物品"), "reply={reply}");
-        let reply = local_command("give stick 0", &mut player, &mut inventory, &mut day_time, &state_of);
+        let reply = local_command("give stick 0", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert!(reply.contains("数量必须"), "reply={reply}");
-        let reply = local_command("tp ~1.5 100 -20", &mut player, &mut inventory, &mut day_time, &state_of);
+        let reply = local_command("tp ~1.5 100 -20", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert!(reply.contains("已传送"), "reply={reply}");
         assert_eq!(player.position, [1.5, 100.0, -20.0]);
         assert_eq!(player.velocity, [0.0; 3]);
-        let reply = local_command("tp not a coord", &mut player, &mut inventory, &mut day_time, &state_of);
+        let reply = local_command("tp not a coord", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert!(reply.contains("坐标必须是"), "reply={reply}");
         assert_eq!(player.position, [1.5, 100.0, -20.0]);
-        let reply = local_command("time set noon", &mut player, &mut inventory, &mut day_time, &state_of);
+        let reply = local_command("time set noon", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert!(reply.contains("6000"), "reply={reply}");
         assert_eq!(day_time, 6000.0);
-        local_command("time add 200", &mut player, &mut inventory, &mut day_time, &state_of);
+        local_command("time add 200", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert_eq!(day_time, 6200.0);
-        local_command("time set midnight", &mut player, &mut inventory, &mut day_time, &state_of);
+        local_command("time set midnight", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert_eq!(day_time, 18000.0);
-        local_command("time set 25000", &mut player, &mut inventory, &mut day_time, &state_of);
+        local_command("time set 25000", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert_eq!(day_time, 1000.0);
-        let reply = local_command("bogus", &mut player, &mut inventory, &mut day_time, &state_of);
+        let reply = local_command("gamemode creative", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        assert!(reply.contains("创造"), "reply={reply}");
+        assert!(creative);
+        let reply = local_command("gamemode bogus", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        assert!(reply.contains("用法"), "reply={reply}");
+        assert!(creative);
+        let reply = local_command("gm survival", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        assert!(reply.contains("生存"), "reply={reply}");
+        assert!(!creative);
+        let reply = local_command("gamemode 1", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        assert!(creative, "reply={reply}");
+        let reply = local_command("bogus", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert!(reply.contains("未知或尚未支持的本地命令: /bogus"), "reply={reply}");
-        let reply = local_command("help", &mut player, &mut inventory, &mut day_time, &state_of);
-        assert!(reply.contains("/give") && reply.contains("/tp") && reply.contains("/time"));
+        let reply = local_command("help", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
+        assert!(reply.contains("/give") && reply.contains("/tp") && reply.contains("/time") && reply.contains("/gamemode"));
     }
 
     #[test]
