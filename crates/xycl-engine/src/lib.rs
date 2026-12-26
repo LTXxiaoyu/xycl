@@ -272,6 +272,11 @@ struct LocalInventory {
     furnace_cook_total: i32,
     /// 打开的箱子/木桶：27 槽（0..=26）；关闭时由单机循环取走并写回世界中的箱子位置。
     chest: Option<Vec<Option<LocalStack>>>,
+    /// 打开的切石机：槽 0 输入、1 结果；输入物品变化时重建可选配方列表。
+    stonecutter: Option<Vec<Option<LocalStack>>>,
+    stonecutter_list: Vec<(String, i32)>,
+    stonecutter_selected: i32,
+    stonecutter_input: Option<String>,
 }
 
 impl LocalInventory {
@@ -280,7 +285,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64 });
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -567,6 +572,134 @@ impl LocalInventory {
     }
 
     fn furnace_open(&self) -> bool { self.furnace.is_some() }
+
+    fn stonecutter_open(&self) -> bool { self.stonecutter.is_some() }
+
+    /// 按输入格物品重建切石机可选配方列表（与 26.4 StonecutterMenu 一致：输入物品变化时重置选中与结果）。
+    fn refresh_stonecutter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let input_item = self.stonecutter.as_ref().and_then(|s| s.first().and_then(|c| c.as_ref().map(|st| st.item.clone())));
+        if self.stonecutter_input != input_item {
+            self.stonecutter_input = input_item.clone();
+            self.stonecutter_list = input_item.as_deref().map(|item| recipes.stonecut(item)).unwrap_or_default();
+            self.stonecutter_selected = if self.stonecutter_list.len() == 1 { 0 } else { -1 };
+        }
+        let result = if input_item.is_some() {
+            self.stonecutter_selected
+                .try_into()
+                .ok()
+                .and_then(|i: usize| self.stonecutter_list.get(i))
+                .map(|(item, count)| LocalStack { item: item.clone(), state: state_of(item), count: *count })
+        } else { None };
+        if let Some(screen) = self.stonecutter.as_mut() { screen[1] = result; }
+    }
+
+    /// 打开切石机（先退回当前合成格/工作台/熔炉界面里的物品）。
+    fn open_stonecutter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.stonecutter.is_some() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else if self.furnace.is_some() {
+            self.return_furnace();
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        self.stonecutter = Some(vec![None; 2]);
+        self.stonecutter_list.clear();
+        self.stonecutter_selected = -1;
+        self.stonecutter_input = None;
+    }
+
+    /// 选择切石机配方下标（菜单按钮 id 即列表下标）；与已选下标相同或越界时无操作。
+    fn select_stonecutter(&mut self, button: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.stonecutter.is_none() || button < 0 || button == self.stonecutter_selected { return; }
+        if (button as usize) < self.stonecutter_list.len() {
+            self.stonecutter_selected = button;
+            self.refresh_stonecutter(recipes, state_of);
+        }
+    }
+
+    /// 切石机点击：0 输入、1 结果、2..=37 映射到背包 9..=44。
+    fn click_stonecutter(&mut self, slot: i32, mode: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if (2..=37).contains(&slot) {
+            self.click(slot + 7, mode);
+            return;
+        }
+        if !(0..=1).contains(&slot) { return; }
+        let Some(mut screen) = self.stonecutter.take() else { return; };
+        if slot == 1 {
+            match mode {
+                0 => {
+                    if let Some(result) = screen[1].clone() {
+                        let take = match &mut self.cursor {
+                            None => { self.cursor = Some(result.clone()); true }
+                            Some(c) => {
+                                if c.item == result.item && c.state == result.state && c.count + result.count <= 64 {
+                                    c.count += result.count;
+                                    true
+                                } else { false }
+                            }
+                        };
+                        if take {
+                            if let Some(input) = screen[0].as_mut() {
+                                input.count -= 1;
+                                if input.count <= 0 { screen[0] = None; }
+                            }
+                        }
+                    }
+                }
+                1 => loop {
+                    let Some(result) = screen[1].clone() else { break; };
+                    if !self.can_fit(&result.item, result.state, result.count) { break; }
+                    self.add(&result.item, result.state, result.count);
+                    if let Some(input) = screen[0].as_mut() {
+                        input.count -= 1;
+                        if input.count <= 0 { screen[0] = None; }
+                    }
+                    self.stonecutter = Some(screen);
+                    self.refresh_stonecutter(recipes, state_of);
+                    screen = self.stonecutter.take().unwrap_or_else(|| vec![None; 2]);
+                },
+                _ => {}
+            }
+        } else {
+            match mode {
+                0 => Self::stack_click(&mut self.cursor, &mut screen[0]),
+                1 => {
+                    if let Some(stack) = screen[0].take() {
+                        if self.can_fit(&stack.item, stack.state, stack.count) {
+                            self.add(&stack.item, stack.state, stack.count);
+                        } else {
+                            screen[0] = Some(stack);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.stonecutter = Some(screen);
+        self.refresh_stonecutter(recipes, state_of);
+    }
+
+    /// 关闭切石机：输入格物品放回背包；全部放回后关闭界面并恢复 2x2 合成。
+    fn return_stonecutter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut screen) = self.stonecutter.take() else { return; };
+        if let Some(stack) = screen[0].take() {
+            if self.can_fit(&stack.item, stack.state, stack.count) {
+                self.add(&stack.item, stack.state, stack.count);
+            } else {
+                screen[0] = Some(stack);
+            }
+        }
+        if screen[0].is_none() {
+            self.stonecutter_list.clear();
+            self.stonecutter_selected = -1;
+            self.stonecutter_input = None;
+            self.recompute_craft(recipes, state_of);
+        } else {
+            self.stonecutter = Some(screen);
+        }
+    }
 
     /// 打开熔炉（先退回当前合成格/工作台里的物品，退回失败则保持原界面）。
     fn open_furnace(&mut self, kind: craft::CookingStation, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
@@ -869,6 +1002,20 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
             craft::CookingStation::Furnace => "container.furnace",
         };
         (title, furnace.len() + 36, 0)
+    } else if let Some(cutter) = &inv.stonecutter {
+        for (i, s) in cutter.iter().enumerate() {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
+            if let Some(st) = s {
+                slots.push(((i - 7) as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        menu = 25;
+        properties = vec![(0, inv.stonecutter_selected as i16)];
+        ("container.stonecutter", cutter.len() + 36, 0)
     } else if let Some(table) = &inv.table {
         for (i, s) in table.iter().enumerate() {
             if let Some(st) = s {
@@ -1134,6 +1281,28 @@ fn stonecutter_list_json(client: &GameClient) -> String {
         "container": open.id, "menu": open.menu_type, "input": input_id,
         "inputName": friendly_item_name(&input_id), "selected": selected,
         "revision": client.stonecutter_revision(), "recipes": recipes,
+    }).to_string()
+}
+
+/// Single-player stonecutter recipe list (same JSON shape as the server-backed
+/// list, with container -1 and revision 0).
+fn local_stonecutter_json(inv: &LocalInventory) -> String {
+    if inv.stonecutter.is_none() {
+        return serde_json::json!({
+            "container": -1, "menu": 25, "input": "", "inputName": "",
+            "selected": -1, "revision": 0, "recipes": [],
+        }).to_string();
+    }
+    let input = inv.stonecutter_input.clone().unwrap_or_default();
+    let recipes: Vec<serde_json::Value> = inv.stonecutter_list.iter().enumerate().map(|(button, (item, count))| {
+        serde_json::json!({
+            "button": button,
+            "result": { "id": item, "name": friendly_item_name(item), "count": count },
+        })
+    }).collect();
+    serde_json::json!({
+        "container": 0, "menu": 25, "input": input, "inputName": friendly_item_name(&input),
+        "selected": inv.stonecutter_selected, "revision": 0, "recipes": recipes,
     }).to_string()
 }
 
@@ -2861,6 +3030,8 @@ fn run_local_loop(
                     inventory.click_table(slot, mode, &recipes, &item_state);
                 } else if inventory.furnace_open() {
                     inventory.click_furnace(slot, mode);
+                } else if inventory.stonecutter_open() {
+                    inventory.click_stonecutter(slot, mode, &recipes, &item_state);
                 } else {
                     inventory.click_craft(slot, mode, &recipes, &item_state);
                 }
@@ -2878,8 +3049,21 @@ fn run_local_loop(
                 inventory.return_table(&recipes, &item_state);
             } else if inventory.furnace_open() {
                 inventory.return_furnace();
+            } else if inventory.stonecutter_open() {
+                inventory.return_stonecutter(&recipes, &item_state);
             } else {
                 inventory.return_craft(&recipes, &item_state);
+            }
+        }
+        if let Ok(mut queue) = CONTAINER_QUEUE.lock() {
+            let actions: Vec<ContainerAction> = queue.drain(..).collect();
+            for action in actions {
+                match action {
+                    ContainerAction::Button(button) if inventory.stonecutter_open() => {
+                        inventory.select_stonecutter(button, &recipes, &item_state);
+                    }
+                    _ => {}
+                }
             }
         }
         local_fuel_ticks += dt * 20.0;
@@ -2898,6 +3082,10 @@ fn run_local_loop(
                 if let Some(st) = inventory.held(i) { hotbar.push((i, st.item.clone(), st.item.clone(), st.count)); }
             }
             status_with(|s| { s.held_slot = local_held; s.screen = screen.clone(); s.cursor = cursor.clone(); s.hotbar = hotbar.clone(); });
+        }
+        {
+            let json = local_stonecutter_json(&inventory);
+            if let Ok(mut cache) = STONECUTTER_CACHE.lock() { *cache = json; }
         }
         pending_dirty.extend(world.take_dirty());
         pending_dirty.retain(|k| world.chunks.contains_key(k));
@@ -3029,6 +3217,7 @@ fn run_local_loop(
                 };
                 let is_furnace = cooking_station.is_some();
                 let is_chest = matches!(hit_name, Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel"));
+                let is_stonecutter = hit_name == Some("minecraft:stonecutter");
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
                 let px = player.position[0];
@@ -3038,7 +3227,7 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !is_crafting_table && !is_furnace && !is_chest && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -3067,6 +3256,9 @@ fn run_local_loop(
                     if !inventory.furnace_open() && !inventory.chest_open() {
                         inventory.open_furnace(kind, &recipes, &item_state);
                     }
+                }
+                if is_stonecutter && !inventory.stonecutter_open() && !inventory.chest_open() {
+                    inventory.open_stonecutter(&recipes, &item_state);
                 }
             }
         }
@@ -3271,6 +3463,7 @@ fn run_local_loop(
     {
         inventory.return_table(&recipes, &item_state);
         inventory.return_furnace();
+        inventory.return_stonecutter(&recipes, &item_state);
         inventory.return_cursor();
         if let Some(pos) = open_chest_pos.take() {
             if let Some(contents) = inventory.take_chest() {
@@ -4142,6 +4335,54 @@ mod tests {
         inv.slots[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
         inv.recompute_craft(&recipes, &state_of);
         assert!(inv.slots[0].is_none());
+    }
+
+    #[test]
+    fn local_stonecutter_selects_and_takes_recipe() {
+        let recipes = craft::Recipes::from_json(&[
+            ("a".to_string(), r##"{"type":"minecraft:stonecutting","ingredient":"minecraft:stone","result":{"id":"minecraft:stone_slab","count":2}}"##.to_string()),
+            ("b".to_string(), r##"{"type":"minecraft:stonecutting","ingredient":"minecraft:stone","result":{"id":"minecraft:stone_bricks"}}"##.to_string()),
+            ("c".to_string(), r##"{"type":"minecraft:stonecutting","ingredient":"minecraft:oak_log","result":{"id":"minecraft:oak_planks"}}"##.to_string()),
+        ], &[]);
+        let state_of = |item: &str| match item {
+            "minecraft:stone" => 3,
+            "minecraft:stone_slab" => 4,
+            "minecraft:stone_bricks" => 5,
+            _ => 0,
+        };
+        assert_eq!(recipes.stonecutting_count(), 3);
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[9] = Some(LocalStack { item: "minecraft:stone".into(), state: 3, count: 16 });
+        inv.open_stonecutter(&recipes, &state_of);
+        assert!(inv.stonecutter_open());
+        // 屏幕槽 2 映射到背包槽 9：拿起石头放入输入槽 0。
+        inv.click_stonecutter(2, 0, &recipes, &state_of);
+        inv.click_stonecutter(0, 0, &recipes, &state_of);
+        assert_eq!(inv.stonecutter_list.len(), 2);
+        assert_eq!(inv.stonecutter_selected, -1);
+        assert!(inv.stonecutter.as_ref().unwrap()[1].is_none());
+        // 选中第二项（石砖），结果槽出现石砖；无效按钮 id 被忽略。
+        inv.select_stonecutter(1, &recipes, &state_of);
+        inv.select_stonecutter(9, &recipes, &state_of);
+        assert_eq!(inv.stonecutter_selected, 1);
+        assert_eq!(inv.stonecutter.as_ref().unwrap()[1].as_ref().map(|s| (s.item.as_str(), s.state, s.count)), Some(("minecraft:stone_bricks", 5, 1)));
+        inv.click_stonecutter(1, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:stone_bricks", 1)));
+        assert_eq!(inv.stonecutter.as_ref().unwrap()[0].as_ref().map(|s| s.count), Some(15));
+        // 状态快照：menu 25、38 槽、selected 写入 properties[0]。
+        let (screen, cursor) = local_screen_snapshot(&inv);
+        let screen = screen.unwrap();
+        assert_eq!(screen.menu, 25);
+        assert_eq!(screen.title, "container.stonecutter");
+        assert_eq!(screen.count, 38);
+        assert_eq!(screen.properties, vec![(0, 1)]);
+        assert!(screen.slots.iter().any(|(slot, item, ..)| *slot == 0 && item == "minecraft:stone"));
+        assert!(screen.slots.iter().all(|(slot, ..)| *slot != 2));
+        assert_eq!(cursor.as_ref().map(|c| c.0.as_str()), Some("minecraft:stone_bricks"));
+        // 关闭切石机：输入退回背包，界面关闭。
+        inv.return_stonecutter(&recipes, &state_of);
+        assert!(inv.stonecutter.is_none());
+        assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:stone" && s.count == 15)));
     }
 
     #[test]

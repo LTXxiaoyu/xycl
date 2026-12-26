@@ -57,12 +57,21 @@ pub struct SmeltingRecipe {
     pub station: CookingStation,
 }
 
+/// 切石机配方：单一原料与结果。
+#[derive(Clone, Debug)]
+pub struct StonecuttingRecipe {
+    pub ingredient: Ingredient,
+    pub result: String,
+    pub count: i32,
+}
+
 /// 已加载的合成/熔炼配方集合。
 #[derive(Default)]
 pub struct Recipes {
     shaped: Vec<ShapedRecipe>,
     shapeless: Vec<ShapelessRecipe>,
     smelting: Vec<SmeltingRecipe>,
+    stonecutting: Vec<StonecuttingRecipe>,
     tags: HashMap<String, HashSet<String>>,
 }
 
@@ -70,6 +79,7 @@ impl Recipes {
     pub fn shaped_count(&self) -> usize { self.shaped.len() }
     pub fn shapeless_count(&self) -> usize { self.shapeless.len() }
     pub fn smelting_count(&self) -> usize { self.smelting.len() }
+    pub fn stonecutting_count(&self) -> usize { self.stonecutting.len() }
 
     /// 按输入物品寻找第一条匹配的熔炼配方。
     pub fn smelt(&self, item: &str) -> Option<&SmeltingRecipe> {
@@ -79,6 +89,15 @@ impl Recipes {
     /// 按输入物品和烹饪站种类寻找第一条匹配的烧炼配方。
     pub fn smelt_at(&self, item: &str, station: CookingStation) -> Option<&SmeltingRecipe> {
         self.smelting.iter().find(|r| r.station == station && r.ingredient.matches(item, &self.tags))
+    }
+
+    /// 按输入物品返回全部切石机配方（保持数据包加载顺序），每项为 (结果物品, 数量)。
+    pub fn stonecut(&self, item: &str) -> Vec<(String, i32)> {
+        self.stonecutting
+            .iter()
+            .filter(|r| r.ingredient.matches(item, &self.tags))
+            .map(|r| (r.result.clone(), r.count))
+            .collect()
     }
 
     /// 在工作台网格（行优先，`width * height` 个格）中匹配第一个配方，返回 (物品 id, 数量)。
@@ -153,6 +172,7 @@ impl Recipes {
         let mut shaped = Vec::new();
         let mut shapeless = Vec::new();
         let mut smelting = Vec::new();
+        let mut stonecutting = Vec::new();
         for (_, text) in recipes {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { continue };
             let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("").rsplit(':').next().unwrap_or("");
@@ -162,10 +182,15 @@ impl Recipes {
                 "smelting" => { if let Some(r) = parse_smelting(&v, CookingStation::Furnace) { smelting.push(r); } }
                 "blasting" => { if let Some(r) = parse_smelting(&v, CookingStation::BlastFurnace) { smelting.push(r); } }
                 "smoking" => { if let Some(r) = parse_smelting(&v, CookingStation::Smoker) { smelting.push(r); } }
+                "stonecutting" => {
+                    let Some(ingredient) = v.get("ingredient").and_then(ingredient_from_value) else { continue };
+                    let Some((result, count)) = parse_result(&v) else { continue };
+                    stonecutting.push(StonecuttingRecipe { ingredient, result, count });
+                }
                 _ => {}
             }
         }
-        Recipes { shaped, shapeless, smelting, tags: item_tags }
+        Recipes { shaped, shapeless, smelting, stonecutting, tags: item_tags }
     }
 }
 

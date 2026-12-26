@@ -104,7 +104,7 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 27; s <= 53; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 54; s <= 62; s++) [order addObject:@(s)];
-    } else if (server) {
+    } else if (server && craft != 3) {
         NSInteger containerSlots = count - 36;
         if (containerSlots < 0) containerSlots = 0;
         NSInteger i = 0;
@@ -132,6 +132,13 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 10; s <= 36; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 37; s <= 45; s++) [order addObject:@(s)];
+    } else if (local && menu == 25) {
+        // 本地切石机：槽 0 输入、1 结果，背包映射到屏幕槽 2..=37
+        [order addObjectsFromArray:@[@0, @1, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 2; s <= 28; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 29; s <= 37; s++) [order addObject:@(s)];
     } else if (local) {
         // 本地背包：2x2 合成（槽 0 结果、槽 1..=4 输入格）放在最上方
         [order addObjectsFromArray:@[@0, @(-1), @1, @2, @(-1), @(-1), @(-1), @(-1), @(-1)]];
@@ -2722,6 +2729,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                         footer = [NSString stringWithFormat:@"花费 %ld/%ld/%ld", (long)data0, (long)c1, (long)c2];
                     } else if (menu == 19 && data0 >= 0) {
                         footer = [NSString stringWithFormat:@"已选图案 #%ld", (long)data0];
+                    } else if (menu == 25 && data0 >= 0) {
+                        footer = [NSString stringWithFormat:@"已选配方 #%ld", (long)data0];
                     }
                     if (footer.length > 0) {
                         CGFloat lx = CGRectGetMinX(panel) + 12.0;
