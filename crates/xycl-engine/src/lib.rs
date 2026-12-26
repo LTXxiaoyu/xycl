@@ -37,6 +37,7 @@ mod note;
 mod plates;
 mod daylight;
 mod tripwire;
+mod bookshelf;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -315,6 +316,9 @@ struct LocalSave {
     /// 单机音符盒（乐器、音高与红石供电锁存）；旧存档缺省为空。
     #[serde(default)]
     notes: Vec<LocalNoteSave>,
+    /// 单机雕纹书架（六个书槽与最近交互槽位）；旧存档缺省为空。
+    #[serde(default)]
+    shelves: Vec<LocalShelfSave>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -617,6 +621,49 @@ fn local_note_to_save(pos: [i32; 3], entry: &note::NoteBlock) -> LocalNoteSave {
         instrument: entry.instrument.clone(),
         note: entry.note as i32,
         powered: entry.powered,
+    }
+}
+
+/// 单机雕纹书架存档（位置、六个书槽与最近交互槽位 last_interacted_slot）。
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+struct LocalShelfSave {
+    x: i64,
+    y: i64,
+    z: i64,
+    #[serde(default)]
+    slots: Vec<LocalSaveStack>,
+    #[serde(default = "default_local_shelf_last")]
+    last_interacted: i32,
+}
+
+fn default_local_shelf_last() -> i32 { -1 }
+
+fn local_shelf_from_save(save: &LocalShelfSave) -> bookshelf::Shelf {
+    bookshelf::Shelf {
+        slots: bookshelf::Shelf::slots_from_save(&save.slots),
+        last_interacted: save.last_interacted.clamp(-1, 5),
+    }
+}
+
+fn local_shelf_to_save(pos: [i32; 3], shelf: &bookshelf::Shelf) -> LocalShelfSave {
+    let slots = (0..6usize).filter_map(|i| {
+        let stack = shelf.slots.get(i)?.as_ref()?;
+        if stack.count <= 0 || stack.item.is_empty() { return None; }
+        Some(LocalSaveStack {
+            slot: i as i64,
+            item: stack.item.clone(),
+            state: stack.state as i64,
+            count: 1,
+            damage: stack.damage as i64,
+            components: stack.components.clone(),
+        })
+    }).collect();
+    LocalShelfSave {
+        x: pos[0] as i64,
+        y: pos[1] as i64,
+        z: pos[2] as i64,
+        slots,
+        last_interacted: shelf.last_interacted,
     }
 }
 
@@ -7444,7 +7491,7 @@ fn run_local_loop(
     solid_states: Vec<bool>,
     mut sound_registry: Option<sound::SoundRegistry>,
 ) -> Result<(), String> {
-    use xycl_game::local::{ensure_around_ores, raycast, LocalWorld, OreIds, TerrainIds};
+    use xycl_game::local::{ensure_around_ores, raycast, raycast_hit, LocalWorld, OreIds, TerrainIds};
     use xycl_game::Player;
     use xycl_render::blockstate::BlockStateTable;
     log_line("starting single-player world");
@@ -7553,6 +7600,10 @@ fn run_local_loop(
     }
     let mut local_notes: std::collections::HashMap<[i32; 3], note::NoteBlock> = save.notes.iter().map(|entry| ([entry.x as i32, entry.y as i32, entry.z as i32], local_note_from_save(entry))).collect();
     let mut local_note_scan: usize = 0;
+    let mut local_shelves: std::collections::HashMap<[i32; 3], bookshelf::Shelf> = save.shelves.iter()
+        .filter(|s| s.slots.iter().any(|st| st.count > 0 && bookshelf::is_book(&st.item)) || s.last_interacted >= 0)
+        .map(|s| ([s.x as i32, s.y as i32, s.z as i32], local_shelf_from_save(s)))
+        .collect();
     let mut open_chest_pos: Option<[i32; 3]> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let mut local_plates: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32).map(plates::is_plate).unwrap_or(false)).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
@@ -8876,7 +8927,7 @@ fn run_local_loop(
                     }
                 }
             }
-            if let Some((hx, hy, hz, face)) = raycast(&world, eye, dir, 5.0) {
+            if let Some((hx, hy, hz, face, hit_point)) = raycast_hit(&world, eye, dir, 5.0) {
                 let hit_name = table.block_name(world.block_state(hx, hy, hz));
                 let is_crafting_table = hit_name == Some("minecraft:crafting_table");
                 let cooking_station = match hit_name {
@@ -8911,6 +8962,7 @@ fn run_local_loop(
         let is_campfire = hit_name.map(campfire::is_campfire).unwrap_or(false);
         let is_jukebox = hit_name == Some("minecraft:jukebox");
         let is_lectern = hit_name.map(lectern::is_lectern).unwrap_or(false);
+        let is_bookshelf = hit_name.map(bookshelf::is_chiseled_bookshelf).unwrap_or(false);
         let is_note_block = hit_name == Some("minecraft:note_block");
         let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
@@ -9350,7 +9402,56 @@ fn run_local_loop(
                         used_on_block = true;
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !used_on_block && is_bookshelf {
+                    let shelf_pos = [hx, hy, hz];
+                    let block_state = world.block_state(hx, hy, hz);
+                    if let Some(slot) = bookshelf::hit_slot(&table, block_state, shelf_pos, hit_point, face) {
+                        used_on_block = true;
+                        let mut shelf = local_shelves.remove(&shelf_pos).unwrap_or_default();
+                        if slot >= shelf.slots.len() { shelf.slots.resize(slot + 1, None); }
+                        let mut refresh = false;
+                        if shelf.slots[slot].is_none()
+                            && held_item.as_deref().map(bookshelf::is_book).unwrap_or(false)
+                        {
+                            if let Some(mut one) = inventory.held(local_held).cloned() {
+                                one.count = 1;
+                                let enchanted = one.item == "minecraft:enchanted_book";
+                                shelf.slots[slot] = Some(one);
+                                shelf.last_interacted = slot as i32;
+                                if !local_creative {
+                                    inventory.consume_held(local_held);
+                                }
+                                let event = bookshelf::sound_event(true, enchanted);
+                                play_local_sound(&mut sound_registry, event, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [eye[0], eye[1], eye[2]], 1.0, 1.0);
+                                refresh = true;
+                            }
+                        } else if let Some(taken) = shelf.slots[slot].take() {
+                            // 26.4 useWithoutItem removeBook：取出书目，放不下则掉落到世界中。
+                            let enchanted = taken.item == "minecraft:enchanted_book";
+                            shelf.last_interacted = slot as i32;
+                            let left = inventory.add_stack(&taken);
+                            if left > 0 {
+                                local_drops.spawn_with_components(&taken.item, taken.state, left, taken.damage, taken.components.clone(), [hx as f64 + 0.5, hy as f64 + 1.0, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
+                            }
+                            let event = bookshelf::sound_event(false, enchanted);
+                            play_local_sound(&mut sound_registry, event, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [eye[0], eye[1], eye[2]], 1.0, 1.0);
+                            refresh = true;
+                        }
+                        if refresh {
+                            if let Some(new_state) = bookshelf::occupied_state(&table, block_state, &shelf.slots) {
+                                if new_state != block_state && world.set_block_state(hx, hy, hz, new_state) {
+                                    record_edit(&mut edits, hx, hy, hz, new_state);
+                                    let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                                }
+                            }
+                            uses += 1;
+                        }
+                        if shelf.has_items() || shelf.last_interacted >= 0 {
+                            local_shelves.insert(shelf_pos, shelf);
+                        }
+                    }
+                }
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         let mut place_state = redstone::orient_placement(&table, redstone::default_placement(&table, st.state), yaw);
                         if st.item == "minecraft:redstone_torch" {
@@ -9396,6 +9497,12 @@ fn run_local_loop(
                                 place_state = placed;
                             }
                         }
+                        if table.block_name(place_state) == Some("minecraft:chiseled_bookshelf") {
+                            // 26.4 ChiseledBookShelfBlock.getStateForPlacement：FACING 为玩家水平朝向的反方向，六个槽位为空。
+                            if let Some(placed) = bookshelf::placement_state(&table, yaw) {
+                                place_state = placed;
+                            }
+                        }
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
                             if table.block_name(place_state) == Some("minecraft:hopper") {
                                 local_hoppers.insert([tx, ty, tz]);
@@ -9414,6 +9521,9 @@ fn run_local_loop(
                             }
                             if table.block_name(place_state).map(tripwire::is_tripwire_name).unwrap_or(false) {
                                 tripwire::on_placed(&mut world, &table, [tx, ty, tz]);
+                            }
+                            if table.block_name(place_state) == Some("minecraft:chiseled_bookshelf") {
+                                local_shelves.remove(&[tx, ty, tz]);
                             }
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                             if !local_creative {
@@ -9851,6 +9961,16 @@ fn run_local_loop(
                                     }
                                 }
                             }
+                            if name == "minecraft:chiseled_bookshelf" {
+                                // 26.4 BlockEntity.preRemoveSideEffects：ListBackedContainer 的书本全部掉落。
+                                if let Some(entry) = local_shelves.remove(&[hx, hy, hz]) {
+                                    for stack in entry.slots.into_iter().flatten() {
+                                        if stack.count > 0 {
+                                            local_drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components.clone(), [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
+                                        }
+                                    }
+                                }
+                            }
                             if name == "minecraft:note_block" {
                                 local_notes.remove(&[hx, hy, hz]);
                                 world.note_powered.remove(&[hx, hy, hz]);
@@ -9890,6 +10010,11 @@ fn run_local_loop(
                                     let (item, count) = local_ender_chest_drops(silk);
                                     let state = if item == "minecraft:ender_chest" { broken } else { table.find_state(item, &[]).unwrap_or(0) };
                                     local_drops.spawn(item, state, count, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                }
+                            } else if name == "minecraft:chiseled_bookshelf" {
+                                // 26.4 loot_table blocks/chiseled_bookshelf：仅精准采集（tool/can_silk_touch）掉落本体。
+                                if !local_creative && local_gamerules.block_drops && local_held_enchantment(&inventory, local_held, "minecraft:silk_touch") > 0 {
+                                    local_drops.spawn("minecraft:chiseled_bookshelf", broken, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                 }
                             } else if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
                                 local_xp = local_xp.saturating_add(local_block_xp(name)).min(1_000_000_000);
@@ -9997,7 +10122,7 @@ fn run_local_loop(
                     local_daylights.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
                 }
             }
-            let mut container_seeds = local_sync_container_signals(&mut world, &table, &local_chests);
+            let mut container_seeds = local_sync_container_signals(&mut world, &table, &local_chests, &local_shelves);
             container_seeds.extend(local_sync_jukebox_signals(&mut world, &local_jukeboxes));
             while local_plate_scan < edits.len() {
                 let edit = edits[local_plate_scan];
@@ -10337,7 +10462,9 @@ fn run_local_loop(
                             save
                         }).collect();
                         note_save.sort_by_key(|n| (n.x, n.y, n.z));
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save);
+                        let mut shelf_save: Vec<LocalShelfSave> = local_shelves.iter().filter(|(_, s)| s.has_items() || s.last_interacted >= 0).map(|(pos, s)| local_shelf_to_save(*pos, s)).collect();
+                        shelf_save.sort_by_key(|s| (s.x, s.y, s.z));
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save);
                 last_autosave = Instant::now();
             }
         }
@@ -10477,10 +10604,12 @@ fn run_local_loop(
             save
         }).collect();
         note_save.sort_by_key(|n| (n.x, n.y, n.z));
+        let mut shelf_save: Vec<LocalShelfSave> = local_shelves.iter().filter(|(_, s)| s.has_items() || s.last_interacted >= 0).map(|(pos, s)| local_shelf_to_save(*pos, s)).collect();
+        shelf_save.sort_by_key(|s| (s.x, s.y, s.z));
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save);
     }
     Ok(())
 }
@@ -11109,6 +11238,7 @@ fn local_sync_container_signals(
     world: &mut xycl_game::world::World,
     table: &xycl_render::blockstate::BlockStateTable,
     chests: &std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+    shelves: &std::collections::HashMap<[i32; 3], bookshelf::Shelf>,
 ) -> Vec<(i32, i32, i32)> {
     let mut next: std::collections::HashMap<[i32; 3], i32> = std::collections::HashMap::new();
     for (&pos, slots) in chests {
@@ -11116,6 +11246,13 @@ fn local_sync_container_signals(
         let Some(size) = local_container_size(table, state) else { continue; };
         let signal = local_chest_analog_signal(slots, size);
         if signal > 0 {
+            next.insert(pos, signal);
+        }
+    }
+    // 雕纹书架：26.4 getAnalogOutputSignal 返回 last_interacted_slot + 1。
+    for (&pos, shelf) in shelves {
+        let signal = shelf.analog_signal();
+        if signal > 0 && table.block_name(world.block_state(pos[0], pos[1], pos[2])) == Some("minecraft:chiseled_bookshelf") {
             next.insert(pos, signal);
         }
     }
@@ -11746,7 +11883,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -11775,6 +11912,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         jukeboxes: jukeboxes.to_vec(),
         lecterns: lecterns.to_vec(),
         notes: notes.to_vec(),
+        shelves: shelves.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -12839,7 +12977,12 @@ mod tests {
         let jukebox_saves = vec![LocalJukeboxSave { x: 4, y: 70, z: 5, stack: Some(LocalSaveStack { slot: 0, item: "minecraft:music_disc_13".to_string(), state: 0, count: 1, ..Default::default() }), song: Some("13".to_string()), ticks: 77, playlist_pos: 2 }];
         let lectern_saves = vec![LocalLecternSave { x: 4, y: 71, z: 5, book: Some(LocalSaveStack { slot: 0, item: "minecraft:written_book".to_string(), state: 0, count: 1, ..Default::default() }), page: 2, page_count: 5 }];
         let note_saves = vec![LocalNoteSave { x: 6, y: 70, z: 5, instrument: "bass".to_string(), note: 12, powered: true }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves);
+        let shelf_saves = vec![LocalShelfSave {
+            x: 7, y: 70, z: 5,
+            slots: vec![LocalSaveStack { slot: 4, item: "minecraft:enchanted_book".to_string(), state: 0, count: 1, damage: 0, components: LocalComponents { enchantments: vec![("minecraft:sharpness".to_string(), 3)], ..Default::default() } }],
+            last_interacted: 4,
+        }];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -12850,11 +12993,13 @@ mod tests {
         assert_eq!(parsed.jukeboxes, jukebox_saves);
         assert_eq!(parsed.lecterns, lectern_saves);
         assert_eq!(parsed.notes, note_saves);
+        assert_eq!(parsed.shelves, shelf_saves);
         let legacy_save: LocalSave = serde_json::from_str("{}").unwrap();
         assert!(legacy_save.ender_chest.is_empty());
         assert!(legacy_save.jukeboxes.is_empty());
         assert!(legacy_save.lecterns.is_empty());
         assert!(legacy_save.notes.is_empty());
+        assert!(legacy_save.shelves.is_empty());
         assert_eq!(legacy_save.enchant_seed, 0);
         assert!(legacy_save.effects.is_empty());
         assert_eq!(legacy_save.absorption, 0.0);
@@ -16961,7 +17106,8 @@ mod tests {
         let mut slots = vec![None; 27];
         slots[0] = stone(1);
         chests.insert([1, 70, 4], slots);
-        let seeds = local_sync_container_signals(&mut world, table, &chests);
+        let empty_shelves: std::collections::HashMap<[i32; 3], bookshelf::Shelf> = std::collections::HashMap::new();
+        let seeds = local_sync_container_signals(&mut world, table, &chests, &empty_shelves);
         assert_eq!(seeds, vec![(1, 70, 4)]);
         assert_eq!(world.container_signals.get(&[1, 70, 4]), Some(&1));
         let _ = redstone::update(&mut world, table, &seeds);
@@ -16972,7 +17118,7 @@ mod tests {
         assert!(lit_at(&world, [4, 70, 4]));
         // Filling the chest raises the comparator strength without turning it off.
         chests.get_mut(&[1, 70, 4]).unwrap().iter_mut().for_each(|slot| *slot = stone(64));
-        let seeds = local_sync_container_signals(&mut world, table, &chests);
+        let seeds = local_sync_container_signals(&mut world, table, &chests, &empty_shelves);
         assert_eq!(seeds, vec![(1, 70, 4)]);
         let _ = redstone::update(&mut world, table, &seeds);
         tick(&mut world, 1);
@@ -17000,7 +17146,7 @@ mod tests {
         assert_eq!(power_at(&world, [3, 70, 4]), 15);
         // Emptying the chest lowers the comparator to 0 and switches the lamp off.
         chests.remove(&[1, 70, 4]);
-        let seeds = local_sync_container_signals(&mut world, table, &chests);
+        let seeds = local_sync_container_signals(&mut world, table, &chests, &empty_shelves);
         assert_eq!(seeds, vec![(1, 70, 4)]);
         assert!(world.container_signals.is_empty());
         let _ = redstone::update(&mut world, table, &seeds);
@@ -17110,6 +17256,83 @@ mod tests {
         assert_eq!(cleaned.item, "minecraft:white_banner");
         assert_eq!(cleaned.count, 1);
         assert!(cleaned.components.banner_patterns.is_empty());
+    }
+
+    #[test]
+    fn local_chiseled_bookshelf_occupancy_drives_comparator_and_saves() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let power_at = |world: &xycl_game::world::World, p: [i32; 3]| -> i32 {
+            prop(world, p, "power").and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        let tick = |world: &mut xycl_game::world::World, n: usize| {
+            for _ in 0..n {
+                world.game_time += 1;
+                let _ = redstone::update(world, table, &[]);
+            }
+        };
+        // 雕纹书架 (1,70,4) 朝东，比较器 (2,70,4) 朝西读取它，红石线 (3,70,4) 与红石灯 (4,70,4)。
+        let empty = bookshelf::placement_state(&table, 90.0).unwrap();
+        assert!(table.variant_key(empty).contains("facing=east"));
+        let mut shelf = bookshelf::Shelf::new();
+        shelf.slots[2] = Some(LocalStack { item: "minecraft:book".into(), count: 1, ..Default::default() });
+        shelf.last_interacted = 2;
+        let occupied = bookshelf::occupied_state(&table, empty, &shelf.slots).unwrap();
+        assert!(table.variant_key(occupied).contains("slot_2_occupied=true"));
+        assert!(table.variant_key(occupied).contains("slot_0_occupied=false"));
+        world.set_block_state(1, 70, 4, occupied);
+        world.set_block_state(2, 70, 4, table.find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]).unwrap());
+        world.set_block_state(3, 70, 4, table.find_state("minecraft:redstone_wire", &[]).unwrap());
+        world.set_block_state(4, 70, 4, table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap());
+        let chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let mut shelves = std::collections::HashMap::new();
+        shelves.insert([1, 70, 4], shelf.clone());
+        let seeds = local_sync_container_signals(&mut world, &table, &chests, &shelves);
+        assert_eq!(seeds, vec![(1, 70, 4)]);
+        assert_eq!(world.container_signals.get(&[1, 70, 4]), Some(&3));
+        let _ = redstone::update(&mut world, &table, &seeds);
+        tick(&mut world, 2);
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&3));
+        assert_eq!(power_at(&world, [3, 70, 4]), 3);
+        assert_eq!(prop(&world, [4, 70, 4], "lit").as_deref(), Some("true"));
+        // 再次交互第 6 槽（索引 5）后比较器输出 last_interacted + 1 = 6。
+        let mut shelf = shelf;
+        shelf.last_interacted = 5;
+        shelves.insert([1, 70, 4], shelf.clone());
+        let seeds = local_sync_container_signals(&mut world, &table, &chests, &shelves);
+        assert_eq!(world.container_signals.get(&[1, 70, 4]), Some(&6));
+        let _ = redstone::update(&mut world, &table, &seeds);
+        tick(&mut world, 2);
+        assert_eq!(power_at(&world, [3, 70, 4]), 6);
+        // 清空书架并重置 last_interacted 后信号归零、灯熄灭。
+        shelves.clear();
+        let seeds = local_sync_container_signals(&mut world, &table, &chests, &shelves);
+        assert!(world.container_signals.is_empty());
+        let _ = redstone::update(&mut world, &table, &seeds);
+        tick(&mut world, 2);
+        assert_eq!(power_at(&world, [3, 70, 4]), 0);
+        assert_eq!(prop(&world, [4, 70, 4], "lit").as_deref(), Some("false"));
+        // 存档往返：书槽、组件与最近交互槽位。
+        shelf.slots[4] = Some(LocalStack { item: "minecraft:enchanted_book".into(), count: 1, components: LocalComponents { enchantments: vec![("minecraft:unbreaking".to_string(), 2)], ..Default::default() }, ..Default::default() });
+        let saved = local_shelf_to_save([1, 70, 4], &shelf);
+        assert_eq!(saved.last_interacted, 5);
+        assert_eq!(saved.slots.len(), 2);
+        assert_eq!(saved.slots[0].count, 1);
+        let restored = local_shelf_from_save(&saved);
+        assert_eq!(restored.slots[2].as_ref().unwrap().item, "minecraft:book");
+        assert_eq!(restored.slots[4].as_ref().unwrap().components.enchantments, vec![("minecraft:unbreaking".to_string(), 2)]);
+        assert!(restored.slots[0].is_none());
+        assert_eq!(restored.analog_signal(), 6);
+        let legacy: LocalShelfSave = serde_json::from_str("{\"x\":1,\"y\":2,\"z\":3}").unwrap();
+        assert!(legacy.slots.is_empty());
+        assert_eq!(legacy.last_interacted, -1);
+        let empty_shelf = local_shelf_from_save(&legacy);
+        assert!(!empty_shelf.has_items());
+        assert_eq!(empty_shelf.analog_signal(), 0);
     }
 
     #[test]

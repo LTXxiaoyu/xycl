@@ -386,6 +386,13 @@ fn ensure_around_inner(world: &mut World, ids: &TerrainIds, ores: Option<&OreIds
 /// Voxel DDA raycast against non-air blocks. Returns (x, y, z, face) where face uses the
 /// protocol order DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5.
 pub fn raycast(world: &World, origin: [f64; 3], dir: [f64; 3], max_dist: f64) -> Option<(i32, i32, i32, i32)> {
+    raycast_hit(world, origin, dir, max_dist).map(|(x, y, z, face, _)| (x, y, z, face))
+}
+
+/// Like `raycast`, but also returns the hit point on the block face
+/// (`origin + dir * t`), needed for face-relative slot selection such as the
+/// chiseled bookshelf's six book slots.
+pub fn raycast_hit(world: &World, origin: [f64; 3], dir: [f64; 3], max_dist: f64) -> Option<(i32, i32, i32, i32, [f64; 3])> {
     let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
     if len < 1e-9 { return None; }
     let d = [dir[0] / len, dir[1] / len, dir[2] / len];
@@ -406,6 +413,7 @@ pub fn raycast(world: &World, origin: [f64; 3], dir: [f64; 3], max_dist: f64) ->
     for _ in 0..512 {
         let axis = if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] { 0 } else if t_max[1] <= t_max[2] { 1 } else { 2 };
         if t_max[axis] > max_dist { return None; }
+        let t = t_max[axis];
         pos[axis] += step[axis];
         t_max[axis] += t_delta[axis];
         let face = match axis {
@@ -414,7 +422,7 @@ pub fn raycast(world: &World, origin: [f64; 3], dir: [f64; 3], max_dist: f64) ->
             _ => if step[2] > 0 { 2 } else { 3 },
         };
         if world.block_state(pos[0], pos[1], pos[2]) != 0 {
-            return Some((pos[0], pos[1], pos[2], face));
+            return Some((pos[0], pos[1], pos[2], face, [origin[0] + d[0] * t, origin[1] + d[1] * t, origin[2] + d[2] * t]));
         }
     }
     None
