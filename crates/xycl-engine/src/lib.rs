@@ -24,6 +24,7 @@ mod piston;
 mod fluid;
 mod maps;
 mod doors;
+mod nature;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -7084,6 +7085,7 @@ fn run_local_loop(
         let mut local_hopper_cooldowns: std::collections::HashMap<[i32; 3], i64> = std::collections::HashMap::new();
         let mut local_hoppers: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32) == Some("minecraft:hopper")).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let fluid_ids = fluid::FluidIds::new(&table);
+    let mut local_nature_rng = nature::NatureRng::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1));
     let mut local_maps: Vec<maps::LocalMap> = save.maps.clone();
     let mut local_map_ticks = 0.0f64;
     let mut local_map_revision: u64 = 0;
@@ -8835,6 +8837,27 @@ fn run_local_loop(
                 if moved {
                     *cooldown = 8;
                 }
+            }
+            // 每刻在玩家附近的 3x3 区块、上下 2 个区段内运行自然随机刻：树叶腐烂、草蔓延、耕地湿润。
+            let px = player.position[0].floor() as i32;
+            let py = player.position[1].floor() as i32;
+            let pz = player.position[2].floor() as i32;
+            let nature_out = nature::tick_near(&mut world, &table, [px, py, pz], &mut local_nature_rng);
+            if !nature_out.changes.is_empty() {
+                merge_local_edits(&mut edits, &nature_out.changes);
+                let mut chunks: Vec<(i32, i32)> = Vec::new();
+                for &(x, _, z, _) in &nature_out.changes {
+                    let chunk = (x.div_euclid(16), z.div_euclid(16));
+                    if !chunks.contains(&chunk) { chunks.push(chunk); }
+                }
+                for (cx, cz) in chunks {
+                    xycl_game::light::relight_region(&mut world, cx, cz, 1, &|state| local_light_props(state, &table, &solid_states));
+                }
+                let seeds: Vec<(i32, i32, i32)> = nature_out.changes.iter().map(|&(x, y, z, _)| (x, y, z)).collect();
+                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
+            }
+            for (x, y, z, item) in nature_out.drops {
+                local_drops.spawn(&item, 0, 1, [x as f64 + 0.5, y as f64 + 0.2, z as f64 + 0.5], [0.0, 0.1, 0.0]);
             }
         }
         if let Some(fluid_ids) = &fluid_ids {
