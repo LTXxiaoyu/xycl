@@ -5067,6 +5067,83 @@ fn local_fall_damage(drop: f64) -> f32 {
     if !drop.is_finite() || drop <= 3.0 { 0.0 } else { (drop - 3.0).ceil() as f32 }
 }
 
+/// 单机环境伤害状态：潜水氧气、着火刻数、岩浆伤害节拍（不写入存档，重进/重生重置）。
+#[derive(Clone, Debug)]
+struct LocalEnvironment {
+    air: f64,
+    fire_ticks: f64,
+    lava_ticks: f64,
+    fire_damage_ticks: f64,
+}
+
+impl Default for LocalEnvironment {
+    fn default() -> Self {
+        Self { air: 300.0, fire_ticks: 0.0, lava_ticks: 0.0, fire_damage_ticks: 0.0 }
+    }
+}
+
+impl LocalEnvironment {
+    fn reset(&mut self) { *self = Self::default(); }
+
+    /// 每帧推进环境伤害，返回本帧应扣除的伤害点数（1 点 = 半颗心）。
+    /// 头在水中 300 刻后每秒 2 点溺水；接触岩浆每 0.5 秒 4 点并点燃 15 秒；
+    /// 离水后着火每秒 1 点，入水或创造立即熄灭；抗火免疫岩浆/着火伤害。
+    fn tick(&mut self, dt: f64, head_fluid: u8, feet_fluid: u8, fire_resistant: bool, creative: bool) -> f32 {
+        let ticks = (dt.max(0.0) * 20.0).min(10.0);
+        let mut damage = 0.0f32;
+        let in_water = head_fluid == 1 || feet_fluid == 1;
+        let in_lava = head_fluid == 2 || feet_fluid == 2;
+        if creative {
+            self.reset();
+            return 0.0;
+        }
+        if in_water && !in_lava {
+            self.fire_ticks = 0.0;
+            self.fire_damage_ticks = 0.0;
+            self.lava_ticks = 0.0;
+        }
+        if head_fluid == 1 && !in_lava {
+            self.air -= ticks;
+            if self.air <= -20.0 {
+                damage += 2.0;
+                self.air = 0.0;
+            }
+        } else {
+            self.air = 300.0;
+        }
+        if in_lava {
+            if fire_resistant {
+                self.fire_ticks = 0.0;
+                self.lava_ticks = 0.0;
+            } else {
+                self.fire_ticks = 300.0;
+                self.lava_ticks += ticks;
+                while self.lava_ticks >= 10.0 {
+                    damage += 4.0;
+                    self.lava_ticks -= 10.0;
+                }
+            }
+        } else {
+            self.lava_ticks = 0.0;
+            if self.fire_ticks > 0.0 {
+                self.fire_ticks = (self.fire_ticks - ticks).max(0.0);
+                if fire_resistant {
+                    self.fire_damage_ticks = 0.0;
+                } else {
+                    self.fire_damage_ticks += ticks;
+                    while self.fire_damage_ticks >= 20.0 {
+                        damage += 1.0;
+                        self.fire_damage_ticks -= 20.0;
+                    }
+                }
+            } else {
+                self.fire_damage_ticks = 0.0;
+            }
+        }
+        damage
+    }
+}
+
 /// 单机简化睡觉：仅原版夜晚时段（12542..=23460 刻）可用床，入睡后时间跳到下一个清晨（24000 的倍数）。
 fn local_sleep(day_time: &mut f64) -> bool {
     let ticks = day_time.rem_euclid(24000.0);
@@ -5588,6 +5665,7 @@ fn run_local_loop(
     let mut step_count = 0u32;
     let mut prev_pos = player.position;
     let mut fall_peak: Option<f64> = None;
+    let mut local_environment = LocalEnvironment::default();
     let mut local_fuel_ticks = 0.0f64;
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
@@ -5997,12 +6075,16 @@ fn run_local_loop(
             let jump_multiplier = potion::jump_multiplier(&local_effects);
             player.tick_with_fluid_flight_and_effects(dt, &input, &solid, &fluid, local_flying, speed_multiplier, jump_multiplier);
         }
-        let feet_fluid = {
+        let (feet_kind, head_kind) = {
             let fx = player.position[0].floor() as i32;
             let fy = player.position[1].floor() as i32;
             let fz = player.position[2].floor() as i32;
-            fluid_states.get(world.block_state(fx, fy, fz) as usize).copied().unwrap_or(0) != 0
+            let feet = fluid_states.get(world.block_state(fx, fy, fz) as usize).copied().unwrap_or(0);
+            let eye = player.eye_position();
+            let head = fluid_states.get(world.block_state(eye[0].floor() as i32, eye[1].floor() as i32, eye[2].floor() as i32) as usize).copied().unwrap_or(0);
+            (feet, head)
         };
+        let feet_fluid = feet_kind != 0;
         if player_dead || feet_fluid || local_creative || potion::amplifier(&local_effects, "slow_falling").is_some() {
             fall_peak = None;
         } else if player.on_ground {
@@ -6026,6 +6108,25 @@ fn run_local_loop(
             }
         } else {
             fall_peak = Some(fall_peak.map_or(player.position[1], |p| p.max(player.position[1])));
+        }
+        if !player_dead {
+            let fire_resistant = potion::amplifier(&local_effects, "fire_resistance").is_some();
+            let env_damage = local_environment.tick(dt, head_kind, feet_kind, fire_resistant, local_creative);
+            if env_damage > 0.0 {
+                local_health = (local_health - env_damage * potion::damage_multiplier(&local_effects) as f32).max(0.0);
+                let eye = player.eye_position();
+                play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                if local_health <= 0.0 {
+                    player_dead = true;
+                    respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                    local_drop_inventory(&mut inventory, &mut local_drops, player.position);
+                    if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
+                        if let Some(pos) = open_chest_pos.take() {
+                            local_chests.remove(&pos);
+                        }
+                    }
+                }
+            }
         }
         if player.on_ground {
             let moved = ((player.position[0] - prev_pos[0]).powi(2) + (player.position[2] - prev_pos[2]).powi(2)).sqrt();
@@ -6105,6 +6206,7 @@ fn run_local_loop(
                     local_regen_ticks = 0.0;
                     local_starve_ticks = 0.0;
                     local_effects.clear();
+                    local_environment.reset();
                     local_regen_effect_ticks = 0.0;
                     local_poison_effect_ticks = 0.0;
                     player_dead = false;
@@ -7555,6 +7657,59 @@ mod tests {
         assert_eq!(local_fall_damage(10.5), 8.0);
         assert_eq!(local_fall_damage(f64::NAN), 0.0);
         assert_eq!(local_fall_damage(f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn local_environment_damages_for_drowning_lava_and_fire() {
+        use super::LocalEnvironment;
+        let mut env = LocalEnvironment::default();
+        let mut total = 0.0f32;
+        for _ in 0..300 { total += env.tick(0.05, 1, 1, false, false); }
+        assert_eq!(total, 0.0, "first 15 seconds underwater are safe");
+        for _ in 0..20 { total += env.tick(0.05, 1, 1, false, false); }
+        assert_eq!(total, 2.0, "drowning deals 2 after air runs out");
+        assert_eq!(env.air, 0.0);
+        total = 0.0;
+        for _ in 0..40 { total += env.tick(0.05, 1, 1, false, false); }
+        assert_eq!(total, 4.0, "drowning repeats every second");
+        env.tick(0.05, 0, 0, false, false);
+        assert_eq!(env.air, 300.0);
+
+        let mut lava = LocalEnvironment::default();
+        let mut total = 0.0f32;
+        for _ in 0..2 { total += lava.tick(0.5, 2, 2, false, false); }
+        assert_eq!(total, 8.0);
+        assert_eq!(lava.fire_ticks, 300.0);
+        let mut burning = 0.0f32;
+        for _ in 0..20 { burning += lava.tick(0.5, 0, 0, false, false); }
+        assert_eq!(burning, 10.0);
+        assert_eq!(lava.fire_ticks, 100.0);
+
+        let mut water = LocalEnvironment::default();
+        assert_eq!(water.tick(0.5, 2, 2, false, false), 4.0);
+        assert_eq!(water.fire_ticks, 300.0);
+        assert_eq!(water.tick(0.5, 1, 1, false, false), 0.0);
+        assert_eq!(water.fire_ticks, 0.0);
+        for _ in 0..20 { assert_eq!(water.tick(0.5, 0, 0, false, false), 0.0); }
+
+        let mut resist = LocalEnvironment::default();
+        for _ in 0..10 { assert_eq!(resist.tick(0.5, 2, 2, true, false), 0.0); }
+        assert_eq!(resist.fire_ticks, 0.0);
+        resist.fire_ticks = 100.0;
+        assert_eq!(resist.tick(0.5, 0, 0, true, false), 0.0);
+        assert_eq!(resist.fire_ticks, 90.0);
+        let mut burn = LocalEnvironment::default();
+        burn.fire_ticks = 100.0;
+        let mut dmg = 0.0f32;
+        for _ in 0..10 { dmg += burn.tick(0.5, 0, 0, false, false); }
+        assert_eq!(dmg, 5.0);
+
+        let mut creative = LocalEnvironment::default();
+        for _ in 0..10 { assert_eq!(creative.tick(0.5, 2, 2, false, true), 0.0); }
+        assert_eq!(creative.fire_ticks, 0.0);
+        assert_eq!(creative.air, 300.0);
+        for _ in 0..400 { assert_eq!(creative.tick(0.05, 1, 1, false, true), 0.0); }
+        assert_eq!(creative.air, 300.0);
     }
 
     #[test]
