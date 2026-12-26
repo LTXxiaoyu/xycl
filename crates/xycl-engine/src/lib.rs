@@ -3032,6 +3032,25 @@ fn settle_falling_blocks(
     moved
 }
 
+/// 放置重力方块后让其落到下方第一个实心方块上（简化版单机行为）。
+fn settle_placed_falling_block(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    x: i32, y: i32, z: i32,
+    edits: &mut Vec<[i64; 4]>,
+) -> usize {
+    let Some(name) = table.block_name(world.block_state(x, y, z)) else { return 0; };
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    if !matches!(short, "sand" | "red_sand" | "gravel" | "suspicious_sand" | "suspicious_gravel") {
+        return 0;
+    }
+    let mut ground = y - 1;
+    while ground > -64 && world.block_state(x, ground, z) == 0 {
+        ground -= 1;
+    }
+    settle_falling_blocks(world, table, x, ground, z, edits, 64)
+}
+
 /// 单机简化饥饿：每 30 秒消耗 1 点饥饿值；饥饿值 >= 18 时每 4 秒回复 1 点生命；
 /// 饥饿值为 0 时每 4 秒流失 1 点生命（最低保留 1 点，不致死）。
 fn local_food_tick(
@@ -3606,6 +3625,7 @@ fn run_local_loop(
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                             inventory.consume_held(local_held);
                             record_edit(&mut edits, tx, ty, tz, st.state);
+                            settle_placed_falling_block(&mut world, &table, tx, ty, tz, &mut edits);
                             local_particles.spawn_burst([tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], [0.72, 0.72, 0.72], 6, 1.0, Some("particle/poof"));
                             uses += 1;
                             if let Some(block) = table.block_name(st.state) {
@@ -4555,6 +4575,35 @@ mod tests {
         // 下方是实心方块时不再下落。
         assert!(world.set_block_state(4, 59, 7, stone));
         assert_eq!(settle_falling_blocks(&mut world, &table, 4, 60, 7, &mut edits, 64), 0);
+    }
+
+    #[test]
+    fn placed_sand_falls_to_the_first_solid_block() {
+        let table = xycl_render::blockstate::BlockStateTable::load();
+        let sand = table.find_state("minecraft:sand", &[]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let mut world = xycl_game::world::World::default();
+        let sections = (0..24).map(|_| xycl_game::world::ChunkSection {
+            non_empty_blocks: 0, fluid_count: 0,
+            states: xycl_game::world::PalettedContainer::from_values(&[0; 4096]),
+            biomes: xycl_game::world::PalettedContainer::from_values(&[0]),
+        }).collect();
+        world.insert_chunk(xycl_game::world::Chunk {
+            x: 0, z: 0, heightmaps: std::collections::HashMap::new(), sections,
+            block_entities: Vec::new(), light: None,
+            sky_light: vec![None; 24], block_light: vec![None; 24],
+        });
+        assert!(world.set_block_state(4, 60, 7, stone));
+        assert!(world.set_block_state(4, 70, 7, sand));
+        let mut edits = Vec::new();
+        assert_eq!(settle_placed_falling_block(&mut world, &table, 4, 70, 7, &mut edits), 1);
+        assert_eq!(world.block_state(4, 70, 7), 0);
+        assert_eq!(world.block_state(4, 61, 7), sand);
+        // 放在石头上方不下落。
+        assert!(world.set_block_state(4, 61, 7, 0));
+        assert!(world.set_block_state(4, 61, 7, sand));
+        assert_eq!(settle_placed_falling_block(&mut world, &table, 4, 61, 7, &mut edits), 0);
+        assert_eq!(world.block_state(4, 61, 7), sand);
     }
 
     #[test]
