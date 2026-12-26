@@ -5671,6 +5671,7 @@ fn local_tool_max_damage(item: &str) -> Option<i32> {
         "netherite_shovel" => Some(2031),
         "netherite_spear" => Some(2031),
         "netherite_sword" => Some(2031),
+        "flint_and_steel" => Some(64),
         "shears" => Some(238),
         "stone_axe" => Some(131),
         "stone_hoe" => Some(131),
@@ -5742,6 +5743,30 @@ fn local_damage_held_tool(inventory: &mut LocalInventory, hotbar: i32) -> Option
     }
     if broken.is_some() { inventory.slots[index] = None; }
     broken
+}
+
+/// 26.4 的锄与锹通过 `minecraft:block_transformer` 组件作用于点击方块：
+/// 锹把草方块/泥土/灰化土/砂土/菌丝/缠根泥土在下方有支撑且上方为空气时变成土径；
+/// 锄把草方块/土径/泥土变成湿润度 0 的耕地、砂土变泥土（同样要求上方为空气），
+/// 缠根泥土任意面直接变泥土。朝向点击面为下方（face 0）时不合格。
+fn local_block_transformer_kind(item: &str) -> Option<&'static str> {
+    if item.ends_with("_shovel") { Some("shovel") } else if item.ends_with("_hoe") { Some("hoe") } else { None }
+}
+
+/// `minecraft:air` 标签（干扰盒判断用）。
+fn local_air_tag(name: &str) -> bool {
+    matches!(name, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+}
+
+/// 计算工具变形结果（目标方块名, 声音事件名）；不满足配方返回 None。
+fn local_transformed_block(kind: &str, clicked: &str, above_air: bool, face_ok: bool) -> Option<(&'static str, &'static str)> {
+    match kind {
+        "shovel" if face_ok && above_air && matches!(clicked, "minecraft:grass_block" | "minecraft:dirt" | "minecraft:podzol" | "minecraft:coarse_dirt" | "minecraft:mycelium" | "minecraft:rooted_dirt") => Some(("minecraft:dirt_path", "minecraft:item.shovel.flatten")),
+        "hoe" if clicked == "minecraft:rooted_dirt" => Some(("minecraft:dirt", "minecraft:item.hoe.till")),
+        "hoe" if face_ok && above_air && clicked == "minecraft:coarse_dirt" => Some(("minecraft:dirt", "minecraft:item.hoe.till")),
+        "hoe" if face_ok && above_air && matches!(clicked, "minecraft:grass_block" | "minecraft:dirt_path" | "minecraft:dirt") => Some(("minecraft:farmland", "minecraft:item.hoe.till")),
+        _ => None,
+    }
 }
 
 
@@ -7037,7 +7062,93 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_bed && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.loom_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                // 锄/锹通过 26.4 的 block_transformer 规则改变点击方块，打火石与桶在相邻位置放火/放流体。
+                let mut used_on_block = false;
+                let held_item = inventory.held(local_held).map(|s| s.item.clone());
+                if let Some(item) = held_item.as_deref() {
+                    if let Some(kind) = local_block_transformer_kind(item) {
+                        let clicked = table.block_name(world.block_state(hx, hy, hz)).unwrap_or("");
+                        let above = table.block_name(world.block_state(hx, hy + 1, hz)).unwrap_or("");
+                        if let Some((target, sound)) = local_transformed_block(kind, clicked, local_air_tag(above), face != 0) {
+                            let state = if target == "minecraft:farmland" {
+                                table.find_state(target, &[("moisture", "0")]).or_else(|| table.find_state(target, &[]))
+                            } else {
+                                table.find_state(target, &[])
+                            };
+                            if let Some(state) = state {
+                                if world.set_block_state(hx, hy, hz, state) {
+                                    xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                                    record_edit(&mut edits, hx, hy, hz, state);
+                                    let listener = [eye[0], eye[1], eye[2]];
+                                    play_local_sound(&mut sound_registry, sound, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                                    if !local_creative {
+                                        if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                            while local_chat.len() > 50 { local_chat.remove(0); }
+                                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                        }
+                                    }
+                                    uses += 1;
+                                    used_on_block = true;
+                                }
+                            }
+                        }
+                    } else if item == "minecraft:flint_and_steel" {
+                        if world.block_state(tx, ty, tz) == 0 && solid_states.get(world.block_state(tx, ty - 1, tz) as usize).copied().unwrap_or(false) {
+                            if let Some(state) = table.find_state("minecraft:fire", &[]) {
+                                if world.set_block_state(tx, ty, tz, state) {
+                                    xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                                    record_edit(&mut edits, tx, ty, tz, state);
+                                    let listener = [eye[0], eye[1], eye[2]];
+                                    play_local_sound(&mut sound_registry, "minecraft:item.flintandsteel.use", [tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], listener, 1.0, 1.0);
+                                    if !local_creative {
+                                        if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                            while local_chat.len() > 50 { local_chat.remove(0); }
+                                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                        }
+                                    }
+                                    uses += 1;
+                                    used_on_block = true;
+                                }
+                            }
+                        }
+                    } else if item == "minecraft:water_bucket" || item == "minecraft:lava_bucket" {
+                        if world.block_state(tx, ty, tz) == 0 {
+                            let (fluid, sound) = if item == "minecraft:water_bucket" { ("minecraft:water", "minecraft:item.bucket.empty_water") } else { ("minecraft:lava", "minecraft:item.bucket.empty_lava") };
+                            if let Some(state) = table.find_state(fluid, &[]) {
+                                if world.set_block_state(tx, ty, tz, state) {
+                                    xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                                    record_edit(&mut edits, tx, ty, tz, state);
+                                    let listener = [eye[0], eye[1], eye[2]];
+                                    play_local_sound(&mut sound_registry, sound, [tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], listener, 1.0, 1.0);
+                                    if !local_creative && (0..9).contains(&local_held) {
+                                        inventory.slots[36 + local_held as usize] = Some(LocalStack { item: "minecraft:bucket".to_string(), state: item_state("minecraft:bucket"), count: 1, ..Default::default() });
+                                    }
+                                    uses += 1;
+                                    used_on_block = true;
+                                }
+                            }
+                        }
+                    } else if item == "minecraft:bucket" {
+                        let clicked = table.block_name(world.block_state(hx, hy, hz));
+                        if matches!(clicked, Some("minecraft:water") | Some("minecraft:lava")) {
+                            if world.block_state(hx, hy, hz) != 0 && world.set_block_state(hx, hy, hz, 0) {
+                                xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                                record_edit(&mut edits, hx, hy, hz, 0);
+                                let (filled, sound) = if clicked == Some("minecraft:water") { ("minecraft:water_bucket", "minecraft:item.bucket.fill_water") } else { ("minecraft:lava_bucket", "minecraft:item.bucket.fill_lava") };
+                                let listener = [eye[0], eye[1], eye[2]];
+                                play_local_sound(&mut sound_registry, sound, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                                if !local_creative && (0..9).contains(&local_held) {
+                                    inventory.slots[36 + local_held as usize] = Some(LocalStack { item: filled.to_string(), state: item_state(filled), count: 1, ..Default::default() });
+                                }
+                                uses += 1;
+                                used_on_block = true;
+                            }
+                        }
+                    }
+                }
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_bed && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.loom_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -8535,6 +8646,36 @@ mod tests {
         assert_eq!(wb.air, 140.0);
         assert_eq!(wb.tick(0.5, 1, 1, false, false, 0, true), 0.0);
         assert_eq!(wb.air, 180.0);
+    }
+
+    #[test]
+    fn local_block_transformers_match_26_4_hoe_and_shovel_rules() {
+        use super::{local_air_tag, local_block_transformer_kind, local_tool_max_damage, local_transformed_block};
+        assert_eq!(local_block_transformer_kind("minecraft:iron_shovel"), Some("shovel"));
+        assert_eq!(local_block_transformer_kind("minecraft:netherite_hoe"), Some("hoe"));
+        assert_eq!(local_block_transformer_kind("minecraft:iron_pickaxe"), None);
+        assert!(local_air_tag("minecraft:air") && local_air_tag("minecraft:cave_air") && local_air_tag("minecraft:void_air"));
+        assert!(!local_air_tag("minecraft:water"));
+        let shovel = Some(("minecraft:dirt_path", "minecraft:item.shovel.flatten"));
+        for block in ["minecraft:grass_block", "minecraft:dirt", "minecraft:podzol", "minecraft:coarse_dirt", "minecraft:mycelium", "minecraft:rooted_dirt"] {
+            assert_eq!(local_transformed_block("shovel", block, true, true), shovel);
+            assert_eq!(local_transformed_block("shovel", block, false, true), None);
+            assert_eq!(local_transformed_block("shovel", block, true, false), None);
+        }
+        assert_eq!(local_transformed_block("hoe", "minecraft:grass_block", true, true), Some(("minecraft:farmland", "minecraft:item.hoe.till")));
+        assert_eq!(local_transformed_block("hoe", "minecraft:dirt_path", true, true), Some(("minecraft:farmland", "minecraft:item.hoe.till")));
+        assert_eq!(local_transformed_block("hoe", "minecraft:dirt", true, true), Some(("minecraft:farmland", "minecraft:item.hoe.till")));
+        assert_eq!(local_transformed_block("hoe", "minecraft:coarse_dirt", true, true), Some(("minecraft:dirt", "minecraft:item.hoe.till")));
+        assert_eq!(local_transformed_block("hoe", "minecraft:rooted_dirt", false, false), Some(("minecraft:dirt", "minecraft:item.hoe.till")));
+        assert_eq!(local_transformed_block("hoe", "minecraft:stone", true, true), None);
+        assert_eq!(local_transformed_block("hoe", "minecraft:grass_block", false, true), None);
+        let table = xycl_render::blockstate::BlockStateTable::load();
+        assert!(table.find_state("minecraft:dirt_path", &[]).is_some());
+        assert!(table.find_state("minecraft:farmland", &[("moisture", "0")]).is_some());
+        assert!(table.find_state("minecraft:fire", &[]).is_some());
+        assert!(table.find_state("minecraft:water", &[]).is_some());
+        assert!(table.find_state("minecraft:lava", &[]).is_some());
+        assert_eq!(local_tool_max_damage("minecraft:flint_and_steel"), Some(64));
     }
 
     #[test]
