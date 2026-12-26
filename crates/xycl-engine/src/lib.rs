@@ -21,6 +21,7 @@ mod potion;
 mod fishing;
 mod redstone;
 mod fluid;
+mod maps;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -281,6 +282,9 @@ struct LocalSave {
     /// 单机游戏规则（26.4 snake_case 规则 id）；旧存档缺省为原版默认值。
     #[serde(default)]
     gamerules: LocalGamerules,
+    /// 单机地图（制图台与手持地图）；旧存档缺省为空。
+    #[serde(default)]
+    maps: Vec<maps::LocalMap>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -620,6 +624,8 @@ struct LocalInventory {
     loom_patterns: Vec<String>,
     /// 当前选中的图案索引（-1 = 无）。
     loom_selected: i32,
+    /// 打开的 26.4 制图台：槽 0 地图、槽 1 纸张/空地图/玻璃板、槽 2 结果（由前两格计算）。
+    cartography: Option<Vec<Option<LocalStack>>>,
 }
 
 impl LocalStack {
@@ -635,7 +641,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64, ..Default::default()});
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: 0, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None, brewing: None, brew_time: 0, brew_total: 0, brew_fuel: 0, brew_fuel_total: 0, brew_ingredient: None, beacon: None, beacon_pos: None, beacon_levels: 0, beacon_primary: None, beacon_secondary: None, loom: None, loom_patterns: Vec::new(), loom_selected: -1 }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: 0, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None, brewing: None, brew_time: 0, brew_total: 0, brew_fuel: 0, brew_fuel_total: 0, brew_ingredient: None, beacon: None, beacon_pos: None, beacon_levels: 0, beacon_primary: None, beacon_secondary: None, loom: None, loom_patterns: Vec::new(), loom_selected: -1, cartography: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -1427,6 +1433,200 @@ impl LocalInventory {
         self.loom_patterns.clear();
         self.loom_selected = -1;
         self.recompute_craft(recipes, state_of);
+    }
+
+    fn cartography_open(&self) -> bool { self.cartography.is_some() }
+
+    /// 制图台结果格：纸张缩放、玻璃板锁定、空地图复制两份（26.4 CartographyTableMenu.setupResultSlot）。
+    fn refresh_cartography(&mut self, maps: &[maps::LocalMap]) {
+        let Some(screen) = self.cartography.as_mut() else { return; };
+        screen[2] = None;
+        let Some(map_stack) = screen[0].as_ref() else { return; };
+        if map_stack.count <= 0 { return; }
+        let Some(map_id) = map_stack.components.map_id else { return; };
+        let Some(map_data) = maps.iter().find(|m| m.id == map_id) else { return; };
+        let Some(add) = screen[1].as_ref() else { return; };
+        if add.count <= 0 { return; }
+        let result = if add.item == "minecraft:paper" && map_stack.item == "minecraft:filled_map" && !map_data.locked && map_data.scale < 4 {
+            let mut r = map_stack.clone();
+            r.count = 1;
+            r.components.map_post_processing = Some(1);
+            Some(r)
+        } else if add.item == "minecraft:glass_pane" && !map_data.locked {
+            let mut r = map_stack.clone();
+            r.count = 1;
+            r.components.map_post_processing = Some(0);
+            Some(r)
+        } else if add.item == "minecraft:map" {
+            let mut r = map_stack.clone();
+            r.count = 2;
+            r.components.map_post_processing = None;
+            Some(r)
+        } else {
+            None
+        };
+        screen[2] = result;
+    }
+
+    /// 制图台点击：槽 0 地图（带 MAP_ID）、槽 1 纸张/空地图/玻璃板、槽 2 结果；屏幕槽 3..=38 映射背包 9..=44。
+    fn click_cartography(&mut self, slot: i32, mode: i32, maps: &mut Vec<maps::LocalMap>) {
+        if slot >= 3 {
+            if slot <= 38 { self.click(slot + 6, mode); }
+            return;
+        }
+        if slot < 0 { return; }
+        let Some(mut screen) = self.cartography.take() else { return; };
+        if slot <= 1 {
+            let s = slot as usize;
+            let allowed = |stack: &LocalStack| match s {
+                0 => stack.item == "minecraft:filled_map" && stack.components.map_id.is_some(),
+                _ => stack.item == "minecraft:paper" || stack.item == "minecraft:map" || stack.item == "minecraft:glass_pane",
+            };
+            let limit = if s == 0 { 1 } else { 64 };
+            if mode == 1 {
+                if let Some(stack) = screen[s].take() {
+                    let left = self.add_stack(&stack);
+                    if left > 0 { screen[s] = Some(LocalStack { count: left, ..stack }); }
+                }
+            } else if mode == 0 {
+                match (screen[s].take(), self.cursor.take()) {
+                    (None, Some(mut cur)) => {
+                        if allowed(&cur) {
+                            let take = cur.count.min(limit);
+                            let moved = LocalStack { count: take, ..cur.clone() };
+                            cur.count -= take;
+                            screen[s] = Some(moved);
+                            if cur.count > 0 { self.cursor = Some(cur); }
+                        } else {
+                            self.cursor = Some(cur);
+                        }
+                    }
+                    (Some(stack), None) => { self.cursor = Some(stack); }
+                    (Some(stack), Some(mut cur)) => {
+                        if allowed(&cur) && LocalStack::same_kind(&stack, &cur) {
+                            let room = limit.saturating_sub(stack.count);
+                            let moved = cur.count.min(room);
+                            if moved > 0 {
+                                let mut placed = stack;
+                                placed.count += moved;
+                                screen[s] = Some(placed);
+                                cur.count -= moved;
+                                if cur.count > 0 { self.cursor = Some(cur); }
+                            } else {
+                                screen[s] = Some(stack);
+                                self.cursor = Some(cur);
+                            }
+                        } else if allowed(&cur) && cur.count <= limit {
+                            screen[s] = Some(cur);
+                            self.cursor = Some(stack);
+                        } else {
+                            screen[s] = Some(stack);
+                            self.cursor = Some(cur);
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        } else if mode == 0 {
+            if let Some(mut result) = screen[2].take() {
+                let can = match self.cursor.as_ref() {
+                    None => true,
+                    Some(cur) => LocalStack::same_kind(cur, &result) && cur.count + result.count <= 64,
+                };
+                if can {
+                    local_cartography_post_process(&mut result, maps);
+                    match self.cursor.as_mut() {
+                        Some(cur) => cur.count += result.count,
+                        None => self.cursor = Some(result),
+                    }
+                    local_cartography_consume_inputs(&mut screen);
+                } else {
+                    screen[2] = Some(result);
+                }
+            }
+        } else if mode == 1 {
+            loop {
+                let Some(mut result) = screen[2].clone() else { break; };
+                if !self.can_fit_stack(&result) { break; }
+                local_cartography_post_process(&mut result, maps);
+                self.add_stack(&result);
+                screen[2] = None;
+                local_cartography_consume_inputs(&mut screen);
+                self.cartography = Some(screen);
+                self.refresh_cartography(maps);
+                match self.cartography.take() {
+                    Some(next) => screen = next,
+                    None => return,
+                }
+            }
+        }
+        self.cartography = Some(screen);
+        self.refresh_cartography(maps);
+    }
+
+    /// 关闭制图台：前两格退回背包（结果丢弃）。
+    fn return_cartography(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut screen) = self.cartography.take() else { return; };
+        let mut failed = false;
+        for index in 0..2 {
+            if let Some(stack) = screen[index].take() {
+                let left = self.add_stack(&stack);
+                if left > 0 {
+                    screen[index] = Some(LocalStack { count: left, ..stack });
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            self.cartography = Some(screen);
+            return;
+        }
+        self.recompute_craft(recipes, state_of);
+    }
+
+    /// 打开制图台：先关闭其他本地站台并退回其中的物品。
+    fn open_cartography(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.cartography.is_some() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else if self.furnace.is_some() {
+            self.return_furnace();
+            if self.furnace.is_some() { return; }
+        } else if self.stonecutter.is_some() {
+            self.return_stonecutter(recipes, state_of);
+            if self.stonecutter.is_some() { return; }
+        } else if self.smithing.is_some() {
+            self.return_smithing(recipes, state_of);
+            if self.smithing.is_some() { return; }
+        } else if self.crafter.is_some() {
+            self.return_crafter(recipes, state_of);
+            if self.crafter.is_some() { return; }
+        } else if self.anvil.is_some() {
+            self.return_anvil(recipes, state_of);
+            if self.anvil.is_some() { return; }
+        } else if self.enchanting.is_some() {
+            self.return_enchanting(recipes, state_of);
+            if self.enchanting.is_some() { return; }
+        } else if self.grindstone.is_some() {
+            self.return_grindstone(recipes, state_of);
+            if self.grindstone.is_some() { return; }
+        } else if self.brewing.is_some() {
+            self.return_brewing(recipes, state_of);
+            if self.brewing.is_some() { return; }
+        } else if self.beacon.is_some() {
+            self.return_beacon(recipes, state_of);
+            if self.beacon.is_some() { return; }
+        } else if self.loom.is_some() {
+            self.return_loom(recipes, state_of);
+            if self.loom.is_some() { return; }
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon.is_some() || self.loom.is_some() {
+            return;
+        }
+        self.cartography = Some(vec![None; 3]);
     }
 
     /// 打开织布机：先关闭其他本地站台并退回其中的物品。
@@ -3184,6 +3384,19 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
         menu = 19;
         properties = vec![(0, inv.loom_selected as i16)];
         ("container.loom", 40, 0)
+    } else if let Some(cartography) = &inv.cartography {
+        for (i, s) in cartography.iter().enumerate() {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
+            if let Some(st) = s {
+                slots.push(((i - 6) as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        menu = 24;
+        ("container.cartography_table", 3 + 36, 0)
     } else if let Some(table) = &inv.table {
         for (i, s) in table.iter().enumerate() {
             if let Some(st) = s {
@@ -5607,6 +5820,81 @@ fn stream_java_world(
 #[allow(clippy::too_many_arguments)]
 /// Map a block name to the vanilla `block.<kind>` sound event family used for break/place/step sounds.
 /// Bucket pickup result for a fluid block state; only sources (level 0) can be scooped.
+fn local_cartography_consume_inputs(screen: &mut [Option<LocalStack>]) {
+    for index in 0..2 {
+        if let Some(stack) = screen[index].as_mut() {
+            stack.count -= 1;
+            if stack.count <= 0 { screen[index] = None; }
+        }
+    }
+}
+
+/// 结果取走后执行 MAP_POST_PROCESSING：LOCK 生成锁定副本、SCALE 生成放大一档的空白地图（新地图 id）。
+fn local_cartography_post_process(result: &mut LocalStack, maps: &mut Vec<maps::LocalMap>) {
+    let Some(post) = result.components.map_post_processing.take() else { return; };
+    let Some(old_id) = result.components.map_id else { return; };
+    let Some(original) = maps.iter().find(|m| m.id == old_id).cloned() else { return; };
+    let new_id = maps::next_map_id(maps);
+    let data = match post {
+        0 => original.locked_copy(new_id),
+        1 if original.scale < 4 => original.scaled_copy(new_id),
+        _ => return,
+    };
+    maps.push(data);
+    result.components.map_id = Some(new_id);
+}
+
+/// 使用空地图：分配新地图 id 并把主手的一张 minecraft:map 换成带 MAP_ID 的 filled_map。
+fn local_use_empty_map(
+    inventory: &mut LocalInventory,
+    hotbar: i32,
+    maps: &mut Vec<maps::LocalMap>,
+    state_of: &dyn Fn(&str) -> u32,
+    px: f64,
+    pz: f64,
+) -> bool {
+    if !(0..9).contains(&hotbar) { return false; }
+    let Some(st) = inventory.held(hotbar).cloned() else { return false; };
+    if st.item != "minecraft:map" || st.count <= 0 { return false; }
+    let id = maps::next_map_id(maps);
+    let mut filled = LocalStack {
+        item: "minecraft:filled_map".to_string(),
+        state: state_of("minecraft:filled_map"),
+        count: 1,
+        ..Default::default()
+    };
+    filled.components.map_id = Some(id);
+    if st.count > 1 && !inventory.can_fit_stack(&filled) { return false; }
+    maps.push(maps::LocalMap::fresh(id, px.floor() as i32, pz.floor() as i32, 0));
+    let slot = 36 + hotbar as usize;
+    if st.count <= 1 {
+        inventory.slots[slot] = None;
+    } else if let Some(held) = inventory.slots[slot].as_mut() {
+        held.count -= 1;
+    }
+    let left = inventory.add_stack(&filled);
+    if left > 0 && inventory.slots[slot].is_none() {
+        inventory.slots[slot] = Some(LocalStack { count: left, ..filled });
+    }
+    true
+}
+
+/// 地图内容指纹（颜色 + 装饰），用于判断采样后是否需要让 HUD 刷新。
+fn local_map_fingerprint(map: &maps::LocalMap) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &map.colors {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for d in &map.decorations {
+        for v in [d.type_id as i64, d.x as i64, d.y as i64, d.rotation as i64] {
+            hash ^= v as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
 fn local_bucket_fill_item(table: &xycl_render::blockstate::BlockStateTable, state: u32) -> Option<&'static str> {
     let item = match table.block_name(state)? {
         "minecraft:water" => "minecraft:water_bucket",
@@ -6745,6 +7033,10 @@ fn run_local_loop(
     let mut local_fuel_ticks = 0.0f64;
     let mut local_fluid_ticks = 0.0f64;
     let fluid_ids = fluid::FluidIds::new(&table);
+    let mut local_maps: Vec<maps::LocalMap> = save.maps.clone();
+    let mut local_map_ticks = 0.0f64;
+    let mut local_map_revision: u64 = 0;
+    let mut last_local_map_key: Option<(i32, u64)> = None;
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
     let mut local_chat: Vec<String> = Vec::new();
@@ -6938,6 +7230,8 @@ fn run_local_loop(
                     inventory.click_beacon(slot, mode);
                 } else if inventory.loom_open() {
                     inventory.click_loom(slot, mode);
+                } else if inventory.cartography_open() {
+                    inventory.click_cartography(slot, mode, &mut local_maps);
                 } else {
                     inventory.click_craft(slot, mode, &recipes, &item_state);
                 }
@@ -6991,6 +7285,8 @@ fn run_local_loop(
                 inventory.return_beacon(&recipes, &item_state);
             } else if inventory.loom_open() {
                 inventory.return_loom(&recipes, &item_state);
+            } else if inventory.cartography_open() {
+                inventory.return_cartography(&recipes, &item_state);
             } else {
                 inventory.return_craft(&recipes, &item_state);
             }
@@ -7868,6 +8164,7 @@ fn run_local_loop(
                 let is_brewing = hit_name == Some("minecraft:brewing_stand");
                 let is_beacon = hit_name == Some("minecraft:beacon");
                 let is_loom = hit_name == Some("minecraft:loom");
+                let is_cartography = hit_name == Some("minecraft:cartography_table");
                 let is_bed = hit_name.map(|name| name.ends_with("_bed")).unwrap_or(false);
                 let is_lever = hit_name == Some("minecraft:lever");
                 let is_button = hit_name.map(redstone::is_button_name).unwrap_or(false);
@@ -7883,6 +8180,12 @@ fn run_local_loop(
                 // 锄/锹通过 26.4 的 block_transformer 规则改变点击方块，打火石与桶在相邻位置放火/放流体。
                 let mut used_on_block = false;
                 let held_item = inventory.held(local_held).map(|s| s.item.clone());
+                if held_item.as_deref() == Some("minecraft:map")
+                    && local_use_empty_map(&mut inventory, local_held, &mut local_maps, &item_state, px, pz)
+                {
+                    used_on_block = true;
+                    uses += 1;
+                }
                 if let Some(item) = held_item.as_deref() {
                     if let Some(kind) = local_block_transformer_kind(item) {
                         let clicked = table.block_name(world.block_state(hx, hy, hz)).unwrap_or("");
@@ -8008,7 +8311,7 @@ fn run_local_loop(
                         used_on_block = true;
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_bed && !is_lever && !is_button && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_bed && !is_lever && !is_button && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         let place_state = redstone::default_placement(&table, st.state);
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
@@ -8046,6 +8349,9 @@ fn run_local_loop(
                 }
                 if inventory.loom_open() && !is_loom && !is_bed {
                     inventory.return_loom(&recipes, &item_state);
+                }
+                if inventory.cartography_open() && !is_cartography && !is_bed {
+                    inventory.return_cartography(&recipes, &item_state);
                 }
                 if is_chest && !inventory.chest_open()  && !inventory.beacon_open() && !inventory.loom_open() {
                     let pos = [hx, hy, hz];
@@ -8090,6 +8396,9 @@ fn run_local_loop(
                 if is_loom && !inventory.loom_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() {
                     inventory.open_loom(&recipes, &item_state);
                 }
+                if is_cartography && !inventory.cartography_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() {
+                    inventory.open_cartography(&recipes, &item_state);
+                }
                 if is_bed && !player_dead {
                     let message = if local_sleep(&mut day_time) { "已睡到天亮" } else { "只能在夜晚睡觉" };
                     local_chat.push(message.to_string());
@@ -8098,6 +8407,11 @@ fn run_local_loop(
                 }
             } else if let Some(st) = inventory.held(local_held).cloned() {
                 // 对着空气按“放”键：投掷物投出，药水直接饮用，食物在饥饿值未满时吃一个。
+                if st.item == "minecraft:map" && st.count > 0 {
+                    if local_use_empty_map(&mut inventory, local_held, &mut local_maps, &item_state, player.position[0], player.position[2]) {
+                        uses += 1;
+                    }
+                }
                 let throw_kind = match st.item.as_str() {
                     "minecraft:snowball" => Some(0u8),
                     "minecraft:egg" => Some(1),
@@ -8401,6 +8715,33 @@ fn run_local_loop(
                 }
             }
         }
+        let local_held_map = inventory.held(local_held).and_then(|s| {
+            if s.item == "minecraft:filled_map" { s.components.map_id } else { None }
+        }).unwrap_or(-1);
+        if local_held_map >= 0 {
+            if let Some(index) = local_maps.iter().position(|m| m.id == local_held_map) {
+                local_map_ticks += dt * 20.0;
+                let mut map_steps = local_map_ticks.floor() as i32;
+                local_map_ticks -= map_steps as f64;
+                map_steps = map_steps.min(4);
+                for _ in 0..map_steps {
+                    let mut updated = local_maps[index].clone();
+                    updated.update(&world, &table, player.position[0], player.position[2], yaw, false);
+                    let changed = local_map_fingerprint(&updated) != local_map_fingerprint(&local_maps[index]);
+                    local_maps[index] = updated;
+                    if changed { local_map_revision = local_map_revision.wrapping_add(1); }
+                }
+            }
+        }
+        let local_map_key = if local_held_map >= 0 { Some((local_held_map, local_map_revision)) } else { None };
+        if local_map_key != last_local_map_key {
+            last_local_map_key = local_map_key;
+            let json = match local_map_key.and_then(|(id, _)| local_maps.iter().find(|m| m.id == id)) {
+                Some(m) => held_map_json(m.id, local_map_revision, &m.tracked()),
+                None => "{\"available\":false}".to_string(),
+            };
+            if let Ok(mut cache) = MAP_CACHE.lock() { *cache = json; }
+        }
         let use_charge = match local_charging {
             Some((1, started)) => local_bow_power(started.elapsed().as_secs_f32() * 20.0),
             Some((_, started)) => {
@@ -8423,6 +8764,8 @@ fn run_local_loop(
             s.air_supply = (local_environment.air.max(0.0) as f32).min(300.0);
             s.burning = local_environment.fire_ticks > 0.0;
             s.absorption = local_absorption.max(0.0);
+            s.held_map = local_held_map;
+            s.map_revision = local_map_revision;
             s.use_charge = use_charge;
             if player_dead {
                 if s.death_message.is_empty() { s.death_message = "你被僵尸击杀了".to_string(); }
@@ -8448,7 +8791,7 @@ fn run_local_loop(
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps);
                 last_autosave = Instant::now();
             }
         }
@@ -8539,6 +8882,7 @@ fn run_local_loop(
         inventory.return_brewing(&recipes, &item_state);
         inventory.return_beacon(&recipes, &item_state);
         inventory.return_loom(&recipes, &item_state);
+        inventory.return_cartography(&recipes, &item_state);
         inventory.return_furnace();
         inventory.return_stonecutter(&recipes, &item_state);
         inventory.return_smithing(&recipes, &item_state);
@@ -8560,7 +8904,7 @@ fn run_local_loop(
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
         let drop_save = local_drops_snapshot(&local_drops);
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps);
     }
     Ok(())
 }
@@ -9155,6 +9499,9 @@ fn local_take_open_container_stacks(inventory: &mut LocalInventory) -> Vec<Local
     if let Some(loom_screen) = inventory.loom.take() {
         stacks.extend(loom_screen.into_iter().take(3).flatten());
     }
+    if let Some(cartography) = inventory.cartography.take() {
+        stacks.extend(cartography.into_iter().take(2).flatten());
+    }
     stacks
 }
 
@@ -9292,7 +9639,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -9315,6 +9662,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         absorption: if absorption.is_finite() { absorption.clamp(0.0, 2048.0) } else { 0.0 },
         tnts: tnts.to_vec(),
         gamerules: gamerules.clone(),
+        maps: maps.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -10373,7 +10721,8 @@ mod tests {
             LocalMobSave { kind: 2, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true, health: 20.0 },
         ];
         let effects = vec![("minecraft:speed".to_string(), 1, 200)];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default());
+        let saved_maps = vec![maps::LocalMap::fresh(3, 10, -20, 1)];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -10395,6 +10744,8 @@ mod tests {
         assert_eq!(parsed.weather, weather);
         assert_eq!(parsed.spawn, Some([2.5, 72.0, 3.5]));
         assert_eq!(parsed.xp, 42);
+        assert_eq!(parsed.maps, saved_maps);
+        assert!(legacy_save.maps.is_empty());
         assert_eq!(parsed.mobs, mobs);
         assert_eq!(parsed.food, 13);
         assert!((parsed.health - 7.5).abs() < 1e-4);
@@ -11979,8 +12330,8 @@ mod tests {
         inv.click_anvil(3, 0, &state_of);
         assert!(inv.cursor.is_none());
 
-        inv.slots[11] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 0, count: 1, damage: 0, components: C { name: Some("A".into()), enchantments: vec![("minecraft:sharpness".into(), 3), ("minecraft:unbreaking".into(), 2)], potion: None, banner_patterns: Vec::new() } });
-        inv.slots[12] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 0, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 3), ("minecraft:unbreaking".into(), 1), ("minecraft:looting".into(), 2)], potion: None, banner_patterns: Vec::new() } });
+        inv.slots[11] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 0, count: 1, damage: 0, components: C { name: Some("A".into()), enchantments: vec![("minecraft:sharpness".into(), 3), ("minecraft:unbreaking".into(), 2)], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
+        inv.slots[12] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 0, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 3), ("minecraft:unbreaking".into(), 1), ("minecraft:looting".into(), 2)], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
         inv.click_anvil(5, 0, &state_of);
         inv.click_anvil(0, 0, &state_of);
         inv.click_anvil(6, 0, &state_of);
@@ -12007,7 +12358,7 @@ mod tests {
         assert!(inv.cursor.is_none());
 
         // 右侧为空时仅改名不消耗任何物品。
-        inv.slots[13] = Some(LocalStack { item: "minecraft:iron_sword".into(), state: 0, count: 1, damage: 0, components: C { name: Some("Old".into()), enchantments: vec![], potion: None, banner_patterns: Vec::new() } });
+        inv.slots[13] = Some(LocalStack { item: "minecraft:iron_sword".into(), state: 0, count: 1, damage: 0, components: C { name: Some("Old".into()), enchantments: vec![], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
         inv.slots[14] = Some(LocalStack { item: "minecraft:dirt".into(), state: 0, count: 3, damage: 0, components: C::default() });
         inv.click_anvil(7, 0, &state_of);
         inv.click_anvil(0, 0, &state_of);
@@ -12027,7 +12378,7 @@ mod tests {
         assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:dirt" && s.count == 3)));
 
         // 右侧放入无法参与合成的物品时不能仅靠改名完成（原版要求右侧为附魔书或同名可损坏物品）。
-        inv.slots[15] = Some(LocalStack { item: "minecraft:iron_sword".into(), state: 0, count: 1, damage: 0, components: C { name: Some("Old".into()), enchantments: vec![], potion: None, banner_patterns: Vec::new() } });
+        inv.slots[15] = Some(LocalStack { item: "minecraft:iron_sword".into(), state: 0, count: 1, damage: 0, components: C { name: Some("Old".into()), enchantments: vec![], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
         inv.open_anvil(&recipes, &state_of);
         inv.click_anvil(9, 0, &state_of);
         inv.click_anvil(0, 0, &state_of);
@@ -12091,8 +12442,8 @@ mod tests {
         assert_eq!(inv.anvil_uses_right, 0);
         inv.return_anvil(&recipes, &state_of);
         // 锋利 3 的钻石剑 + 亡灵杀手 2 附魔书：互斥且无任何可应用附魔 → 无结果。
-        inv.slots[15] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 0, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 3)], potion: None, banner_patterns: Vec::new() } });
-        inv.slots[16] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:smite".into(), 2)], potion: None, banner_patterns: Vec::new() } });
+        inv.slots[15] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 0, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 3)], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
+        inv.slots[16] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:smite".into(), 2)], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
         inv.open_anvil(&recipes, &state_of);
         inv.click_anvil(9, 0, &state_of);
         inv.click_anvil(0, 0, &state_of);
@@ -12101,8 +12452,8 @@ mod tests {
         assert!(inv.anvil.as_ref().unwrap()[2].is_none());
         inv.return_anvil(&recipes, &state_of);
         // 附魔书同时带互斥与兼容附魔：只应用兼容的，保留剑上已有附魔。
-        inv.slots[15] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 0, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 3)], potion: None, banner_patterns: Vec::new() } });
-        inv.slots[16] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:smite".into(), 2), ("minecraft:unbreaking".into(), 1)], potion: None, banner_patterns: Vec::new() } });
+        inv.slots[15] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 0, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 3)], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
+        inv.slots[16] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:smite".into(), 2), ("minecraft:unbreaking".into(), 1)], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
         inv.open_anvil(&recipes, &state_of);
         inv.click_anvil(9, 0, &state_of);
         inv.click_anvil(0, 0, &state_of);
@@ -12112,8 +12463,8 @@ mod tests {
         assert_eq!(result.components.enchantments, vec![("minecraft:sharpness".to_string(), 3), ("minecraft:unbreaking".to_string(), 1)]);
         inv.return_anvil(&recipes, &state_of);
         // 附魔书 + 附魔书：书可接受任意附魔，同级相加并封顶。
-        inv.slots[17] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 5)], potion: None, banner_patterns: Vec::new() } });
-        inv.slots[18] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 5), ("minecraft:mending".into(), 1)], potion: None, banner_patterns: Vec::new() } });
+        inv.slots[17] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 5)], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
+        inv.slots[18] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:sharpness".into(), 5), ("minecraft:mending".into(), 1)], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
         inv.open_anvil(&recipes, &state_of);
         inv.click_anvil(11, 0, &state_of);
         inv.click_anvil(0, 0, &state_of);
@@ -12124,8 +12475,8 @@ mod tests {
         assert_eq!(result.components.enchantments, vec![("minecraft:mending".to_string(), 1), ("minecraft:sharpness".to_string(), 5)]);
         inv.return_anvil(&recipes, &state_of);
         // 弓的无限与经验修补互斥：无兼容附魔时不产生结果。
-        inv.slots[19] = Some(LocalStack { item: "minecraft:bow".into(), state: 0, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:infinity".into(), 1)], potion: None, banner_patterns: Vec::new() } });
-        inv.slots[20] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:mending".into(), 1)], potion: None, banner_patterns: Vec::new() } });
+        inv.slots[19] = Some(LocalStack { item: "minecraft:bow".into(), state: 0, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:infinity".into(), 1)], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
+        inv.slots[20] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C { name: None, enchantments: vec![("minecraft:mending".into(), 1)], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
         inv.open_anvil(&recipes, &state_of);
         inv.click_anvil(13, 0, &state_of);
         inv.click_anvil(0, 0, &state_of);
@@ -12134,7 +12485,7 @@ mod tests {
         assert!(inv.anvil.as_ref().unwrap()[2].is_none());
         inv.return_anvil(&recipes, &state_of);
         // 仅改名：右侧附魔书（无附魔）不参与合成，取走结果后仍保留。
-        inv.slots[21] = Some(LocalStack { item: "minecraft:iron_sword".into(), state: 0, count: 1, damage: 0, components: C { name: Some("Old".into()), enchantments: vec![], potion: None, banner_patterns: Vec::new() } });
+        inv.slots[21] = Some(LocalStack { item: "minecraft:iron_sword".into(), state: 0, count: 1, damage: 0, components: C { name: Some("Old".into()), enchantments: vec![], potion: None, banner_patterns: Vec::new(), ..Default::default() } });
         inv.slots[22] = Some(LocalStack { item: "minecraft:enchanted_book".into(), state: 2, count: 1, damage: 0, components: C::default() });
         inv.open_anvil(&recipes, &state_of);
         inv.click_anvil(15, 0, &state_of);
@@ -12152,7 +12503,7 @@ mod tests {
     #[test]
     fn local_components_persist_and_keep_distinct_stacks() {
         use xycl_game::drops::LocalItemComponents as C;
-        let comps = C { name: Some("Excalibur".into()), enchantments: vec![("minecraft:sharpness".into(), 5)], potion: None, banner_patterns: Vec::new() };
+        let comps = C { name: Some("Excalibur".into()), enchantments: vec![("minecraft:sharpness".into(), 5)], potion: None, banner_patterns: Vec::new(), ..Default::default() };
         let stack = LocalSaveStack { slot: 9, item: "minecraft:iron_sword".into(), state: 0, count: 1, damage: 7, components: comps.clone() };
         let parsed: LocalSaveStack = serde_json::from_str(&serde_json::to_string(&stack).unwrap()).unwrap();
         assert_eq!(parsed.components, comps);
@@ -13308,5 +13659,118 @@ mod tests {
         assert_eq!(local_bucket_fill_item(&table, flowing_lava), None);
         let stone = table.find_state("minecraft:stone", &[]).unwrap();
         assert_eq!(local_bucket_fill_item(&table, stone), None);
+    }
+
+    #[test]
+    fn local_cartography_table_scales_locks_copies_maps_and_returns_inputs() {
+        let recipes = crate::craft::Recipes::default();
+        let state_of = |item: &str| if item == "minecraft:filled_map" { 42u32 } else { 0u32 };
+        let stack = |item: &str, count: i32| LocalStack { item: item.into(), state: 0, count, damage: 0, components: Default::default() };
+        let mut inv = LocalInventory::new(&[]);
+        let mut maps = vec![maps::LocalMap::fresh(0, 0, 0, 0)];
+        inv.open_cartography(&recipes, &state_of);
+        assert!(inv.cartography_open());
+        assert_eq!(inv.cartography.as_ref().unwrap().len(), 3);
+        // 槽 0 必须带 MAP_ID 的 filled_map；空地图不能直接放进去。
+        inv.cursor = Some(stack("minecraft:filled_map", 1));
+        inv.click_cartography(0, 0, &mut maps);
+        assert!(inv.cartography.as_ref().unwrap()[0].is_none());
+        assert!(inv.cursor.is_some());
+        inv.cursor.as_mut().unwrap().components.map_id = Some(0);
+        inv.click_cartography(0, 0, &mut maps);
+        assert!(inv.cursor.is_none());
+        assert_eq!(inv.cartography.as_ref().unwrap()[0].as_ref().unwrap().components.map_id, Some(0));
+        inv.cursor = Some(stack("minecraft:paper", 4));
+        inv.click_cartography(1, 0, &mut maps);
+        let result = inv.cartography.as_ref().unwrap()[2].clone().unwrap();
+        assert_eq!(result.item, "minecraft:filled_map");
+        assert_eq!(result.count, 1);
+        assert_eq!(result.components.map_id, Some(0));
+        assert_eq!(result.components.map_post_processing, Some(1));
+        assert_eq!(maps.len(), 1);
+        // 取走结果：消耗 1 张地图 + 1 张纸，新地图 id 放大一档且为空白。
+        inv.click_cartography(2, 0, &mut maps);
+        let taken = inv.cursor.clone().unwrap();
+        assert_eq!(taken.components.map_post_processing, None);
+        assert_eq!(taken.components.map_id, Some(1));
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps[1].id, 1);
+        assert_eq!(maps[1].scale, 1);
+        assert_eq!((maps[1].center_x, maps[1].center_z), (64, 64));
+        assert!(maps[1].colors.iter().all(|&c| c == 0));
+        assert_eq!(maps[0], maps::LocalMap::fresh(0, 0, 0, 0));
+        assert!(inv.cartography.as_ref().unwrap()[0].is_none());
+        assert_eq!(inv.cartography.as_ref().unwrap()[1].as_ref().unwrap().count, 3);
+        assert!(inv.cartography.as_ref().unwrap()[2].is_none());
+        // 把结果放回槽 0，玻璃板锁定：新地图保留颜色并 locked=true，输入各减 1。
+        inv.click_cartography(0, 0, &mut maps);
+        inv.cursor = Some(stack("minecraft:glass_pane", 1));
+        inv.click_cartography(1, 0, &mut maps);
+        // 槽 1 原有纸张被换到光标，先清空光标再取结果。
+        inv.cursor = None;
+        let result = inv.cartography.as_ref().unwrap()[2].clone().unwrap();
+        assert_eq!(result.components.map_post_processing, Some(0));
+        inv.click_cartography(2, 0, &mut maps);
+        let locked = inv.cursor.clone().unwrap();
+        assert_eq!(locked.components.map_post_processing, None);
+        assert_eq!(locked.components.map_id, Some(2));
+        assert_eq!(maps.len(), 3);
+        assert!(maps[2].locked);
+        assert_eq!(maps[2].id, 2);
+        assert_eq!(maps[2].center_x, 64);
+        assert!(inv.cartography.as_ref().unwrap()[0].is_none());
+        assert!(inv.cartography.as_ref().unwrap()[1].is_none());
+        // 已锁定地图放纸张不再产生结果。
+        inv.click_cartography(0, 0, &mut maps);
+        inv.cursor = Some(stack("minecraft:paper", 1));
+        inv.click_cartography(1, 0, &mut maps);
+        assert!(inv.cartography.as_ref().unwrap()[2].is_none());
+        // 取出纸张，换成空地图：复制结果 2 份，同一 map id、无后处理。
+        inv.click_cartography(1, 0, &mut maps);
+        inv.cursor = Some(stack("minecraft:map", 1));
+        inv.click_cartography(1, 0, &mut maps);
+        inv.cursor = None;
+        let result = inv.cartography.as_ref().unwrap()[2].clone().unwrap();
+        assert_eq!(result.count, 2);
+        assert_eq!(result.components.map_id, Some(2));
+        assert_eq!(result.components.map_post_processing, None);
+        let before_maps = maps.len();
+        inv.click_cartography(2, 0, &mut maps);
+        assert_eq!(maps.len(), before_maps);
+        assert_eq!(inv.cursor.as_ref().unwrap().count, 2);
+        assert_eq!(inv.cursor.as_ref().unwrap().components.map_id, Some(2));
+        assert!(inv.cartography.as_ref().unwrap()[0].is_none());
+        assert!(inv.cartography.as_ref().unwrap()[1].is_none());
+        // 关闭制图台：输入退回背包（光标里复制的地图放回槽 0 后关闭）。
+        inv.click_cartography(0, 0, &mut maps);
+        inv.cursor = None;
+        inv.return_cartography(&recipes, &state_of);
+        assert!(!inv.cartography_open());
+        assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:filled_map" && s.components.map_id == Some(2)));
+    }
+
+    #[test]
+    fn local_empty_map_becomes_filled_map_with_a_fresh_map_id() {
+        let mut inv = LocalInventory::new(&[("minecraft:map".to_string(), 0), ("minecraft:stone".to_string(), 0)]);
+        let mut maps = vec![maps::LocalMap::fresh(4, 0, 0, 0)];
+        let state_of = |item: &str| if item == "minecraft:filled_map" { 42u32 } else { 0u32 };
+        assert!(local_use_empty_map(&mut inv, 0, &mut maps, &state_of, 0.5, 0.5));
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps[1].id, 5);
+        assert_eq!((maps[1].center_x, maps[1].center_z), (0, 0));
+        let slot = inv.slots[36].as_ref().unwrap();
+        assert_eq!(slot.item, "minecraft:map");
+        assert_eq!(slot.count, 63);
+        assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:filled_map" && s.state == 42 && s.components.map_id == Some(5)));
+        // 最后一张空地图用掉后槽位为空，且不可再被使用。
+        inv.slots[36].as_mut().unwrap().count = 1;
+        assert!(local_use_empty_map(&mut inv, 0, &mut maps, &state_of, 0.5, 0.5));
+        // 用掉最后一张空地图后，新的 filled_map 被放进同一快捷栏槽位。
+        assert_eq!(inv.slots[36].as_ref().unwrap().item, "minecraft:filled_map");
+        assert_eq!(inv.slots[36].as_ref().unwrap().components.map_id, Some(6));
+        assert!(inv.slots.iter().flatten().all(|s| s.item != "minecraft:map"));
+        assert!(!local_use_empty_map(&mut inv, 0, &mut maps, &state_of, 0.5, 0.5));
+        // 非空地图物品不触发。
+        assert!(!local_use_empty_map(&mut inv, 1, &mut maps, &state_of, 0.5, 0.5));
     }
 }

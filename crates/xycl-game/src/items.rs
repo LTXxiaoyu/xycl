@@ -25,6 +25,8 @@ pub struct ItemStack {
     pub glint: Option<bool>,
     /// Held map id from the `map_id` component (type 49).
     pub map_id: Option<i32>,
+    /// `map_post_processing` component (type 51): 0 = LOCK, 1 = SCALE.
+    pub map_post_processing: Option<i32>,
     /// `provides_banner_patterns` component (type 68): banner patterns unlocked by a pattern item.
     pub banner_pattern_provider: Option<crate::recipe::ItemHolderSet>,
 }
@@ -403,6 +405,7 @@ fn read_component_value(r: &mut Reader<'_>, type_id: i32, stack: &mut ItemStack,
                 2 => stack.max_damage = Some(v),
                 3 => stack.damage = Some(v),
                 49 => stack.map_id = Some(v),
+                51 => stack.map_post_processing = Some(v),
                 _ => {}
             }
         }

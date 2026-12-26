@@ -151,7 +151,7 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 3; s <= 29; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 30; s <= 38; s++) [order addObject:@(s)];
-    } else if ((server && (menu == 9 || menu == 16 || menu == 20 || menu == 24)) || (local && menu == 16)) {
+    } else if ((server && (menu == 9 || menu == 16 || menu == 20 || menu == 24)) || (local && (menu == 16 || menu == 24))) {
         // 铁砧/砂轮/商人/制图台：槽 0、1 输入，槽 2 结果，玩家背包从槽 3 开始（本地砂轮 menu 16）
         [order addObjectsFromArray:@[@0, @1, @(-1), @(-1), @2, @(-1), @(-1), @(-1), @(-1)]];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];

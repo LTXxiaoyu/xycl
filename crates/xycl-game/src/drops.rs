@@ -27,6 +27,12 @@ pub struct LocalItemComponents {
     /// (banner pattern id, DyeColor id) layers applied with a loom.
     #[serde(default)]
     pub banner_patterns: Vec<(String, i32)>,
+    /// Filled map id carried by the `filled_map` item.
+    #[serde(default)]
+    pub map_id: Option<i32>,
+    /// Pending cartography post-processing: 0 = LOCK, 1 = SCALE.
+    #[serde(default)]
+    pub map_post_processing: Option<i32>,
 }
 
 /// Per-entity metadata that `Entity` itself does not carry (block state, age, pickup delay).
