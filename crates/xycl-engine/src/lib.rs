@@ -224,6 +224,9 @@ struct LocalSave {
     /// 单机生命值（1..=20）；旧存档缺省为满生命值。
     #[serde(default = "default_local_health")]
     health: f32,
+    /// 单机世界时间（0..24000 游戏刻）；旧存档缺省为 6000（正午前）。
+    #[serde(default = "default_local_day_time")]
+    day_time: f64,
 }
 
 fn default_local_food() -> i32 {
@@ -232,6 +235,10 @@ fn default_local_food() -> i32 {
 
 fn default_local_health() -> f32 {
     20.0
+}
+
+fn default_local_day_time() -> f64 {
+    6000.0
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -3767,7 +3774,7 @@ fn run_local_loop(
     let mut last_frame = Instant::now();
     let mut last_recenter = Instant::now();
     let mut chunks_total = chunks_total;
-    let mut day_time = 6000.0f64;
+    let mut day_time = if save.day_time.is_finite() { save.day_time.rem_euclid(24000.0) } else { 6000.0 };
     let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
     let mut last_crack_verts: Vec<xycl_render::mesh::Vertex> = Vec::new();
     let mut local_particles = xycl_game::ParticleSystem::new();
@@ -4304,7 +4311,7 @@ fn run_local_loop(
         renderer.upload_overlay(gpu, &overlay);
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
-                save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time);
                 last_autosave = Instant::now();
             }
         }
@@ -4406,7 +4413,7 @@ fn run_local_loop(
             if slots.is_empty() { None } else { Some(LocalChestSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, slots }) }
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
-        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time);
     }
     Ok(())
 }
@@ -4444,7 +4451,7 @@ fn local_save_snapshot(
     Some((inv_save, chest_save))
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -4455,6 +4462,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         chests: chests.to_vec(),
         food: food.clamp(0, 20),
         health: if health.is_finite() { health.clamp(1.0, 20.0) } else { 20.0 },
+        day_time: if day_time.is_finite() { day_time.rem_euclid(24000.0) } else { 6000.0 },
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -5214,7 +5222,7 @@ mod tests {
             x: 2, y: 69, z: -4,
             slots: vec![LocalSaveStack { slot: 3, item: "minecraft:bread".to_string(), state: 0, count: 5 }],
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -5223,11 +5231,13 @@ mod tests {
         assert_eq!(parsed.chests, chests);
         assert_eq!(parsed.food, 13);
         assert!((parsed.health - 7.5).abs() < 1e-4);
+        assert!((parsed.day_time - 7000.0).abs() < 1e-4);
         // 旧存档缺少 food 字段时按满饥饿值读回。
         let legacy = "{\"player\":[0,0,0,0,0],\"blocks\":[],\"inventory\":[],\"chests\":[]}";
         let parsed_legacy: LocalSave = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed_legacy.food, 20);
         assert_eq!(parsed_legacy.health, 20.0);
+        assert_eq!(parsed_legacy.day_time, 6000.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
