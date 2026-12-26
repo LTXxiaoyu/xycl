@@ -104,6 +104,15 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 27; s <= 53; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 54; s <= 62; s++) [order addObject:@(s)];
+    } else if (server && menu == 7) {
+        // 在线合成器：槽 0..=8 为 3x3 输入格、45 为结果，背包映射到屏幕槽 9..=44
+        [order addObjectsFromArray:@[@0, @1, @2, @(-1), @45, @(-1), @(-1), @(-1), @(-1)]];
+        [order addObjectsFromArray:@[@3, @4, @5, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        [order addObjectsFromArray:@[@6, @7, @8, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 9; s <= 35; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 36; s <= 44; s++) [order addObject:@(s)];
     } else if (server && craft != 3) {
         NSInteger containerSlots = count - 36;
         if (containerSlots < 0) containerSlots = 0;
@@ -1212,9 +1221,16 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
             return;
         }
     }
+    NSDictionary *screenProps = [screen[@"properties"] isKindOfClass:[NSDictionary class]] ? screen[@"properties"] : nil;
     for (NSDictionary *e in layout) {
         if (CGRectContainsPoint([e[@"rect"] CGRectValue], p)) {
-            xycl_game_click((int32_t)[e[@"slot"] integerValue], 0, (int32_t)self.containerMode);
+            NSInteger slot = [e[@"slot"] integerValue];
+            // 合成器的禁用格（属性 0..=8 为 1）不可交互。
+            if (menu == 7 && slot >= 0 && slot <= 8) {
+                NSNumber *disabled = screenProps[[NSString stringWithFormat:@"%ld", (long)slot]];
+                if ([disabled isKindOfClass:[NSNumber class]] && disabled.integerValue != 0) return;
+            }
+            xycl_game_click((int32_t)slot, 0, (int32_t)self.containerMode);
             return;
         }
     }
@@ -2687,16 +2703,26 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                 panelPath.lineWidth = 1.5;
                 [panelPath stroke];
                 NSArray *items = [screen[@"slots"] isKindOfClass:[NSArray class]] ? screen[@"slots"] : @[];
+                NSDictionary *drawProps = [screen[@"properties"] isKindOfClass:[NSDictionary class]] ? screen[@"properties"] : nil;
                 CGFloat iconCell = self.iconCell > 0.0 ? self.iconCell : 32.0;
                 for (NSDictionary *e in layout) {
                     CGRect r = [e[@"rect"] CGRectValue];
                     NSInteger slot = [e[@"slot"] integerValue];
                     UIBezierPath *sp = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:3.0];
-                    [[UIColor colorWithWhite:0.0 alpha:0.4] setFill];
+                    BOOL disabledCrafterSlot = NO;
+                    if (menu == 7 && slot >= 0 && slot <= 8) {
+                        NSNumber *disabled = drawProps[[NSString stringWithFormat:@"%ld", (long)slot]];
+                        disabledCrafterSlot = [disabled isKindOfClass:[NSNumber class]] && disabled.integerValue != 0;
+                    }
+                    [[UIColor colorWithWhite:(disabledCrafterSlot ? 0.35 : 0.0) alpha:(disabledCrafterSlot ? 0.55 : 0.4)] setFill];
                     [sp fill];
                     [[UIColor colorWithWhite:1.0 alpha:0.3] setStroke];
                     sp.lineWidth = 1.0;
                     [sp stroke];
+                    if (disabledCrafterSlot) {
+                        XYCLDrawCenteredText(@"×", r, @{NSFontAttributeName: [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold], NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.45]});
+                        continue;
+                    }
                     for (NSDictionary *it in items) {
                         if ([it isKindOfClass:[NSDictionary class]] && [it[@"slot"] integerValue] == slot) {
                             XYCLDrawItemEntry(it, r, self.iconAtlas, self.iconIndex, iconCell);

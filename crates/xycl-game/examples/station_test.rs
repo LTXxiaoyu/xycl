@@ -319,5 +319,34 @@ fn main() {
         let _ = client.close_container();
         run_for(&mut client, 300);
     }
+    println!("== crafter ==");
+    let _ = rcon(&format!("setblock {bx} {by} {bz} air"));
+    println!("  rcon crafter: {}", rcon(&format!("setblock {bx} {by} {bz} minecraft:crafter")).trim());
+    println!("  rcon planks0: {}", rcon(&format!("item replace entity {name} container.0 with minecraft:oak_planks 4")).trim());
+    println!("  rcon planks1: {}", rcon(&format!("item replace entity {name} container.1 with minecraft:oak_planks 4")).trim());
+    run_for(&mut client, 300);
+    if let Some(open) = open_ready(&mut client, [bx, by, bz]) {
+        println!("CRAFTER menu={} slots={} title={:?} props={:?}", open.menu_type, open.slots.len(), open.title, open.properties);
+        // 合成器：槽 0..=8 为 3x3 输入格、9..=44 为玩家背包（36 槽）、45 为不可交互结果槽。
+        client.container_click(36, 0, 0).expect("click planks0");
+        run_for(&mut client, 250);
+        client.container_click(0, 0, 0).expect("place planks0");
+        run_for(&mut client, 250);
+        client.container_click(37, 0, 0).expect("click planks1");
+        run_for(&mut client, 250);
+        client.container_click(3, 0, 0).expect("place planks1");
+        run_for(&mut client, 400);
+        let ready = wait_until(&mut client, 2000, |c| {
+            c.open_container().map_or(false, |o| o.slots.get(45).map_or(false, |s| !s.is_empty()))
+        });
+        dump(&client, "CRAFTER placed");
+        if let Some(o) = client.open_container() {
+            if let Some(s) = o.slots.get(45) { println!("CRAFTER result_ready={} result={} x{}", ready, s.item_id_name().unwrap_or("?"), s.count); }
+            println!("CRAFTER slot0={:?} slot3={:?} powered={:?}", o.slots.get(0).map(|s| s.item_id_name()), o.slots.get(3).map(|s| s.item_id_name()), o.properties.get(&9));
+        }
+        let _ = client.close_container();
+        run_for(&mut client, 300);
+    }
+    let _ = rcon(&format!("setblock {bx} {by} {bz} air"));
     println!("STATION_TEST DONE");
 }
