@@ -3006,6 +3006,25 @@ impl LocalInventory {
         self.chest_title = "container.hopper".to_string();
     }
 
+    /// 打开潜影盒（27 槽容器，menu 21；先退回当前合成格/工作台/熔炉里的物品）。
+    fn open_shulker(&mut self, contents: Vec<Option<LocalStack>>, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.chest.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() || self.loom.is_some() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        self.return_furnace();
+        if self.furnace.is_some() { return; }
+        let mut slots = contents;
+        slots.truncate(27);
+        while slots.len() < 27 { slots.push(None); }
+        self.chest = Some(slots);
+        self.chest_menu = 21;
+        self.chest_title = "container.shulkerBox".to_string();
+    }
+
     /// 箱子/发射器界面槽位：容器格在前，其后 36 格映射到背包 9..=44。
     fn click_chest(&mut self, slot: i32, mode: i32) {
         let Some(len) = self.chest.as_ref().map(|c| c.len() as i32) else { return; };
@@ -6086,6 +6105,7 @@ fn local_block_hardness(block: &str) -> f32 {
     if s.contains("terracotta") { return 1.25; }
     if s == "crafting_table" { return 2.25; }
     if matches!(s, "chest" | "trapped_chest" | "barrel") { return 2.5; }
+    if s == "shulker_box" || s.ends_with("_shulker_box") { return 2.0; }
     if s.ends_with("_log") || s.ends_with("_wood") || s.contains("planks") || s.contains("fence")
         || s.contains("stairs") || s.contains("slab") || s.contains("door") || s.contains("trapdoor")
         || s.contains("_sign") || s.contains("bookshelf")
@@ -8291,6 +8311,7 @@ fn run_local_loop(
                 let is_chest = matches!(hit_name, Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel"));
                 let is_dispenser = matches!(hit_name, Some("minecraft:dispenser") | Some("minecraft:dropper"));
                 let is_hopper = hit_name == Some("minecraft:hopper");
+                let is_shulker = hit_name.map(|n| n.ends_with("shulker_box")).unwrap_or(false);
                 let is_stonecutter = hit_name == Some("minecraft:stonecutter");
                 let is_smithing = hit_name == Some("minecraft:smithing_table");
                 let is_crafter = hit_name == Some("minecraft:crafter");
@@ -8617,7 +8638,7 @@ fn run_local_loop(
                         used_on_block = true;
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         let mut place_state = redstone::orient_placement(&table, redstone::default_placement(&table, st.state), yaw);
                         if table.block_name(place_state) == Some("minecraft:hopper") {
@@ -8697,6 +8718,16 @@ fn run_local_loop(
                     let pos = [hx, hy, hz];
                     let contents = local_chests.remove(&pos).unwrap_or_else(|| vec![None; 5]);
                     inventory.open_hopper(contents, &recipes, &item_state);
+                    if inventory.chest_open() { open_chest_pos = Some(pos); }
+                }
+                if is_shulker && !inventory.chest_open() && !inventory.beacon_open() && !inventory.loom_open()
+                    && !local_shulker_blocked(&table, world.block_state(hx, hy + 1, hz))
+                {
+                    let pos = [hx, hy, hz];
+                    let mut contents = local_chests.remove(&pos).unwrap_or_else(|| vec![None; 27]);
+                    contents.truncate(27);
+                    while contents.len() < 27 { contents.push(None); }
+                    inventory.open_shulker(contents, &recipes, &item_state);
                     if inventory.chest_open() { open_chest_pos = Some(pos); }
                 }
                 if is_crafting_table && !inventory.table_open() && !inventory.chest_open() && !inventory.brewing_open()  && !inventory.beacon_open() && !inventory.loom_open() {
@@ -8987,7 +9018,7 @@ fn run_local_loop(
                                     local_drops.spawn("minecraft:bone_meal", state, 1, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
                                 }
                             }
-                            if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:hopper") {
+                            if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:hopper") || name.ends_with("shulker_box") {
                                 if open_chest_pos != Some([hx, hy, hz]) {
                                     if let Some(contents) = local_chests.remove(&[hx, hy, hz]) {
                                         for stack in contents.into_iter().flatten() {
@@ -9973,8 +10004,14 @@ fn local_container_size(table: &xycl_render::blockstate::BlockStateTable, state:
         Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel") => Some(27),
         Some("minecraft:dispenser") | Some("minecraft:dropper") => Some(9),
         Some("minecraft:hopper") => Some(5),
+        Some(name) if name.ends_with("shulker_box") => Some(27),
         _ => None,
     }
+}
+
+/// 潜影盒能否打开：上方被潜影盒压住时无法开启（26.4 的完整开盖碰撞盒检查在此简化）。
+fn local_shulker_blocked(table: &xycl_render::blockstate::BlockStateTable, above_state: u32) -> bool {
+    table.block_name(above_state).map(|n| n.ends_with("shulker_box")).unwrap_or(false)
 }
 
 fn local_take_container(
@@ -15542,5 +15579,81 @@ mod tests {
         assert_eq!(restored.total[0], 600);
         assert_eq!(restored.slots[0].as_ref().map(|s| s.item.as_str()), Some("minecraft:beef"));
         assert!(restored.slots[2].is_none());
+    }
+
+    #[test]
+    fn local_shulker_boxes_use_twenty_seven_slots_menu_twenty_one_and_accept_hoppers() {
+        let (table, mut world, solids) = beacon_test_world();
+        let shulker = table.find_state("minecraft:white_shulker_box", &[]).unwrap();
+        let plain = table.find_state("minecraft:shulker_box", &[]).unwrap();
+        let stone_state = table.find_state("minecraft:stone", &[]).unwrap();
+        let hopper = table.find_state("minecraft:hopper", &[("facing", "east"), ("enabled", "true")]).unwrap();
+        let hopper_down = table.find_state("minecraft:hopper", &[("facing", "down"), ("enabled", "true")]).unwrap();
+        // 26.4：潜影盒可被漏斗存取（27 格）；上方是潜影盒时无法打开（简化版只检查方块名）。
+        assert_eq!(local_container_size(table, shulker), Some(27));
+        assert_eq!(local_container_size(table, plain), Some(27));
+        assert_eq!(local_container_size(table, hopper), Some(5));
+        assert!(local_shulker_blocked(table, shulker));
+        assert!(local_shulker_blocked(table, plain));
+        assert!(!local_shulker_blocked(table, stone_state));
+        assert!(!local_shulker_blocked(table, 0));
+
+        let recipes = crate::craft::Recipes::default();
+        let state_of = |_: &str| 0u32;
+        let stack = |item: &str, count: i32| LocalStack { item: item.into(), state: 0, count, damage: 0, components: Default::default() };
+        let mut inv = LocalInventory::new(&[]);
+        let mut contents = vec![None; 27];
+        contents[0] = Some(stack("minecraft:stone", 7));
+        contents[1] = Some(stack("minecraft:dirt", 2));
+        inv.open_shulker(contents, &recipes, &state_of);
+        assert!(inv.chest_open());
+        assert_eq!(inv.chest_menu, 21);
+        assert_eq!(inv.chest_title, "container.shulkerBox");
+        let screen = local_screen_snapshot(&inv).0.unwrap();
+        assert_eq!(screen.menu, 21);
+        assert_eq!(screen.title, "container.shulkerBox");
+        assert_eq!(screen.count, 63);
+        assert_eq!(screen.craft_width, 0);
+        assert_eq!(screen.slots.iter().find(|s| s.0 == 0).map(|s| (s.2.as_str(), s.3)), Some(("minecraft:stone", 7)));
+        // 屏幕槽 0..=26 是潜影盒，27..=62 是玩家背包（映射到背包 9..=44）。
+        inv.click_chest(0, 0);
+        assert_eq!(inv.cursor.as_ref().unwrap().count, 7);
+        inv.click_chest(27, 0);
+        assert!(inv.cursor.is_none());
+        assert_eq!(inv.slots[9].as_ref().unwrap().item, "minecraft:stone");
+        assert_eq!(inv.slots[9].as_ref().unwrap().count, 7);
+        inv.click_chest(1, 1);
+        assert!(inv.chest.as_ref().unwrap()[1].is_none());
+        assert!(inv.slots[36].as_ref().map_or(false, |s| s.item == "minecraft:dirt"));
+        let taken = inv.take_chest().unwrap();
+        assert_eq!(taken.len(), 27);
+        assert!(!inv.chest_open());
+        // 其他界面打开时拒绝打开潜影盒。
+        let mut inv = LocalInventory::new(&[]);
+        inv.chest = Some(vec![None; 27]);
+        inv.chest_menu = 2;
+        inv.chest_title = "container.chest".into();
+        inv.open_shulker(vec![None; 27], &recipes, &state_of);
+        assert_eq!(inv.chest_menu, 2);
+        assert_eq!(inv.chest_title, "container.chest");
+        assert_eq!(inv.chest.as_ref().unwrap().len(), 27);
+
+        // 漏斗（5,70,5 朝东）向（6,70,5）潜影盒推出 1 个；（6,69,5）漏斗从上方潜影盒吸入 1 个。
+        world.set_block_state(5, 70, 5, hopper);
+        world.set_block_state(6, 70, 5, shulker);
+        world.set_block_state(6, 69, 5, hopper_down);
+        let mut chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut hopper_slots = vec![None; 5];
+        hopper_slots[0] = Some(stack("minecraft:stone", 10));
+        chests.insert([5, 70, 5], hopper_slots);
+        assert!(local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None));
+        assert_eq!(chests.get(&[5, 70, 5]).unwrap()[0].as_ref().unwrap().count, 9);
+        let box_slots = chests.get(&[6, 70, 5]).unwrap();
+        assert!(box_slots.iter().flatten().any(|s| s.item == "minecraft:stone" && s.count == 1));
+        assert!(local_hopper_tick(&world, table, &solids, [6, 69, 5], &mut chests, &mut drops, None));
+        let pulled = chests.get(&[6, 69, 5]).unwrap();
+        assert!(pulled.iter().flatten().any(|s| s.item == "minecraft:stone" && s.count == 1));
+        assert!(chests.get(&[6, 70, 5]).is_none());
     }
 }

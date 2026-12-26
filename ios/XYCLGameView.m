@@ -112,6 +112,13 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 27; s <= 53; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 54; s <= 62; s++) [order addObject:@(s)];
+    } else if (local && menu == 21) {
+        // 本地潜影盒：与箱子相同的 27 格容器布局，menu 21。
+        for (NSInteger s = 0; s <= 26; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 27; s <= 53; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 54; s <= 62; s++) [order addObject:@(s)];
     } else if (local && menu == 6) {
         // 本地发射器/投掷器：0..=8 容器格，9..=44 主背包（槽 9..=35），45..=53 快捷栏（槽 36..=44）。
         for (NSInteger s = 0; s <= 8; s++) [order addObject:@(s)];
