@@ -160,6 +160,15 @@ impl LocalMobs {
         *hp <= 0.0
     }
 
+    /// Restore mob health (instant health effects), clamped to its maximum health.
+    pub fn heal(&mut self, id: i32, amount: f32) {
+        if !amount.is_finite() || amount <= 0.0 { return; }
+        let Some(entity) = self.entities.get(&id) else { return; };
+        let max = mob_max_health(entity.kind);
+        let hp = self.health.entry(id).or_insert(max);
+        *hp = (*hp + amount).min(max);
+    }
+
     /// Advance steering and movement by `dt` seconds. Mobs turn around when the next step
     /// would enter water, climb/drop more than half a block, leave the 40-block area or hit blocks.
     pub fn tick(&mut self, dt: f64, world: &World) {

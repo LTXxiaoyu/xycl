@@ -6529,6 +6529,7 @@ fn run_local_loop(
     let mut local_projectiles: Vec<LocalProjectile> = Vec::new();
     let mut local_projectile_ticks = 0.0f64;
     let mut local_projectile_rng: u64 = 0x94D0_49BB_1331_11EB;
+    let mut local_potion_clouds: Vec<LocalPotionCloud> = Vec::new();
     let mut local_fuel_ticks = 0.0f64;
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
@@ -7068,7 +7069,7 @@ fn run_local_loop(
                 }
             }
         }
-        if !local_projectiles.is_empty() {
+        if !local_projectiles.is_empty() || !local_potion_clouds.is_empty() {
             local_projectile_ticks = (local_projectile_ticks + dt * 20.0).min(4.0);
             let mut simulated = 0;
             while local_projectile_ticks >= 1.0 && simulated < 4 {
@@ -7109,8 +7110,10 @@ fn run_local_loop(
                             local_projectile_rng = local_projectile_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                             let roll = local_projectile_rng >> 33;
                             if roll % 8 == 0 {
-                                local_projectile_rng = local_projectile_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                                let roll2 = local_projectile_rng >> 33;
+                                let roll2 = if roll % 8 == 0 {
+                                    local_projectile_rng = local_projectile_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                    local_projectile_rng >> 33
+                                } else { 0 };
                                 let count = local_egg_chicken_count(roll, roll2);
                                 if let Some(kind) = xycl_game::builtin::entity_type_id("minecraft:chicken") {
                                     for n in 0..count {
@@ -7126,7 +7129,7 @@ fn run_local_loop(
                                 }
                             }
                         }
-                        _ => {
+                        2 => {
                             if !player_dead {
                                 player.position = ev.old_pos;
                                 player.velocity = [0.0; 3];
@@ -7154,7 +7157,116 @@ fn run_local_loop(
                                 }
                             }
                         }
+                        3 => {
+                            let center = [player.position[0], player.position[1] + 0.9, player.position[2]];
+                            let d = ((center[0] - ev.pos[0]).powi(2) + (center[1] - ev.pos[1]).powi(2) + (center[2] - ev.pos[2]).powi(2)).sqrt();
+                            let scale = local_splash_effect_scale(d);
+                            if scale > 0.0 && !player_dead {
+                                let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                                local_splash_apply_player(&ev.potion, scale, scale, &mut local_health, &mut local_absorption, &mut local_effects, protection, local_creative);
+                                if local_health <= 0.0 && !local_creative {
+                                    player_dead = true;
+                                    respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                                    local_drop_inventory(&mut inventory, &mut local_drops, player.position);
+                                    if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
+                                        if let Some(pos) = open_chest_pos.take() {
+                                            local_chests.remove(&pos);
+                                        }
+                                    }
+                                }
+                            }
+                            let ids: Vec<i32> = local_mobs.entities.iter().filter_map(|(id, entity)| {
+                                let dx = entity.pos[0] - ev.pos[0];
+                                let dy = entity.pos[1] + 0.9 - ev.pos[1];
+                                let dz = entity.pos[2] - ev.pos[2];
+                                if dx * dx + dy * dy + dz * dz < 16.0 { Some(*id) } else { None }
+                            }).collect();
+                            for id in ids {
+                                let Some(center) = local_mobs.entities.get(&id).map(|e| [e.pos[0], e.pos[1] + 0.9, e.pos[2]]) else { continue; };
+                                let d = ((center[0] - ev.pos[0]).powi(2) + (center[1] - ev.pos[1]).powi(2) + (center[2] - ev.pos[2]).powi(2)).sqrt();
+                                let scale = local_splash_effect_scale(d);
+                                if scale <= 0.0 { continue; }
+                                if local_splash_apply_mob(&ev.potion, scale, &mut local_mobs, id) {
+                                    if let Some(entity) = local_mobs.entities.remove(&id) {
+                                        local_mobs.health.remove(&id);
+                                        if !local_creative {
+                                            let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:zombie");
+                                            let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                            local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        4 => {
+                            local_potion_clouds.push(LocalPotionCloud::new(ev.pos, &ev.potion));
+                        }
+                        _ => {}
                     }
+                }
+                let mut ci = 0;
+                while ci < local_potion_clouds.len() {
+                    let Some(apply_now) = local_potion_clouds[ci].step() else {
+                        local_potion_clouds.swap_remove(ci);
+                        continue;
+                    };
+                    if apply_now {
+                        let age = local_potion_clouds[ci].age;
+                        let potion_id = local_potion_clouds[ci].potion.clone();
+                        local_potion_clouds[ci].mob_next.retain(|_, next| *next > age);
+                        let mut cloud_removed = false;
+                        let in_player_range = local_potion_clouds[ci].contains_player(player.position);
+                        if in_player_range && !player_dead && age >= local_potion_clouds[ci].player_next_tick {
+                            local_potion_clouds[ci].player_next_tick = age + 20.0;
+                            let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                            local_splash_apply_player(&potion_id, 0.5, 1.0, &mut local_health, &mut local_absorption, &mut local_effects, protection, local_creative);
+                            local_potion_clouds[ci].radius -= 0.5;
+                            if local_potion_clouds[ci].radius < 0.5 {
+                                local_potion_clouds.swap_remove(ci);
+                                cloud_removed = true;
+                            }
+                            if local_health <= 0.0 && !local_creative && !player_dead {
+                                player_dead = true;
+                                respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                                local_drop_inventory(&mut inventory, &mut local_drops, player.position);
+                                if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
+                                    if let Some(pos) = open_chest_pos.take() {
+                                        local_chests.remove(&pos);
+                                    }
+                                }
+                            }
+                        }
+                        if !cloud_removed {
+                            let ids: Vec<i32> = {
+                                let cloud = &local_potion_clouds[ci];
+                                local_mobs.entities.iter().filter(|(id, entity)| {
+                                    cloud.contains_mob(entity.pos) && age >= *cloud.mob_next.get(id).unwrap_or(&0.0)
+                                }).map(|(id, _)| *id).collect()
+                            };
+                            for id in ids {
+                                local_potion_clouds[ci].mob_next.insert(id, age + 20.0);
+                                if local_splash_apply_mob(&potion_id, 0.5, &mut local_mobs, id) {
+                                    if let Some(entity) = local_mobs.entities.remove(&id) {
+                                        local_mobs.health.remove(&id);
+                                        local_potion_clouds[ci].mob_next.remove(&id);
+                                        if !local_creative {
+                                            let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:zombie");
+                                            let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                            local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                        }
+                                    }
+                                }
+                                local_potion_clouds[ci].radius -= 0.5;
+                                if local_potion_clouds[ci].radius < 0.5 {
+                                    local_potion_clouds.swap_remove(ci);
+                                    cloud_removed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if cloud_removed { continue; }
+                    }
+                    ci += 1;
                 }
             }
         } else {
@@ -7599,20 +7711,29 @@ fn run_local_loop(
                     "minecraft:snowball" => Some(0u8),
                     "minecraft:egg" => Some(1),
                     "minecraft:ender_pearl" => Some(2),
+                    "minecraft:splash_potion" => Some(3),
+                    "minecraft:lingering_potion" => Some(4),
                     _ => None,
                 };
                 if let (Some(kind), true) = (throw_kind, st.count > 0) {
-                    local_projectiles.push(local_projectile_spawn(kind, eye, dir));
+                    if kind >= 3 {
+                        let potion_id = st.components.potion.clone().unwrap_or_else(|| "minecraft:water".to_string());
+                        local_projectiles.push(local_potion_projectile_spawn(kind, &potion_id, eye, yaw, pitch));
+                    } else {
+                        local_projectiles.push(local_projectile_spawn(kind, eye, dir));
+                    }
                     if !local_creative {
                         inventory.consume_held(local_held);
                     }
-                    let sound = match kind {
-                        0 => "minecraft:entity.snowball.throw",
-                        1 => "minecraft:entity.egg.throw",
-                        _ => "minecraft:entity.ender_pearl.throw",
-                    };
-                    let throw_eye = player.eye_position();
-                    play_local_sound(&mut sound_registry, sound, throw_eye, throw_eye, 0.5, 1.0);
+                    if kind < 3 {
+                        let sound = match kind {
+                            0 => "minecraft:entity.snowball.throw",
+                            1 => "minecraft:entity.egg.throw",
+                            _ => "minecraft:entity.ender_pearl.throw",
+                        };
+                        let throw_eye = player.eye_position();
+                        play_local_sound(&mut sound_registry, sound, throw_eye, throw_eye, 0.5, 1.0);
+                    }
                     uses += 1;
                 } else if st.count > 0 && st.item == "minecraft:potion" {
                     let potion_id = st.components.potion.clone().unwrap_or_else(|| "minecraft:water".to_string());
@@ -8052,13 +8173,15 @@ fn local_tnt_short_fuse(rng: &mut u64) -> f64 {
     (local_tnt_random(rng) % 20 + 10) as f64
 }
 
-/// 单机投掷物：雪球 0、鸡蛋 1、末影珍珠 2。只存在于当前会话，不写入存档。
-#[derive(Clone, Copy, Debug)]
+/// 单机投掷物：雪球 0、鸡蛋 1、末影珍珠 2、喷溅药水 3、滞留药水 4。只存在于当前会话，不写入存档。
+#[derive(Clone, Debug)]
 struct LocalProjectile {
     kind: u8,
     pos: [f64; 3],
     velocity: [f64; 3],
     age: f64,
+    gravity: f64,
+    potion: String,
 }
 
 /// 固定刻模拟中的一次投掷物命中。
@@ -8067,6 +8190,7 @@ struct LocalProjectileHit {
     entity: Option<i32>,
     old_pos: [f64; 3],
     pos: [f64; 3],
+    potion: String,
 }
 
 /// 雪球/鸡蛋/末影珍珠初速 1.5，从眼睛下方 0.1 格投出（`ThrowableItemProjectile`）。
@@ -8076,6 +8200,24 @@ fn local_projectile_spawn(kind: u8, eye: [f64; 3], dir: [f64; 3]) -> LocalProjec
         pos: [eye[0], eye[1] - 0.1, eye[2]],
         velocity: [dir[0] * 1.5, dir[1] * 1.5, dir[2] * 1.5],
         age: 0.0,
+        gravity: 0.03,
+        potion: String::new(),
+    }
+}
+
+/// 26.4 `ThrowablePotionItem`：初速 0.5，俯仰偏移 -20°（`spawnProjectileFromRotation(..., -20.0, 0.5)`），
+/// 重力取 `ThrownPotion` 默认值 0.05。
+fn local_potion_projectile_spawn(kind: u8, potion_id: &str, eye: [f64; 3], yaw: f32, pitch: f32) -> LocalProjectile {
+    let yr = (yaw as f64).to_radians();
+    let pr = (pitch as f64).to_radians() - 20.0f64.to_radians();
+    let dir = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+    LocalProjectile {
+        kind,
+        pos: [eye[0], eye[1] - 0.1, eye[2]],
+        velocity: [dir[0] * 0.5, dir[1] * 0.5, dir[2] * 0.5],
+        age: 0.0,
+        gravity: 0.05,
+        potion: potion_id.to_string(),
     }
 }
 
@@ -8093,7 +8235,7 @@ fn local_projectile_tick(
         let p = &mut projectiles[i];
         let old_pos = p.pos;
         p.age += 1.0;
-        p.velocity[1] -= 0.03;
+        p.velocity[1] -= p.gravity;
         let in_water = fluid(p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32) == 1;
         let inertia = if in_water { 0.8 } else { 0.99 };
         p.velocity = [p.velocity[0] * inertia, p.velocity[1] * inertia, p.velocity[2] * inertia];
@@ -8118,7 +8260,7 @@ fn local_projectile_tick(
             }
         }
         if let Some((entity, pos)) = hit {
-            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos });
+            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone() });
             projectiles.swap_remove(i);
         } else if p.age >= 1200.0 {
             projectiles.swap_remove(i);
@@ -8137,6 +8279,131 @@ fn local_snowball_damage(target_kind: &str) -> f32 {
 /// 26.4 `ThrownEgg`：1/8 概率生成 1 只鸡，若再命中 1/32 则生成 4 只。
 fn local_egg_chicken_count(first_roll: u64, second_roll: u64) -> usize {
     if first_roll % 8 != 0 { 0 } else if second_roll % 32 == 0 { 4 } else { 1 }
+}
+
+/// 26.4 `ThrownSplashPotion`：距命中点 4 格内，距离 d 的效果强度为 `1 - d/4`。
+fn local_splash_effect_scale(distance: f64) -> f64 {
+    if !distance.is_finite() || distance >= 4.0 {
+        0.0
+    } else {
+        1.0 - distance.max(0.0) / 4.0
+    }
+}
+
+/// 26.4 `InstantenousMobEffect.applyInstantenousEffect`：
+/// 治疗 `(int)(proximity * (4 << amplifier) + 0.5)`，伤害 `(int)(proximity * (6 << amplifier) + 0.5)`。
+fn local_instant_potion_amount(effect: &str, amplifier: i32, scale: f64) -> f32 {
+    let amp = amplifier.clamp(0, 20) as u32;
+    let base = if effect == "instant_health" {
+        4.0
+    } else if effect == "instant_damage" {
+        6.0
+    } else {
+        return 0.0;
+    };
+    ((scale.max(0.0) * base * (1u64 << amp) as f64) + 0.5).floor() as f32
+}
+
+/// 对玩家结算喷溅/滞留药水：即时效果直接改生命/吸收；非即时效果按 `duration_scale` 缩放时长，
+/// 缩放后不超过 20 刻则跳过（26.4 `MobEffectInstance.endsWithin(20)`）。
+fn local_splash_apply_player(
+    potion_id: &str,
+    instant_scale: f64,
+    duration_scale: f64,
+    health: &mut f32,
+    absorb: &mut f32,
+    effects: &mut Vec<(String, i32, i32)>,
+    protection: f32,
+    creative: bool,
+) {
+    for (id, duration, amp) in potion::potion_effects(potion_id) {
+        if id == "instant_health" {
+            *health = (*health + local_instant_potion_amount(id, amp, instant_scale)).min(20.0);
+        } else if id == "instant_damage" {
+            if creative { continue; }
+            let amount = local_instant_potion_amount(id, amp, instant_scale)
+                * potion::damage_multiplier(effects) as f32
+                * protection;
+            let remaining = local_absorb_damage(absorb, amount);
+            *health = (*health - remaining).max(0.0);
+        } else {
+            let scaled = (duration as f64 * duration_scale + 0.5) as i32;
+            if scaled <= 20 { continue; }
+            potion::apply(effects, id, amp, scaled);
+        }
+    }
+}
+
+/// 对本地生物结算药水的即时效果：无效果表，持续效果暂不施加。26.4 中治疗伤害药水对亡灵
+/// 生物反向（`isInvertedHealAndHarm`）。返回生物是否死亡。
+fn local_splash_apply_mob(potion_id: &str, scale: f64, mobs: &mut xycl_game::mobs::LocalMobs, id: i32) -> bool {
+    let Some(entity) = mobs.entities.get(&id) else { return false; };
+    let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("");
+    let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+    let undead = local_mob_is_undead(short);
+    let mut killed = false;
+    for (fx, _duration, amp) in potion::potion_effects(potion_id) {
+        let amount = local_instant_potion_amount(fx, amp, scale);
+        if amount <= 0.0 { continue; }
+        let hurts = (fx == "instant_damage") != undead;
+        if hurts {
+            if mobs.damage(id, amount) { killed = true; }
+        } else {
+            mobs.heal(id, amount);
+        }
+    }
+    killed
+}
+
+/// 26.4 `AreaEffectCloud`（滞留药水云）：半径 3、每刻 -0.005、持续 600 刻、等待 10 刻、
+/// 每 5 刻结算一次、每个目标 20 刻冷却、每有一个目标生效半径 -0.5、半径 <0.5 消失。
+#[derive(Clone, Debug)]
+struct LocalPotionCloud {
+    pos: [f64; 3],
+    potion: String,
+    radius: f32,
+    age: f64,
+    player_next_tick: f64,
+    mob_next: std::collections::HashMap<i32, f64>,
+}
+
+impl LocalPotionCloud {
+    fn new(pos: [f64; 3], potion_id: &str) -> Self {
+        Self {
+            pos,
+            potion: potion_id.to_string(),
+            radius: 3.0,
+            age: 0.0,
+            player_next_tick: 0.0,
+            mob_next: std::collections::HashMap::new(),
+        }
+    }
+
+    /// 推进云一刻，返回是否处于 5 刻结算节点；到期或半径耗尽时返回 None（云消失）。
+    fn step(&mut self) -> Option<bool> {
+        self.age += 1.0;
+        if self.age - 10.0 >= 600.0 { return None; }
+        if self.age < 10.0 { return Some(false); }
+        self.radius -= 0.005;
+        if self.radius < 0.5 { return None; }
+        Some((self.age as i64) % 5 == 0)
+    }
+
+    fn contains_player(&self, player_pos: [f64; 3]) -> bool {
+        let dx = player_pos[0] - self.pos[0];
+        let dz = player_pos[2] - self.pos[2];
+        dx * dx + dz * dz <= (self.radius as f64) * (self.radius as f64)
+            && player_pos[1] < self.pos[1] + 0.5
+            && player_pos[1] + 1.8 > self.pos[1]
+    }
+
+    fn contains_mob(&self, mob_pos: [f64; 3]) -> bool {
+        let dx = mob_pos[0] - self.pos[0];
+        let dz = mob_pos[2] - self.pos[2];
+        dx * dx + dz * dz <= (self.radius as f64) * (self.radius as f64)
+            && mob_pos[1] < self.pos[1] + 0.5
+            && mob_pos[1] + 1.8 > self.pos[1]
+    }
 }
 
 fn local_tnt_prime(tnts: &mut Vec<LocalTntSave>, pos: [f64; 3], velocity: [f64; 3], fuse: f64) {
@@ -12061,4 +12328,96 @@ mod tests {
         let _ = zombie_id;
     }
 
+    #[test]
+    fn local_splash_potion_scales_effects_and_lingering_cloud_tick() {
+        // 4 格内线性衰减。
+        assert!((local_splash_effect_scale(0.0) - 1.0).abs() < 1e-9);
+        assert!((local_splash_effect_scale(2.0) - 0.5).abs() < 1e-9);
+        assert_eq!(local_splash_effect_scale(4.0), 0.0);
+        assert_eq!(local_splash_effect_scale(9.0), 0.0);
+        assert_eq!(local_splash_effect_scale(f64::NAN), 0.0);
+        assert!((local_splash_effect_scale(-1.0) - 1.0).abs() < 1e-9);
+        // 即时公式 (int)(scale * (base << amp) + 0.5)。
+        assert_eq!(local_instant_potion_amount("instant_health", 0, 1.0), 4.0);
+        assert_eq!(local_instant_potion_amount("instant_health", 1, 1.0), 8.0);
+        assert_eq!(local_instant_potion_amount("instant_health", 0, 0.5), 2.0);
+        assert_eq!(local_instant_potion_amount("instant_damage", 0, 1.0), 6.0);
+        assert_eq!(local_instant_potion_amount("instant_damage", 1, 1.0), 12.0);
+        assert_eq!(local_instant_potion_amount("instant_damage", 0, 0.5), 3.0);
+        assert_eq!(local_instant_potion_amount("speed", 0, 1.0), 0.0);
+        // 对玩家：治疗、吸收护盾、保护附魔与持续时间缩放。
+        let mut effects = Vec::new();
+        let mut health = 10.0f32;
+        let mut absorb = 0.0f32;
+        local_splash_apply_player("minecraft:healing", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 1.0, false);
+        assert_eq!(health, 14.0);
+        local_splash_apply_player("minecraft:strong_healing", 0.5, 0.5, &mut health, &mut absorb, &mut effects, 1.0, false);
+        assert_eq!(health, 18.0);
+        let mut health = 20.0f32;
+        let mut absorb = 5.0f32;
+        local_splash_apply_player("minecraft:harming", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 0.5, false);
+        // 6 点伤害 * 保护 0.5 = 3，先由 5 点吸收护盾承担。
+        assert_eq!(health, 20.0);
+        assert!((absorb - 2.0).abs() < 1e-6);
+        let mut health = 20.0f32;
+        let mut absorb = 0.0f32;
+        local_splash_apply_player("minecraft:harming", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 0.5, false);
+        assert_eq!(health, 17.0);
+        // 创造模式不受瞬间伤害。
+        let mut health = 20.0f32;
+        local_splash_apply_player("minecraft:harming", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 1.0, true);
+        assert_eq!(health, 20.0);
+        // 非即时效果按 scale 缩短：迅捷 3600 * 0.5 = 1800；缓慢 400 * 0.04 = 16 <= 20 跳过。
+        local_splash_apply_player("minecraft:swiftness", 0.5, 0.5, &mut health, &mut absorb, &mut effects, 1.0, false);
+        assert!(effects.iter().any(|(name, _, duration)| name == "minecraft:speed" && *duration == 1800));
+        local_splash_apply_player("minecraft:strong_slowness", 0.04, 0.04, &mut health, &mut absorb, &mut effects, 1.0, false);
+        assert!(effects.iter().all(|(name, _, _)| name != "minecraft:slowness"));
+        // 对生物：只结算即时效果，亡灵的治疗/伤害反向。
+        let zombie = xycl_game::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let id = mobs.spawn_at(zombie, [0.5, 65.0, 0.5]);
+        assert!(!local_splash_apply_mob("minecraft:harming", 0.5, &mut mobs, id));
+        assert_eq!(mobs.health.get(&id), Some(&20.0));
+        assert!(!local_splash_apply_mob("minecraft:healing", 1.0, &mut mobs, id));
+        assert_eq!(mobs.health.get(&id), Some(&16.0));
+        // 滞留药水云：等待 10 刻，之后每 5 刻结算，半径每刻 -0.005，约 510 刻耗尽。
+        let mut cloud = LocalPotionCloud::new([8.0, 64.0, 8.0], "minecraft:poison");
+        assert_eq!(cloud.radius, 3.0);
+        for tick in 1..=9 {
+            assert_eq!(cloud.step(), Some(false), "tick {tick}");
+        }
+        assert_eq!(cloud.step(), Some(true)); // age 10
+        assert!((cloud.radius - 2.995).abs() < 1e-4);
+        assert_eq!(cloud.step(), Some(false));
+        assert_eq!(cloud.step(), Some(false));
+        assert_eq!(cloud.step(), Some(false));
+        assert_eq!(cloud.step(), Some(false));
+        assert_eq!(cloud.step(), Some(true)); // age 15
+        assert!(cloud.contains_player([8.5, 64.2, 8.5]));
+        assert!(!cloud.contains_player([12.0, 64.2, 8.5]));
+        assert!(!cloud.contains_player([8.5, 65.0, 8.5]));
+        assert!(!cloud.contains_player([8.5, 62.0, 8.5]));
+        let mut stepped = 15usize;
+        loop {
+            match cloud.step() {
+                Some(_) => stepped += 1,
+                None => break,
+            }
+            assert!(stepped < 1000);
+        }
+        // 浮点累计误差可能让半径提前一刻跌破 0.5。
+        assert!((508..=509).contains(&stepped));
+        // 喷溅/滞留投掷：初速 0.5、俯仰 -20°、重力 0.05。
+        let thrown = local_potion_projectile_spawn(3, "minecraft:healing", [1.0, 65.0, 2.0], 0.0, 0.0);
+        assert_eq!(thrown.kind, 3);
+        assert_eq!(thrown.pos, [1.0, 64.9, 2.0]);
+        assert_eq!(thrown.gravity, 0.05);
+        assert_eq!(thrown.potion, "minecraft:healing");
+        assert!((thrown.velocity[1] - 0.5 * 20.0f64.to_radians().sin()).abs() < 1e-9);
+        assert!((thrown.velocity[2] - 0.5 * 20.0f64.to_radians().cos()).abs() < 1e-9);
+        assert_eq!(thrown.velocity[0], 0.0);
+        let lingering = local_potion_projectile_spawn(4, "minecraft:poison", [1.0, 65.0, 2.0], 0.0, 0.0);
+        assert_eq!(lingering.kind, 4);
+        assert_eq!(lingering.gravity, 0.05);
+    }
 }
