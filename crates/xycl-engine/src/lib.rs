@@ -217,10 +217,17 @@ struct LocalSave {
     /// 单机饥饿值（0..=20）；旧存档缺省为满饥饿值。
     #[serde(default = "default_local_food")]
     food: i32,
+    /// 单机生命值（1..=20）；旧存档缺省为满生命值。
+    #[serde(default = "default_local_health")]
+    health: f32,
 }
 
 fn default_local_food() -> i32 {
     20
+}
+
+fn default_local_health() -> f32 {
+    20.0
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -3291,7 +3298,7 @@ fn run_local_loop(
         .iter()
         .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
         .collect();
-    let mut local_health = 20.0f32;
+    let mut local_health = save.health.clamp(1.0, 20.0);
     let mut local_food = save.food.clamp(0, 20);
     let mut local_food_ticks = 0.0f64;
     let mut local_regen_ticks = 0.0f64;
@@ -3877,14 +3884,14 @@ fn run_local_loop(
             if slots.is_empty() { None } else { Some(LocalChestSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, slots }) }
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
-        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food);
+        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health);
     }
     Ok(())
 }
 
 /// 将单机世界（玩家位置/视角、方块修改与背包）写入 JSON 存档。
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -3894,6 +3901,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         inventory: inventory.to_vec(),
         chests: chests.to_vec(),
         food: food.clamp(0, 20),
+        health: if health.is_finite() { health.clamp(1.0, 20.0) } else { 20.0 },
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -4612,7 +4620,7 @@ mod tests {
             x: 2, y: 69, z: -4,
             slots: vec![LocalSaveStack { slot: 3, item: "minecraft:bread".to_string(), state: 0, count: 5 }],
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -4620,10 +4628,12 @@ mod tests {
         assert_eq!(parsed.inventory, inventory);
         assert_eq!(parsed.chests, chests);
         assert_eq!(parsed.food, 13);
+        assert!((parsed.health - 7.5).abs() < 1e-4);
         // 旧存档缺少 food 字段时按满饥饿值读回。
         let legacy = "{\"player\":[0,0,0,0,0],\"blocks\":[],\"inventory\":[],\"chests\":[]}";
         let parsed_legacy: LocalSave = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed_legacy.food, 20);
+        assert_eq!(parsed_legacy.health, 20.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
