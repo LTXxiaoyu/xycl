@@ -13563,6 +13563,46 @@ mod tests {
         assert_eq!(power_at(&world, [2, 65, 2]), 15);
         assert_eq!(prop(&world, [2, 65, 2], "east").as_deref(), Some("side"));
         assert_eq!(prop(&world, [2, 65, 2], "west").as_deref(), Some("none"));
+
+        // Doors (both halves), trapdoors and fence gates follow adjacent power;
+        // iron doors only open via redstone.
+        let door_lower = table.find_state("minecraft:oak_door", &[("half", "lower"), ("open", "false")]).unwrap();
+        let door_upper = table.find_state("minecraft:oak_door", &[("half", "upper"), ("open", "false")]).unwrap();
+        let trapdoor = table.find_state("minecraft:oak_trapdoor", &[("open", "false")]).unwrap();
+        let gate = table.find_state("minecraft:oak_fence_gate", &[("open", "false")]).unwrap();
+        let iron_lower = table.find_state("minecraft:iron_door", &[("half", "lower"), ("open", "false")]).unwrap();
+        let iron_upper = table.find_state("minecraft:iron_door", &[("half", "upper"), ("open", "false")]).unwrap();
+        world.set_block_state(2, 70, 2, lever);
+        world.set_block_state(3, 70, 2, wire);
+        world.set_block_state(4, 70, 2, door_lower);
+        world.set_block_state(4, 71, 2, door_upper);
+        world.set_block_state(3, 71, 2, trapdoor);
+        world.set_block_state(3, 69, 2, gate);
+        world.set_block_state(7, 70, 2, iron_lower);
+        world.set_block_state(7, 71, 2, iron_upper);
+        world.set_block_state(6, 70, 2, wire);
+        world.set_block_state(5, 70, 2, lever);
+        let _ = redstone::update(&mut world, table, &[(2, 70, 2), (5, 70, 2)]);
+        assert_eq!(prop(&world, [4, 70, 2], "open").as_deref(), Some("false"));
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 2]), Some(redstone::Click::Lever { powered: true }));
+        assert_eq!(redstone::click(&mut world, table, [5, 70, 2]), Some(redstone::Click::Lever { powered: true }));
+        let changed = redstone::update(&mut world, table, &[(2, 70, 2), (5, 70, 2)]);
+        assert_eq!(prop(&world, [4, 70, 2], "open").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [4, 71, 2], "open").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [3, 71, 2], "open").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [3, 69, 2], "open").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [7, 70, 2], "open").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [7, 71, 2], "open").as_deref(), Some("true"));
+        assert!(changed.contains(&(4, 71, 2, table.state_with(door_upper, &[("open", "true")]).unwrap())));
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 2]), Some(redstone::Click::Lever { powered: false }));
+        assert_eq!(redstone::click(&mut world, table, [5, 70, 2]), Some(redstone::Click::Lever { powered: false }));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 2), (5, 70, 2)]);
+        assert_eq!(prop(&world, [4, 70, 2], "open").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [4, 71, 2], "open").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [3, 71, 2], "open").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [3, 69, 2], "open").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [7, 70, 2], "open").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [7, 71, 2], "open").as_deref(), Some("false"));
     }
 
     #[test]

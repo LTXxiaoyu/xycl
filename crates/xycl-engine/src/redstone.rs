@@ -2,9 +2,11 @@
 //!
 //! Supported parts: levers, buttons, redstone torches (their current `lit` state),
 //! redstone blocks, redstone wire (power 0..=15 with a one-per-wire decay), and
-//! redstone lamps. Redstone torches are not inverted or burned out, wires only
-//! connect horizontally (side), and directional or delayed components (repeaters,
-//! comparators, pistons, observers, doors, dispensers) are not simulated.
+//! redstone lamps, doors, trapdoors and fence gates (open while adjacent to power;
+//! iron doors/trapdoors can only be opened this way). Redstone torches are not
+//! inverted or burned out, wires only connect horizontally (side), and directional
+//! or delayed components (repeaters, comparators, pistons, observers, dispensers)
+//! are not simulated.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use xycl_game::world::World;
@@ -210,6 +212,58 @@ pub fn update(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i3
         consumers.insert(seed);
         for d in DIRECTIONS {
             consumers.insert([seed[0] + d[0], seed[1] + d[1], seed[2] + d[2]]);
+        }
+    }
+    // Doors, trapdoors and fence gates open while a neighbour (or, for a door,
+    // either half) is powered by a wire or a source. This also lets iron doors
+    // and iron trapdoors, which ignore hand interaction, be opened by redstone.
+    let signal = |world: &World, pos: [i32; 3]| -> bool {
+        DIRECTIONS.iter().any(|d| {
+            let q = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
+            let s = world.block_state(q[0], q[1], q[2]);
+            if is_wire(s, table) {
+                power.get(&q).copied().unwrap_or(0) > 0
+            } else {
+                source_power(table, s) > 0
+            }
+        })
+    };
+    let mut openables: Vec<[i32; 3]> = consumers.iter().copied().collect();
+    for &p in &consumers {
+        let Some(name) = table.block_name(world.block_state(p[0], p[1], p[2])) else { continue; };
+        if name.ends_with("_door") {
+            for dy in [-1, 1] {
+                let q = [p[0], p[1] + dy, p[2]];
+                if table.block_name(world.block_state(q[0], q[1], q[2])) == Some(name) {
+                    openables.push(q);
+                }
+            }
+        }
+    }
+    openables.sort_unstable();
+    openables.dedup();
+    for p in openables {
+        let current = world.block_state(p[0], p[1], p[2]);
+        let Some(name) = table.block_name(current) else { continue; };
+        if !(name.ends_with("_door") || name.ends_with("_trapdoor") || name.ends_with("_fence_gate")) {
+            continue;
+        }
+        let mut powered = signal(world, p);
+        if name.ends_with("_door") {
+            for dy in [-1, 1] {
+                let q = [p[0], p[1] + dy, p[2]];
+                if table.block_name(world.block_state(q[0], q[1], q[2])) == Some(name) && signal(world, q) {
+                    powered = true;
+                }
+            }
+        }
+        if prop_true(table, current, "open") != powered {
+            let desired = if powered { "true" } else { "false" };
+            if let Some(state) = table.state_with(current, &[("open", desired)]) {
+                if world.set_block_state(p[0], p[1], p[2], state) {
+                    changes.push((p[0], p[1], p[2], state));
+                }
+            }
         }
     }
     for p in consumers {

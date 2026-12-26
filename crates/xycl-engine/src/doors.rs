@@ -3,8 +3,9 @@
 //! Mirrors the 26.4 interactions: wooden and copper doors/trapdoors and all
 //! fence gates toggle their `open` state when used by hand, iron doors and
 //! trapdoors ignore the hand, and toggling one half of a door copies the
-//! `open` state to the matching half (DoorBlock.updateShape). Redstone power,
-//! fence gate facing adjustment and sound pitch are not simulated here.
+//! `open` state to the matching half (DoorBlock.updateShape). Powering these
+//! blocks from redstone is handled by the redstone module; fence gate facing
+//! adjustment and sound pitch are not simulated here.
 
 use xycl_game::world::World;
 use xycl_render::blockstate::{parse_props, BlockStateTable};
