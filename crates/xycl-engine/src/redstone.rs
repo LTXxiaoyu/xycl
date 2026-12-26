@@ -14,7 +14,8 @@
 //! player was looking when placed (detecting side), pulse for two ticks when the
 //! block on that side changes and output 15 towards the opposite side (wires
 //! only connect on the output side). Dispensers and droppers latch a rising
-//! power edge and trigger four ticks later; hoppers are not simulated. Delayed
+//! power edge and trigger four ticks later; hoppers keep their `enabled` blockstate in
+//! sync with adjacent power (moving items is done by the engine loop). Delayed
 //! ticks are kept in `World::scheduled_ticks` and are not saved to disk.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -628,6 +629,25 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             schedule(world, p, 4);
         } else if !powered && was {
             world.dispenser_powered.remove(&p);
+        }
+    }
+    // Hoppers are disabled while any neighbour provides power (the block
+    // itself or a neighbour, including the block below/above, per
+    // hasNeighborSignal). Their FACING/ENABLED blockstate updates mirror
+    // HopperBlock.checkPoweredState.
+    for &p in &consumers {
+        let state = world.block_state(p[0], p[1], p[2]);
+        if table.block_name(state) != Some("minecraft:hopper") {
+            continue;
+        }
+        let enabled = !signal(world, p);
+        if prop_true(table, state, "enabled") != enabled {
+            let desired = if enabled { "true" } else { "false" };
+            if let Some(next) = table.state_with(state, &[("enabled", desired)]) {
+                if next != state && world.set_block_state(p[0], p[1], p[2], next) {
+                    changes.push((p[0], p[1], p[2], next));
+                }
+            }
         }
     }
     for p in consumers {

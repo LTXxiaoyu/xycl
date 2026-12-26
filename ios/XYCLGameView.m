@@ -198,8 +198,8 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
     } else if (server && menu == 18) {
         // 在线讲台：只有槽 0 一本书，没有玩家背包槽
         [order addObjectsFromArray:@[@0, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
-    } else if (server && menu == 17) {
-        // 在线漏斗：槽 0..=4，背包从槽 5 开始
+    } else if ((server || local) && menu == 17) {
+        // 在线与单机漏斗：槽 0..=4，背包从槽 5 开始
         [order addObjectsFromArray:@[@0, @1, @2, @3, @4, @(-1), @(-1), @(-1), @(-1)]];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 5; s <= 31; s++) [order addObject:@(s)];

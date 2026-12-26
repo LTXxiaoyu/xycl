@@ -2929,6 +2929,25 @@ impl LocalInventory {
         self.chest_title = title.to_string();
     }
 
+    /// 打开漏斗（5 槽容器，menu 17；先退回当前合成格/工作台/熔炉里的物品）。
+    fn open_hopper(&mut self, contents: Vec<Option<LocalStack>>, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.chest.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() || self.loom.is_some() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        self.return_furnace();
+        if self.furnace.is_some() { return; }
+        let mut slots = contents;
+        slots.truncate(5);
+        while slots.len() < 5 { slots.push(None); }
+        self.chest = Some(slots);
+        self.chest_menu = 17;
+        self.chest_title = "container.hopper".to_string();
+    }
+
     /// 箱子/发射器界面槽位：容器格在前，其后 36 格映射到背包 9..=44。
     fn click_chest(&mut self, slot: i32, mode: i32) {
         let Some(len) = self.chest.as_ref().map(|c| c.len() as i32) else { return; };
@@ -7062,6 +7081,8 @@ fn run_local_loop(
         let mut local_fluid_ticks = 0.0f64;
         let mut local_redstone_tick_accum = 0.0f64;
         let mut local_dispense_rng = LocalDispenseRng::new();
+        let mut local_hopper_cooldowns: std::collections::HashMap<[i32; 3], i64> = std::collections::HashMap::new();
+        let mut local_hoppers: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32) == Some("minecraft:hopper")).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let fluid_ids = fluid::FluidIds::new(&table);
     let mut local_maps: Vec<maps::LocalMap> = save.maps.clone();
     let mut local_map_ticks = 0.0f64;
@@ -7204,6 +7225,7 @@ fn run_local_loop(
                 while local_chat.len() > 50 { local_chat.remove(0); }
                 status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
             }
+            local_hoppers = edits.iter().filter(|e| table.block_name(e[3] as u32) == Some("minecraft:hopper")).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
         }
         if let Some(text) = COMMAND_QUEUE.lock().ok().and_then(|mut q| q.take()) {
             let suggestions = local_command_suggestions(&text);
@@ -8186,6 +8208,7 @@ fn run_local_loop(
                 let is_furnace = cooking_station.is_some();
                 let is_chest = matches!(hit_name, Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel"));
                 let is_dispenser = matches!(hit_name, Some("minecraft:dispenser") | Some("minecraft:dropper"));
+                let is_hopper = hit_name == Some("minecraft:hopper");
                 let is_stonecutter = hit_name == Some("minecraft:stonecutter");
                 let is_smithing = hit_name == Some("minecraft:smithing_table");
                 let is_crafter = hit_name == Some("minecraft:crafter");
@@ -8366,10 +8389,18 @@ fn run_local_loop(
                         used_on_block = true;
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
-                        let place_state = redstone::orient_placement(&table, redstone::default_placement(&table, st.state), yaw);
+                        let mut place_state = redstone::orient_placement(&table, redstone::default_placement(&table, st.state), yaw);
+                        if table.block_name(place_state) == Some("minecraft:hopper") {
+                            // HopperBlock.getStateForPlacement：FACING 为点击面反方向，轴为 Y 时朝下；默认 ENABLED。
+                            let facing = if off.1 != 0 { "down" } else if off.0 == 1 { "west" } else if off.0 == -1 { "east" } else if off.2 == 1 { "north" } else { "south" };
+                            place_state = table.state_with(place_state, &[("facing", facing), ("enabled", "true")]).unwrap_or(place_state);
+                        }
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
+                            if table.block_name(place_state) == Some("minecraft:hopper") {
+                                local_hoppers.insert([tx, ty, tz]);
+                            }
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                             if !local_creative {
                                 inventory.consume_held(local_held);
@@ -8426,6 +8457,12 @@ fn run_local_loop(
                     while contents.len() < 9 { contents.push(None); }
                     let title = if hit_name == Some("minecraft:dropper") { "container.dropper" } else { "container.dispenser" };
                     inventory.open_dispenser(contents, &recipes, &item_state, title);
+                    if inventory.chest_open() { open_chest_pos = Some(pos); }
+                }
+                if is_hopper && !inventory.chest_open() && !inventory.beacon_open() && !inventory.loom_open() {
+                    let pos = [hx, hy, hz];
+                    let contents = local_chests.remove(&pos).unwrap_or_else(|| vec![None; 5]);
+                    inventory.open_hopper(contents, &recipes, &item_state);
                     if inventory.chest_open() { open_chest_pos = Some(pos); }
                 }
                 if is_crafting_table && !inventory.table_open() && !inventory.chest_open() && !inventory.brewing_open()  && !inventory.beacon_open() && !inventory.loom_open() {
@@ -8692,7 +8729,9 @@ fn run_local_loop(
                             }
                         }
                         if let Some(name) = table.block_name(broken) {
-                            if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper") {
+                            local_hoppers.remove(&[hx, hy, hz]);
+                            local_hopper_cooldowns.remove(&[hx, hy, hz]);
+                            if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:hopper") {
                                 if open_chest_pos != Some([hx, hy, hz]) {
                                     if let Some(contents) = local_chests.remove(&[hx, hy, hz]) {
                                         for stack in contents.into_iter().flatten() {
@@ -8778,6 +8817,24 @@ fn run_local_loop(
                 }
                 let event = if success { "minecraft:block.dispenser.dispense" } else { "minecraft:block.dispenser.fail" };
                 play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], player.eye_position(), 1.0, 1.0);
+            }
+            // 漏斗每刻冷却递减，到期尝试推入/吸入，成功则重置 8 刻冷却。
+            let hopper_positions: Vec<[i32; 3]> = local_hoppers.iter().copied().collect();
+            for pos in hopper_positions {
+                if table.block_name(world.block_state(pos[0], pos[1], pos[2])) != Some("minecraft:hopper") {
+                    local_hoppers.remove(&pos);
+                    local_hopper_cooldowns.remove(&pos);
+                    continue;
+                }
+                let cooldown = local_hopper_cooldowns.entry(pos).or_insert(0);
+                if *cooldown > 0 {
+                    *cooldown -= 1;
+                    continue;
+                }
+                let moved = local_hopper_tick(&world, &table, &solid_states, pos, &mut local_chests, &mut local_drops, open_chest_pos);
+                if moved {
+                    *cooldown = 8;
+                }
             }
         }
         if let Some(fluid_ids) = &fluid_ids {
@@ -9517,6 +9574,183 @@ fn local_dispense(
         local_dispense_drop(drops, &output, 1, drop_pos, f, rng);
     }
     true
+}
+
+/// 单机可被漏斗存取的容器容量：箱子/木桶 27 格、发射器/投掷器 9 格、漏斗 5 格。
+/// 熔炉等站台不参与漏斗（单机熔炉目前不保存内容）。
+fn local_container_size(table: &xycl_render::blockstate::BlockStateTable, state: u32) -> Option<usize> {
+    match table.block_name(state) {
+        Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel") => Some(27),
+        Some("minecraft:dispenser") | Some("minecraft:dropper") => Some(9),
+        Some("minecraft:hopper") => Some(5),
+        _ => None,
+    }
+}
+
+fn local_take_container(
+    chests: &mut std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+    pos: [i32; 3],
+    size: usize,
+) -> Vec<Option<LocalStack>> {
+    let mut slots = chests.remove(&pos).unwrap_or_default();
+    slots.truncate(size);
+    while slots.len() < size { slots.push(None); }
+    slots
+}
+
+fn local_put_container(
+    chests: &mut std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+    pos: [i32; 3],
+    slots: Vec<Option<LocalStack>>,
+) {
+    if slots.iter().any(|s| s.is_some()) {
+        chests.insert(pos, slots);
+    } else {
+        chests.remove(&pos);
+    }
+}
+
+/// 尝试把 `stack` 中至多 `limit` 个物品放进 `slots`（先合并同类堆叠，再占空格，单格上限 64）。
+/// 返回实际放入的数量。
+fn local_container_move(slots: &mut [Option<LocalStack>], mut stack: LocalStack, limit: i32) -> i32 {
+    let want = stack.count.min(limit);
+    if want <= 0 || stack.item.is_empty() { return 0; }
+    stack.count = want;
+    let mut left = want;
+    for cell in slots.iter_mut() {
+        if left <= 0 { break; }
+        if let Some(s) = cell {
+            if LocalStack::same_kind(s, &stack) && s.count < 64 {
+                let moved = (64 - s.count).min(left);
+                s.count += moved;
+                left -= moved;
+            }
+        }
+    }
+    for cell in slots.iter_mut() {
+        if left <= 0 { break; }
+        if cell.is_none() {
+            let mut placed = stack.clone();
+            placed.count = left;
+            *cell = Some(placed);
+            left = 0;
+        }
+    }
+    want - left
+}
+
+/// 单机漏斗的一刻（26.4 HopperBlockEntity 的简化实现）：
+/// 先把自身槽 0..5 每格至多 1 个推向 facing 方向的容器（箱子/木桶、发射器/投掷器、漏斗），
+/// 自身未满时再从正上方容器取 1 个，或吸取上方吸入口 AABB 内的掉落物整堆（上方须非实心）。
+/// 打开中的界面容器不参与移动（由调用方保证不移动玩家正在查看的容器）。
+/// 返回是否发生了移动；调用方据此设置 8 刻冷却。
+fn local_hopper_tick(
+    world: &xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    pos: [i32; 3],
+    chests: &mut std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+    drops: &mut xycl_game::drops::LocalDrops,
+    open: Option<[i32; 3]>,
+) -> bool {
+    let state = world.block_state(pos[0], pos[1], pos[2]);
+    if table.block_name(state) != Some("minecraft:hopper") { return false; }
+    let props = xycl_render::blockstate::parse_props(table.variant_key(state));
+    if props.get("enabled").copied().unwrap_or("true") != "true" { return false; }
+    let facing = local_dispense_facing(table, state);
+    let mut changed = false;
+    let mut hopper_slots = local_take_container(chests, pos, 5);
+    // 1) 向 facing 容器推出：每次只移动 1 个，槽 0..5 顺序取第一个能放下的。
+    let target = [pos[0] + facing[0], pos[1] + facing[1], pos[2] + facing[2]];
+    let target_state = world.block_state(target[0], target[1], target[2]);
+    if open != Some(target) && open != Some(pos) {
+        if let Some(size) = local_container_size(table, target_state) {
+            let mut target_slots = local_take_container(chests, target, size);
+            for slot in hopper_slots.iter_mut() {
+                let Some(stack) = slot.as_ref() else { continue; };
+                if stack.count <= 0 { continue; }
+                let mut one = stack.clone();
+                one.count = 1;
+                if local_container_move(&mut target_slots, one, 1) == 1 {
+                    if let Some(s) = slot {
+                        s.count -= 1;
+                        if s.count <= 0 { *slot = None; }
+                    }
+                    changed = true;
+                    break;
+                }
+            }
+            local_put_container(chests, target, target_slots);
+        }
+    }
+    // 2) 自身仍有空间时从上方容器/掉落物吸入 1 个物品（或一整堆）。
+    let has_space = hopper_slots.iter().any(|s| match s { None => true, Some(x) => x.count < 64 });
+    if has_space && open != Some(pos) {
+        let mut sucked = false;
+        let above = [pos[0], pos[1] + 1, pos[2]];
+        let above_state = world.block_state(above[0], above[1], above[2]);
+        if let Some(size) = local_container_size(table, above_state) {
+            if open != Some(above) {
+                let mut source_slots = local_take_container(chests, above, size);
+                for slot in source_slots.iter_mut() {
+                    let Some(stack) = slot.clone() else { continue; };
+                    let want = stack.count.min(1);
+                    if want <= 0 { continue; }
+                    let mut one = stack.clone();
+                    one.count = want;
+                    if local_container_move(&mut hopper_slots, one, 1) >= 1 {
+                        if let Some(s) = slot {
+                            s.count -= want;
+                            if s.count <= 0 { *slot = None; }
+                        }
+                        sucked = true;
+                        changed = true;
+                        break;
+                    }
+                }
+                local_put_container(chests, above, source_slots);
+            }
+        } else {
+            // 上方没有容器时，只要上方方块不是实心（Hopper.SUCK_AABB 区域）就吸取掉落物。
+            let blocked = above_state != 0 && *solid_states.get(above_state as usize).unwrap_or(&false);
+            if !blocked {
+                let min = [pos[0] as f64, pos[1] as f64 + 11.0 / 16.0, pos[2] as f64];
+                let max = [pos[0] as f64 + 1.0, pos[1] as f64 + 2.0, pos[2] as f64 + 1.0];
+                let mut ids: Vec<i32> = drops.entities.keys().copied().collect();
+                ids.sort_unstable();
+                for id in ids {
+                    let candidate = {
+                        let Some(entity) = drops.entities.get(&id) else { continue; };
+                        let Some((item_id, count)) = entity.item else { continue; };
+                        if count <= 0 { continue; }
+                        let p = entity.pos;
+                        let overlaps = p[0] + 0.125 >= min[0] && p[0] - 0.125 <= max[0]
+                            && p[2] + 0.125 >= min[2] && p[2] - 0.125 <= max[2]
+                            && p[1] + 0.25 >= min[1] && p[1] <= max[1];
+                        if !overlaps { continue; }
+                        let Some(meta) = drops.meta.get(&id) else { continue; };
+                        let Some(name) = xycl_game::builtin::item_name(item_id) else { continue; };
+                        (LocalStack { item: name.to_string(), state: meta.state, count, damage: meta.damage, components: meta.components.clone() }, count)
+                    };
+                    let (stack, count) = candidate;
+                    let moved = local_container_move(&mut hopper_slots, stack, count);
+                    if moved > 0 {
+                        if moved >= count {
+                            drops.remove(id);
+                        } else if let Some(entity) = drops.entities.get_mut(&id) {
+                            if let Some((item_id, _)) = entity.item { entity.item = Some((item_id, count - moved)); }
+                        }
+                        sucked = true;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = sucked;
+    }
+    local_put_container(chests, pos, hopper_slots);
+    changed
 }
 
 fn local_tnt_prime(tnts: &mut Vec<LocalTntSave>, pos: [f64; 3], velocity: [f64; 3], fuse: f64) {
@@ -14610,5 +14844,128 @@ mod tests {
         assert_eq!(inv.chest_menu, 6);
         assert_eq!(inv.chest_title, "container.dropper");
         assert_eq!(inv.chest.as_ref().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn local_hoppers_disable_when_powered_and_re_enable_when_not() {
+        let (table, mut world, _solids) = beacon_test_world();
+        let lever = table.state_with(table.find_state("minecraft:lever", &[]).unwrap(), &[("powered", "false")]).unwrap();
+        let hopper = table.find_state("minecraft:hopper", &[("facing", "down"), ("enabled", "true")]).unwrap();
+        world.set_block_state(2, 70, 2, lever);
+        world.set_block_state(3, 70, 2, hopper);
+        let enabled = |world: &xycl_game::world::World| {
+            let state = world.block_state(3, 70, 2);
+            xycl_render::blockstate::parse_props(table.variant_key(state)).get("enabled").copied() == Some("true")
+        };
+        assert!(enabled(&world));
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 2]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 2)]);
+        assert!(!enabled(&world));
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 2]), Some(redstone::Click::Lever { powered: false }));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 2)]);
+        assert!(enabled(&world));
+    }
+
+    #[test]
+    fn local_hopper_pushes_pulls_and_absorbs_dropped_items() {
+        let (table, mut world, solids) = beacon_test_world();
+        let hopper = table.find_state("minecraft:hopper", &[("facing", "east"), ("enabled", "true")]).unwrap();
+        let hopper_off = table.find_state("minecraft:hopper", &[("facing", "east"), ("enabled", "false")]).unwrap();
+        let chest = table.find_state("minecraft:chest", &[("facing", "north")]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let stack = |item: &str, count: i32| LocalStack { item: item.into(), state: 0, count, ..Default::default() };
+        // 5,70,5 漏斗朝东，目标 6,70,5 箱子；上方 5,71,5 箱子。
+        world.set_block_state(5, 70, 5, hopper);
+        world.set_block_state(6, 70, 5, chest);
+        let mut chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut hopper_slots = vec![None; 5];
+        hopper_slots[0] = Some(stack("minecraft:stone", 10));
+        chests.insert([5, 70, 5], hopper_slots);
+        // 打开中的容器不参与移动。
+        assert!(!local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, Some([5, 70, 5])));
+        assert_eq!(chests.get(&[5, 70, 5]).unwrap()[0].as_ref().unwrap().count, 10);
+        // 推入：一次移动 1 个。
+        assert!(local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None));
+        assert_eq!(chests.get(&[5, 70, 5]).unwrap()[0].as_ref().unwrap().count, 9);
+        assert_eq!(chests.get(&[6, 70, 5]).unwrap()[0].as_ref().unwrap().count, 1);
+        // 上方箱子：同刻推入 1 个并吸入 1 个。
+        world.set_block_state(5, 71, 5, chest);
+        let mut top = vec![None; 27];
+        top[3] = Some(stack("minecraft:dirt", 4));
+        chests.insert([5, 71, 5], top);
+        assert!(local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None));
+        let h = chests.get(&[5, 70, 5]).unwrap();
+        assert_eq!(h[0].as_ref().unwrap().count, 8);
+        assert!(h.iter().flatten().any(|s| s.item == "minecraft:dirt" && s.count == 1));
+        assert_eq!(chests.get(&[6, 70, 5]).unwrap()[0].as_ref().unwrap().count, 2);
+        assert_eq!(chests.get(&[5, 71, 5]).unwrap()[3].as_ref().unwrap().count, 3);
+        // 关闭的漏斗（enabled=false）不推不吸。
+        world.set_block_state(5, 70, 5, hopper_off);
+        world.set_block_state(5, 71, 5, 0);
+        assert!(!local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None));
+        world.set_block_state(5, 70, 5, hopper);
+        // 上方无容器时吸取吸入口内的掉落物整堆（x∈[2,3], y∈[70.6875,72], z∈[10,11]）。
+        world.set_block_state(2, 70, 10, hopper);
+        let id = drops.spawn("minecraft:emerald", 0, 3, [2.5, 71.0, 10.5], [0.0, 0.0, 0.0]);
+        assert!(id > 0);
+        assert!(local_hopper_tick(&world, table, &solids, [2, 70, 10], &mut chests, &mut drops, None));
+        assert!(drops.entities.is_empty());
+        let h = chests.get(&[2, 70, 10]).unwrap();
+        assert!(h.iter().flatten().any(|s| s.item == "minecraft:emerald" && s.count == 3));
+        // 上方是实心方块时无法吸取掉落物；漏斗自身无物品可推，返回 false。
+        world.set_block_state(2, 71, 10, stone);
+        let _ = drops.spawn("minecraft:emerald", 0, 2, [2.5, 71.0, 10.5], [0.0, 0.0, 0.0]);
+        assert!(!local_hopper_tick(&world, table, &solids, [2, 70, 10], &mut chests, &mut drops, None));
+        assert_eq!(drops.entities.len(), 1);
+        assert_eq!(chests.get(&[2, 70, 10]).unwrap().iter().flatten().map(|s| s.count).sum::<i32>(), 3);
+        // 目标容器正被玩家打开时不推出（物品留在漏斗中）。
+        assert!(!local_hopper_tick(&world, table, &solids, [5, 70, 5], &mut chests, &mut drops, Some([6, 70, 5])));
+        assert_eq!(chests.get(&[6, 70, 5]).unwrap()[0].as_ref().unwrap().count, 2);
+    }
+
+    #[test]
+    fn local_hopper_menu_uses_five_slots_and_rejects_when_busy() {
+        let recipes = crate::craft::Recipes::default();
+        let state_of = |_: &str| 0u32;
+        let stack = |item: &str, count: i32| LocalStack { item: item.into(), state: 0, count, damage: 0, components: Default::default() };
+        let mut inv = LocalInventory::new(&[]);
+        let mut contents = vec![None; 5];
+        contents[0] = Some(stack("minecraft:stone", 7));
+        inv.open_hopper(contents, &recipes, &state_of);
+        assert!(inv.chest_open());
+        assert_eq!(inv.chest_menu, 17);
+        assert_eq!(inv.chest_title, "container.hopper");
+        let screen = local_screen_snapshot(&inv).0.unwrap();
+        assert_eq!(screen.menu, 17);
+        assert_eq!(screen.title, "container.hopper");
+        assert_eq!(screen.count, 41);
+        assert_eq!(screen.craft_width, 0);
+        assert_eq!(screen.slots.iter().find(|s| s.0 == 0).map(|s| (s.2.as_str(), s.3)), Some(("minecraft:stone", 7)));
+        // 屏幕槽 0..=4 是漏斗，5..=40 是玩家背包（映射到背包 9..=44）。
+        inv.click_chest(0, 0);
+        assert_eq!(inv.cursor.as_ref().unwrap().count, 7);
+        inv.click_chest(5, 0);
+        assert!(inv.cursor.is_none());
+        assert_eq!(inv.slots[9].as_ref().unwrap().item, "minecraft:stone");
+        assert_eq!(inv.slots[9].as_ref().unwrap().count, 7);
+        let screen = local_screen_snapshot(&inv).0.unwrap();
+        assert_eq!(screen.slots.iter().find(|s| s.0 == 5).map(|s| (s.2.as_str(), s.3)), Some(("minecraft:stone", 7)));
+        // 快速移动：漏斗槽 mode 1 送入快捷栏。
+        inv.chest.as_mut().unwrap()[1] = Some(stack("minecraft:dirt", 2));
+        inv.click_chest(1, 1);
+        assert!(inv.chest.as_ref().unwrap()[1].is_none());
+        assert!(inv.slots[36].as_ref().map_or(false, |s| s.item == "minecraft:dirt"));
+        let taken = inv.take_chest().unwrap();
+        assert_eq!(taken.len(), 5);
+        assert!(!inv.chest_open());
+        // 其他界面打开时拒绝打开漏斗。
+        let mut inv = LocalInventory::new(&[]);
+        inv.chest = Some(vec![Some(stack("minecraft:bread", 2)); 27]);
+        inv.chest_menu = 2;
+        inv.chest_title = "container.chest".into();
+        inv.open_hopper(vec![None; 5], &recipes, &state_of);
+        assert_eq!(inv.chest_menu, 2);
+        assert_eq!(inv.chest.as_ref().unwrap().len(), 27);
     }
 }
