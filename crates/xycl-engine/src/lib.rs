@@ -4384,6 +4384,11 @@ fn run_local_loop(
                         player_dead = true;
                         respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                         local_drop_inventory(&mut inventory, &mut local_drops, player.position);
+                        if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
+                            if let Some(pos) = open_chest_pos.take() {
+                                local_chests.remove(&pos);
+                            }
+                        }
                     }
                 }
             }
@@ -4907,6 +4912,47 @@ fn local_drop_inventory(inventory: &mut LocalInventory, drops: &mut xycl_game::d
     if let Some(stack) = inventory.cursor.take() {
         drop_stack(stack, index, drops);
     }
+}
+
+/// 死亡时把打开中的箱子/站台内物品也散落到死亡位置（跳过得出的合成结果格），并关闭界面。
+fn local_drop_open_containers(inventory: &mut LocalInventory, drops: &mut xycl_game::drops::LocalDrops, pos: [f64; 3]) -> bool {
+    let mut stacks: Vec<LocalStack> = Vec::new();
+    let mut chest_was_open = false;
+    if let Some(chest) = inventory.chest.take() {
+        chest_was_open = true;
+        stacks.extend(chest.into_iter().flatten());
+    }
+    if let Some(table) = inventory.table.take() {
+        stacks.extend(table.into_iter().skip(1).flatten());
+    }
+    if let Some(furnace) = inventory.furnace.take() {
+        stacks.extend(furnace.into_iter().flatten());
+        inventory.furnace_burn = 0;
+        inventory.furnace_burn_total = 0;
+        inventory.furnace_cook = 0;
+        inventory.furnace_cook_total = 0;
+    }
+    if let Some(stonecutter) = inventory.stonecutter.take() {
+        stacks.extend(stonecutter.into_iter().enumerate().filter(|(i, _)| *i != 1).flat_map(|(_, s)| s));
+        inventory.stonecutter_list.clear();
+        inventory.stonecutter_selected = -1;
+        inventory.stonecutter_input = None;
+    }
+    if let Some(smithing) = inventory.smithing.take() {
+        stacks.extend(smithing.into_iter().take(3).flatten());
+    }
+    if let Some(crafter) = inventory.crafter.take() {
+        stacks.extend(crafter.into_iter().take(9).flatten());
+    }
+    for (offset, stack) in stacks.into_iter().enumerate() {
+        if stack.count <= 0 || stack.item.is_empty() { continue; }
+        let index = 47 + offset;
+        let angle = index as f64 * 2.399_963_229_728_653;
+        let speed = 0.9 + (index % 5) as f64 * 0.15;
+        let velocity = [angle.cos() * speed, 1.4 + (index % 3) as f64 * 0.25, angle.sin() * speed];
+        drops.spawn_with_damage(&stack.item, stack.state, stack.count, stack.damage.max(0), [pos[0], pos[1] + 0.8, pos[2]], velocity);
+    }
+    chest_was_open
 }
 
 fn local_drops_snapshot(drops: &xycl_game::drops::LocalDrops) -> Vec<LocalDropSave> {
@@ -5974,6 +6020,39 @@ mod tests {
             ("minecraft:iron_pickaxe".to_string(), 0, 1, 7),
             ("minecraft:stone".to_string(), 5, 2, 0),
         ]);
+    }
+
+    #[test]
+    fn local_drop_open_containers_drops_station_items_and_skips_derived_results() {
+        let mut inv = LocalInventory::new(&[]);
+        let s = |item: &str, count: i32, damage: i32| LocalStack { item: format!("minecraft:{item}"), state: 0, count, damage };
+        inv.chest = Some(vec![Some(s("iron_sword", 1, 3)), None, Some(s("dirt", 64, 0))]);
+        inv.table = Some(vec![Some(s("oak_planks", 4, 0)), Some(s("oak_log", 1, 0))]);
+        inv.furnace = Some(vec![Some(s("raw_iron", 2, 0)), Some(s("coal", 3, 0)), Some(s("iron_ingot", 1, 0))]);
+        inv.stonecutter = Some(vec![Some(s("stone", 5, 0)), Some(s("stone_bricks", 1, 0))]);
+        inv.smithing = Some(vec![Some(s("netherite_upgrade_smithing_template", 1, 0)), Some(s("diamond_sword", 1, 0)), Some(s("netherite_ingot", 2, 0)), Some(s("netherite_sword", 1, 0))]);
+        let mut crafter = vec![None; 10];
+        for i in 0..9 { crafter[i] = Some(s("redstone", 1, 0)); }
+        crafter[9] = Some(s("beacon", 1, 0));
+        inv.crafter = Some(crafter);
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let chest_was_open = local_drop_open_containers(&mut inv, &mut drops, [2.5, 64.0, 3.5]);
+        assert!(chest_was_open);
+        assert!(inv.chest.is_none() && inv.table.is_none() && inv.furnace.is_none() && inv.stonecutter.is_none() && inv.smithing.is_none() && inv.crafter.is_none());
+        assert_eq!(drops.entities.len(), 19);
+        let mut names: Vec<String> = Vec::new();
+        for (id, e) in &drops.entities {
+            let (item_id, _) = e.item.unwrap();
+            let name = xycl_game::builtin::item_name(item_id).unwrap().to_string();
+            if name == "minecraft:iron_sword" {
+                assert_eq!(drops.meta.get(id).unwrap().damage, 3);
+            }
+            names.push(name);
+        }
+        assert!(!names.iter().any(|n| n == "minecraft:oak_planks" || n == "minecraft:stone_bricks" || n == "minecraft:netherite_sword" || n == "minecraft:beacon"));
+        assert_eq!(names.iter().filter(|n| *n == "minecraft:redstone").count(), 9);
+        let mut fresh = LocalInventory::new(&[]);
+        assert!(!local_drop_open_containers(&mut fresh, &mut drops, [2.5, 64.0, 3.5]));
     }
 
     #[test]
