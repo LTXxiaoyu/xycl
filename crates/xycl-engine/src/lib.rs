@@ -1286,7 +1286,7 @@ impl LocalInventory {
     }
 
     /// 把物品放入背包（先合并同类堆，再找空槽：主背包 9..=35 后快捷栏 36..=44）。
-    fn add(&mut self, item: &str, state: u32, count: i32) {
+    fn add(&mut self, item: &str, state: u32, count: i32) -> i32 {
         let mut left = count;
         for i in 9..=44 {
             if left <= 0 { break; }
@@ -1301,10 +1301,12 @@ impl LocalInventory {
         for i in (36..=44).chain(9..=35) {
             if left <= 0 { break; }
             if self.slots[i].is_none() {
-                self.slots[i] = Some(LocalStack { item: item.to_string(), state, count: left });
-                left = 0;
+                let moved = left.min(64);
+                self.slots[i] = Some(LocalStack { item: item.to_string(), state, count: moved });
+                left -= moved;
             }
         }
+        left
     }
 }
 
@@ -3836,6 +3838,7 @@ fn run_local_loop(
     let mut local_starve_ticks = 0.0f64;
     let mut player_dead = false;
     let mut respawn_at: Option<Instant> = None;
+    let mut local_drops = xycl_game::drops::LocalDrops::new();
     let mut player = Player::new(spawn, 0.0, 0.0);
     if save.player[0] != 0.0 || save.player[1] != 0.0 || save.player[2] != 0.0 {
         player.position = [save.player[0], save.player[1], save.player[2]];
@@ -4195,6 +4198,37 @@ fn run_local_loop(
         }
         prev_pos = player.position;
         {
+            let world_ref = &world;
+            let solid = |x: i32, y: i32, z: i32| {
+                let state = world_ref.block_state(x, y, z);
+                state != 0 && *solid_states.get(state as usize).unwrap_or(&true)
+            };
+            local_drops.tick(dt, &solid);
+            if !player_dead {
+                let radius_sq = xycl_game::drops::PLAYER_PICKUP_RADIUS * xycl_game::drops::PLAYER_PICKUP_RADIUS;
+                let mut picked = Vec::new();
+                for (id, e) in local_drops.entities.iter_mut() {
+                    let Some(meta) = local_drops.meta.get(id) else { continue; };
+                    if meta.pickup_delay > 0.0 { continue; }
+                    let dx = e.pos[0] - player.position[0];
+                    let dz = e.pos[2] - player.position[2];
+                    let dy = e.pos[1] - player.position[1];
+                    if dx * dx + dz * dz > radius_sq || !(-0.5..=2.2).contains(&dy) { continue; }
+                    let Some((item_id, count)) = e.item else { continue; };
+                    let Some(name) = xycl_game::builtin::item_name(item_id) else { continue; };
+                    let left = inventory.add(name, meta.state, count);
+                    if left <= 0 {
+                        picked.push(*id);
+                    } else if left != count {
+                        e.item = Some((item_id, left));
+                    }
+                }
+                for id in picked {
+                    local_drops.remove(id);
+                }
+            }
+        }
+        {
             let attacks = local_mobs.tick_with_target(dt, &world, Some(player.position));
             if !player_dead && !local_creative && !attacks.is_empty() {
                 local_health = (local_health - 3.0 * attacks.len() as f32).max(0.0);
@@ -4235,6 +4269,15 @@ fn run_local_loop(
                 &|_, _, _| 0.0,
             ));
             renderer.upload_entities(gpu, &entity_verts);
+            let item_verts = xycl_render::mesh::build_item_sprite_mesh(
+                &local_drops.entities,
+                &|kind| xycl_game::builtin::entity_type_name(kind as u32).map(String::from),
+                icon_atlas,
+                yaw,
+                pitch,
+                anim_start.elapsed().as_secs_f32(),
+            );
+            renderer.upload_item_sprites(gpu, &item_verts);
         }
         let eye = player.eye_position();
         let yr = (yaw as f64).to_radians();
@@ -4361,7 +4404,7 @@ fn run_local_loop(
                     };
                     if let Some(drop) = drop {
                         if let Some(state) = table.find_state(drop, &[]) {
-                            inventory.add(drop, state, 1);
+                            local_drops.spawn(drop, state, 1, [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]], [0.0, 1.8, 0.0]);
                         }
                     }
                     let listener = [eye[0], eye[1], eye[2]];
@@ -4404,7 +4447,7 @@ fn run_local_loop(
                                     if let Some(contents) = local_chests.remove(&[hx, hy, hz]) {
                                         for stack in contents.into_iter().flatten() {
                                             if stack.count > 0 {
-                                                inventory.add(&stack.item, stack.state, stack.count);
+                                                local_drops.spawn(&stack.item, stack.state, stack.count, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
                                             }
                                         }
                                     }
@@ -4421,7 +4464,7 @@ fn run_local_loop(
                                 };
                                 if let Some(item) = item {
                                     let drop_state = if item == name { broken } else { table.find_state(item, &[]).unwrap_or(0) };
-                                    inventory.add(item, drop_state, 1);
+                                    local_drops.spawn(item, drop_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                 }
                             }
                             let event = format!("minecraft:block.{}.break", block_sound_kind(name));
@@ -6375,5 +6418,20 @@ mod tests {
         assert!(!requirements_craftable(&[(10, 1)], &[req("planks", &[]), req("planks", &[])], &in_tag));
         assert!(!requirements_craftable(&counts, &[req("", &[99])], &in_tag));
         assert!(requirements_craftable(&counts, &[], &in_tag));
+    }
+
+    #[test]
+    fn inventory_add_returns_leftover_when_full() {
+        let mut inv = LocalInventory::new(&[]);
+        for i in 9..=44 {
+            inv.slots[i] = Some(LocalStack { item: "minecraft:stone".to_string(), state: 0, count: 64 });
+        }
+        assert_eq!(inv.add("minecraft:stone", 0, 10), 10);
+        inv.slots[9] = Some(LocalStack { item: "minecraft:stone".to_string(), state: 0, count: 60 });
+        assert_eq!(inv.add("minecraft:stone", 0, 10), 6);
+        assert_eq!(inv.slots[9].as_ref().unwrap().count, 64);
+        inv.slots[10] = None;
+        assert_eq!(inv.add("minecraft:dirt", 0, 100), 36);
+        assert_eq!(inv.slots[10].as_ref().unwrap().count, 64);
     }
 }

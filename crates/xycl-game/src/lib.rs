@@ -9,6 +9,7 @@ pub mod builtin;
 pub mod commands;
 pub mod crypto;
 pub mod dialog;
+pub mod drops;
 pub mod error;
 pub mod framing;
 pub mod io;
