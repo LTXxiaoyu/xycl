@@ -77,6 +77,7 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, assign) NSInteger recipePage;
 @property (nonatomic, assign) BOOL recipeBookOpen;
 @property (nonatomic, assign) BOOL recipeFiltering;
+@property (nonatomic, assign) NSInteger recipeCategory;
 @property (nonatomic, copy) NSArray<NSDictionary *> *tradeEntries;
 @property (nonatomic, assign) NSInteger tradePage;
 @property (nonatomic, assign) BOOL tradeBookOpen;
@@ -1235,6 +1236,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.hud.recipeBookOpen = NO;
     self.hud.recipeEntries = @[];
     self.hud.recipePage = 0;
+    self.hud.recipeCategory = -1;
     self.showTradeBook = NO;
     self.tradeServerAvailable = NO;
     self.tradeLoadedRevision = -1;
@@ -1818,6 +1820,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.hud.recipePage = self.recipePage;
     self.hud.recipeBookOpen = self.showRecipeBook;
     self.hud.recipeFiltering = self.recipeFiltering;
+    self.hud.recipeCategory = self.recipeCategory;
 }
 
 - (void)toggleRecipeBook {
@@ -1844,6 +1847,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.hud.recipeEntries = self.recipesList;
     self.hud.recipePage = self.recipePage;
     self.hud.recipeFiltering = self.recipeFiltering;
+    self.hud.recipeCategory = self.recipeCategory;
 }
 
 - (void)closeRecipeBook {
@@ -2549,6 +2553,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @synthesize recipePage = _recipePage;
 @synthesize recipeBookOpen = _recipeBookOpen;
 @synthesize recipeFiltering = _recipeFiltering;
+@synthesize recipeCategory = _recipeCategory;
 @synthesize tradeEntries = _tradeEntries;
 @synthesize tradePage = _tradePage;
 @synthesize tradeBookOpen = _tradeBookOpen;
@@ -2604,6 +2609,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         _recipePage = 0;
         _recipeBookOpen = NO;
         _recipeFiltering = NO;
+        _recipeCategory = -1;
         _tradeEntries = @[];
         _tradePage = 0;
         _tradeBookOpen = NO;
@@ -2671,6 +2677,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
  - (void)setRecipePage:(NSInteger)recipePage { if (_recipePage != recipePage) { _recipePage = recipePage; [self setNeedsDisplay]; } }
  - (void)setRecipeBookOpen:(BOOL)recipeBookOpen { if (_recipeBookOpen != recipeBookOpen) { _recipeBookOpen = recipeBookOpen; [self setNeedsDisplay]; } }
  - (void)setRecipeFiltering:(BOOL)recipeFiltering { if (_recipeFiltering != recipeFiltering) { _recipeFiltering = recipeFiltering; [self setNeedsDisplay]; } }
+ - (void)setRecipeCategory:(NSInteger)recipeCategory { if (_recipeCategory != recipeCategory) { _recipeCategory = recipeCategory; [self setNeedsDisplay]; } }
  - (void)setTradeEntries:(NSArray<NSDictionary *> *)tradeEntries { _tradeEntries = [tradeEntries copy] ?: @[]; [self setNeedsDisplay]; }
  - (void)setTradePage:(NSInteger)tradePage { if (_tradePage != tradePage) { _tradePage = tradePage; [self setNeedsDisplay]; } }
  - (void)setTradeBookOpen:(BOOL)tradeBookOpen { if (_tradeBookOpen != tradeBookOpen) { _tradeBookOpen = tradeBookOpen; [self setNeedsDisplay]; } }
