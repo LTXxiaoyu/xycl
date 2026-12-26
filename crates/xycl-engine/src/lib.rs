@@ -1917,7 +1917,7 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
     let tokens: Vec<&str> = before.split_whitespace().collect();
     let mut entries: Vec<(String, Option<String>)> = Vec::new();
     if tokens.is_empty() {
-        let commands = ["fill", "gamemode", "give", "gm", "help", "kill", "setblock", "spawnpoint", "summon", "time", "tp", "weather", "xp"];
+        let commands = ["clear", "fill", "gamemode", "give", "gm", "help", "kill", "setblock", "spawnpoint", "summon", "time", "tp", "weather", "xp"];
         for command in commands {
             if command.starts_with(&current.to_ascii_lowercase()) { entries.push((command.to_string(), None)); }
         }
@@ -1925,6 +1925,10 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
         let command = tokens[0];
         let arg_index = tokens.len() - 1;
         match command {
+            "clear" if arg_index == 0 => {
+                let items = xycl_game::builtin::ITEM_NAMES.iter().copied().filter(|name| *name != "minecraft:air");
+                local_push_suggestions(&mut entries, items, current, 100);
+            }
             "give" if arg_index == 0 => {
                 let items = xycl_game::builtin::ITEM_NAMES.iter().copied().filter(|name| *name != "minecraft:air");
                 local_push_suggestions(&mut entries, items, current, 100);
@@ -1967,6 +1971,55 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
     }
 }
 
+/// 单机 /clear：清除背包/快捷栏/副手与光标中的物品，可按物品名和最大数量限制。
+fn local_clear_inventory(inventory: &mut LocalInventory, raw_item: Option<&str>, raw_max: Option<&str>) -> String {
+    let item = match raw_item {
+        Some(raw) => {
+            let name = if raw.contains(':') { raw.to_ascii_lowercase() } else { format!("minecraft:{}", raw.to_ascii_lowercase()) };
+            if name == "minecraft:air" || xycl_game::builtin::item_id(&name).is_none() {
+                return format!("未知物品: {raw}");
+            }
+            Some(name)
+        }
+        None => None,
+    };
+    let mut remaining = match raw_max {
+        Some(v) => match v.parse::<i32>() {
+            Ok(n) if (1..=2304).contains(&n) => n,
+            _ => return "数量必须在 1 到 2304 之间".to_string(),
+        },
+        None => i32::MAX,
+    };
+    let mut cleared = 0i32;
+    for i in 9..=45 {
+        if remaining <= 0 { break; }
+        let Some(s) = inventory.slots[i].as_mut() else { continue; };
+        if item.as_deref().is_some_and(|name| s.item != name) { continue; }
+        let take = s.count.min(remaining);
+        if take <= 0 { continue; }
+        s.count -= take;
+        cleared += take;
+        remaining -= take;
+        if s.count <= 0 { inventory.slots[i] = None; }
+    }
+    if remaining > 0 {
+        if let Some(s) = inventory.cursor.as_mut() {
+            if item.as_deref().is_none_or(|name| s.item == name) {
+                let take = s.count.min(remaining);
+                if take > 0 {
+                    s.count -= take;
+                    cleared += take;
+                    remaining -= take;
+                    if s.count <= 0 { inventory.cursor = None; }
+                }
+            }
+        }
+    }
+    if cleared == 0 { return "没有可清除的物品".to_string(); }
+    let label = item.as_deref().map(friendly_item_name).unwrap_or_else(|| "物品".to_string());
+    format!("已清除 {cleared} 个 {label}")
+}
+
 /// 单机命令：不发送网络包，直接修改本地玩家/背包/时间，返回要显示的聊天行。
 fn local_command(
     text: &str,
@@ -1980,7 +2033,7 @@ fn local_command(
     let mut parts = text.trim().split_whitespace();
     let Some(name) = parts.next() else { return String::new(); };
     match name {
-        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /setblock <x> <y> <z> <方块>, /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>, /xp <数量>[L] | /xp set <数量>[L] | /xp query, /kill".to_string(),
+        "help" => "本地命令: /give <物品> [数量], /clear [物品] [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /setblock <x> <y> <z> <方块>, /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>, /xp <数量>[L] | /xp set <数量>[L] | /xp query, /kill".to_string(),
         "give" => {
             let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
             let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
@@ -1993,6 +2046,12 @@ fn local_command(
             };
             inventory.add(&item, item_state(&item), count);
             format!("已给予 {} 个 {}", count, friendly_item_name(&item))
+        }
+        "clear" => {
+            let raw_item = parts.next();
+            let raw_max = parts.next();
+            if parts.next().is_some() { return "用法: /clear [物品] [数量]".to_string(); }
+            local_clear_inventory(inventory, raw_item, raw_max)
         }
         "tp" => {
             let (Some(x), Some(y), Some(z)) = (parts.next(), parts.next(), parts.next()) else {
@@ -6966,6 +7025,49 @@ mod tests {
         assert!(reply.contains("/kill") && reply.contains("/spawnpoint"), "reply={reply}");
         assert!(reply.contains("/setblock") && reply.contains("/fill"), "reply={reply}");
         assert!(reply.contains("/xp"), "reply={reply}");
+        assert!(reply.contains("/clear"), "reply={reply}");
+    }
+
+    #[test]
+    fn local_clear_command_removes_matching_slots_and_cursor() {
+        let mut inventory = LocalInventory::new(&[]);
+        assert_eq!(inventory.add("minecraft:oak_planks", 0, 100), 0);
+        assert_eq!(inventory.add("minecraft:dirt", 0, 10), 0);
+        inventory.cursor = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 0, count: 5, damage: 0 });
+        let mut player = xycl_game::Player::new([0.0, 64.0, 0.0], 0.0, 0.0);
+        let mut day_time = 6000.0f64;
+        let mut creative = false;
+        let mut xp = 0i64;
+        let state_of = |_item: &str| 0u32;
+        let count = |inventory: &LocalInventory, item: &str| -> i32 {
+            inventory.slots.iter().flatten().filter(|s| s.item == item).map(|s| s.count).sum::<i32>()
+                + inventory.cursor.as_ref().filter(|s| s.item == item).map_or(0, |s| s.count)
+        };
+        let reply = local_command("clear oak_planks 70", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
+        assert!(reply.contains("已清除 70 个 oak planks"), "reply={reply}");
+        assert_eq!(count(&inventory, "minecraft:oak_planks"), 30);
+        assert_eq!(count(&inventory, "minecraft:dirt"), 15);
+        let reply = local_command("clear minecraft:dirt 3", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
+        assert!(reply.contains("已清除 3 个 dirt"), "reply={reply}");
+        assert_eq!(inventory.cursor.as_ref().map(|s| s.count), Some(5));
+        let reply = local_command("clear dirt 100", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
+        assert!(reply.contains("已清除 12 个 dirt"), "reply={reply}");
+        assert!(inventory.cursor.is_none());
+        assert_eq!(count(&inventory, "minecraft:dirt"), 0);
+        let before = count(&inventory, "minecraft:oak_planks");
+        let reply = local_command("clear not_an_item", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
+        assert!(reply.contains("未知物品"), "reply={reply}");
+        let reply = local_command("clear oak_planks 0", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
+        assert!(reply.contains("数量必须"), "reply={reply}");
+        let reply = local_command("clear oak_planks 1 extra", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
+        assert!(reply.contains("用法"), "reply={reply}");
+        assert_eq!(count(&inventory, "minecraft:oak_planks"), before);
+        let reply = local_command("clear", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
+        assert!(reply.contains("已清除 30 个 物品"), "reply={reply}");
+        assert!(inventory.slots[9..=45].iter().all(Option::is_none));
+        assert!(inventory.cursor.is_none());
+        let reply = local_command("clear", &mut player, &mut inventory, &mut day_time, &mut creative, &mut xp, &state_of);
+        assert!(reply.contains("没有可清除的物品"), "reply={reply}");
     }
 
     #[test]
@@ -7031,8 +7133,9 @@ mod tests {
         assert!(local_command_suggestions("give stone").entries.is_empty());
         let all = local_command_suggestions("/");
         assert_eq!((all.start, all.length), (0, 0));
-        assert_eq!(texts(&all).len(), 13);
+        assert_eq!(texts(&all).len(), 14);
         assert!(texts(&all).contains(&"give"));
+        assert!(texts(&all).contains(&"clear"));
         assert!(texts(&all).contains(&"xp"));
         assert!(texts(&all).contains(&"weather"));
         assert!(texts(&all).contains(&"fill"));
@@ -7063,6 +7166,10 @@ mod tests {
         assert!(local_command_suggestions("/time add ").entries.is_empty());
         assert_eq!(texts(&local_command_suggestions("/gm cr")), vec!["creative"]);
         assert_eq!(texts(&local_command_suggestions("/gamemode ")), vec!["survival", "creative"]);
+        let clear = local_command_suggestions("/clear st");
+        assert_eq!((clear.start, clear.length), (6, 2));
+        assert!(texts(&clear).contains(&"minecraft:stone"));
+        assert!(texts(&local_command_suggestions("/clear ")).iter().all(|name| *name != "minecraft:air"));
         let setblock = local_command_suggestions("/setblock 1 2 3 st");
         assert_eq!((setblock.start, setblock.length), (15, 2));
         assert!(texts(&setblock).contains(&"minecraft:stone"));
