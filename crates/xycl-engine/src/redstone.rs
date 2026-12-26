@@ -152,6 +152,7 @@ fn is_connector(name: &str) -> bool {
                 | "minecraft:target"
                 | "minecraft:daylight_detector"
                 | "minecraft:note_block"
+                | "minecraft:tripwire_hook"
         )
 }
 
@@ -164,6 +165,7 @@ pub fn source_power(table: &BlockStateTable, state: u32) -> i32 {
             if prop_true(table, state, "lit") { 15 } else { 0 }
         }
         "minecraft:lever" => if prop_true(table, state, "powered") { 15 } else { 0 },
+        "minecraft:tripwire_hook" => if prop_true(table, state, "powered") { 15 } else { 0 },
         _ if is_button_name(name) => if prop_true(table, state, "powered") { 15 } else { 0 },
         _ if crate::plates::is_plate(name) => crate::plates::state_signal(table, state),
         _ => 0,
@@ -493,6 +495,15 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
     let mut changes: Vec<(i32, i32, i32, u32)> = Vec::new();
     let mut fired: Vec<[i32; 3]> = Vec::new();
     let now = world.game_time;
+    // Tripwire hooks and wires change state out-of-band; replay their changed
+    // positions as seeds so wires/consumers around them update.
+    let mut tripwire_seeds = std::mem::take(&mut world.tripwire_changed);
+    tripwire_seeds.sort_unstable();
+    tripwire_seeds.dedup();
+    for &p in &tripwire_seeds {
+        let state = world.block_state(p[0], p[1], p[2]);
+        changes.push((p[0], p[1], p[2], state));
+    }
     let pending = std::mem::take(&mut world.scheduled_ticks);
     let mut due: Vec<[i32; 3]> = Vec::new();
     for (at, pos) in pending {
@@ -636,6 +647,7 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
         }
     }
     let mut seed_positions: Vec<[i32; 3]> = seeds.iter().map(|&(x, y, z)| [x, y, z]).collect();
+    seed_positions.extend(tripwire_seeds.iter().copied());
     for &p in &fired {
         seed_positions.push(p);
         for d in DIRECTIONS {

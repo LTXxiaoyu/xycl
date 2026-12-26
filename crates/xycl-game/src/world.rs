@@ -226,6 +226,25 @@ pub struct World {
     /// blockstate has no power property, so the engine tracks it out-of-band
     /// and updates it every 20 game ticks.
     pub daylight_power: HashMap<[i32; 3], u8>,
+    /// Single-player tripwire wires that are powered (out-of-band; the client
+    /// blockstate table has no powered/disarmed properties for tripwire).
+    pub tripwire_powered: HashSet<[i32; 3]>,
+    /// Tripwire wires disarmed by shears; tracked separately from powered.
+    pub tripwire_disarmed: HashSet<[i32; 3]>,
+    /// Tripwire wire positions known to the single-player simulation.
+    pub tripwire_wires: HashSet<[i32; 3]>,
+    /// Tripwire hooks known to the simulation, with their current block state.
+    pub tripwire_hooks: HashMap<[i32; 3], u32>,
+    /// Scheduled tripwire hook recalculation ticks (10 ticks after a wire
+    /// update), keyed by hook position.
+    pub tripwire_hook_due: HashMap<[i32; 3], u64>,
+    /// Next tick at which each powered tripwire wire rechecks for entities.
+    pub tripwire_rechecks: HashMap<[i32; 3], u64>,
+    /// Tripwire positions whose state changed and must seed a redstone update.
+    pub tripwire_changed: Vec<[i32; 3]>,
+    /// Tripwire hook sound events: (position, kind) with 0 click_on, 1
+    /// click_off, 2 attach, 3 detach; drained by the engine.
+    pub tripwire_sounds: Vec<([i32; 3], u8)>,
 }
 
 impl Default for World {
@@ -253,6 +272,14 @@ impl Default for World {
             torch_toggles: HashMap::new(),
             torch_burned_until: HashMap::new(),
             daylight_power: HashMap::new(),
+            tripwire_powered: HashSet::new(),
+            tripwire_disarmed: HashSet::new(),
+            tripwire_wires: HashSet::new(),
+            tripwire_hooks: HashMap::new(),
+            tripwire_hook_due: HashMap::new(),
+            tripwire_rechecks: HashMap::new(),
+            tripwire_changed: Vec::new(),
+            tripwire_sounds: Vec::new(),
         }
     }
 }

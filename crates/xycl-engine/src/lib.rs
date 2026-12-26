@@ -36,6 +36,7 @@ mod lectern;
 mod note;
 mod plates;
 mod daylight;
+mod tripwire;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -791,6 +792,27 @@ fn local_save_path(game_dir: &str) -> std::path::PathBuf {
 fn apply_save_edits(world: &mut xycl_game::world::World, edits: &[[i64; 4]]) {
     for e in edits {
         let _ = world.set_block_state(e[0] as i32, e[1] as i32, e[2] as i32, e[3] as u32);
+    }
+}
+
+/// Register already-placed tripwire wires/hooks from saved edits so the
+/// neighbour-driven tripwire tracking sees them without pulsing on load.
+fn register_saved_tripwire(world: &mut xycl_game::world::World, table: &xycl_render::blockstate::BlockStateTable, edits: &[[i64; 4]]) {
+    for edit in edits {
+        let state = edit[3] as u32;
+        let pos = [edit[0] as i32, edit[1] as i32, edit[2] as i32];
+        if world.block_state(pos[0], pos[1], pos[2]) != state { continue; }
+        if let Some(name) = table.block_name(state) {
+            if tripwire::is_wire_name(name) {
+                world.tripwire_hooks.remove(&pos);
+                world.tripwire_wires.insert(pos);
+                world.tripwire_powered.remove(&pos);
+                world.tripwire_disarmed.remove(&pos);
+                world.tripwire_rechecks.remove(&pos);
+            } else if tripwire::is_hook_name(name) {
+                world.tripwire_hooks.insert(pos, state);
+            }
+        }
     }
 }
 
@@ -4227,6 +4249,7 @@ fn local_redstone_refresh(
     edits: &mut Vec<[i64; 4]>,
     seeds: &[(i32, i32, i32)],
 ) -> Vec<(i32, i32, i32)> {
+    tripwire::neighbor_update(world, table, solid_states, seeds);
     let changes = redstone::update(world, table, seeds);
     if changes.is_empty() {
         return Vec::new();
@@ -6387,6 +6410,7 @@ fn local_block_drop(block: &str) -> Option<&'static str> {
         "redstone_ore" | "deepslate_redstone_ore" => Some("minecraft:redstone"),
         "redstone_wire" => Some("minecraft:redstone"),
         "redstone_wall_torch" => Some("minecraft:redstone_torch"),
+        "tripwire" => Some("minecraft:string"),
         "oak_leaves" => Some("minecraft:oak_sapling"),
         _ => None,
     }
@@ -6536,7 +6560,7 @@ fn local_block_hardness(block: &str) -> f32 {
         | "pumpkin_stem" | "melon_stem" | "attached_pumpkin_stem" | "attached_melon_stem") { return 0.0; }
     if s == "ancient_debris" { return 30.0; }
     if s == "ender_chest" { return 22.5; }
-    if matches!(s, "redstone_torch" | "redstone_wall_torch") { return 0.0; }
+    if matches!(s, "redstone_torch" | "redstone_wall_torch" | "tripwire" | "tripwire_hook") { return 0.0; }
     if s == "cauldron" || s.ends_with("_cauldron") { return 2.0; }
     if matches!(s, "anvil" | "chipped_anvil" | "damaged_anvil") { return 5.0; }
     if s == "deepslate" || s == "reinforced_deepslate" { return 3.0; }
@@ -7617,6 +7641,7 @@ fn run_local_loop(
         ensure_around_ores(&mut world, &ids, &ores, start_center, 2);
     }
     apply_save_edits(&mut world, &edits);
+    register_saved_tripwire(&mut world, &table, &edits);
     for (pos, entry) in &local_notes {
         if entry.powered && table.block_name(world.block_state(pos[0], pos[1], pos[2])) == Some("minecraft:note_block") {
             world.note_powered.insert(*pos);
@@ -7724,6 +7749,7 @@ fn run_local_loop(
             };
             if streamed {
                 apply_save_edits(&mut world, &edits);
+    register_saved_tripwire(&mut world, &table, &edits);
                 xycl_game::light::relight_region(&mut world, center.0, center.1, 2, &|state| local_light_props(state, &table, &solid_states));
                 chunks_total = world.chunks.len() as u64;
             }
@@ -9342,6 +9368,17 @@ fn run_local_loop(
                                 place_state = 0;
                             }
                         }
+                        if st.item == "minecraft:string" {
+                            place_state = tripwire::wire_placement_state(&table, &world, [tx, ty, tz]).unwrap_or(0);
+                        } else if st.item == "minecraft:tripwire_hook" {
+                            let support = world.block_state(hx, hy, hz);
+                            let solid = solid_states.get(support as usize).copied().unwrap_or(false);
+                            place_state = if off.1 == 0 && solid {
+                                tripwire::hook_placement_state(&table, [off.0, off.1, off.2]).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                        }
                         if table.block_name(place_state) == Some("minecraft:hopper") {
                             // HopperBlock.getStateForPlacement：FACING 为点击面反方向，轴为 Y 时朝下；默认 ENABLED。
                             let facing = if off.1 != 0 { "down" } else if off.0 == 1 { "west" } else if off.0 == -1 { "east" } else if off.2 == 1 { "north" } else { "south" };
@@ -9374,6 +9411,9 @@ fn run_local_loop(
                             if table.block_name(place_state) == Some("minecraft:daylight_detector") {
                                 world.daylight_power.remove(&[tx, ty, tz]);
                                 local_daylights.insert([tx, ty, tz]);
+                            }
+                            if table.block_name(place_state).map(tripwire::is_tripwire_name).unwrap_or(false) {
+                                tripwire::on_placed(&mut world, &table, [tx, ty, tz]);
                             }
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                             if !local_creative {
@@ -9723,7 +9763,11 @@ fn run_local_loop(
                 } else {
                     f32::INFINITY
                 };
-                if broken != 0 && mining_timer >= seconds as f64 && world.set_block_state(hx, hy, hz, 0) {
+                if broken != 0 && mining_timer >= seconds as f64 {
+                    if held_tool.as_deref() == Some("minecraft:shears") && table.block_name(broken) == Some("minecraft:tripwire") {
+                        world.tripwire_disarmed.insert([hx, hy, hz]);
+                    }
+                    if world.set_block_state(hx, hy, hz, 0) {
                         mining_timer = 0.0;
                         if table.block_name(broken) == Some("minecraft:daylight_detector") {
                             world.daylight_power.remove(&[hx, hy, hz]);
@@ -9873,6 +9917,7 @@ fn run_local_loop(
                             let listener = [player.eye_position()[0], player.eye_position()[1], player.eye_position()[2]];
                             play_local_sound(&mut sound_registry, &event, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 0.8 + 0.4 * ((destroyed % 5) as f32 / 4.0));
                         }
+                    }
                 } else if broken == 0 {
                     mining_timer = 0.0;
                 }
@@ -9988,7 +10033,19 @@ fn run_local_loop(
                     }
                 }
             }
+            let tripwire_now = world.game_time;
+            let _ = tripwire::tick(&mut world, &table, &plate_entities, tripwire_now);
             let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &container_seeds);
+            for (pos, kind) in std::mem::take(&mut world.tripwire_sounds) {
+                let (event, volume, pitch) = match kind {
+                    0 => ("minecraft:block.tripwire.click_on", 0.4, 0.6),
+                    1 => ("minecraft:block.tripwire.click_off", 0.4, 0.5),
+                    2 => ("minecraft:block.tripwire.attach", 0.4, 0.7),
+                    _ => ("minecraft:block.tripwire.detach", 0.4, 1.2),
+                };
+                let listener = [eye[0], eye[1], eye[2]];
+                play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], listener, volume, pitch);
+            }
             for pos in std::mem::take(&mut world.note_fired) {
                 if world.get(pos[0] >> 4, pos[2] >> 4).is_none() {
                     continue;
