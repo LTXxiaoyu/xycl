@@ -9,6 +9,7 @@ description = "XYCL native Minecraft 26.4 client engine (protocol, world, render
 name = "xycl_game"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 md-5 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 rand_core = { version = "0.6", features = ["getrandom"] }

@@ -12,13 +12,26 @@ pub const ITEM_MAX_FALL_SPEED: f64 = 40.0;
 pub const ITEM_HEIGHT: f64 = 0.25;
 pub const PLAYER_PICKUP_RADIUS: f64 = 1.5;
 
+/// Single-player item components shared by inventory stacks, drops and saves.
+#[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct LocalItemComponents {
+    /// Custom item name (anvil rename, max 50 characters).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// (enchantment id, level) pairs kept sorted by id.
+    #[serde(default)]
+    pub enchantments: Vec<(String, i32)>,
+}
+
 /// Per-entity metadata that `Entity` itself does not carry (block state, age, pickup delay).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct DropMeta {
     /// Block state id used when the stack is picked up (for example a log axis).
     pub state: u32,
     /// Tool damage carried by the stack (0 for freshly dropped blocks/mob loot).
     pub damage: i32,
+    /// Custom name / enchantments carried by the stack.
+    pub components: LocalItemComponents,
     pub age: f64,
     pub pickup_delay: f64,
 }
@@ -49,6 +62,11 @@ impl LocalDrops {
 
     /// Spawn a dropped stack that keeps tool damage (single-player death drops).
     pub fn spawn_with_damage(&mut self, item: &str, state: u32, count: i32, damage: i32, pos: [f64; 3], velocity: [f64; 3]) -> i32 {
+        self.spawn_with_components(item, state, count, damage, LocalItemComponents::default(), pos, velocity)
+    }
+
+    /// Spawn a dropped stack with its full single-player item components.
+    pub fn spawn_with_components(&mut self, item: &str, state: u32, count: i32, damage: i32, components: LocalItemComponents, pos: [f64; 3], velocity: [f64; 3]) -> i32 {
         if count <= 0 {
             return 0;
         }
@@ -80,7 +98,7 @@ impl LocalDrops {
             item: Some((item_id, count)),
             equipment: [None; 6], ..Default::default()
         });
-        self.meta.insert(id, DropMeta { state, damage: damage.max(0), age: 0.0, pickup_delay: ITEM_PICKUP_DELAY });
+        self.meta.insert(id, DropMeta { state, damage: damage.max(0), components, age: 0.0, pickup_delay: ITEM_PICKUP_DELAY });
         id
     }
 

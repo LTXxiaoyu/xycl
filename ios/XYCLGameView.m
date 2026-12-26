@@ -236,6 +236,13 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 10; s <= 36; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 37; s <= 45; s++) [order addObject:@(s)];
+    } else if (local && menu == 9) {
+        // 本地铁砧：槽 0 左输入、1 右输入、2 结果，背包映射到屏幕槽 3..=38
+        [order addObjectsFromArray:@[@0, @1, @2, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 3; s <= 29; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 30; s <= 38; s++) [order addObject:@(s)];
     } else if (local && menu == 22) {
         // 本地锻造台：槽 0 模板、1 基底、2 附加材料、3 结果，背包映射到屏幕槽 4..=39
         [order addObjectsFromArray:@[@0, @1, @2, @(-1), @3, @(-1), @(-1), @(-1), @(-1)]];

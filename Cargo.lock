@@ -2113,6 +2113,7 @@ dependencies = [
  "hmac",
  "md-5",
  "rand_core",
+ "serde",
  "sha2",
  "x25519-dalek",
 ]
