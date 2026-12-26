@@ -88,6 +88,7 @@ fn is_connector(name: &str) -> bool {
     name == "minecraft:redstone_wire"
         || name == "minecraft:redstone_lamp"
         || is_button_name(name)
+        || crate::plates::is_plate(name)
         || matches!(
             name,
             "minecraft:redstone_block"
@@ -108,6 +109,7 @@ pub fn source_power(table: &BlockStateTable, state: u32) -> i32 {
         "minecraft:redstone_torch" => if prop_true(table, state, "lit") { 15 } else { 0 },
         "minecraft:lever" => if prop_true(table, state, "powered") { 15 } else { 0 },
         _ if is_button_name(name) => if prop_true(table, state, "powered") { 15 } else { 0 },
+        _ if crate::plates::is_plate(name) => crate::plates::state_signal(table, state),
         _ => 0,
     }
 }
@@ -116,7 +118,9 @@ pub fn source_power(table: &BlockStateTable, state: u32) -> i32 {
 /// lamps unlit.
 pub fn default_placement(table: &BlockStateTable, state: u32) -> u32 {
     let Some(name) = table.block_name(state) else { return state; };
-    if name == "minecraft:lever" || is_button_name(name) || is_diode_name(name) || is_observer_name(name) {
+    if crate::plates::is_plate(name) {
+        crate::plates::default_state(table, state)
+    } else if name == "minecraft:lever" || is_button_name(name) || is_diode_name(name) || is_observer_name(name) {
         table.state_with(state, &[("powered", "false")]).unwrap_or(state)
     } else if name == "minecraft:redstone_lamp" {
         table.state_with(state, &[("lit", "false")]).unwrap_or(state)

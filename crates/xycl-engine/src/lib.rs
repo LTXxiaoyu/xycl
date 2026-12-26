@@ -33,6 +33,7 @@ mod campfire;
 mod cauldron;
 mod jukebox;
 mod lectern;
+mod plates;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -6316,6 +6317,99 @@ fn local_block_drop(block: &str) -> Option<&'static str> {
 }
 
 /// Applies a cauldron interaction result to the held hotbar slot (26.4
+/// Build the entity list used by single-player pressure plates: the player,
+/// local mobs (approximate hitboxes from `mobs::mob_size`) and dropped items.
+fn local_plate_entities(
+    player: &xycl_game::Player,
+    player_alive: bool,
+    mobs: &xycl_game::mobs::LocalMobs,
+    drops: &xycl_game::drops::LocalDrops,
+) -> Vec<plates::PlateEntity> {
+    let mut out = Vec::new();
+    if player_alive {
+        let p = player.position;
+        out.push(plates::PlateEntity { bbox: [p[0] - 0.3, p[1], p[2] - 0.3, p[0] + 0.3, p[1] + 1.8, p[2] + 0.3], living: true, item: false });
+    }
+    for mob in mobs.entities.values() {
+        let (width, height) = xycl_game::mobs::mob_size(mob.kind);
+        let p = mob.pos;
+        out.push(plates::PlateEntity {
+            bbox: [p[0] - width / 2.0, p[1], p[2] - width / 2.0, p[0] + width / 2.0, p[1] + height, p[2] + width / 2.0],
+            living: true,
+            item: false,
+        });
+    }
+    for drop in drops.entities.values() {
+        let p = drop.pos;
+        out.push(plates::PlateEntity { bbox: [p[0] - 0.125, p[1], p[2] - 0.125, p[0] + 0.125, p[1] + 0.25, p[2] + 0.125], living: false, item: true });
+    }
+    out
+}
+
+/// Advance single-player pressure plates. Returns (position, transition) where
+/// transition is Some(pressed) for a signal change and None when the plate was
+/// removed (lost support). `next_checks` holds the scheduled re-check time for
+/// pressed plates (20 ticks, 10 for weighted plates).
+fn local_plate_tick(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    plate_positions: &mut std::collections::HashSet<[i32; 3]>,
+    next_checks: &mut std::collections::HashMap<[i32; 3], u64>,
+    entities: &[plates::PlateEntity],
+    game_time: u64,
+    drops: &mut xycl_game::drops::LocalDrops,
+    block_drops: bool,
+    edits: &mut Vec<[i64; 4]>,
+) -> Vec<([i32; 3], Option<bool>)> {
+    let mut out = Vec::new();
+    let positions: Vec<[i32; 3]> = plate_positions.iter().copied().collect();
+    for pos in positions {
+        let state = world.block_state(pos[0], pos[1], pos[2]);
+        let (Some(name), Some(kind)) = (table.block_name(state), table.block_name(state).and_then(plates::kind)) else {
+            plate_positions.remove(&pos);
+            next_checks.remove(&pos);
+            continue;
+        };
+        let below = world.block_state(pos[0], pos[1] - 1, pos[2]);
+        if !solid_states.get(below as usize).copied().unwrap_or(false) {
+            if world.set_block_state(pos[0], pos[1], pos[2], 0) {
+                record_edit(edits, pos[0], pos[1], pos[2], 0);
+                if block_drops {
+                    drops.spawn(name, state, 1, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.2, pos[2] as f64 + 0.5], [0.0, 0.2, 0.0]);
+                }
+                out.push((pos, None));
+            }
+            plate_positions.remove(&pos);
+            next_checks.remove(&pos);
+            continue;
+        }
+        let current = plates::state_signal(table, state);
+        if current > 0 {
+            if let Some(&due) = next_checks.get(&pos) {
+                if game_time < due {
+                    continue;
+                }
+            }
+        }
+        let signal = plates::signal(kind, pos, entities);
+        if signal != current {
+            if let Some(next_state) = plates::state_for_signal(table, state, signal) {
+                if next_state != state && world.set_block_state(pos[0], pos[1], pos[2], next_state) {
+                    record_edit(edits, pos[0], pos[1], pos[2], next_state);
+                    out.push((pos, Some(signal > 0)));
+                }
+            }
+        }
+        if signal > 0 {
+            next_checks.insert(pos, game_time.saturating_add(kind.pressed_ticks()));
+        } else {
+            next_checks.remove(&pos);
+        }
+    }
+    out
+}
+
 /// `createFilledResult`): survival bucket/bottle uses replace the item when the
 /// stack empties, otherwise the container is added to the inventory (dropped at
 /// the player's feet when full). Creative bucket uses keep the held item.
@@ -7358,6 +7452,9 @@ fn run_local_loop(
     }
     let mut open_chest_pos: Option<[i32; 3]> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
+    let mut local_plates: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32).map(plates::is_plate).unwrap_or(false)).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
+    let mut local_plate_next: std::collections::HashMap<[i32; 3], u64> = std::collections::HashMap::new();
+    let mut local_plate_scan: usize = 0;
     let ores = OreIds {
         coal: table.find_state("minecraft:coal_ore", &[]).unwrap_or(0),
         iron: table.find_state("minecraft:iron_ore", &[]).unwrap_or(0),
@@ -9134,6 +9231,9 @@ fn run_local_loop(
                             if table.block_name(place_state) == Some("minecraft:hopper") {
                                 local_hoppers.insert([tx, ty, tz]);
                             }
+                            if table.block_name(place_state).map(plates::is_plate).unwrap_or(false) {
+                                local_plates.insert([tx, ty, tz]);
+                            }
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                             if !local_creative {
                                 inventory.consume_held(local_held);
@@ -9667,6 +9767,24 @@ fn run_local_loop(
             }
             let mut container_seeds = local_sync_container_signals(&mut world, &table, &local_chests);
             container_seeds.extend(local_sync_jukebox_signals(&mut world, &local_jukeboxes));
+            while local_plate_scan < edits.len() {
+                let edit = edits[local_plate_scan];
+                local_plate_scan += 1;
+                if table.block_name(edit[3] as u32).map(plates::is_plate).unwrap_or(false) {
+                    local_plates.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
+                }
+            }
+            let plate_entities = local_plate_entities(&player, !player_dead && local_health > 0.0, &local_mobs, &local_drops);
+            let plate_time = world.game_time;
+            for (pos, transition) in local_plate_tick(&mut world, &table, &solid_states, &mut local_plates, &mut local_plate_next, &plate_entities, plate_time, &mut local_drops, local_gamerules.block_drops, &mut edits) {
+                container_seeds.push((pos[0], pos[1], pos[2]));
+                if let Some(pressed) = transition {
+                    if let Some(name) = table.block_name(world.block_state(pos[0], pos[1], pos[2])) {
+                        let event = plates::click_sound(name, pressed);
+                        play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], player.eye_position(), 1.0, 1.0);
+                    }
+                }
+            }
             let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &container_seeds);
             let fired = std::mem::take(&mut world.dispenser_fired);
             for pos in fired {
@@ -17006,5 +17124,108 @@ mod tests {
         assert_eq!(loaded.signal(), 15);
         assert_eq!(loaded.book.as_ref().unwrap().components.book_pages, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
         assert!(LocalLectern::default().to_save(pos).is_none());
+    }
+
+    #[test]
+    fn local_pressure_plates_press_lamps_and_recheck_on_schedule() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let wire = table.find_state("minecraft:redstone_wire", &[]).unwrap();
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        let wood = table.find_state("minecraft:oak_pressure_plate", &[("powered", "false")]).unwrap();
+        assert_eq!(redstone::default_placement(table, table.find_state("minecraft:oak_pressure_plate", &[]).unwrap()), wood);
+        let heavy_default = redstone::default_placement(table, table.find_state("minecraft:heavy_weighted_pressure_plate", &[]).unwrap());
+        assert_eq!(plates::state_signal(table, heavy_default), 0);
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            parse_props(table.variant_key(world.block_state(p[0], p[1], p[2]))).get(key).map(|v| v.to_string())
+        };
+        let wire_power = |world: &xycl_game::world::World, p: [i32; 3]| -> i32 {
+            prop(world, p, "power").and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        let lamp_lit = |world: &xycl_game::world::World, p: [i32; 3]| prop(world, p, "lit").as_deref() == Some("true");
+        let mut plates_set: std::collections::HashSet<[i32; 3]> = std::collections::HashSet::new();
+        let mut next = std::collections::HashMap::new();
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut drops = xycl_game::drops::LocalDrops::new();
+
+        // Wooden plate (2,70,2) + wire + lamp: the player presses and releases it.
+        world.set_block_state(2, 69, 2, stone);
+        world.set_block_state(2, 70, 2, wood);
+        world.set_block_state(3, 70, 2, wire);
+        world.set_block_state(4, 70, 2, lamp);
+        plates_set.insert([2, 70, 2]);
+        let player = plates::PlateEntity { bbox: [2.2, 70.0, 2.2, 2.8, 71.8, 2.8], living: true, item: false };
+        let pressed = local_plate_tick(&mut world, table, &solids, &mut plates_set, &mut next, &[player], 0, &mut drops, true, &mut edits);
+        assert_eq!(pressed, vec![([2, 70, 2], Some(true))]);
+        assert_eq!(next.get(&[2, 70, 2]), Some(&20));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 2)]);
+        assert_eq!(wire_power(&world, [3, 70, 2]), 15);
+        assert!(lamp_lit(&world, [4, 70, 2]));
+        let early = local_plate_tick(&mut world, table, &solids, &mut plates_set, &mut next, &[], 19, &mut drops, true, &mut edits);
+        assert!(early.is_empty());
+        assert_eq!(plates::state_signal(table, world.block_state(2, 70, 2)), 15);
+        let released = local_plate_tick(&mut world, table, &solids, &mut plates_set, &mut next, &[], 20, &mut drops, true, &mut edits);
+        assert_eq!(released, vec![([2, 70, 2], Some(false))]);
+        assert!(!next.contains_key(&[2, 70, 2]));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 2)]);
+        assert_eq!(wire_power(&world, [3, 70, 2]), 0);
+        assert!(!lamp_lit(&world, [4, 70, 2]));
+
+        // Stone plates ignore dropped items; wooden plates count them.
+        let stone_plate = table.find_state("minecraft:stone_pressure_plate", &[("powered", "false")]).unwrap();
+        world.set_block_state(6, 69, 2, stone);
+        world.set_block_state(6, 70, 2, stone_plate);
+        plates_set.insert([6, 70, 2]);
+        let item = plates::PlateEntity { bbox: [6.4, 70.0, 2.4, 6.65, 70.25, 2.65], living: false, item: true };
+        let none = local_plate_tick(&mut world, table, &solids, &mut plates_set, &mut next, &[item], 0, &mut drops, true, &mut edits);
+        assert!(none.is_empty());
+        assert_eq!(plates::state_signal(table, world.block_state(6, 70, 2)), 0);
+        world.set_block_state(9, 69, 2, stone);
+        world.set_block_state(9, 70, 2, wood);
+        world.set_block_state(10, 70, 2, lamp);
+        plates_set.insert([9, 70, 2]);
+        let wooden_item = plates::PlateEntity { bbox: [9.4, 70.0, 2.4, 9.65, 70.25, 2.65], living: false, item: true };
+        let item_pressed = local_plate_tick(&mut world, table, &solids, &mut plates_set, &mut next, &[wooden_item], 0, &mut drops, true, &mut edits);
+        assert_eq!(item_pressed, vec![([9, 70, 2], Some(true))]);
+        let _ = redstone::update(&mut world, table, &[(9, 70, 2)]);
+        assert!(lamp_lit(&world, [10, 70, 2]));
+
+        // Light weighted plate: ceil(items / 15 * 15), re-checked every 10 ticks.
+        plates_set.clear();
+        next.clear();
+        let light = table.find_state("minecraft:light_weighted_pressure_plate", &[("power", "0")]).unwrap();
+        world.set_block_state(2, 69, 6, stone);
+        world.set_block_state(2, 70, 6, light);
+        world.set_block_state(3, 70, 6, wire);
+        plates_set.insert([2, 70, 6]);
+        let all_items = |n: usize| -> Vec<plates::PlateEntity> {
+            (0..n).map(|_| plates::PlateEntity { bbox: [2.4, 70.0, 6.4, 2.65, 70.25, 6.65], living: false, item: true }).collect()
+        };
+        let five = local_plate_tick(&mut world, table, &solids, &mut plates_set, &mut next, &all_items(5), 100, &mut drops, true, &mut edits);
+        assert_eq!(five, vec![([2, 70, 6], Some(true))]);
+        assert_eq!(plates::state_signal(table, world.block_state(2, 70, 6)), 5);
+        assert_eq!(next.get(&[2, 70, 6]), Some(&110));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 6)]);
+        assert_eq!(wire_power(&world, [3, 70, 6]), 5);
+        let waiting = local_plate_tick(&mut world, table, &solids, &mut plates_set, &mut next, &all_items(10), 105, &mut drops, true, &mut edits);
+        assert!(waiting.is_empty());
+        assert_eq!(plates::state_signal(table, world.block_state(2, 70, 6)), 5);
+        let ten = local_plate_tick(&mut world, table, &solids, &mut plates_set, &mut next, &all_items(10), 110, &mut drops, true, &mut edits);
+        assert_eq!(ten, vec![([2, 70, 6], Some(true))]);
+        assert_eq!(plates::state_signal(table, world.block_state(2, 70, 6)), 10);
+        assert_eq!(next.get(&[2, 70, 6]), Some(&120));
+        let off = local_plate_tick(&mut world, table, &solids, &mut plates_set, &mut next, &[], 120, &mut drops, true, &mut edits);
+        assert_eq!(off, vec![([2, 70, 6], Some(false))]);
+        assert_eq!(plates::state_signal(table, world.block_state(2, 70, 6)), 0);
+
+        // Breaking the support removes the plate and drops it.
+        plates_set.insert([6, 70, 2]);
+        world.set_block_state(6, 69, 2, 0);
+        let removed = local_plate_tick(&mut world, table, &solids, &mut plates_set, &mut next, &[], 0, &mut drops, true, &mut edits);
+        assert!(removed.contains(&([6, 70, 2], None)));
+        assert!(!plates_set.contains(&[6, 70, 2]));
+        assert_eq!(world.block_state(6, 70, 2), 0);
+        assert!(drops.entities.values().any(|e| e.item.map(|(id, _)| id) == xycl_game::builtin::item_id("minecraft:stone_pressure_plate")));
     }
 }

@@ -50,6 +50,26 @@ pub fn mob_max_health(kind: i32) -> f32 {
 }
 
 /// True for locally simulated mob kinds that chase and hit the player at night.
+/// Approximate single-player entity hitbox (width, height) in blocks for local mob kinds.
+pub fn mob_size(kind: i32) -> (f64, f64) {
+    let name = crate::builtin::entity_type_name(kind as u32).unwrap_or("");
+    match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "chicken" => (0.4, 0.7),
+        "rabbit" => (0.4, 0.5),
+        "parrot" => (0.5, 0.9),
+        "sheep" => (0.9, 1.3),
+        "wolf" => (0.6, 0.85),
+        "pig" | "cow" => (0.9, 0.9 + if name.ends_with("cow") { 0.5 } else { 0.0 }),
+        "fox" | "cat" | "ocelot" => (0.6, 0.7),
+        "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "camel" => (0.9, 1.6),
+        "goat" => (0.9, 1.3),
+        "panda" | "polar_bear" => (1.3, 1.4),
+        "spider" | "cave_spider" => (1.4, 0.9),
+        "iron_golem" => (1.4, 2.7),
+        _ => (0.6, 1.8),
+    }
+}
+
 pub fn is_hostile_kind(kind: i32) -> bool {
     matches!(
         crate::builtin::entity_type_name(kind as u32),
