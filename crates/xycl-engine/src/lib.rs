@@ -277,6 +277,93 @@ struct LocalSave {
     /// 单机已点燃的 TNT（位置、速度与剩余引信刻数）；旧存档缺省为空。
     #[serde(default)]
     tnts: Vec<LocalTntSave>,
+    /// 单机游戏规则（26.4 snake_case 规则 id）；旧存档缺省为原版默认值。
+    #[serde(default)]
+    gamerules: LocalGamerules,
+}
+
+/// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+struct LocalGamerules {
+    #[serde(default)]
+    keep_inventory: bool,
+    #[serde(default = "default_local_true")]
+    advance_time: bool,
+    #[serde(default = "default_local_true")]
+    advance_weather: bool,
+    #[serde(default = "default_local_true")]
+    spawn_mobs: bool,
+    #[serde(default = "default_local_true")]
+    spawn_monsters: bool,
+    #[serde(default = "default_local_true")]
+    natural_health_regeneration: bool,
+    #[serde(default = "default_local_true")]
+    block_drops: bool,
+    #[serde(default = "default_local_true")]
+    mob_drops: bool,
+}
+
+impl Default for LocalGamerules {
+    fn default() -> Self {
+        Self {
+            keep_inventory: false,
+            advance_time: true,
+            advance_weather: true,
+            spawn_mobs: true,
+            spawn_monsters: true,
+            natural_health_regeneration: true,
+            block_drops: true,
+            mob_drops: true,
+        }
+    }
+}
+
+impl LocalGamerules {
+    /// 按 26.4 规则 id（不含 minecraft: 前缀）读取布尔规则。
+    fn get(&self, name: &str) -> Option<bool> {
+        match name {
+            "keep_inventory" => Some(self.keep_inventory),
+            "advance_time" => Some(self.advance_time),
+            "advance_weather" => Some(self.advance_weather),
+            "spawn_mobs" => Some(self.spawn_mobs),
+            "spawn_monsters" => Some(self.spawn_monsters),
+            "natural_health_regeneration" => Some(self.natural_health_regeneration),
+            "block_drops" => Some(self.block_drops),
+            "mob_drops" => Some(self.mob_drops),
+            _ => None,
+        }
+    }
+
+    fn set(&mut self, name: &str, value: bool) -> bool {
+        match name {
+            "keep_inventory" => self.keep_inventory = value,
+            "advance_time" => self.advance_time = value,
+            "advance_weather" => self.advance_weather = value,
+            "spawn_mobs" => self.spawn_mobs = value,
+            "spawn_monsters" => self.spawn_monsters = value,
+            "natural_health_regeneration" => self.natural_health_regeneration = value,
+            "block_drops" => self.block_drops = value,
+            "mob_drops" => self.mob_drops = value,
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// 支持的本地游戏规则（按字典序，供补全与测试使用）。
+const LOCAL_GAMERULES: [&str; 8] = [
+    "advance_time",
+    "advance_weather",
+    "block_drops",
+    "keep_inventory",
+    "mob_drops",
+    "natural_health_regeneration",
+    "spawn_mobs",
+    "spawn_monsters",
+];
+
+fn default_local_true() -> bool {
+    true
 }
 
 fn default_local_food() -> i32 {
@@ -3512,7 +3599,7 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
     let tokens: Vec<&str> = before.split_whitespace().collect();
     let mut entries: Vec<(String, Option<String>)> = Vec::new();
     if tokens.is_empty() {
-        let commands = ["clear", "effect", "enchant", "fill", "gamemode", "give", "gm", "help", "kill", "setblock", "spawnpoint", "summon", "time", "tp", "weather", "xp"];
+        let commands = ["clear", "effect", "enchant", "fill", "gamerule", "gamemode", "give", "gm", "help", "kill", "setblock", "spawnpoint", "summon", "time", "tp", "weather", "xp"];
         for command in commands {
             if command.starts_with(&current.to_ascii_lowercase()) { entries.push((command.to_string(), None)); }
         }
@@ -3556,6 +3643,12 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
             }
             "enchant" if arg_index == 0 => {
                 local_push_suggestions(&mut entries, enchant::ids(), current, 100);
+            }
+            "gamerule" if arg_index == 0 => {
+                local_push_suggestions(&mut entries, LOCAL_GAMERULES.iter().copied(), current, 16);
+            }
+            "gamerule" if arg_index == 1 => {
+                local_push_suggestions(&mut entries, ["true", "false"].iter().copied(), current, 8);
             }
             "setblock" if arg_index == 3 => {
                 let blocks = xycl_render::blockstate::BlockStateTable::load().block_names();
@@ -3735,6 +3828,32 @@ fn local_enchant_command(rest: &str, inventory: &mut LocalInventory, hotbar: i32
     format!("已为 {item_name} 附魔 {short} {level} 级")
 }
 
+/// 单机 /gamerule：查询或设置本地游戏规则（26.4 同时接受不带前缀和 minecraft: 前缀的 id）。
+fn local_gamerule_command(rest: &str, rules: &mut LocalGamerules) -> String {
+    let usage = "用法: /gamerule <规则> [值]";
+    let mut parts = rest.split_whitespace();
+    let Some(raw) = parts.next() else { return usage.to_string(); };
+    let raw_lower = raw.to_ascii_lowercase();
+    let name = raw_lower.strip_prefix("minecraft:").unwrap_or(&raw_lower);
+    let Some(current) = rules.get(name) else { return format!("未知游戏规则: {raw}"); };
+    match parts.next() {
+        None => format!("游戏规则 {name} 当前为 {current}"),
+        Some(value) => {
+            if parts.next().is_some() { return usage.to_string(); }
+            let parsed = match value.to_ascii_lowercase().as_str() {
+                "true" => true,
+                "false" => false,
+                _ => return "值必须是 true 或 false".to_string(),
+            };
+            if parsed == current {
+                return format!("游戏规则 {name} 已经是 {parsed}");
+            }
+            rules.set(name, parsed);
+            format!("游戏规则 {name} 已设为 {parsed}")
+        }
+    }
+}
+
 /// 单机命令：不发送网络包，直接修改本地玩家/背包/时间，返回要显示的聊天行。
 fn local_command(
     text: &str,
@@ -3748,7 +3867,7 @@ fn local_command(
     let mut parts = text.trim().split_whitespace();
     let Some(name) = parts.next() else { return String::new(); };
     match name {
-        "help" => "本地命令: /give <物品> [数量], /clear [物品] [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /setblock <x> <y> <z> <方块>, /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>, /xp <数量>[L] | /xp set <数量>[L] | /xp query, /effect give <效果> [秒数] [等级] | /effect clear [效果], /enchant <附魔> [等级], /kill".to_string(),
+        "help" => "本地命令: /give <物品> [数量], /clear [物品] [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /setblock <x> <y> <z> <方块>, /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>, /xp <数量>[L] | /xp set <数量>[L] | /xp query, /effect give <效果> [秒数] [等级] | /effect clear [效果], /enchant <附魔> [等级], /gamerule <规则> [值], /kill".to_string(),
         "give" => {
             let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
             let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
@@ -6243,7 +6362,7 @@ fn settle_placed_falling_block(
 /// 饥饿值为 0 时每 4 秒流失 1 点生命（最低保留 1 点，不致死）。
 fn local_food_tick(
     food: &mut i32, health: &mut f32, food_ticks: &mut f64,
-    regen_ticks: &mut f64, starve_ticks: &mut f64, hunger: Option<i32>, dt: f64,
+    regen_ticks: &mut f64, starve_ticks: &mut f64, hunger: Option<i32>, natural_regeneration: bool, dt: f64,
 ) {
     let interval = 30.0 / (1.0 + hunger.map_or(0, |amp| amp.clamp(0, 9) + 1) as f64);
     *food_ticks += dt;
@@ -6251,7 +6370,7 @@ fn local_food_tick(
         *food_ticks -= interval;
         if *food > 0 { *food -= 1; }
     }
-    if *food >= 18 && *health < 20.0 {
+    if natural_regeneration && *food >= 18 && *health < 20.0 {
         *regen_ticks += dt;
         while *regen_ticks >= 4.0 {
             *regen_ticks -= 4.0;
@@ -6533,6 +6652,7 @@ fn run_local_loop(
     let mut local_health = save.health.clamp(1.0, 20.0);
     let mut local_food = save.food.clamp(0, 20);
     let mut local_creative = save.creative;
+    let mut local_gamerules = save.gamerules.clone();
     let mut local_xp = save.xp.max(0);
     let mut local_loot_roll: u64 = 0x1234_5678_9ABC_DEF0;
     let mut local_effects: Vec<(String, i32, i32)> = save.effects.clone();
@@ -6624,8 +6744,12 @@ fn run_local_loop(
             local_book_grid = grid_size;
             local_book = recipes.book_recipes(grid_size);
         }
-        day_time += dt * 20.0;
-        local_weather_step(&mut local_weather, dt * 20.0);
+        if local_gamerules.advance_time {
+            day_time += dt * 20.0;
+        }
+        if local_gamerules.advance_weather {
+            local_weather_step(&mut local_weather, dt * 20.0);
+        }
         {
             let raining = local_weather.kind >= 1 || local_weather.rain > 0.2;
             status_with(|s| {
@@ -6634,7 +6758,7 @@ fn run_local_loop(
                 if s.raining != raining { s.raining = raining; }
             });
         }
-        {
+        if local_gamerules.spawn_mobs && local_gamerules.spawn_monsters {
             let time_of_day = day_time.rem_euclid(24000.0) as i32;
             let has_hostile = local_mobs.entities.values().any(|e| xycl_game::mobs::is_hostile_kind(e.kind));
             if (13000..23000).contains(&time_of_day) {
@@ -6673,6 +6797,7 @@ fn run_local_loop(
                         let xp_tail = command.strip_prefix("xp").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let effect_tail = command.strip_prefix("effect").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let enchant_tail = command.strip_prefix("enchant").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                        let gamerule_tail = command.strip_prefix("gamerule").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let response = if let Some(rest) = summon_tail {
                             match parse_local_summon(rest, player.position) {
                                 Ok((kind, pos)) => {
@@ -6696,12 +6821,7 @@ fn run_local_loop(
                                 local_health = 0.0;
                                 player_dead = true;
                                 respawn_at = Some(Instant::now() + Duration::from_millis(1500));
-                                local_drop_inventory(&mut inventory, &mut local_drops, player.position);
-                                if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
-                                    if let Some(pos) = open_chest_pos.take() {
-                                        local_chests.remove(&pos);
-                                    }
-                                }
+                                local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests);
                                 let eye = player.eye_position();
                                 play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
                                 "玩家已死亡".to_string()
@@ -6726,18 +6846,15 @@ fn run_local_loop(
                             local_effect_command(rest, &mut local_effects, &mut local_health, local_creative)
                         } else if let Some(rest) = enchant_tail {
                             local_enchant_command(rest, &mut inventory, local_held)
+                        } else if let Some(rest) = gamerule_tail {
+                            local_gamerule_command(rest, &mut local_gamerules)
                         } else {
                             local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &mut local_xp, &item_state)
                         };
                         if local_health <= 0.0 && !player_dead && !local_creative {
                             player_dead = true;
                             respawn_at = Some(Instant::now() + Duration::from_millis(1500));
-                            local_drop_inventory(&mut inventory, &mut local_drops, player.position);
-                            if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
-                                if let Some(pos) = open_chest_pos.take() {
-                                    local_chests.remove(&pos);
-                                }
-                            }
+                            local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests);
                             let eye = player.eye_position();
                             play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
                         }
@@ -7139,12 +7256,7 @@ fn run_local_loop(
                         if local_health <= 0.0 {
                             player_dead = true;
                             respawn_at = Some(Instant::now() + Duration::from_millis(1500));
-                            local_drop_inventory(&mut inventory, &mut local_drops, player.position);
-                            if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
-                                if let Some(pos) = open_chest_pos.take() {
-                                    local_chests.remove(&pos);
-                                }
-                            }
+                            local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests);
                         }
                     }
                 }
@@ -7228,12 +7340,7 @@ fn run_local_loop(
                                     if local_health <= 0.0 {
                                         player_dead = true;
                                         respawn_at = Some(Instant::now() + Duration::from_millis(1500));
-                                        local_drop_inventory(&mut inventory, &mut local_drops, player.position);
-                                        if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
-                                            if let Some(pos) = open_chest_pos.take() {
-                                                local_chests.remove(&pos);
-                                            }
-                                        }
+                                        local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests);
                                     }
                                 }
                             }
@@ -7248,12 +7355,7 @@ fn run_local_loop(
                                 if local_health <= 0.0 && !local_creative {
                                     player_dead = true;
                                     respawn_at = Some(Instant::now() + Duration::from_millis(1500));
-                                    local_drop_inventory(&mut inventory, &mut local_drops, player.position);
-                                    if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
-                                        if let Some(pos) = open_chest_pos.take() {
-                                            local_chests.remove(&pos);
-                                        }
-                                    }
+                                    local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests);
                                 }
                             }
                             let ids: Vec<i32> = local_mobs.entities.iter().filter_map(|(id, entity)| {
@@ -7326,12 +7428,7 @@ fn run_local_loop(
                             if local_health <= 0.0 && !local_creative && !player_dead {
                                 player_dead = true;
                                 respawn_at = Some(Instant::now() + Duration::from_millis(1500));
-                                local_drop_inventory(&mut inventory, &mut local_drops, player.position);
-                                if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
-                                    if let Some(pos) = open_chest_pos.take() {
-                                        local_chests.remove(&pos);
-                                    }
-                                }
+                                local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests);
                             }
                         }
                         if !cloud_removed {
@@ -7447,12 +7544,7 @@ fn run_local_loop(
                     if local_health <= 0.0 {
                         player_dead = true;
                         respawn_at = Some(Instant::now() + Duration::from_millis(1500));
-                        local_drop_inventory(&mut inventory, &mut local_drops, player.position);
-                        if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
-                            if let Some(pos) = open_chest_pos.take() {
-                                local_chests.remove(&pos);
-                            }
-                        }
+                        local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests);
                     }
                 }
             }
@@ -7473,12 +7565,7 @@ fn run_local_loop(
                 if local_health <= 0.0 {
                     player_dead = true;
                     respawn_at = Some(Instant::now() + Duration::from_millis(1500));
-                    local_drop_inventory(&mut inventory, &mut local_drops, player.position);
-                    if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
-                        if let Some(pos) = open_chest_pos.take() {
-                            local_chests.remove(&pos);
-                        }
-                    }
+                    local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests);
                 }
             }
         }
@@ -7555,12 +7642,7 @@ fn run_local_loop(
                 if local_health <= 0.0 {
                     player_dead = true;
                     respawn_at = Some(Instant::now() + Duration::from_millis(1500));
-                    local_drop_inventory(&mut inventory, &mut local_drops, player.position);
-                    if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
-                        if let Some(pos) = open_chest_pos.take() {
-                            local_chests.remove(&pos);
-                        }
-                    }
+                    local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests);
                 }
             }
             if let Some(deadline) = respawn_at {
@@ -7583,7 +7665,7 @@ fn run_local_loop(
             }
             if !player_dead && !local_creative {
                 let hunger = potion::amplifier(&local_effects, "hunger");
-                local_food_tick(&mut local_food, &mut local_health, &mut local_food_ticks, &mut local_regen_ticks, &mut local_starve_ticks, hunger, dt);
+                local_food_tick(&mut local_food, &mut local_health, &mut local_food_ticks, &mut local_regen_ticks, &mut local_starve_ticks, hunger, local_gamerules.natural_health_regeneration, dt);
             }
             let entity_verts = xycl_render::entity::build_entity_mesh(
                 &local_mobs.entities,
@@ -8053,12 +8135,7 @@ fn run_local_loop(
                     if local_health <= 0.0 && !player_dead {
                         player_dead = true;
                         respawn_at = Some(Instant::now() + Duration::from_millis(1500));
-                        local_drop_inventory(&mut inventory, &mut local_drops, player.position);
-                        if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
-                            if let Some(pos) = open_chest_pos.take() {
-                                local_chests.remove(&pos);
-                            }
-                        }
+                        local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests);
                     }
                 } else if st.count > 0 && local_eat(&mut local_food, &st.item) {
                     local_food_ticks = 0.0;
@@ -8147,7 +8224,7 @@ fn run_local_loop(
                         "creeper" => (Some("minecraft:gunpowder"), "minecraft:entity.creeper.death"),
                         _ => (Some("minecraft:porkchop"), "minecraft:entity.pig.death"),
                     };
-                    if let Some(drop) = drop {
+                    if let Some(drop) = drop.filter(|_| local_gamerules.mob_drops) {
                         if let Some(state) = table.find_state(drop, &[]) {
                             let looting = local_held_enchantment(&inventory, local_held, "minecraft:looting");
                             let count = 1 + if looting > 0 {
@@ -8247,7 +8324,7 @@ fn run_local_loop(
                                 } else {
                                     None
                                 };
-                                if let Some(item) = item {
+                                if let Some(item) = item.filter(|_| local_gamerules.block_drops) {
                                     let drop_state = if item == name { broken } else { table.find_state(item, &[]).unwrap_or(0) };
                                     local_drops.spawn(item, drop_state, drop_count, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                 }
@@ -8333,7 +8410,7 @@ fn run_local_loop(
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules);
                 last_autosave = Instant::now();
             }
         }
@@ -8445,7 +8522,7 @@ fn run_local_loop(
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
         let drop_save = local_drops_snapshot(&local_drops);
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules);
     }
     Ok(())
 }
@@ -8987,14 +9064,9 @@ fn local_drop_held(
     Some((dropped.item, dropped.count))
 }
 
-/// 死亡时把打开中的箱子/站台内物品也散落到死亡位置（跳过得出的合成结果格），并关闭界面。
-fn local_drop_open_containers(inventory: &mut LocalInventory, drops: &mut xycl_game::drops::LocalDrops, pos: [f64; 3]) -> bool {
+/// 从打开中的站台/合成界面取出仍属于玩家的输入物品并关闭界面（不含箱子）。
+fn local_take_open_container_stacks(inventory: &mut LocalInventory) -> Vec<LocalStack> {
     let mut stacks: Vec<LocalStack> = Vec::new();
-    let mut chest_was_open = false;
-    if let Some(chest) = inventory.chest.take() {
-        chest_was_open = true;
-        stacks.extend(chest.into_iter().flatten());
-    }
     if let Some(table) = inventory.table.take() {
         stacks.extend(table.into_iter().skip(1).flatten());
     }
@@ -9045,17 +9117,71 @@ fn local_drop_open_containers(inventory: &mut LocalInventory, drops: &mut xycl_g
     if let Some(loom_screen) = inventory.loom.take() {
         stacks.extend(loom_screen.into_iter().take(3).flatten());
     }
+    stacks
+}
+
+fn local_spawn_death_stack(drops: &mut xycl_game::drops::LocalDrops, stack: &LocalStack, index: usize, pos: [f64; 3]) {
+    if stack.count <= 0 || stack.item.is_empty() { return; }
+    let angle = index as f64 * 2.399_963_229_728_653;
+    let speed = 0.9 + (index % 5) as f64 * 0.15;
+    let velocity = [angle.cos() * speed, 1.4 + (index % 3) as f64 * 0.25, angle.sin() * speed];
+    drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage.max(0), stack.components.clone(), [pos[0], pos[1] + 0.8, pos[2]], velocity);
+}
+
+/// 死亡时把打开中的箱子/站台内物品也散落到死亡位置（跳过得出的合成结果格），并关闭界面。
+fn local_drop_open_containers(inventory: &mut LocalInventory, drops: &mut xycl_game::drops::LocalDrops, pos: [f64; 3]) -> bool {
+    let mut stacks: Vec<LocalStack> = Vec::new();
+    let mut chest_was_open = false;
+    if let Some(chest) = inventory.chest.take() {
+        chest_was_open = true;
+        stacks.extend(chest.into_iter().flatten());
+    }
+    stacks.extend(local_take_open_container_stacks(inventory));
     for (offset, stack) in stacks.into_iter().enumerate() {
-        if stack.count <= 0 || stack.item.is_empty() { continue; }
-        let index = 47 + offset;
-        let angle = index as f64 * 2.399_963_229_728_653;
-        let speed = 0.9 + (index % 5) as f64 * 0.15;
-        let velocity = [angle.cos() * speed, 1.4 + (index % 3) as f64 * 0.25, angle.sin() * speed];
-        drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage.max(0), stack.components.clone(), [pos[0], pos[1] + 0.8, pos[2]], velocity);
+        local_spawn_death_stack(drops, &stack, 47 + offset, pos);
     }
     chest_was_open
 }
 
+/// 死亡掉落：keep_inventory 为 false 时按原版散落全部物品；为 true 时保留背包，
+/// 关闭打开的站台并把其输入物品放回背包，箱子内容留在箱子里。
+fn local_apply_death_drops(
+    inventory: &mut LocalInventory,
+    drops: &mut xycl_game::drops::LocalDrops,
+    pos: [f64; 3],
+    gamerules: &LocalGamerules,
+    open_chest_pos: &mut Option<[i32; 3]>,
+    local_chests: &mut std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+) {
+    if !gamerules.keep_inventory {
+        local_drop_inventory(inventory, drops, pos);
+        if local_drop_open_containers(inventory, drops, pos) {
+            if let Some(chest_pos) = open_chest_pos.take() {
+                local_chests.remove(&chest_pos);
+            }
+        }
+        return;
+    }
+    if inventory.chest_open() {
+        if let Some(chest_pos) = open_chest_pos.take() {
+            if let Some(contents) = inventory.take_chest() {
+                local_chests.insert(chest_pos, contents);
+            }
+        }
+    }
+    let stacks = local_take_open_container_stacks(inventory);
+    let mut index = 0usize;
+    for stack in stacks {
+        if stack.count <= 0 || stack.item.is_empty() { continue; }
+        let left = inventory.add_stack(&stack);
+        if left > 0 {
+            let mut rest = stack;
+            rest.count = left;
+            local_spawn_death_stack(drops, &rest, 47 + index, pos);
+            index += 1;
+        }
+    }
+}
 fn local_drops_snapshot(drops: &xycl_game::drops::LocalDrops) -> Vec<LocalDropSave> {
     let mut ids: Vec<i32> = drops.entities.keys().copied().collect();
     ids.sort_unstable();
@@ -9128,7 +9254,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -9150,6 +9276,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         effects: effects.to_vec(),
         absorption: if absorption.is_finite() { absorption.clamp(0.0, 2048.0) } else { 0.0 },
         tnts: tnts.to_vec(),
+        gamerules: gamerules.clone(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -10208,7 +10335,7 @@ mod tests {
             LocalMobSave { kind: 2, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true, health: 20.0 },
         ];
         let effects = vec![("minecraft:speed".to_string(), 1, 200)];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[]);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default());
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -10932,8 +11059,9 @@ mod tests {
         assert!(local_command_suggestions("give stone").entries.is_empty());
         let all = local_command_suggestions("/");
         assert_eq!((all.start, all.length), (0, 0));
-        assert_eq!(texts(&all).len(), 16);
+        assert_eq!(texts(&all).len(), 17);
         assert!(texts(&all).contains(&"give"));
+        assert!(texts(&all).contains(&"gamerule"));
         assert!(texts(&all).contains(&"effect"));
         assert!(texts(&all).contains(&"enchant"));
         assert!(texts(&all).contains(&"clear"));
@@ -10959,7 +11087,7 @@ mod tests {
         assert_eq!((sharpness.start, sharpness.length), (8, 2));
         let commands = local_command_suggestions("/g");
         assert_eq!((commands.start, commands.length), (0, 1));
-        assert_eq!(texts(&commands), vec!["gamemode", "give", "gm"]);
+        assert_eq!(texts(&commands), vec!["gamerule", "gamemode", "give", "gm"]);
         let items = local_command_suggestions("/give ");
         assert_eq!((items.start, items.length), (5, 0));
         assert_eq!(texts(&items).len(), 100);
@@ -10983,6 +11111,14 @@ mod tests {
         assert!(local_command_suggestions("/time add ").entries.is_empty());
         assert_eq!(texts(&local_command_suggestions("/gm cr")), vec!["creative"]);
         assert_eq!(texts(&local_command_suggestions("/gamemode ")), vec!["survival", "creative"]);
+        let rules = local_command_suggestions("/gamerule ");
+        assert_eq!((rules.start, rules.length), (9, 0));
+        assert_eq!(texts(&rules).len(), 8);
+        assert!(texts(&rules).contains(&"keep_inventory"));
+        assert_eq!(texts(&local_command_suggestions("/gamerule keep")), vec!["keep_inventory"]);
+        let rule_values = local_command_suggestions("/gamerule keep_inventory ");
+        assert_eq!((rule_values.start, rule_values.length), (24, 0));
+        assert_eq!(texts(&rule_values), vec!["true", "false"]);
         let clear = local_command_suggestions("/clear st");
         assert_eq!((clear.start, clear.length), (6, 2));
         assert!(texts(&clear).contains(&"minecraft:stone"));
@@ -11480,17 +11616,17 @@ mod tests {
         let mut food = 20;
         let mut health = 20.0f32;
         let (mut food_ticks, mut regen_ticks, mut starve_ticks) = (0.0, 0.0, 0.0);
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, 30.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 30.0);
         assert_eq!(food, 19);
         food = 18;
         health = 10.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, 4.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0);
         assert_eq!((food, health), (18, 11.0));
         food = 0;
         health = 2.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, 8.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 8.0);
         assert_eq!((food, health), (0, 1.0));
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, 8.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 8.0);
         assert_eq!(health, 1.0);
         food = 10;
         assert!(local_eat(&mut food, "minecraft:cooked_beef"));
@@ -11502,7 +11638,7 @@ mod tests {
         // 饥饿效果加快食物消耗：等级 2（amplifier+1=3）时 30 秒间隔变为 10 秒。
         food = 10;
         food_ticks = 0.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, Some(2), 10.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, Some(2), true, 10.0);
         assert_eq!(food, 9);
     }
 
@@ -13017,5 +13153,107 @@ mod tests {
         assert_eq!(power_at(&world, [2, 65, 2]), 15);
         assert_eq!(prop(&world, [2, 65, 2], "east").as_deref(), Some("side"));
         assert_eq!(prop(&world, [2, 65, 2], "west").as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn local_gamerules_command_and_defaults_follow_26_4_names() {
+        let defaults = LocalGamerules::default();
+        for name in LOCAL_GAMERULES {
+            assert!(defaults.get(name).is_some(), "{name}");
+        }
+        assert!(!defaults.keep_inventory);
+        assert!(defaults.advance_time && defaults.advance_weather);
+        assert!(defaults.spawn_mobs && defaults.spawn_monsters);
+        assert!(defaults.natural_health_regeneration && defaults.block_drops && defaults.mob_drops);
+        let legacy: LocalSave = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.gamerules, defaults);
+        let partial: LocalSave = serde_json::from_str(r#"{"gamerules":{"keep_inventory":true,"advance_time":false}}"#).unwrap();
+        assert!(partial.gamerules.keep_inventory && !partial.gamerules.advance_time);
+        assert!(partial.gamerules.advance_weather && partial.gamerules.spawn_mobs);
+        assert_eq!(LOCAL_GAMERULES.len(), 8);
+        let mut rules = LocalGamerules::default();
+        assert_eq!(local_gamerule_command("", &mut rules), "用法: /gamerule <规则> [值]");
+        assert_eq!(local_gamerule_command("keep_inventory", &mut rules), "游戏规则 keep_inventory 当前为 false");
+        assert_eq!(local_gamerule_command("minecraft:keep_inventory true", &mut rules), "游戏规则 keep_inventory 已设为 true");
+        assert_eq!(local_gamerule_command("KEEP_INVENTORY TRUE", &mut rules), "游戏规则 keep_inventory 已经是 true");
+        assert_eq!(local_gamerule_command("advance_time false", &mut rules), "游戏规则 advance_time 已设为 false");
+        assert_eq!(local_gamerule_command("minecraft:advance_weather", &mut rules), "游戏规则 advance_weather 当前为 true");
+        assert_eq!(local_gamerule_command("unknown_rule", &mut rules), "未知游戏规则: unknown_rule");
+        assert_eq!(local_gamerule_command("spawn_mobs maybe", &mut rules), "值必须是 true 或 false");
+        assert_eq!(local_gamerule_command("spawn_monsters true extra", &mut rules), "用法: /gamerule <规则> [值]");
+        for name in LOCAL_GAMERULES {
+            let reply = local_gamerule_command(&format!("{name} false"), &mut rules);
+            assert!(reply.starts_with("游戏规则 ") && reply.contains("false"), "{reply}");
+            assert_eq!(rules.get(name), Some(false), "{name}");
+            let reply = local_gamerule_command(&format!("minecraft:{name} true"), &mut rules);
+            assert!(reply.contains(name) && reply.contains("true"), "{reply}");
+            assert_eq!(rules.get(name), Some(true), "{name}");
+        }
+        let mut custom = LocalGamerules::default();
+        custom.keep_inventory = true;
+        custom.advance_time = false;
+        custom.advance_weather = false;
+        custom.spawn_mobs = false;
+        custom.spawn_monsters = false;
+        custom.natural_health_regeneration = false;
+        custom.block_drops = false;
+        custom.mob_drops = false;
+        let saved = LocalSave { gamerules: custom.clone(), ..Default::default() };
+        let text = serde_json::to_string(&saved).unwrap();
+        let parsed: LocalSave = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.gamerules, custom);
+    }
+
+    #[test]
+    fn local_gamerule_hooks_cover_natural_regeneration_and_keep_inventory() {
+        let mut food = 20;
+        let mut health = 10.0f32;
+        let mut food_ticks = 0.0;
+        let mut regen_ticks = 0.0;
+        let mut starve_ticks = 0.0;
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, false, 4.0);
+        assert_eq!(health, 10.0);
+        assert_eq!(regen_ticks, 0.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0);
+        assert_eq!(health, 11.0);
+        assert_eq!(regen_ticks, 0.0);
+
+        let stack = |item: &str, count: i32| LocalStack { item: format!("minecraft:{item}"), state: 0, count, components: LocalComponents::default(), ..Default::default() };
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(stack("diamond_pickaxe", 1));
+        inv.anvil = Some(vec![Some(stack("diamond_sword", 1)), Some(stack("dirt", 7)), Some(stack("diamond_sword", 1))]);
+        inv.anvil_renamed = true;
+        inv.anvil_name = "Blade".to_string();
+        inv.anvil_uses_right = 1;
+        inv.chest = Some(vec![Some(stack("bread", 5)), None, Some(stack("dirt", 2))]);
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut chests = std::collections::HashMap::new();
+        let mut open_chest_pos = Some([10, 64, 10]);
+        let keep = LocalGamerules { keep_inventory: true, ..Default::default() };
+        local_apply_death_drops(&mut inv, &mut drops, [2.5, 64.0, 3.5], &keep, &mut open_chest_pos, &mut chests);
+        assert!(drops.entities.is_empty());
+        assert!(inv.slots[36].is_some());
+        assert!(inv.anvil.is_none() && !inv.anvil_renamed && inv.anvil_name.is_empty() && inv.anvil_uses_right == 0);
+        assert_eq!(chests.get(&[10, 64, 10]).map(|c| c.iter().flatten().map(|s| s.count).sum::<i32>()), Some(7));
+        assert!(inv.chest.is_none());
+        let items: Vec<&str> = inv.slots.iter().flatten().map(|s| s.item.as_str()).collect();
+        assert!(items.contains(&"minecraft:diamond_sword"));
+        assert!(items.contains(&"minecraft:dirt"));
+
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(stack("diamond_pickaxe", 1));
+        inv.anvil = Some(vec![Some(stack("diamond_sword", 1)), Some(stack("dirt", 7)), Some(stack("diamond_sword", 1))]);
+        inv.chest = Some(vec![Some(stack("bread", 5))]);
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut chests = std::collections::HashMap::new();
+        chests.insert([10, 64, 10], vec![None; 27]);
+        let mut open_chest_pos = Some([10, 64, 10]);
+        let drop_all = LocalGamerules::default();
+        local_apply_death_drops(&mut inv, &mut drops, [2.5, 64.0, 3.5], &drop_all, &mut open_chest_pos, &mut chests);
+        assert!(inv.slots.iter().all(|s| s.is_none()));
+        assert!(inv.chest.is_none() && inv.anvil.is_none());
+        assert_eq!(open_chest_pos, None);
+        assert!(chests.is_empty());
+        assert_eq!(drops.entities.len(), 4);
     }
 }
