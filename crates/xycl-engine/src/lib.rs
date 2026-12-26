@@ -3415,6 +3415,11 @@ fn local_block_can_harvest(block: &str, held: Option<&str>) -> bool {
     held.map(|h| local_tool_kind(h).0 == "pickaxe").unwrap_or(false)
 }
 
+/// 单机落地伤害：下落超过 3 格后按 ceil(距离 - 3) 计算，1 点 = 半颗心。
+fn local_fall_damage(drop: f64) -> f32 {
+    if !drop.is_finite() || drop <= 3.0 { 0.0 } else { (drop - 3.0).ceil() as f32 }
+}
+
 /// 单机简化重力方块（沙子、红沙、沙砾、可疑的沙/沙砾）：方块被破坏后让上方整列下落。
 /// 返回移动的方块数量；每次移动都写入存档修改列表。
 fn settle_falling_blocks(
@@ -3784,6 +3789,7 @@ fn run_local_loop(
     let mut step_distance = 0.0f64;
     let mut step_count = 0u32;
     let mut prev_pos = player.position;
+    let mut fall_peak: Option<f64> = None;
     let mut local_fuel_ticks = 0.0f64;
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
@@ -4023,6 +4029,30 @@ fn run_local_loop(
                 fluid_states.get(state as usize).copied().unwrap_or(0)
             };
             player.tick_with_fluid(dt, &input, &solid, &fluid);
+        }
+        let feet_fluid = {
+            let fx = player.position[0].floor() as i32;
+            let fy = player.position[1].floor() as i32;
+            let fz = player.position[2].floor() as i32;
+            fluid_states.get(world.block_state(fx, fy, fz) as usize).copied().unwrap_or(0) != 0
+        };
+        if player_dead || feet_fluid {
+            fall_peak = None;
+        } else if player.on_ground {
+            if let Some(peak) = fall_peak.take() {
+                let damage = local_fall_damage(peak - player.position[1]);
+                if damage > 0.0 {
+                    local_health = (local_health - damage).max(0.0);
+                    let eye = player.eye_position();
+                    play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 0.8);
+                    if local_health <= 0.0 {
+                        player_dead = true;
+                        respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                    }
+                }
+            }
+        } else {
+            fall_peak = Some(fall_peak.map_or(player.position[1], |p| p.max(player.position[1])));
         }
         if player.on_ground {
             let moved = ((player.position[0] - prev_pos[0]).powi(2) + (player.position[2] - prev_pos[2]).powi(2)).sqrt();
@@ -5157,6 +5187,18 @@ mod tests {
         assert!(world.set_block_state(4, 61, 7, sand));
         assert_eq!(settle_placed_falling_block(&mut world, &table, 4, 61, 7, &mut edits), 0);
         assert_eq!(world.block_state(4, 61, 7), sand);
+    }
+
+    #[test]
+    fn local_fall_damage_requires_three_block_drop() {
+        use super::local_fall_damage;
+        assert_eq!(local_fall_damage(0.0), 0.0);
+        assert_eq!(local_fall_damage(3.0), 0.0);
+        assert_eq!(local_fall_damage(3.1), 1.0);
+        assert_eq!(local_fall_damage(4.0), 1.0);
+        assert_eq!(local_fall_damage(10.5), 8.0);
+        assert_eq!(local_fall_damage(f64::NAN), 0.0);
+        assert_eq!(local_fall_damage(f64::INFINITY), 0.0);
     }
 
     #[test]
