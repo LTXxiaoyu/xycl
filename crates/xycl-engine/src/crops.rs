@@ -376,6 +376,183 @@ pub fn bonemeal_any(
     None
 }
 
+/// Tall variant produced by bone meal on short grass / fern.
+pub fn tall_grass_pair(name: &str) -> Option<&'static str> {
+    match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "short_grass" => Some("minecraft:tall_grass"),
+        "fern" => Some("minecraft:large_fern"),
+        _ => None,
+    }
+}
+
+fn rand_range(rng: &mut NatureRng, min: i32, max: i32) -> i32 {
+    let span = (max - min + 1).max(1) as u32;
+    min + (rng.next_u32() % span) as i32
+}
+
+fn roll_01(rng: &mut NatureRng) -> f64 {
+    rng.next_u32() as f64 / 4294967296.0
+}
+
+/// Simplified biome flower table for bone meal. `flower_default` in the 26.4
+/// data is poppy weight 2 and dandelion weight 1; the local world has no
+/// biome features, so common plains flowers are folded in with weight 1.
+fn grass_flower(table: &BlockStateTable, rng: &mut NatureRng) -> Option<u32> {
+    const FLOWERS: [(&str, u32); 10] = [
+        ("poppy", 2),
+        ("dandelion", 1),
+        ("oxeye_daisy", 1),
+        ("cornflower", 1),
+        ("azure_bluet", 1),
+        ("allium", 1),
+        ("red_tulip", 1),
+        ("orange_tulip", 1),
+        ("white_tulip", 1),
+        ("pink_tulip", 1),
+    ];
+    let total: u32 = FLOWERS.iter().map(|(_, w)| *w).sum();
+    let mut pick = rng.next_u32() % total;
+    for (name, weight) in FLOWERS {
+        if pick < weight {
+            return table.find_state(&format!("minecraft:{name}"), &[]);
+        }
+        pick -= weight;
+    }
+    table.find_state("minecraft:poppy", &[])
+}
+
+/// Bone meal on short_grass/fern: replace it with the two-block tall plant.
+/// Mirrors TallGrassBlock.performBonemeal (needs air above and floor support).
+pub fn bonemeal_tall_grass(
+    world: &mut World,
+    table: &BlockStateTable,
+    pos: [i32; 3],
+) -> Option<Vec<(i32, i32, i32, u32)>> {
+    let [x, y, z] = pos;
+    let state = world.block_state(x, y, z);
+    let name = table.block_name(state)?;
+    let tall = tall_grass_pair(name)?;
+    if world.block_state(x, y + 1, z) != 0 {
+        return None;
+    }
+    let below = table.block_name(world.block_state(x, y - 1, z)).unwrap_or("");
+    if !supports_vegetation(below) {
+        return None;
+    }
+    let lower = table.find_state(tall, &[("half", "lower")])?;
+    let upper = table.find_state(tall, &[("half", "upper")])?;
+    if !world.set_block_state(x, y, z, lower) {
+        return None;
+    }
+    let mut changes = vec![(x, y, z, lower)];
+    if world.set_block_state(x, y + 1, z, upper) {
+        changes.push((x, y + 1, z, upper));
+    } else {
+        world.set_block_state(x, y, z, state);
+        return None;
+    }
+    Some(changes)
+}
+
+/// The other half of a two-block grass/fern, for removing companions when one
+/// half is broken. Returns None for other blocks.
+pub fn double_plant_other(
+    world: &World,
+    table: &BlockStateTable,
+    pos: [i32; 3],
+    broken: u32,
+) -> Option<[i32; 3]> {
+    let name = table.block_name(broken)?;
+    if !matches!(name, "minecraft:tall_grass" | "minecraft:large_fern") {
+        return None;
+    }
+    let props = parse_props(table.variant_key(broken));
+    let half = props.get("half").copied()?;
+    let other_y = if half == "upper" { pos[1] - 1 } else { pos[1] + 1 };
+    if table.block_name(world.block_state(pos[0], other_y, pos[2])) != Some(name) {
+        return None;
+    }
+    Some([pos[0], other_y, pos[2]])
+}
+
+/// Simplified 26.4 GrassBlock.performBonemeal: 128 attempts starting above the
+/// grass block, each walking `attempt / 16` random offsets. A stopped walk
+/// (below no longer grass, or a full collision block) skips its attempt. Air
+/// becomes short grass, with a 12.5% flower chance; short grass grows into
+/// tall grass with 10% odds. The 26.4 biome flower features are replaced by
+/// the fixed table in `grass_flower`.
+pub fn grass_bonemeal(
+    world: &mut World,
+    table: &BlockStateTable,
+    solids: &[bool],
+    pos: [i32; 3],
+    rng: &mut NatureRng,
+) -> Option<Vec<(i32, i32, i32, u32)>> {
+    let [x, y, z] = pos;
+    if table.block_name(world.block_state(x, y, z)) != Some("minecraft:grass_block") {
+        return None;
+    }
+    let above = [x, y + 1, z];
+    if above[1] < -64 || above[1] >= 320 || world.block_state(above[0], above[1], above[2]) != 0 {
+        return None;
+    }
+    let short_grass = table.find_state("minecraft:short_grass", &[]);
+    let mut changes: Vec<(i32, i32, i32, u32)> = Vec::new();
+    for attempt in 0..128u32 {
+        let mut test = above;
+        let count = attempt / 16;
+        let mut blocked = false;
+        for _ in 0..count {
+            let dx = rand_range(rng, -1, 1);
+            let dy = rand_range(rng, -1, 1) * rand_range(rng, 0, 2) / 2;
+            let dz = rand_range(rng, -1, 1);
+            test[0] += dx;
+            test[1] += dy;
+            test[2] += dz;
+            if test[1] < -64 || test[1] >= 320
+                || table.block_name(world.block_state(test[0], test[1] - 1, test[2]))
+                    != Some("minecraft:grass_block")
+            {
+                blocked = true;
+                break;
+            }
+            let state = world.block_state(test[0], test[1], test[2]);
+            if state != 0 && *solids.get(state as usize).unwrap_or(&false) {
+                blocked = true;
+                break;
+            }
+        }
+        if blocked {
+            continue;
+        }
+        let current = world.block_state(test[0], test[1], test[2]);
+        if table.block_name(current) == Some("minecraft:short_grass") && roll_01(rng) < 0.1 {
+            if let Some(pair) = bonemeal_tall_grass(world, table, test) {
+                for change in pair {
+                    if !changes.iter().any(|e| e.0 == change.0 && e.1 == change.1 && e.2 == change.2) {
+                        changes.push(change);
+                    }
+                }
+            }
+        }
+        if current != 0 {
+            continue;
+        }
+        let placed = if roll_01(rng) < 0.125 {
+            grass_flower(table, rng)
+        } else {
+            short_grass
+        };
+        let Some(state) = placed else {
+            continue;
+        };
+        if world.set_block_state(test[0], test[1], test[2], state) {
+            changes.push((test[0], test[1], test[2], state));
+        }
+    }
+    Some(changes)
+}
+
 /// Vanilla melon loot: 3..=7 slices plus a uniform 0..=fortune bonus.
 pub fn melon_drops(fortune: i32, rng: &mut NatureRng) -> Vec<(&'static str, i32)> {
     let mut count = 3 + (rng.next_u32() % 5) as i32;
@@ -745,5 +922,113 @@ mod tests {
         assert_eq!(out.changes.len(), 1);
         assert_eq!(table.block_name(world.block_state(4, 64, 4)), Some("minecraft:melon_stem"));
         assert_eq!(age(&table, world.block_state(4, 64, 4)), 7);
+    }
+
+    #[test]
+    fn grass_bonemeal_scatters_short_grass_and_flowers_only_on_grass() {
+        let table = BlockStateTable::load();
+        let mut world = flat_world();
+        let grass = table.find_state("minecraft:grass_block", &[("snowy", "false")]).unwrap();
+        for x in 3..=11 {
+            for z in 3..=11 {
+                assert!(world.set_block_state(x, 63, z, grass));
+            }
+        }
+        let solids = vec![false; table.len()];
+        let mut rng = NatureRng::new(83);
+        let mut flowers = 0;
+        let mut short = 0;
+        let mut total_changes = 0;
+        for _ in 0..30 {
+            for x in 0..=15 {
+                for z in 0..=15 {
+                    for y in 64..=72 {
+                        if world.block_state(x, y, z) != 0 {
+                            assert!(world.set_block_state(x, y, z, 0));
+                        }
+                    }
+                }
+            }
+            let changes = grass_bonemeal(&mut world, &table, &solids, [7, 63, 7], &mut rng)
+                .expect("grass block with air above accepts bone meal");
+            total_changes += changes.len();
+            for (x, y, z, state) in changes {
+                let name = table.block_name(state).unwrap();
+                let upper_half = name == "minecraft:tall_grass"
+                    && parse_props(table.variant_key(state)).get("half") == Some(&"upper");
+                if upper_half {
+                    assert_eq!(table.block_name(world.block_state(x, y - 1, z)), Some("minecraft:tall_grass"));
+                } else {
+                    assert_eq!(
+                        table.block_name(world.block_state(x, y - 1, z)),
+                        Some("minecraft:grass_block"),
+                        "plant at {x},{y},{z} must have grass below"
+                    );
+                }
+                if name == "minecraft:short_grass" {
+                    short += 1;
+                } else if name == "minecraft:tall_grass" {
+                    if !upper_half {
+                        assert_eq!(table.block_name(world.block_state(x, y + 1, z)), Some("minecraft:tall_grass"));
+                    }
+                } else {
+                    flowers += 1;
+                    assert!(
+                        matches!(
+                            name,
+                            "minecraft:poppy" | "minecraft:dandelion" | "minecraft:oxeye_daisy"
+                                | "minecraft:cornflower" | "minecraft:azure_bluet" | "minecraft:allium"
+                                | "minecraft:red_tulip" | "minecraft:orange_tulip"
+                                | "minecraft:white_tulip" | "minecraft:pink_tulip"
+                        ),
+                        "unexpected flower {name}"
+                    );
+                }
+            }
+        }
+        assert!(total_changes > 0, "bone meal should place plants");
+        assert!(short > 0, "bone meal should place short grass");
+        assert!(flowers > 0, "bone meal should place flowers sometimes");
+        // Needs air directly above the clicked grass block.
+        assert!(world.set_block_state(7, 64, 7, table.find_state("minecraft:stone", &[]).unwrap()));
+        assert!(grass_bonemeal(&mut world, &table, &solids, [7, 63, 7], &mut rng).is_none());
+        assert!(world.set_block_state(7, 64, 7, 0));
+        assert!(world.set_block_state(7, 63, 7, table.find_state("minecraft:stone", &[]).unwrap()));
+        assert!(grass_bonemeal(&mut world, &table, &solids, [7, 63, 7], &mut rng).is_none());
+    }
+
+    #[test]
+    fn short_grass_and_fern_grow_into_tall_plants_with_air_above() {
+        let table = BlockStateTable::load();
+        let mut world = flat_world();
+        let grass = table.find_state("minecraft:grass_block", &[("snowy", "false")]).unwrap();
+        for x in 0..=10 {
+            for z in 0..=10 {
+                assert!(world.set_block_state(x, 63, z, grass));
+            }
+        }
+        let short = table.find_state("minecraft:short_grass", &[]).unwrap();
+        assert!(world.set_block_state(4, 64, 4, short));
+        let changes = bonemeal_tall_grass(&mut world, &table, [4, 64, 4]).unwrap();
+        assert_eq!(changes.len(), 2);
+        let lower = world.block_state(4, 64, 4);
+        let upper = world.block_state(4, 65, 4);
+        assert_eq!(table.block_name(lower), Some("minecraft:tall_grass"));
+        assert_eq!(parse_props(table.variant_key(lower)).get("half"), Some(&"lower"));
+        assert_eq!(table.block_name(upper), Some("minecraft:tall_grass"));
+        assert_eq!(parse_props(table.variant_key(upper)).get("half"), Some(&"upper"));
+        assert_eq!(double_plant_other(&world, &table, [4, 64, 4], lower), Some([4, 65, 4]));
+        assert_eq!(double_plant_other(&world, &table, [4, 65, 4], upper), Some([4, 64, 4]));
+        // A blocked upper cell keeps the short grass unchanged.
+        assert!(world.set_block_state(5, 64, 4, short));
+        assert!(world.set_block_state(5, 65, 4, table.find_state("minecraft:stone", &[]).unwrap()));
+        assert!(bonemeal_tall_grass(&mut world, &table, [5, 64, 4]).is_none());
+        assert_eq!(world.block_state(5, 64, 4), short);
+        // Fern grows into large_fern.
+        let fern = table.find_state("minecraft:fern", &[]).unwrap();
+        assert!(world.set_block_state(6, 64, 4, fern));
+        assert!(bonemeal_tall_grass(&mut world, &table, [6, 64, 4]).is_some());
+        assert_eq!(table.block_name(world.block_state(6, 65, 4)), Some("minecraft:large_fern"));
+        assert!(bonemeal_tall_grass(&mut world, &table, [3, 63, 3]).is_none());
     }
 }

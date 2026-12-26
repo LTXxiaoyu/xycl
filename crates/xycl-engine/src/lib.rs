@@ -8360,22 +8360,19 @@ fn run_local_loop(
                             }
                         }
                     } else if item == "minecraft:bone_meal" {
-                        if let Some(changes) = crops::bonemeal_any(&mut world, &table, [hx, hy, hz], &mut local_nature_rng) {
-                            for (cx, cy, cz, state) in changes {
-                                xycl_game::light::relight_region(&mut world, cx >> 4, cz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
-                                record_edit(&mut edits, cx, cy, cz, state);
-                                local_particles.spawn_burst([cx as f64 + 0.5, cy as f64 + 0.5, cz as f64 + 0.5], [0.3, 0.95, 0.35], 12, 1.2, Some("particle/generic_4"));
-                            }
-                            let listener = [eye[0], eye[1], eye[2]];
-                            play_local_sound(&mut sound_registry, "minecraft:item.bone_meal.use", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
-                            if !local_creative {
-                                inventory.consume_held(local_held);
-                            }
-                            uses += 1;
-                            used_on_block = true;
-                        }
-                    } else if saplings::is_sapling(table.block_name(world.block_state(hx, hy, hz)).unwrap_or("")) {
-                        if let Some(changes) = saplings::bone_meal(&mut world, &table, [hx, hy, hz], &mut local_nature_rng) {
+                        let clicked_name = table.block_name(world.block_state(hx, hy, hz)).unwrap_or("");
+                        let changed = if let Some(changes) = crops::bonemeal_any(&mut world, &table, [hx, hy, hz], &mut local_nature_rng) {
+                            Some(changes)
+                        } else if crops::tall_grass_pair(clicked_name).is_some() {
+                            crops::bonemeal_tall_grass(&mut world, &table, [hx, hy, hz])
+                        } else if clicked_name == "minecraft:grass_block" {
+                            crops::grass_bonemeal(&mut world, &table, &solid_states, [hx, hy, hz], &mut local_nature_rng)
+                        } else if saplings::is_sapling(clicked_name) {
+                            saplings::bone_meal(&mut world, &table, [hx, hy, hz], &mut local_nature_rng)
+                        } else {
+                            None
+                        };
+                        if let Some(changes) = changed {
                             for (cx, cy, cz, state) in changes {
                                 xycl_game::light::relight_region(&mut world, cx >> 4, cz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                                 record_edit(&mut edits, cx, cy, cz, state);
@@ -8795,6 +8792,12 @@ fn run_local_loop(
                                     xycl_game::light::relight_region(&mut world, p[0] >> 4, p[2] >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                                     record_edit(&mut edits, p[0], p[1], p[2], stem_state);
                                 }
+                            }
+                        }
+                        if let Some(other) = crops::double_plant_other(&world, &table, [hx, hy, hz], broken) {
+                            if world.set_block_state(other[0], other[1], other[2], 0) {
+                                xycl_game::light::relight_region(&mut world, other[0] >> 4, other[2] >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                                record_edit(&mut edits, other[0], other[1], other[2], 0);
                             }
                         }
                         settle_falling_blocks(&mut world, &table, hx, hy, hz, &mut edits, 64);
