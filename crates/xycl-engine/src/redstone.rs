@@ -9,11 +9,13 @@
 //! simplified to a boolean 15 signal: container signal strength, held item frames
 //! and comparator block-entity output are not modelled, and diodes do not power
 //! the block they are placed on. Redstone torches are not inverted or burned out,
-//! wires only connect horizontally except along a diode's axis, and pistons,
-//! observers and dispensers are not simulated. Delayed ticks are kept in
-//! `World::scheduled_ticks` and are not saved to disk.
+//! wires only connect horizontally except along a diode's axis; pistons extend
+//! and retract instantly (see `crate::piston`), while observers and dispensers
+//! are not simulated. Delayed ticks are kept in `World::scheduled_ticks` and
+//! are not saved to disk.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use crate::piston;
 use xycl_game::world::World;
 use xycl_render::blockstate::{parse_props, BlockStateTable};
 
@@ -109,6 +111,9 @@ pub fn default_placement(table: &BlockStateTable, state: u32) -> u32 {
 /// faces the player, like the vanilla placement rule). Other blocks keep `state`.
 pub fn orient_placement(table: &BlockStateTable, state: u32, yaw_degrees: f32) -> u32 {
     let Some(name) = table.block_name(state) else { return state; };
+    if piston::is_piston_name(name) {
+        return piston::orient_placement(table, state, yaw_degrees);
+    }
     if !is_diode_name(name) {
         return state;
     }
@@ -299,6 +304,10 @@ fn schedule(world: &mut World, pos: [i32; 3], delay: u64) {
 /// diodes, lamps, doors, trapdoors and fence gates. Returns every changed state
 /// (`(x, y, z, state)`), including wire shape updates with unchanged power.
 pub fn update(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i32)]) -> Vec<(i32, i32, i32, u32)> {
+    update_inner(world, table, seeds, 0)
+}
+
+fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i32)], depth: u32) -> Vec<(i32, i32, i32, u32)> {
     let mut changes: Vec<(i32, i32, i32, u32)> = Vec::new();
     let mut fired: Vec<[i32; 3]> = Vec::new();
     let now = world.game_time;
@@ -473,6 +482,36 @@ pub fn update(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i3
             schedule(world, p, diode_delay(table, state));
         }
     }
+    // Pistons follow adjacent power (any neighbour except the one they face) and
+    // move their block chain immediately.
+    let piston_powered = |world: &World, pos: [i32; 3], state: u32| -> bool {
+        let f = facing_vec(table, state);
+        DIRECTIONS.iter().filter(|d| **d != f).any(|d| {
+            let q = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
+            let s = world.block_state(q[0], q[1], q[2]);
+            if is_wire(s, table) {
+                power.get(&q).copied().unwrap_or_else(|| prop_i32(table, s, "power")) > 0
+            } else {
+                emitted_now(world, table, q, [-d[0], -d[1], -d[2]]) > 0
+            }
+        })
+    };
+    let mut piston_positions: Vec<[i32; 3]> = consumers.iter().copied().collect();
+    piston_positions.sort_unstable();
+    piston_positions.dedup();
+    let mut piston_changed: Vec<[i32; 3]> = Vec::new();
+    for p in piston_positions {
+        let state = world.block_state(p[0], p[1], p[2]);
+        let Some(name) = table.block_name(state) else { continue; };
+        if !piston::is_piston_name(name) {
+            continue;
+        }
+        let powered = piston_powered(world, p, state);
+        for (x, y, z, s) in piston::update(world, table, p, powered) {
+            piston_changed.push([x, y, z]);
+            changes.push((x, y, z, s));
+        }
+    }
     // Doors, trapdoors and fence gates open while a neighbour (or, for a door,
     // either half) is powered by a wire or a source. This also lets iron doors
     // and iron trapdoors, which ignore hand interaction, be opened by redstone.
@@ -539,6 +578,12 @@ pub fn update(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, i3
                 }
             }
         }
+    }
+    if depth < 2 && !piston_changed.is_empty() {
+        piston_changed.sort_unstable();
+        piston_changed.dedup();
+        let extra: Vec<(i32, i32, i32)> = piston_changed.iter().map(|p| (p[0], p[1], p[2])).collect();
+        changes.extend(update_inner(world, table, &extra, depth + 1));
     }
     changes
 }

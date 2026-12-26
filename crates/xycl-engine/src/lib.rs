@@ -20,6 +20,7 @@ mod food;
 mod potion;
 mod fishing;
 mod redstone;
+mod piston;
 mod fluid;
 mod maps;
 mod doors;
@@ -13752,6 +13753,116 @@ mod tests {
         tick(&mut world, 2);
         assert_eq!(prop(&world, [3, 78, 8], "powered").as_deref(), Some("true"));
         assert!(lit_at(&world, [5, 78, 8]));
+    }
+
+    #[test]
+    fn local_pistons_push_limits_sticky_pull_and_redstone_blocking() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let lever = table.state_with(table.find_state("minecraft:lever", &[]).unwrap(), &[("powered", "false")]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let planks = table.find_state("minecraft:oak_planks", &[]).unwrap();
+        let piston = table.find_state("minecraft:piston", &[("facing", "south"), ("extended", "false")]).unwrap();
+        let sticky = table.find_state("minecraft:sticky_piston", &[("facing", "south"), ("extended", "false")]).unwrap();
+        let piston_east = table.find_state("minecraft:piston", &[("facing", "east"), ("extended", "false")]).unwrap();
+        let head = table.find_state("minecraft:piston_head", &[("facing", "south"), ("type", "normal"), ("short", "false")]).unwrap();
+        let head_east = table.find_state("minecraft:piston_head", &[("facing", "east"), ("type", "normal"), ("short", "false")]).unwrap();
+        // A normal piston pushes two blocks and leaves them in place when it retracts.
+        world.set_block_state(2, 70, 2, piston);
+        world.set_block_state(1, 70, 2, lever);
+        world.set_block_state(2, 70, 3, stone);
+        world.set_block_state(2, 70, 4, planks);
+        let _ = redstone::update(&mut world, table, &[(1, 70, 2)]);
+        assert_eq!(prop(&world, [2, 70, 2], "extended").as_deref(), Some("false"));
+        assert_eq!(redstone::click(&mut world, table, [1, 70, 2]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(1, 70, 2)]);
+        assert_eq!(prop(&world, [2, 70, 2], "extended").as_deref(), Some("true"));
+        assert_eq!(world.block_state(2, 70, 3), head);
+        assert_eq!(world.block_state(2, 70, 4), stone);
+        assert_eq!(world.block_state(2, 70, 5), planks);
+        assert_eq!(redstone::click(&mut world, table, [1, 70, 2]), Some(redstone::Click::Lever { powered: false }));
+        let _ = redstone::update(&mut world, table, &[(1, 70, 2)]);
+        assert_eq!(prop(&world, [2, 70, 2], "extended").as_deref(), Some("false"));
+        assert_eq!(world.block_state(2, 70, 3), 0);
+        assert_eq!(world.block_state(2, 70, 4), stone);
+        assert_eq!(world.block_state(2, 70, 5), planks);
+        // A sticky piston pulls the block two cells in front back on retraction.
+        world.set_block_state(6, 70, 2, sticky);
+        world.set_block_state(5, 70, 2, lever);
+        world.set_block_state(6, 70, 3, stone);
+        world.set_block_state(6, 70, 4, planks);
+        assert_eq!(redstone::click(&mut world, table, [5, 70, 2]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(5, 70, 2)]);
+        assert_eq!(prop(&world, [6, 70, 2], "extended").as_deref(), Some("true"));
+        assert_eq!(world.block_state(6, 70, 3), table.find_state("minecraft:piston_head", &[("facing", "south"), ("type", "sticky"), ("short", "false")]).unwrap());
+        assert_eq!(world.block_state(6, 70, 4), stone);
+        assert_eq!(world.block_state(6, 70, 5), planks);
+        assert_eq!(redstone::click(&mut world, table, [5, 70, 2]), Some(redstone::Click::Lever { powered: false }));
+        let _ = redstone::update(&mut world, table, &[(5, 70, 2)]);
+        assert_eq!(prop(&world, [6, 70, 2], "extended").as_deref(), Some("false"));
+        assert_eq!(world.block_state(6, 70, 3), stone);
+        assert_eq!(world.block_state(6, 70, 4), 0);
+        assert_eq!(world.block_state(6, 70, 5), planks);
+        // Twelve blocks can be pushed; thirteen cannot.
+        world.set_block_state(2, 73, 2, piston_east);
+        world.set_block_state(2, 73, 1, lever);
+        for x in 3..=14 {
+            world.set_block_state(x, 73, 2, stone);
+        }
+        assert_eq!(redstone::click(&mut world, table, [2, 73, 1]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(2, 73, 1)]);
+        assert_eq!(prop(&world, [2, 73, 2], "extended").as_deref(), Some("true"));
+        assert_eq!(world.block_state(3, 73, 2), head_east);
+        for x in 4..=15 {
+            assert_eq!(world.block_state(x, 73, 2), stone);
+        }
+        world.set_block_state(2, 76, 2, piston_east);
+        world.set_block_state(2, 76, 1, lever);
+        for x in 3..=15 {
+            world.set_block_state(x, 76, 2, stone);
+        }
+        assert_eq!(redstone::click(&mut world, table, [2, 76, 1]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(2, 76, 1)]);
+        assert_eq!(prop(&world, [2, 76, 2], "extended").as_deref(), Some("false"));
+        assert_eq!(world.block_state(3, 76, 2), stone);
+        // Obsidian blocks a push entirely.
+        let obsidian = table.find_state("minecraft:obsidian", &[]).unwrap();
+        world.set_block_state(2, 67, 8, piston_east);
+        world.set_block_state(1, 67, 8, lever);
+        world.set_block_state(3, 67, 8, obsidian);
+        assert_eq!(redstone::click(&mut world, table, [1, 67, 8]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(1, 67, 8)]);
+        assert_eq!(prop(&world, [2, 67, 8], "extended").as_deref(), Some("false"));
+        assert_eq!(world.block_state(3, 67, 8), obsidian);
+        assert_eq!(world.block_state(2, 67, 9), 0);
+        // Pushing a redstone block next to a lamp lights the lamp in the same update.
+        let redstone_block = table.find_state("minecraft:redstone_block", &[]).unwrap();
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        world.set_block_state(6, 67, 11, piston);
+        world.set_block_state(5, 67, 11, lever);
+        world.set_block_state(6, 67, 12, redstone_block);
+        world.set_block_state(6, 67, 14, lamp);
+        assert_eq!(redstone::click(&mut world, table, [5, 67, 11]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(5, 67, 11)]);
+        assert_eq!(prop(&world, [6, 67, 11], "extended").as_deref(), Some("true"));
+        assert_eq!(world.block_state(6, 67, 12), head);
+        assert_eq!(world.block_state(6, 67, 13), redstone_block);
+        assert_eq!(prop(&world, [6, 67, 14], "lit").as_deref(), Some("true"));
+        // A torch behind a pushed block is destroyed while the block moves into place.
+        let torch = table.find_state("minecraft:torch", &[]).unwrap();
+        world.set_block_state(2, 70, 7, piston_east);
+        world.set_block_state(2, 70, 6, lever);
+        world.set_block_state(3, 70, 7, stone);
+        world.set_block_state(4, 70, 7, torch);
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 6]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 6)]);
+        assert_eq!(prop(&world, [2, 70, 7], "extended").as_deref(), Some("true"));
+        assert_eq!(world.block_state(3, 70, 7), head_east);
+        assert_eq!(world.block_state(4, 70, 7), stone);
     }
 
     #[test]
