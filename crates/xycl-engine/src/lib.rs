@@ -262,6 +262,9 @@ struct LocalSave {
     /// 单机玩家当前药水效果（id、等级、剩余刻数）；旧存档缺省为空。
     #[serde(default)]
     effects: Vec<(String, i32, i32)>,
+    /// 单机已点燃的 TNT（位置、速度与剩余引信刻数）；旧存档缺省为空。
+    #[serde(default)]
+    tnts: Vec<LocalTntSave>,
 }
 
 fn default_local_food() -> i32 {
@@ -286,6 +289,14 @@ struct LocalSaveStack {
     damage: i64,
     #[serde(default)]
     components: LocalComponents,
+}
+
+/// 单机已点燃 TNT 实体的存档表示。
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+struct LocalTntSave {
+    pos: [f64; 3],
+    velocity: [f64; 3],
+    fuse: f64,
 }
 
 /// 单机生物实体的存档表示；`summoned` 标记 /summon 召唤的敌对生物（白天不被清场）。
@@ -6481,6 +6492,12 @@ fn run_local_loop(
     let mut prev_pos = player.position;
     let mut fall_peak: Option<f64> = None;
     let mut local_environment = LocalEnvironment::default();
+    let mut local_tnts: Vec<LocalTntSave> = save.tnts.iter().filter_map(|t| {
+        if !t.pos.iter().all(|v| v.is_finite()) || !t.fuse.is_finite() || t.fuse <= 0.0 { return None; }
+        let velocity = if t.velocity.iter().all(|v| v.is_finite()) { t.velocity } else { [0.0; 3] };
+        Some(LocalTntSave { pos: t.pos, velocity, fuse: t.fuse.clamp(1.0, LOCAL_TNT_FUSE) })
+    }).collect();
+    let mut local_tnt_rng: u64 = 0x7F4A_7C15_9E37_79B9;
     let mut local_fuel_ticks = 0.0f64;
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
@@ -6940,6 +6957,68 @@ fn run_local_loop(
             let jump_multiplier = potion::jump_multiplier(&local_effects);
             player.tick_with_fluid_flight_and_effects(dt, &input, &solid, &fluid, local_flying, speed_multiplier, jump_multiplier);
         }
+        {
+            let world_ref = &world;
+            let solid = |x: i32, y: i32, z: i32| {
+                let state = world_ref.block_state(x, y, z);
+                state != 0 && *solid_states.get(state as usize).unwrap_or(&true)
+            };
+            let exploded = local_tnt_tick(&mut local_tnts, dt, &solid);
+            for center in exploded {
+                let center = [center[0], center[1].clamp(-64.0, 319.0), center[2]];
+                let _ = local_tnt_explode_blocks(&mut world, &table, &solid_states, &mut edits, &mut local_tnts, center, LOCAL_TNT_POWER, &mut local_tnt_rng);
+                let eye = player.eye_position();
+                play_local_sound(&mut sound_registry, "minecraft:entity.generic.explode", center, eye, 1.0, 1.0);
+                local_particles.spawn_burst([center[0], center[1] + 0.5, center[2]], [0.95, 0.85, 0.6], 24, 2.0, Some("particle/poof"));
+                let mut hits: Vec<(i32, f32)> = Vec::new();
+                for (id, e) in local_mobs.entities.iter() {
+                    let d = ((e.pos[0] - center[0]).powi(2) + (e.pos[1] + 0.9 - center[1]).powi(2) + (e.pos[2] - center[2]).powi(2)).sqrt();
+                    let damage = local_tnt_damage(d, LOCAL_TNT_POWER);
+                    if damage > 0.0 { hits.push((*id, damage)); }
+                }
+                for (id, damage) in hits {
+                    if local_mobs.damage(id, damage) {
+                        if let Some(entity) = local_mobs.entities.remove(&id) {
+                            local_mobs.health.remove(&id);
+                            let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                            let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                            if !local_creative {
+                                local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                            }
+                        }
+                    }
+                }
+                if !player_dead && !local_creative {
+                    let d = ((player.position[0] - center[0]).powi(2) + (player.position[1] + 0.9 - center[1]).powi(2) + (player.position[2] - center[2]).powi(2)).sqrt();
+                    let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                    let raw = local_tnt_damage(d, LOCAL_TNT_POWER) * potion::damage_multiplier(&local_effects) as f32 * protection;
+                    if raw > 0.0 {
+                        let (armor, toughness) = local_armor_totals(&inventory);
+                        let reduced = local_armor_reduce(armor, toughness, raw);
+                        if armor > 0.0 && reduced > 0.0 {
+                            for broken in local_damage_armor(&mut inventory, raw) {
+                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                while local_chat.len() > 50 { local_chat.remove(0); }
+                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                            }
+                        }
+                        local_health = (local_health - reduced).max(0.0);
+                        let eye = player.eye_position();
+                        play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                        if local_health <= 0.0 {
+                            player_dead = true;
+                            respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                            local_drop_inventory(&mut inventory, &mut local_drops, player.position);
+                            if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
+                                if let Some(pos) = open_chest_pos.take() {
+                                    local_chests.remove(&pos);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let (feet_kind, head_kind) = {
             let fx = player.position[0].floor() as i32;
             let fy = player.position[1].floor() as i32;
@@ -7212,7 +7291,22 @@ fn run_local_loop(
                             }
                         }
                     } else if item == "minecraft:flint_and_steel" {
-                        if world.block_state(tx, ty, tz) == 0 && solid_states.get(world.block_state(tx, ty - 1, tz) as usize).copied().unwrap_or(false) {
+                        if hit_name == Some("minecraft:tnt") && world.block_state(hx, hy, hz) != 0 && world.set_block_state(hx, hy, hz, 0) {
+                            // 26.4：用打火石点击 TNT 会把方块移除并生成点燃的 TNT（引信 80 刻）。
+                            record_edit(&mut edits, hx, hy, hz, 0);
+                            local_tnt_prime(&mut local_tnts, [hx as f64 + 0.5, hy as f64, hz as f64 + 0.5], [0.0, 4.0, 0.0], LOCAL_TNT_FUSE);
+                            let listener = [eye[0], eye[1], eye[2]];
+                            play_local_sound(&mut sound_registry, "minecraft:entity.tnt.primed", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                            if !local_creative {
+                                if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                    local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                    while local_chat.len() > 50 { local_chat.remove(0); }
+                                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                }
+                            }
+                            uses += 1;
+                            used_on_block = true;
+                        } else if world.block_state(tx, ty, tz) == 0 && solid_states.get(world.block_state(tx, ty - 1, tz) as usize).copied().unwrap_or(false) {
                             if let Some(state) = table.find_state("minecraft:fire", &[]) {
                                 if world.set_block_state(tx, ty, tz, state) {
                                     xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -7593,7 +7687,7 @@ fn run_local_loop(
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, &local_tnts);
                 last_autosave = Instant::now();
             }
         }
@@ -7705,7 +7799,7 @@ fn run_local_loop(
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
         let drop_save = local_drops_snapshot(&local_drops);
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, &local_tnts);
     }
     Ok(())
 }
@@ -7743,7 +7837,158 @@ fn local_save_snapshot(
     Some((inv_save, chest_save))
 }
 
-/// 生存死亡时把背包全部物品与光标散落到死亡位置，保留工具伤害。
+/// 单机 TNT 的引信刻数、爆炸强度和方块破坏半径。
+const LOCAL_TNT_FUSE: f64 = 80.0;
+const LOCAL_TNT_POWER: f32 = 4.0;
+const LOCAL_TNT_BLOCK_RADIUS: f64 = 6.0;
+
+fn local_tnt_random(rng: &mut u64) -> u64 {
+    *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *rng >> 33
+}
+
+/// 连锁爆炸时 TNT 使用的短引信：26.4 `getRandomShortFuse` 的取值范围，简化为 10..29 刻。
+fn local_tnt_short_fuse(rng: &mut u64) -> f64 {
+    (local_tnt_random(rng) % 20 + 10) as f64
+}
+
+fn local_tnt_prime(tnts: &mut Vec<LocalTntSave>, pos: [f64; 3], velocity: [f64; 3], fuse: f64) {
+    if !pos.iter().all(|v| v.is_finite()) || !velocity.iter().all(|v| v.is_finite()) || !fuse.is_finite() {
+        return;
+    }
+    tnts.push(LocalTntSave { pos, velocity, fuse: fuse.clamp(1.0, LOCAL_TNT_FUSE) });
+}
+
+/// 推进已点燃的 TNT：引信按刻递减，速度受重力与空气阻力影响，落到实心方块表面停住。
+/// 返回本帧引信结束的 TNT 位置（由调用方执行爆炸）。
+fn local_tnt_tick(
+    tnts: &mut Vec<LocalTntSave>,
+    dt: f64,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
+) -> Vec<[f64; 3]> {
+    let dt = dt.clamp(0.0, 0.1);
+    let mut exploded = Vec::new();
+    let drag = 0.98f64.powf(dt * 20.0);
+    let mut i = 0;
+    while i < tnts.len() {
+        let t = &mut tnts[i];
+        t.fuse -= dt * 20.0;
+        if t.fuse <= 0.0 {
+            exploded.push(t.pos);
+            tnts.swap_remove(i);
+            continue;
+        }
+        t.velocity[1] -= 16.0 * dt;
+        t.pos[0] += t.velocity[0] * dt;
+        t.pos[1] += t.velocity[1] * dt;
+        t.pos[2] += t.velocity[2] * dt;
+        if t.velocity[1] < 0.0 {
+            let bx = t.pos[0].floor() as i32;
+            let bz = t.pos[2].floor() as i32;
+            let by = (t.pos[1] - 0.001).floor() as i32;
+            if solid(bx, by, bz) {
+                t.pos[1] = (by + 1) as f64;
+                t.velocity = [t.velocity[0] * 0.7, 0.0, t.velocity[2] * 0.7];
+            }
+        }
+        t.velocity = [t.velocity[0] * drag, t.velocity[1] * drag, t.velocity[2] * drag];
+        i += 1;
+    }
+    exploded
+}
+
+/// 26.4 爆炸对实体伤害随距离衰减：`radius = power * 2`，`e = 1 - distance/radius`，
+/// `damage = (e*e + e) / 2 * 7 * radius + 1`（未计算遮挡暴露比例）。
+fn local_tnt_damage(distance: f64, power: f32) -> f32 {
+    let radius = power as f64 * 2.0;
+    if !distance.is_finite() || radius <= 0.0 || distance >= radius {
+        return 0.0;
+    }
+    let e = 1.0 - distance / radius;
+    ((e * e + e) / 2.0 * 7.0 * radius + 1.0) as f32
+}
+
+/// 单机爆炸简化的不可破坏方块：基岩类、高爆抗方块与流体。
+fn local_tnt_block_protected(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("minecraft:").unwrap_or(name),
+        "bedrock" | "barrier" | "structure_void" | "structure_block" | "jigsaw"
+            | "command_block" | "repeating_command_block" | "chain_command_block"
+            | "obsidian" | "crying_obsidian" | "respawn_anchor" | "enchanting_table"
+            | "ender_chest" | "anvil" | "chipped_anvil" | "damaged_anvil" | "end_portal"
+            | "end_portal_frame" | "end_gateway" | "nether_portal" | "reinforced_deepslate"
+            | "light" | "water" | "lava"
+    )
+}
+
+/// 单机 TNT 爆炸：破坏半径 6 内除保护方块外的方块（不掉落物品），范围内的 TNT 转为短引信已点燃 TNT。
+/// 返回被破坏的方块数量。
+fn local_tnt_explode_blocks(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solids: &[bool],
+    edits: &mut Vec<[i64; 4]>,
+    tnts: &mut Vec<LocalTntSave>,
+    center: [f64; 3],
+    power: f32,
+    rng: &mut u64,
+) -> usize {
+    let radius = (power as f64 * 1.5).min(LOCAL_TNT_BLOCK_RADIUS).max(0.0);
+    let cx = center[0].floor() as i32;
+    let cy = center[1].floor() as i32;
+    let cz = center[2].floor() as i32;
+    let r = radius.ceil() as i32;
+    let mut destroyed = 0usize;
+    let mut changes: Vec<(i32, i32, i32, u32)> = Vec::new();
+    let mut chunks: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    for x in cx - r..=cx + r {
+        for y in (cy - r..=cy + r).filter(|y| (-64..=319).contains(y)) {
+            for z in cz - r..=cz + r {
+                let dx = x as f64 + 0.5 - center[0];
+                let dy = y as f64 + 0.5 - center[1];
+                let dz = z as f64 + 0.5 - center[2];
+                if (dx * dx + dy * dy + dz * dz).sqrt() > radius {
+                    continue;
+                }
+                let state = world.block_state(x, y, z);
+                if state == 0 {
+                    continue;
+                }
+                let Some(name) = table.block_name(state) else { continue; };
+                if local_tnt_block_protected(name) {
+                    continue;
+                }
+                if name == "minecraft:tnt" {
+                    if world.set_block_state(x, y, z, 0) {
+                        changes.push((x, y, z, 0));
+                        chunks.insert((x >> 4, z >> 4));
+                        local_tnt_prime(tnts, [x as f64 + 0.5, y as f64, z as f64 + 0.5], [0.0, 4.0, 0.0], local_tnt_short_fuse(rng));
+                    }
+                    continue;
+                }
+                if world.set_block_state(x, y, z, 0) {
+                    changes.push((x, y, z, 0));
+                    chunks.insert((x >> 4, z >> 4));
+                    destroyed += 1;
+                }
+            }
+        }
+    }
+    merge_local_edits(edits, &changes);
+    for (cx, cz) in chunks {
+        xycl_game::light::relight_region(world, cx, cz, 1, &|state| local_light_props(state, table, solids));
+    }
+    destroyed
+}
+
+/// 单机生物击杀经验（原版近似值：小动物 1、常见敌对生物 5、其余 3）。
+fn local_mob_xp(short: &str) -> i64 {
+    match short {
+        "chicken" | "rabbit" | "parrot" => 1,
+        "zombie" | "husk" | "drowned" | "skeleton" | "spider" | "creeper" => 5,
+        _ => 3,
+    }
+}
 fn local_drop_inventory(inventory: &mut LocalInventory, drops: &mut xycl_game::drops::LocalDrops, pos: [f64; 3]) {
     let mut index = 0usize;
     let mut drop_stack = |stack: LocalStack, index: usize, drops: &mut xycl_game::drops::LocalDrops| {
@@ -7945,7 +8190,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], tnts: &[LocalTntSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -7965,6 +8210,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         mobs: mobs.to_vec(),
         enchant_seed: enchant_seed.max(0),
         effects: effects.to_vec(),
+        tnts: tnts.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -9018,7 +9264,7 @@ mod tests {
             LocalMobSave { kind: 2, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true, health: 20.0 },
         ];
         let effects = vec![("minecraft:speed".to_string(), 1, 200)];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, &[]);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -11319,4 +11565,91 @@ mod tests {
         assert!((local_protection_multiplier(local_held_enchantment(&inv, 0, "minecraft:protection")) - 0.84).abs() < 1e-6);
         assert!((local_feather_falling_multiplier(local_held_enchantment(&inv, 0, "minecraft:feather_falling")) - 0.76).abs() < 1e-6);
     }
+
+    #[test]
+    fn local_tnt_primes_ticks_falls_and_damage_falls_off_with_distance() {
+        let mut tnts = Vec::new();
+        local_tnt_prime(&mut tnts, [8.5, 70.0, 8.5], [0.0, 0.0, 0.0], 2.0);
+        local_tnt_prime(&mut tnts, [f64::NAN, 0.0, 0.0], [0.0; 3], 80.0);
+        local_tnt_prime(&mut tnts, [0.0, 0.0, 0.0], [0.0; 3], 500.0);
+        assert_eq!(tnts.len(), 2);
+        assert_eq!(tnts[1].fuse, 80.0);
+        let exploded = local_tnt_tick(&mut tnts, 0.05, &|_, _, _| false);
+        assert!(exploded.is_empty());
+        assert!((tnts[0].fuse - 1.0).abs() < 1e-9);
+        let exploded = local_tnt_tick(&mut tnts, 0.05, &|_, _, _| false);
+        assert_eq!(exploded.len(), 1);
+        assert_eq!(exploded[0][0], 8.5);
+        assert_eq!(exploded[0][2], 8.5);
+        assert!((exploded[0][1] - 69.96).abs() < 1e-6);
+        assert_eq!(tnts.len(), 1);
+
+        tnts.clear();
+        local_tnt_prime(&mut tnts, [8.5, 70.0, 8.5], [0.0, 0.0, 0.0], 80.0);
+        for _ in 0..150 {
+            let _ = local_tnt_tick(&mut tnts, 0.01, &|_, y, _| y <= 65);
+        }
+        assert_eq!(tnts.len(), 1);
+        assert!((tnts[0].pos[1] - 66.0).abs() < 1e-9);
+        assert_eq!(tnts[0].velocity[1], 0.0);
+        assert!((tnts[0].fuse - 50.0).abs() < 1e-6);
+
+        let mut rng = 0x1234u64;
+        for _ in 0..200 {
+            let fuse = local_tnt_short_fuse(&mut rng);
+            assert!((10.0..=29.0).contains(&fuse));
+        }
+        assert!((local_tnt_damage(0.0, 4.0) - 57.0).abs() < 1e-4);
+        assert!((local_tnt_damage(4.0, 4.0) - 22.0).abs() < 1e-4);
+        assert_eq!(local_tnt_damage(8.0, 4.0), 0.0);
+        assert_eq!(local_tnt_damage(f64::NAN, 4.0), 0.0);
+        for name in ["minecraft:bedrock", "obsidian", "water", "lava"] {
+            assert!(local_tnt_block_protected(name));
+        }
+        for name in ["minecraft:stone", "minecraft:dirt", "minecraft:tnt"] {
+            assert!(!local_tnt_block_protected(name));
+        }
+    }
+
+    #[test]
+    fn local_tnt_explode_breaks_radius_protects_tough_blocks_and_chains_tnt() {
+        let (table, mut world, solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let dirt = table.find_state("minecraft:dirt", &[]).unwrap();
+        let obsidian = table.find_state("minecraft:obsidian", &[]).unwrap();
+        let tnt = table.find_state("minecraft:tnt", &[]).unwrap();
+        world.set_block_state(6, 65, 6, stone);
+        world.set_block_state(2, 65, 6, dirt);
+        world.set_block_state(11, 65, 6, stone);
+        world.set_block_state(12, 65, 6, stone);
+        world.set_block_state(6, 66, 6, obsidian);
+        world.set_block_state(7, 66, 6, tnt);
+        let mut edits = Vec::new();
+        let mut tnts = Vec::new();
+        let mut rng = 0x55u64;
+        let destroyed = local_tnt_explode_blocks(&mut world, table, &solids, &mut edits, &mut tnts, [6.5, 65.0, 6.5], 4.0, &mut rng);
+        assert_eq!(destroyed, 3);
+        assert_eq!(world.block_state(6, 65, 6), 0);
+        assert_eq!(world.block_state(2, 65, 6), 0);
+        assert_eq!(world.block_state(11, 65, 6), 0);
+        assert_eq!(world.block_state(12, 65, 6), stone);
+        assert_eq!(world.block_state(6, 66, 6), obsidian);
+        assert_eq!(world.block_state(7, 66, 6), 0);
+        assert_eq!(tnts.len(), 1);
+        assert!((10.0..=29.0).contains(&tnts[0].fuse));
+        assert_eq!(tnts[0].velocity, [0.0, 4.0, 0.0]);
+        assert_eq!(edits.len(), 4);
+    }
+
+    #[test]
+    fn local_tnt_save_roundtrips_and_defaults_for_old_saves() {
+        let saved: LocalSave = serde_json::from_str(r#"{"tnts":[{"pos":[1.5,70.0,-2.5],"velocity":[0.0,3.0,0.0],"fuse":42.0}]}"#).unwrap();
+        assert_eq!(saved.tnts.len(), 1);
+        assert_eq!(saved.tnts[0].pos, [1.5, 70.0, -2.5]);
+        assert_eq!(saved.tnts[0].velocity, [0.0, 3.0, 0.0]);
+        assert_eq!(saved.tnts[0].fuse, 42.0);
+        let legacy: LocalSave = serde_json::from_str("{}").unwrap();
+        assert!(legacy.tnts.is_empty());
+    }
+
 }
