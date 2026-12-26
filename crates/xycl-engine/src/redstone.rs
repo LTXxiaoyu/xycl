@@ -13,9 +13,9 @@
 //! and retract instantly (see `crate::piston`); observers face the direction the
 //! player was looking when placed (detecting side), pulse for two ticks when the
 //! block on that side changes and output 15 towards the opposite side (wires
-//! only connect on the output side), while dispensers, droppers and hoppers are
-//! not simulated. Delayed ticks are kept in `World::scheduled_ticks` and
-//! are not saved to disk.
+//! only connect on the output side). Dispensers and droppers latch a rising
+//! power edge and trigger four ticks later; hoppers are not simulated. Delayed
+//! ticks are kept in `World::scheduled_ticks` and are not saved to disk.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use crate::piston;
@@ -64,6 +64,11 @@ pub fn is_diode_name(name: &str) -> bool {
 /// Observers pulse on changes in front of their `facing` side.
 pub fn is_observer_name(name: &str) -> bool {
     name == "minecraft:observer"
+}
+
+/// Dispensers and droppers, which trigger four ticks after a rising power edge.
+pub fn is_dispenser_name(name: &str) -> bool {
+    matches!(name, "minecraft:dispenser" | "minecraft:dropper")
 }
 
 pub fn is_button_name(name: &str) -> bool {
@@ -119,7 +124,7 @@ pub fn default_placement(table: &BlockStateTable, state: u32) -> u32 {
 /// faces the player, like the vanilla placement rule). Other blocks keep `state`.
 pub fn orient_placement(table: &BlockStateTable, state: u32, yaw_degrees: f32) -> u32 {
     let Some(name) = table.block_name(state) else { return state; };
-    if piston::is_piston_name(name) {
+    if piston::is_piston_name(name) || is_dispenser_name(name) {
         return piston::orient_placement(table, state, yaw_degrees);
     }
     if is_observer_name(name) {
@@ -363,6 +368,10 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             }
             continue;
         }
+        if is_dispenser_name(name) {
+            world.dispenser_fired.push(p);
+            continue;
+        }
         if !is_diode_name(name) {
             continue;
         }
@@ -600,6 +609,25 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
                     changes.push((p[0], p[1], p[2], state));
                 }
             }
+        }
+    }
+    // Dispensers and droppers trigger on the rising edge of adjacent power
+    // (the block itself or the block above it) and fire four ticks later.
+    for &p in &consumers {
+        let state = world.block_state(p[0], p[1], p[2]);
+        let Some(name) = table.block_name(state) else { continue; };
+        if !is_dispenser_name(name) {
+            world.dispenser_powered.remove(&p);
+            continue;
+        }
+        let above = [p[0], p[1] + 1, p[2]];
+        let powered = signal(world, p) || signal(world, above);
+        let was = world.dispenser_powered.contains(&p);
+        if powered && !was {
+            world.dispenser_powered.insert(p);
+            schedule(world, p, 4);
+        } else if !powered && was {
+            world.dispenser_powered.remove(&p);
         }
     }
     for p in consumers {

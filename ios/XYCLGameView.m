@@ -112,6 +112,13 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 27; s <= 53; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 54; s <= 62; s++) [order addObject:@(s)];
+    } else if (local && menu == 6) {
+        // 本地发射器/投掷器：0..=8 容器格，9..=44 主背包（槽 9..=35），45..=53 快捷栏（槽 36..=44）。
+        for (NSInteger s = 0; s <= 8; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 9; s <= 35; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 36; s <= 44; s++) [order addObject:@(s)];
     } else if ((local || server) && menu == 7) {
         // 在线/单机合成器：槽 0..=8 为 3x3 输入格、45 为结果，背包映射到屏幕槽 9..=44
         [order addObjectsFromArray:@[@0, @1, @2, @(-1), @45, @(-1), @(-1), @(-1), @(-1)]];

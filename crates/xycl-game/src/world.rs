@@ -189,6 +189,10 @@ pub struct World {
     pub scheduled_ticks: Vec<(u64, [i32; 3])>,
     /// Game time in ticks; advanced by the engine for scheduled block updates.
     pub game_time: u64,
+    /// Dispensers/droppers that were powered on the previous update (rising-edge latch).
+    pub dispenser_powered: HashSet<[i32; 3]>,
+    /// Dispensers/droppers whose scheduled four-tick trigger is due; drained by the engine.
+    pub dispenser_fired: Vec<[i32; 3]>,
 }
 
 impl Default for World {
@@ -201,6 +205,8 @@ impl Default for World {
             dirty: HashSet::new(),
             scheduled_ticks: Vec::new(),
             game_time: 0,
+            dispenser_powered: HashSet::new(),
+            dispenser_fired: Vec::new(),
         }
     }
 }

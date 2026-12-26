@@ -576,6 +576,10 @@ struct LocalInventory {
     furnace_cook_total: i32,
     /// 打开的箱子/木桶：27 槽（0..=26）；关闭时由单机循环取走并写回世界中的箱子位置。
     chest: Option<Vec<Option<LocalStack>>>,
+    /// 打开的容器菜单编号：2 = 箱子/木桶，6 = 发射器/投掷器（3x3）。
+    chest_menu: i32,
+    /// 打开的容器界面标题（container.chest / container.dispenser / container.dropper）。
+    chest_title: String,
     /// 打开的切石机：槽 0 输入、1 结果；输入物品变化时重建可选配方列表。
     stonecutter: Option<Vec<Option<LocalStack>>>,
     stonecutter_list: Vec<(String, i32)>,
@@ -643,7 +647,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64, ..Default::default()});
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: 0, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None, brewing: None, brew_time: 0, brew_total: 0, brew_fuel: 0, brew_fuel_total: 0, brew_ingredient: None, beacon: None, beacon_pos: None, beacon_levels: 0, beacon_primary: None, beacon_secondary: None, loom: None, loom_patterns: Vec::new(), loom_selected: -1, cartography: None }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, chest_menu: 2, chest_title: "container.chest".to_string(), stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: 0, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None, brewing: None, brew_time: 0, brew_total: 0, brew_fuel: 0, brew_fuel_total: 0, brew_ingredient: None, beacon: None, beacon_pos: None, beacon_levels: 0, beacon_primary: None, beacon_secondary: None, loom: None, loom_patterns: Vec::new(), loom_selected: -1, cartography: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -2902,15 +2906,37 @@ impl LocalInventory {
         while slots.len() < 27 { slots.push(None); }
         slots.truncate(27);
         self.chest = Some(slots);
+        self.chest_menu = 2;
+        self.chest_title = "container.chest".to_string();
     }
 
-    /// 箱子界面槽位：0..=26 箱子，27..=62 映射到背包 9..=44。
+    /// 打开发射器/投掷器（3x3 容器，menu 6；先退回当前合成格/工作台/熔炉里的物品）。
+    fn open_dispenser(&mut self, contents: Vec<Option<LocalStack>>, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32, title: &str) {
+        if self.chest.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() || self.loom.is_some() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        self.return_furnace();
+        if self.furnace.is_some() { return; }
+        let mut slots = contents;
+        slots.truncate(9);
+        while slots.len() < 9 { slots.push(None); }
+        self.chest = Some(slots);
+        self.chest_menu = 6;
+        self.chest_title = title.to_string();
+    }
+
+    /// 箱子/发射器界面槽位：容器格在前，其后 36 格映射到背包 9..=44。
     fn click_chest(&mut self, slot: i32, mode: i32) {
-        if (27..=62).contains(&slot) {
-            self.click(slot - 18, mode);
+        let Some(len) = self.chest.as_ref().map(|c| c.len() as i32) else { return; };
+        if slot >= len && slot < len + 36 {
+            self.click(slot - len + 9, mode);
             return;
         }
-        if !(0..=26).contains(&slot) { return; }
+        if slot < 0 || slot >= len { return; }
         let Some(mut chest) = self.chest.take() else { return; };
         let idx = slot as usize;
         match mode {
@@ -3211,11 +3237,11 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
         }
         for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
             if let Some(st) = s {
-                slots.push(((i + 18) as i32, st.item.clone(), st.item.clone(), st.count));
+                slots.push(((i as i32 + chest.len() as i32 - 9) as i32, st.item.clone(), st.item.clone(), st.count));
             }
         }
-        menu = 2;
-        ("container.chest", chest.len() + 36, 0)
+        menu = inv.chest_menu;
+        (inv.chest_title.as_str(), chest.len() + 36, 0)
     } else if let Some(furnace) = &inv.furnace {
         for (i, s) in furnace.iter().enumerate() {
             if let Some(st) = s {
@@ -7035,6 +7061,7 @@ fn run_local_loop(
         let mut local_fuel_ticks = 0.0f64;
         let mut local_fluid_ticks = 0.0f64;
         let mut local_redstone_tick_accum = 0.0f64;
+        let mut local_dispense_rng = LocalDispenseRng::new();
     let fluid_ids = fluid::FluidIds::new(&table);
     let mut local_maps: Vec<maps::LocalMap> = save.maps.clone();
     let mut local_map_ticks = 0.0f64;
@@ -8158,6 +8185,7 @@ fn run_local_loop(
                 };
                 let is_furnace = cooking_station.is_some();
                 let is_chest = matches!(hit_name, Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel"));
+                let is_dispenser = matches!(hit_name, Some("minecraft:dispenser") | Some("minecraft:dropper"));
                 let is_stonecutter = hit_name == Some("minecraft:stonecutter");
                 let is_smithing = hit_name == Some("minecraft:smithing_table");
                 let is_crafter = hit_name == Some("minecraft:crafter");
@@ -8338,7 +8366,7 @@ fn run_local_loop(
                         used_on_block = true;
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         let place_state = redstone::orient_placement(&table, redstone::default_placement(&table, st.state), yaw);
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
@@ -8389,6 +8417,15 @@ fn run_local_loop(
                     let pos = [hx, hy, hz];
                     let contents = local_chests.remove(&pos).unwrap_or_else(|| vec![None; 27]);
                     inventory.open_chest(contents, &recipes, &item_state);
+                    if inventory.chest_open() { open_chest_pos = Some(pos); }
+                }
+                if is_dispenser && !inventory.chest_open()  && !inventory.beacon_open() && !inventory.loom_open() {
+                    let pos = [hx, hy, hz];
+                    let mut contents = local_chests.remove(&pos).unwrap_or_else(|| vec![None; 9]);
+                    contents.truncate(9);
+                    while contents.len() < 9 { contents.push(None); }
+                    let title = if hit_name == Some("minecraft:dropper") { "container.dropper" } else { "container.dispenser" };
+                    inventory.open_dispenser(contents, &recipes, &item_state, title);
                     if inventory.chest_open() { open_chest_pos = Some(pos); }
                 }
                 if is_crafting_table && !inventory.table_open() && !inventory.chest_open() && !inventory.brewing_open()  && !inventory.beacon_open() && !inventory.loom_open() {
@@ -8655,12 +8692,12 @@ fn run_local_loop(
                             }
                         }
                         if let Some(name) = table.block_name(broken) {
-                            if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel") {
+                            if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper") {
                                 if open_chest_pos != Some([hx, hy, hz]) {
                                     if let Some(contents) = local_chests.remove(&[hx, hy, hz]) {
                                         for stack in contents.into_iter().flatten() {
                                             if stack.count > 0 {
-                                                local_drops.spawn(&stack.item, stack.state, stack.count, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
+                                                local_drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components.clone(), [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
                                             }
                                         }
                                     }
@@ -8727,6 +8764,21 @@ fn run_local_loop(
             local_redstone_tick_accum -= 1.0;
             world.game_time = world.game_time.saturating_add(1);
             let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[]);
+            let fired = std::mem::take(&mut world.dispenser_fired);
+            for pos in fired {
+                if !matches!(table.block_name(world.block_state(pos[0], pos[1], pos[2])), Some("minecraft:dispenser") | Some("minecraft:dropper")) {
+                    continue;
+                }
+                let mut contents = local_chests.remove(&pos).unwrap_or_else(|| vec![None; 9]);
+                contents.truncate(9);
+                while contents.len() < 9 { contents.push(None); }
+                let success = local_dispense(&mut world, &table, &solid_states, pos, &mut contents, &mut local_drops, &mut local_projectiles, &mut local_tnts, &mut edits, &mut local_dispense_rng);
+                if contents.iter().any(|s| s.is_some()) {
+                    local_chests.insert(pos, contents);
+                }
+                let event = if success { "minecraft:block.dispenser.dispense" } else { "minecraft:block.dispenser.fail" };
+                play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], player.eye_position(), 1.0, 1.0);
+            }
         }
         if let Some(fluid_ids) = &fluid_ids {
             local_fluid_ticks += dt * 20.0;
@@ -9283,6 +9335,188 @@ impl LocalPotionCloud {
             && mob_pos[1] < self.pos[1] + 0.5
             && mob_pos[1] + 1.8 > self.pos[1]
     }
+}
+
+/// 单机发射器/投掷器的简单随机源（xorshift，非加密用途）。
+struct LocalDispenseRng {
+    state: u64,
+}
+
+impl LocalDispenseRng {
+    fn new() -> Self {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E37_79B9_7F4A_7C15);
+        Self { state: (t ^ 0x9E37_79B9_7F4A_7C15) | 1 }
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        ((self.state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn triangle(&mut self, center: f64, spread: f64) -> f64 {
+        center + spread * (self.next_f64() - self.next_f64())
+    }
+}
+
+fn local_dispense_facing(table: &xycl_render::blockstate::BlockStateTable, state: u32) -> [i32; 3] {
+    match xycl_render::blockstate::parse_props(table.variant_key(state)).get("facing").copied().unwrap_or("north") {
+        "south" => [0, 0, 1],
+        "west" => [-1, 0, 0],
+        "east" => [1, 0, 0],
+        "up" => [0, 1, 0],
+        "down" => [0, -1, 0],
+        _ => [0, 0, -1],
+    }
+}
+
+fn local_dispense_drop(
+    drops: &mut xycl_game::drops::LocalDrops,
+    stack: &LocalStack,
+    count: i32,
+    pos: [f64; 3],
+    dir: [f64; 3],
+    rng: &mut LocalDispenseRng,
+) {
+    let speed = 0.2 + rng.next_f64() * 0.1;
+    let spread = 0.0172275 * 6.0;
+    let velocity = [
+        rng.triangle(dir[0] * speed, spread),
+        rng.triangle(dir[1] * speed + 0.2, spread),
+        rng.triangle(dir[2] * speed, spread),
+    ];
+    drops.spawn_with_components(&stack.item, stack.state, count.max(1), stack.damage, stack.components.clone(), pos, velocity);
+}
+
+fn local_dispensed_projectile(item: &str) -> Option<(u8, f64, f64, f64)> {
+    match item {
+        "minecraft:snowball" => Some((0, 1.1, 6.0, 0.03)),
+        "minecraft:egg" => Some((1, 1.1, 6.0, 0.03)),
+        "minecraft:ender_pearl" => Some((2, 1.1, 6.0, 0.03)),
+        "minecraft:splash_potion" => Some((3, 1.375, 3.0, 0.05)),
+        "minecraft:lingering_potion" => Some((4, 1.375, 3.0, 0.05)),
+        "minecraft:arrow" | "minecraft:spectral_arrow" => Some((5, 1.1, 6.0, 0.05)),
+        _ => None,
+    }
+}
+
+/// 单机发射器/投掷器的一次投掷（26.4 dispense_behavior 的简化实现）：
+/// 水桶/岩浆桶放源并掉落空桶，空桶舀源并掉落满桶，打火石点燃前方 TNT 或点火（耗 1 耐久），
+/// TNT 点燃前方 TNT 方块或在发射口生成点燃的 TNT，投射物按 26.4 速度/散布射出，
+/// 其余物品（含暂未实现的剪刀）从发射口掉落并继承耐久与组件。投掷器同样向前掉落，不做容器插入。
+/// 返回 false 表示发射失败（空容器或打火石未点燃），由调用方播放失败音效。
+fn local_dispense(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    pos: [i32; 3],
+    contents: &mut Vec<Option<LocalStack>>,
+    drops: &mut xycl_game::drops::LocalDrops,
+    projectiles: &mut Vec<LocalProjectile>,
+    tnts: &mut Vec<LocalTntSave>,
+    edits: &mut Vec<[i64; 4]>,
+    rng: &mut LocalDispenseRng,
+) -> bool {
+    let block = world.block_state(pos[0], pos[1], pos[2]);
+    let Some(block_name) = table.block_name(block) else { return false; };
+    if !redstone::is_dispenser_name(block_name) { return false; }
+    let facing = local_dispense_facing(table, block);
+    let f = [facing[0] as f64, facing[1] as f64, facing[2] as f64];
+    // 26.4 DispenserBlock.getDispensePosition(source, 0.7, offset)：发射口中心加 0.7 格朝向偏移。
+    let dispense_center = [
+        pos[0] as f64 + 0.5 + f[0] * 0.7,
+        pos[1] as f64 + 0.5 + f[1] * 0.7,
+        pos[2] as f64 + 0.5 + f[2] * 0.7,
+    ];
+    let projectile_pos = [dispense_center[0], dispense_center[1] + 0.1, dispense_center[2]];
+    // DropItemDispenseBehavior.spawnItem：水平朝向时再下移 0.15625，竖直朝向时下移 0.125。
+    let drop_pos = [
+        dispense_center[0],
+        dispense_center[1] - if f[1] != 0.0 { 0.125 } else { 0.15625 },
+        dispense_center[2],
+    ];
+    let target = [pos[0] + facing[0], pos[1] + facing[1], pos[2] + facing[2]];
+    let available: Vec<usize> = contents.iter().enumerate().filter(|(_, s)| s.as_ref().map_or(false, |x| x.count > 0)).map(|(i, _)| i).collect();
+    if available.is_empty() { return false; }
+    let idx = available[(rng.next_f64() * available.len() as f64).floor() as usize % available.len()];
+    let Some(stack) = contents[idx].clone() else { return false; };
+    let item = stack.item.as_str();
+    let mut consume = true;
+    let mut extra_drop: Option<String> = None;
+    let t_state = world.block_state(target[0], target[1], target[2]);
+    let t_name = table.block_name(t_state);
+    let place_success = |world: &mut xycl_game::world::World, edits: &mut Vec<[i64; 4]>, at: [i32; 3], state: u32| -> bool {
+        if !world.set_block_state(at[0], at[1], at[2], state) { return false; }
+        xycl_game::light::relight_region(world, at[0] >> 4, at[2] >> 4, 1, &|state| local_light_props(state, table, solid_states));
+        record_edit(edits, at[0], at[1], at[2], state);
+        true
+    };
+    if item == "minecraft:water_bucket" || item == "minecraft:lava_bucket" {
+        let fluid = if item == "minecraft:water_bucket" { "minecraft:water" } else { "minecraft:lava" };
+        let placed = t_state == 0 && table.find_state(fluid, &[("level", "0")]).map_or(false, |src| place_success(world, edits, target, src));
+        extra_drop = Some(if placed { "minecraft:bucket".to_string() } else { item.to_string() });
+    } else if item == "minecraft:bucket" {
+        let level_zero = xycl_render::blockstate::parse_props(table.variant_key(t_state)).get("level").copied().unwrap_or("0") == "0";
+        let filled = match (t_name, level_zero) {
+            (Some("minecraft:water"), true) => Some("minecraft:water_bucket"),
+            (Some("minecraft:lava"), true) => Some("minecraft:lava_bucket"),
+            _ => None,
+        };
+        let emptied = filled.is_some() && place_success(world, edits, target, 0);
+        extra_drop = Some(if emptied { filled.unwrap_or("minecraft:bucket").to_string() } else { "minecraft:bucket".to_string() });
+    } else if item == "minecraft:flint_and_steel" {
+        let lit = if t_name == Some("minecraft:tnt") && place_success(world, edits, target, 0) {
+            local_tnt_prime(tnts, [target[0] as f64 + 0.5, target[1] as f64, target[2] as f64 + 0.5], [0.0, 0.0, 0.0], LOCAL_TNT_FUSE);
+            true
+        } else if t_state == 0 {
+            let below = world.block_state(target[0], target[1] - 1, target[2]);
+            let supported = solid_states.get(below as usize).copied().unwrap_or(false);
+            supported && table.find_state("minecraft:fire", &[]).map_or(false, |fire| place_success(world, edits, target, fire))
+        } else { false };
+        if !lit { return false; }
+        consume = false;
+        if let Some(s) = contents[idx].as_mut() {
+            s.damage += 1;
+            if s.damage >= 64 { contents[idx] = None; }
+        }
+    } else if item == "minecraft:tnt" {
+        // SpawnTNTDispenseBehavior：在朝向方块中心生成点燃的 TNT（无初速度），前方已有 TNT 方块只移除它。
+        if t_name == Some("minecraft:tnt") {
+            place_success(world, edits, target, 0);
+        }
+        local_tnt_prime(tnts, [target[0] as f64 + 0.5, target[1] as f64, target[2] as f64 + 0.5], [0.0, 0.0, 0.0], LOCAL_TNT_FUSE);
+    } else if let Some((kind, power, uncertainty, gravity)) = local_dispensed_projectile(item) {
+        let mut velocity = [0.0; 3];
+        for (i, v) in velocity.iter_mut().enumerate() {
+            *v = (f[i] + rng.triangle(0.0, 0.0172275 * uncertainty)) * power;
+        }
+        let potion = if kind == 3 || kind == 4 {
+            stack.components.potion.clone().unwrap_or_else(|| "minecraft:water".to_string())
+        } else { String::new() };
+        projectiles.push(LocalProjectile {
+            kind,
+            pos: projectile_pos,
+            velocity,
+            age: 0.0,
+            gravity,
+            potion,
+            damage: 0.0,
+        });
+    } else {
+        local_dispense_drop(drops, &stack, 1, drop_pos, f, rng);
+    }
+    if consume {
+        if let Some(s) = contents[idx].as_mut() {
+            s.count -= 1;
+            if s.count <= 0 { contents[idx] = None; }
+        }
+    }
+    if let Some(name) = extra_drop {
+        let output = LocalStack { item: name, state: 0, count: 1, ..Default::default() };
+        local_dispense_drop(drops, &output, 1, drop_pos, f, rng);
+    }
+    true
 }
 
 fn local_tnt_prime(tnts: &mut Vec<LocalTntSave>, pos: [f64; 3], velocity: [f64; 3], fuse: f64) {
@@ -14164,5 +14398,217 @@ mod tests {
         assert!(!local_use_empty_map(&mut inv, 0, &mut maps, &state_of, 0.5, 0.5));
         // 非空地图物品不触发。
         assert!(!local_use_empty_map(&mut inv, 1, &mut maps, &state_of, 0.5, 0.5));
+    }
+
+    #[test]
+    fn local_dispensers_fire_four_ticks_after_power_and_reset_on_unpower() {
+        let (table, mut world, _solids) = beacon_test_world();
+        let lever = table.state_with(table.find_state("minecraft:lever", &[]).unwrap(), &[("powered", "false")]).unwrap();
+        let dispenser = table.find_state("minecraft:dispenser", &[("facing", "east")]).unwrap();
+        let dropper = table.find_state("minecraft:dropper", &[("facing", "east")]).unwrap();
+        world.set_block_state(2, 70, 2, lever);
+        world.set_block_state(3, 70, 2, dispenser);
+        world.set_block_state(2, 70, 8, lever);
+        world.set_block_state(3, 70, 8, dropper);
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 2]), Some(redstone::Click::Lever { powered: true }));
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 8]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 2), (2, 70, 8)]);
+        assert!(world.dispenser_fired.is_empty());
+        for _ in 0..3 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+            assert!(world.dispenser_fired.is_empty());
+        }
+        world.game_time += 1;
+        let _ = redstone::update(&mut world, table, &[]);
+        let mut fired = std::mem::take(&mut world.dispenser_fired);
+        fired.sort();
+        assert_eq!(fired, vec![[3, 70, 2], [3, 70, 8]]);
+        for _ in 0..8 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+            assert!(world.dispenser_fired.is_empty());
+        }
+        assert!(world.dispenser_powered.contains(&[3, 70, 2]));
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 2]), Some(redstone::Click::Lever { powered: false }));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 2)]);
+        assert!(!world.dispenser_powered.contains(&[3, 70, 2]));
+        assert!(world.dispenser_powered.contains(&[3, 70, 8]));
+        assert_eq!(redstone::click(&mut world, table, [2, 70, 2]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(2, 70, 2)]);
+        for _ in 0..4 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+        }
+        assert_eq!(std::mem::take(&mut world.dispenser_fired), vec![[3, 70, 2]]);
+        for _ in 0..4 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+        }
+        assert!(world.dispenser_fired.is_empty());
+    }
+
+    #[test]
+    fn local_dispense_handles_projectiles_items_buckets_flint_and_tnt() {
+        let (table, mut world, solids) = beacon_test_world();
+        let dispenser = table.find_state("minecraft:dispenser", &[("facing", "east")]).unwrap();
+        let dropper = table.find_state("minecraft:dropper", &[("facing", "east")]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let tnt_block = table.find_state("minecraft:tnt", &[]).unwrap();
+        let water = table.find_state("minecraft:water", &[("level", "0")]).unwrap();
+        let fire = table.find_state("minecraft:fire", &[]).unwrap();
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block_state(x, 69, z, stone);
+            }
+        }
+        world.set_block_state(2, 70, 2, dispenser);
+        let stack = |item: &str, count: i32| LocalStack { item: item.into(), state: 0, count, ..Default::default() };
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut projectiles: Vec<LocalProjectile> = Vec::new();
+        let mut tnts: Vec<LocalTntSave> = Vec::new();
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut rng = LocalDispenseRng { state: 1 };
+        let mut contents: Vec<Option<LocalStack>> = vec![None; 9];
+        assert!(!local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+        // 雪球按 26.4 速度 1.1 与散布从发射口射出，并消耗 1 个。
+        contents[0] = Some(stack("minecraft:snowball", 1));
+        assert!(local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+        assert!(contents[0].is_none());
+        assert_eq!(projectiles.len(), 1);
+        assert_eq!(projectiles[0].kind, 0);
+        assert_eq!(projectiles[0].gravity, 0.03);
+        assert!((projectiles[0].pos[0] - 3.2).abs() < 1e-9);
+        assert!((projectiles[0].pos[1] - 70.6).abs() < 1e-9);
+        assert!(projectiles[0].velocity[0] > 0.5);
+        // 喷溅药水携带栈上的药水 id，速度 1.375。
+        let mut potion = stack("minecraft:splash_potion", 1);
+        potion.components.potion = Some("minecraft:strength".into());
+        contents[0] = Some(potion);
+        assert!(local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+        assert_eq!(projectiles.len(), 2);
+        assert_eq!(projectiles[1].kind, 3);
+        assert_eq!(projectiles[1].potion, "minecraft:strength");
+        assert_eq!(projectiles[1].gravity, 0.05);
+        assert!(projectiles[1].velocity[0] > 1.0);
+        // 普通物品向前掉落 1 个。
+        contents[0] = Some(stack("minecraft:stone", 3));
+        assert!(local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+        assert_eq!(contents[0].as_ref().unwrap().count, 2);
+        assert_eq!(drops.entities.len(), 1);
+        let only = drops.entities.values().next().unwrap();
+        assert_eq!(only.item, Some((xycl_game::builtin::item_id("minecraft:stone").unwrap(), 1)));
+        // 水桶放下水源并掉落空桶。
+        contents[0] = Some(stack("minecraft:water_bucket", 1));
+        assert!(local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+        assert_eq!(world.block_state(3, 70, 2), water);
+        assert!(contents[0].is_none());
+        assert!(edits.contains(&[3, 70, 2, water as i64]));
+        let bucket_id = xycl_game::builtin::item_id("minecraft:bucket").unwrap();
+        let newest = |drops: &xycl_game::drops::LocalDrops| -> Option<(u32, i32)> {
+            drops.entities.values().max_by_key(|e| e.id).and_then(|e| e.item)
+        };
+        assert_eq!(newest(&drops), Some((bucket_id, 1)));
+        // 空桶舀起前方水源并掉落水桶。
+        contents[0] = Some(stack("minecraft:bucket", 1));
+        assert!(local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+        assert_eq!(world.block_state(3, 70, 2), 0);
+        assert_eq!(newest(&drops), Some((xycl_game::builtin::item_id("minecraft:water_bucket").unwrap(), 1)));
+        // 打火石点燃空气并消耗 1 点耐久，不在有效目标上失败且不消耗。
+        contents[0] = Some(stack("minecraft:flint_and_steel", 1));
+        assert!(local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+        assert_eq!(world.block_state(3, 70, 2), fire);
+        assert_eq!(contents[0].as_ref().unwrap().damage, 1);
+        assert_eq!(contents[0].as_ref().unwrap().count, 1);
+        assert!(!local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+        assert_eq!(contents[0].as_ref().unwrap().damage, 1);
+        // TNT 物品在发射口生成点燃的引信实体。
+        contents[0] = Some(stack("minecraft:tnt", 1));
+        assert!(local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+        assert_eq!(tnts.len(), 1);
+        assert_eq!(tnts[0].pos, [3.5, 70.0, 2.5]);
+        assert_eq!(tnts[0].velocity, [0.0, 0.0, 0.0]);
+        assert!(contents[0].is_none());
+        // 前方是 TNT 方块时点燃该方块（移除方块并在方块处生成实体）。
+        world.set_block_state(3, 70, 2, tnt_block);
+        contents[0] = Some(stack("minecraft:tnt", 1));
+        assert!(local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+        assert_eq!(world.block_state(3, 70, 2), 0);
+        assert_eq!(tnts.len(), 2);
+        assert_eq!(tnts[1].pos, [3.5, 70.0, 2.5]);
+        assert!(edits.contains(&[3, 70, 2, 0]));
+        // 投掷器只向前掉落，不做容器插入，并保留物品耐久。
+        world.set_block_state(2, 70, 2, dropper);
+        let mut shears = stack("minecraft:shears", 1);
+        shears.damage = 50;
+        contents[0] = Some(shears);
+        assert!(local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+        assert_eq!(world.block_state(3, 70, 2), 0);
+        let newest_id = drops.entities.values().max_by_key(|e| e.id).unwrap().id;
+        assert_eq!(drops.meta.get(&newest_id).unwrap().damage, 50);
+        assert_eq!(drops.entities.get(&newest_id).unwrap().item, Some((xycl_game::builtin::item_id("minecraft:shears").unwrap(), 1)));
+        assert!(contents[0].is_none());
+        // 空发射器失败。
+        assert!(!local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+    }
+
+    #[test]
+    fn local_dispenser_menu_uses_nine_slots_and_rejects_when_busy() {
+        let recipes = crate::craft::Recipes::default();
+        let state_of = |_: &str| 0u32;
+        let stack = |item: &str, count: i32| LocalStack { item: item.into(), state: 0, count, damage: 0, components: Default::default() };
+        let mut inv = LocalInventory::new(&[]);
+        let mut contents = vec![None; 9];
+        contents[0] = Some(stack("minecraft:stone", 5));
+        inv.open_dispenser(contents, &recipes, &state_of, "container.dispenser");
+        assert!(inv.chest_open());
+        assert_eq!(inv.chest_menu, 6);
+        assert_eq!(inv.chest_title, "container.dispenser");
+        let screen = local_screen_snapshot(&inv).0.unwrap();
+        assert_eq!(screen.menu, 6);
+        assert_eq!(screen.title, "container.dispenser");
+        assert_eq!(screen.count, 45);
+        assert_eq!(screen.craft_width, 0);
+        assert_eq!(screen.slots.iter().find(|s| s.0 == 0).map(|s| (s.2.as_str(), s.3)), Some(("minecraft:stone", 5)));
+        // 屏幕槽 0..=8 是容器，9..=44 是玩家背包。
+        inv.click_chest(0, 0);
+        assert_eq!(inv.cursor.as_ref().unwrap().item, "minecraft:stone");
+        assert_eq!(inv.cursor.as_ref().unwrap().count, 5);
+        inv.click_chest(9, 0);
+        assert!(inv.cursor.is_none());
+        assert_eq!(inv.slots[9].as_ref().unwrap().item, "minecraft:stone");
+        assert_eq!(inv.slots[9].as_ref().unwrap().count, 5);
+        let screen = local_screen_snapshot(&inv).0.unwrap();
+        assert_eq!(screen.slots.iter().find(|s| s.0 == 9).map(|s| (s.2.as_str(), s.3)), Some(("minecraft:stone", 5)));
+        // 快速移动：容器槽 mode 1 送入背包（快捷栏）。
+        inv.chest.as_mut().unwrap()[0] = Some(stack("minecraft:dirt", 3));
+        inv.click_chest(0, 1);
+        assert!(inv.chest.as_ref().unwrap()[0].is_none());
+        assert!(inv.slots[36].as_ref().map_or(false, |s| s.item == "minecraft:dirt"));
+        // 关闭后把 9 格内容交还调用方。
+        let taken = inv.take_chest().unwrap();
+        assert_eq!(taken.len(), 9);
+        assert!(!inv.chest_open());
+        assert!(taken.iter().all(|s| s.is_none()));
+        // 其他界面打开时拒绝再打开发射器。
+        let mut inv = LocalInventory::new(&[]);
+        inv.chest = Some(vec![Some(stack("minecraft:bread", 2)); 27]);
+        inv.chest_menu = 2;
+        inv.chest_title = "container.chest".into();
+        inv.open_dispenser(vec![None; 9], &recipes, &state_of, "container.dropper");
+        assert_eq!(inv.chest_menu, 2);
+        assert_eq!(inv.chest_title, "container.chest");
+        assert_eq!(inv.chest.as_ref().unwrap().len(), 27);
+        // 箱子仍按 menu 2 与 27 格布局。
+        inv.chest = Some(vec![None; 27]);
+        let screen = local_screen_snapshot(&inv).0.unwrap();
+        assert_eq!(screen.menu, 2);
+        assert_eq!(screen.title, "container.chest");
+        assert_eq!(screen.count, 63);
+        let mut inv = LocalInventory::new(&[]);
+        inv.open_dispenser(vec![None; 9], &recipes, &state_of, "container.dropper");
+        assert_eq!(inv.chest_menu, 6);
+        assert_eq!(inv.chest_title, "container.dropper");
+        assert_eq!(inv.chest.as_ref().unwrap().len(), 9);
     }
 }
