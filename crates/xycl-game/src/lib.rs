@@ -8,6 +8,7 @@ pub mod client;
 pub mod builtin;
 pub mod commands;
 pub mod crypto;
+pub mod debug;
 pub mod dialog;
 pub mod drops;
 pub mod error;

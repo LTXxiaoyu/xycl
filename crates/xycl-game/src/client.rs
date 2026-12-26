@@ -183,6 +183,10 @@ const CB_PLAY_RESOURCE_PACK_POP: i32 = 82;
 const CB_PLAY_RESOURCE_PACK_PUSH: i32 = 83;
 const CB_PLAY_CUSTOM_PAYLOAD: i32 = 25;
 const CB_PLAY_DEBUG_SAMPLE: i32 = 31;
+const CB_PLAY_DEBUG_BLOCK_VALUE: i32 = 27;
+const CB_PLAY_DEBUG_CHUNK_VALUE: i32 = 28;
+const CB_PLAY_DEBUG_ENTITY_VALUE: i32 = 29;
+const CB_PLAY_DEBUG_EVENT: i32 = 30;
 const CB_PLAY_GAME_RULE_VALUES: i32 = 41;
 const CB_PLAY_GAME_TEST_HIGHLIGHT_POS: i32 = 42;
 const CB_PLAY_MOUNT_SCREEN_OPEN: i32 = 43;
@@ -552,6 +556,14 @@ pub struct GameClient {
     game_test_highlight: Option<([i32; 3], [i32; 3])>,
     /// Latest debug sample: (sample type id, values).
     debug_sample: Option<(i32, Vec<i64>)>,
+    /// Latest clientbound debug value per block/chunk/entity (removed when the update has no value).
+    debug_blocks: std::collections::HashMap<[i32; 3], crate::debug::DebugUpdate>,
+    debug_chunks: std::collections::HashMap<(i32, i32), crate::debug::DebugUpdate>,
+    debug_entities: std::collections::HashMap<i32, crate::debug::DebugUpdate>,
+    /// Recent clientbound debug events, bounded to 64 entries.
+    debug_events: VecDeque<crate::debug::DebugEvent>,
+    debug_update_count: u64,
+    debug_event_count: u64,
     /// Suggested chat/command completion entries from the server.
     chat_completions: Vec<String>,
     /// Selected advancements tab identifier.
@@ -1048,6 +1060,12 @@ impl GameClient {
             low_disk_space: false,
             game_test_highlight: None,
             debug_sample: None,
+            debug_blocks: std::collections::HashMap::new(),
+            debug_chunks: std::collections::HashMap::new(),
+            debug_entities: std::collections::HashMap::new(),
+            debug_events: VecDeque::new(),
+            debug_update_count: 0,
+            debug_event_count: 0,
             chat_completions: Vec::new(),
             selected_advancement_tab: None,
             tag_query: None,
@@ -1203,6 +1221,12 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn low_disk_space(&self) -> bool { self.low_disk_space }
     pub fn game_test_highlight(&self) -> Option<([i32; 3], [i32; 3])> { self.game_test_highlight }
     pub fn debug_sample(&self) -> Option<&(i32, Vec<i64>)> { self.debug_sample.as_ref() }
+    pub fn debug_blocks(&self) -> &std::collections::HashMap<[i32; 3], crate::debug::DebugUpdate> { &self.debug_blocks }
+    pub fn debug_chunks(&self) -> &std::collections::HashMap<(i32, i32), crate::debug::DebugUpdate> { &self.debug_chunks }
+    pub fn debug_entities(&self) -> &std::collections::HashMap<i32, crate::debug::DebugUpdate> { &self.debug_entities }
+    pub fn debug_events(&self) -> &VecDeque<crate::debug::DebugEvent> { &self.debug_events }
+    pub fn debug_update_count(&self) -> u64 { self.debug_update_count }
+    pub fn debug_event_count(&self) -> u64 { self.debug_event_count }
     pub fn chat_completions(&self) -> &[String] { &self.chat_completions }
     pub fn selected_advancement_tab(&self) -> Option<&str> { self.selected_advancement_tab.as_deref() }
     pub fn tag_query(&self) -> Option<&(i32, Option<Nbt>)> { self.tag_query.as_ref() }
@@ -3800,6 +3824,47 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
             }
             CB_PLAY_DEBUG_SAMPLE => {
                 self.debug_sample = Some(decode_debug_sample(r)?);
+                Ok(())
+            }
+            CB_PLAY_DEBUG_BLOCK_VALUE => {
+                let value = crate::debug::decode_block_value(r)?;
+                if value.update.value.is_some() {
+                    self.debug_blocks.insert(value.pos, value.update);
+                } else {
+                    self.debug_blocks.remove(&value.pos);
+                }
+                self.debug_update_count = self.debug_update_count.wrapping_add(1);
+                Ok(())
+            }
+            CB_PLAY_DEBUG_CHUNK_VALUE => {
+                let value = crate::debug::decode_chunk_value(r)?;
+                let key = (value.chunk_x, value.chunk_z);
+                if value.update.value.is_some() {
+                    self.debug_chunks.insert(key, value.update);
+                } else {
+                    self.debug_chunks.remove(&key);
+                }
+                self.debug_update_count = self.debug_update_count.wrapping_add(1);
+                Ok(())
+            }
+            CB_PLAY_DEBUG_ENTITY_VALUE => {
+                let value = crate::debug::decode_entity_value(r)?;
+                if value.update.value.is_some() {
+                    self.debug_entities.insert(value.entity_id, value.update);
+                } else {
+                    self.debug_entities.remove(&value.entity_id);
+                }
+                self.debug_update_count = self.debug_update_count.wrapping_add(1);
+                Ok(())
+            }
+            CB_PLAY_DEBUG_EVENT => {
+                let event = crate::debug::decode_event(r)?;
+                self.debug_event_count = self.debug_event_count.wrapping_add(1);
+                self.log(&format!("debug event subscription={} total={}", event.subscription, self.debug_event_count));
+                if self.debug_events.len() >= 64 {
+                    self.debug_events.pop_front();
+                }
+                self.debug_events.push_back(event);
                 Ok(())
             }
             CB_PLAY_CUSTOM_CHAT_COMPLETIONS => {
