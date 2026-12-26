@@ -250,12 +250,14 @@ fn default_local_day_time() -> f64 {
     6000.0
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
 struct LocalSaveStack {
     slot: i64,
     item: String,
     state: i64,
     count: i64,
+    #[serde(default)]
+    damage: i64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -375,11 +377,13 @@ fn record_edit(edits: &mut Vec<[i64; 4]>, x: i32, y: i32, z: i32, state: u32) {
 }
 
 /// 单机模式物品堆（物品名、放置用方块状态、数量）。
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Default)]
 struct LocalStack {
     item: String,
     state: u32,
     count: i32,
+    /// 工具耐久消耗（0 = 全新，达到物品最大耐久时损坏消失）；方块状态仍由 state 表示。
+    damage: i32,
 }
 
 /// 单机背包：46 槽（9..=35 主背包、36..=44 快捷栏、45 副手）加光标物品。
@@ -413,7 +417,7 @@ impl LocalInventory {
     fn new(hotbar: &[(String, u32)]) -> Self {
         let mut slots: Vec<Option<LocalStack>> = vec![None; 46];
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
-            slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64 });
+            slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64, ..Default::default()});
         }
         Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9] }
     }
@@ -443,7 +447,7 @@ impl LocalInventory {
                 for i in lo..hi {
                     if stack.count == 0 { break; }
                     if let Some(s) = &mut self.slots[i] {
-                        if s.item == stack.item && s.state == stack.state && s.count < 64 {
+                        if s.item == stack.item && s.state == stack.state && s.damage == stack.damage && s.count < 64 {
                             let moved = (64 - s.count).min(stack.count);
                             s.count += moved;
                             stack.count -= moved;
@@ -453,7 +457,7 @@ impl LocalInventory {
                 for i in lo..hi {
                     if stack.count == 0 { break; }
                     if self.slots[i].is_none() {
-                        self.slots[i] = Some(LocalStack { item: stack.item.clone(), state: stack.state, count: stack.count });
+                        self.slots[i] = Some(LocalStack { item: stack.item.clone(), state: stack.state, count: stack.count, damage: stack.damage, ..Default::default() });
                         stack.count = 0;
                     }
                 }
@@ -475,7 +479,7 @@ impl LocalInventory {
             (None, Some(s)) => *cur = Some(s),
             (Some(c), None) => *cell = Some(c),
             (Some(mut c), Some(mut s)) => {
-                if c.item == s.item && c.state == s.state {
+                if c.item == s.item && c.state == s.state && c.damage == s.damage {
                     let moved = (64 - s.count).min(c.count);
                     s.count += moved;
                     c.count -= moved;
@@ -498,7 +502,7 @@ impl LocalInventory {
     /// 按当前输入格重算合成结果（槽 0）。
     fn recompute_craft(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
         self.slots[0] = match recipes.match_grid(&self.craft_grid(), 2, 2) {
-            Some((item, count)) => Some(LocalStack { state: state_of(&item), item, count }),
+            Some((item, count)) => Some(LocalStack { state: state_of(&item), item, count, ..Default::default()}),
             None => None,
         };
     }
@@ -550,7 +554,7 @@ impl LocalInventory {
                     let take = match &mut self.cursor {
                         None => { self.cursor = Some(result.clone()); true }
                         Some(c) => {
-                            if c.item == result.item && c.state == result.state && c.count + result.count <= 64 {
+                            if c.item == result.item && c.state == result.state && c.damage == result.damage && c.count + result.count <= 64 {
                                 c.count += result.count;
                                 true
                             } else {
@@ -651,13 +655,13 @@ impl LocalInventory {
         if table_open {
             if let Some(table) = self.table.as_mut() {
                 for (_, item, state, target) in chosen {
-                    table[target + 1] = Some(LocalStack { item, state, count: 1 });
+                    table[target + 1] = Some(LocalStack { item, state, count: 1, ..Default::default()});
                 }
             }
             self.recompute_table(recipes, state_of);
         } else {
             for (_, item, state, target) in chosen {
-                self.slots[target + 1] = Some(LocalStack { item, state, count: 1 });
+                self.slots[target + 1] = Some(LocalStack { item, state, count: 1, ..Default::default()});
             }
             self.recompute_craft(recipes, state_of);
         }
@@ -682,7 +686,7 @@ impl LocalInventory {
 
     fn table_result(table: &[Option<LocalStack>], recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) -> Option<LocalStack> {
         recipes.match_grid(&Self::table_grid(table), 3, 3)
-            .map(|(item, count)| LocalStack { state: state_of(&item), item, count })
+            .map(|(item, count)| LocalStack { state: state_of(&item), item, count, ..Default::default()})
     }
 
     /// 按 3x3 输入格重算合成台结果（槽 0）。
@@ -707,7 +711,7 @@ impl LocalInventory {
                         let take = match &mut self.cursor {
                             None => { self.cursor = Some(result.clone()); true }
                             Some(c) => {
-                                if c.item == result.item && c.state == result.state && c.count + result.count <= 64 {
+                                if c.item == result.item && c.state == result.state && c.damage == result.damage && c.count + result.count <= 64 {
                                     c.count += result.count;
                                     true
                                 } else { false }
@@ -782,7 +786,7 @@ impl LocalInventory {
         let grid: Vec<Option<String>> = (0..9)
             .map(|i| if disabled[i] { None } else { crafter[i].as_ref().map(|s| s.item.clone()) })
             .collect();
-        recipes.match_grid(&grid, 3, 3).map(|(item, count)| LocalStack { state: state_of(&item), item, count })
+        recipes.match_grid(&grid, 3, 3).map(|(item, count)| LocalStack { state: state_of(&item), item, count, ..Default::default()})
     }
 
     fn recompute_crafter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
@@ -841,7 +845,7 @@ impl LocalInventory {
                         let take = match &mut self.cursor {
                             None => { self.cursor = Some(result.clone()); true }
                             Some(c) => {
-                                c.item == result.item && c.state == result.state && c.count + result.count <= 64 && { c.count += result.count; true }
+                                c.item == result.item && c.state == result.state && c.damage == result.damage && c.count + result.count <= 64 && { c.count += result.count; true }
                             }
                         };
                         if take { Self::consume_crafter_inputs(&mut crafter, &self.crafter_disabled); }
@@ -915,7 +919,7 @@ impl LocalInventory {
                 .try_into()
                 .ok()
                 .and_then(|i: usize| self.stonecutter_list.get(i))
-                .map(|(item, count)| LocalStack { item: item.clone(), state: state_of(item), count: *count })
+                .map(|(item, count)| LocalStack { item: item.clone(), state: state_of(item), count: *count, ..Default::default()})
         } else { None };
         if let Some(screen) = self.stonecutter.as_mut() { screen[1] = result; }
     }
@@ -961,7 +965,7 @@ impl LocalInventory {
                         let take = match &mut self.cursor {
                             None => { self.cursor = Some(result.clone()); true }
                             Some(c) => {
-                                if c.item == result.item && c.state == result.state && c.count + result.count <= 64 {
+                                if c.item == result.item && c.state == result.state && c.damage == result.damage && c.count + result.count <= 64 {
                                     c.count += result.count;
                                     true
                                 } else { false }
@@ -1036,7 +1040,7 @@ impl LocalInventory {
         let names: Vec<Option<&str>> = screen[..3].iter().map(|s| s.as_ref().map(|st| st.item.as_str())).collect();
         let result = recipes
             .smith(names[0], names[1], names[2])
-            .map(|(item, count)| LocalStack { state: state_of(&item), item, count });
+            .map(|(item, count)| LocalStack { state: state_of(&item), item, count, ..Default::default()});
         screen[3] = result;
     }
 
@@ -1096,7 +1100,7 @@ impl LocalInventory {
                             let take = match &mut self.cursor {
                                 None => { self.cursor = Some(result); true }
                                 Some(c) => {
-                                    if c.item == result.item && c.state == result.state && c.count + result.count <= 64 {
+                                    if c.item == result.item && c.state == result.state && c.damage == result.damage && c.count + result.count <= 64 {
                                         c.count += result.count;
                                         true
                                     } else { false }
@@ -1195,7 +1199,7 @@ impl LocalInventory {
                         let take = match &mut self.cursor {
                             None => { self.cursor = Some(result.clone()); true }
                             Some(c) => {
-                                if c.item == result.item && c.state == result.state && c.count + result.count <= 64 {
+                                if c.item == result.item && c.state == result.state && c.damage == result.damage && c.count + result.count <= 64 {
                                     c.count += result.count;
                                     true
                                 } else { false }
@@ -1270,7 +1274,7 @@ impl LocalInventory {
                 if let Some(f) = furnace[1].as_mut() {
                     f.count -= 1;
                     if f.count <= 0 {
-                        furnace[1] = remainder.map(|item| LocalStack { state: state_of(&item), item, count: 1 });
+                        furnace[1] = remainder.map(|item| LocalStack { state: state_of(&item), item, count: 1, ..Default::default()});
                     }
                 }
                 self.furnace_burn = fuel_ticks;
@@ -1285,12 +1289,12 @@ impl LocalInventory {
                         self.furnace_cook = 0;
                         match furnace[2].as_mut() {
                             Some(out) => out.count += *count,
-                            None => furnace[2] = Some(LocalStack { state: state_of(item), item: item.clone(), count: *count }),
+                            None => furnace[2] = Some(LocalStack { state: state_of(item), item: item.clone(), count: *count, ..Default::default()}),
                         }
                         if input_item.as_deref() == Some("minecraft:wet_sponge")
                             && furnace[1].as_ref().map(|s| s.item.as_str()) == Some("minecraft:bucket")
                         {
-                            furnace[1] = Some(LocalStack { state: state_of("minecraft:water_bucket"), item: "minecraft:water_bucket".to_string(), count: 1 });
+                            furnace[1] = Some(LocalStack { state: state_of("minecraft:water_bucket"), item: "minecraft:water_bucket".to_string(), count: 1, ..Default::default()});
                         }
                         if let Some(inp) = furnace[0].as_mut() {
                             inp.count -= 1;
@@ -1363,7 +1367,7 @@ impl LocalInventory {
         for i in 9..=44 {
             if c.count == 0 { break; }
             if let Some(s) = &mut self.slots[i] {
-                if s.item == c.item && s.state == c.state && s.count < 64 {
+                if s.item == c.item && s.state == c.state && s.damage == c.damage && s.count < 64 {
                     let moved = (64 - s.count).min(c.count);
                     s.count += moved;
                     c.count -= moved;
@@ -1373,7 +1377,7 @@ impl LocalInventory {
         for i in 9..=44 {
             if c.count == 0 { break; }
             if self.slots[i].is_none() {
-                self.slots[i] = Some(LocalStack { item: c.item.clone(), state: c.state, count: c.count });
+                self.slots[i] = Some(LocalStack { item: c.item.clone(), state: c.state, count: c.count, damage: c.damage, ..Default::default() });
                 c.count = 0;
             }
         }
@@ -1386,7 +1390,7 @@ impl LocalInventory {
         for i in 9..=44 {
             if left <= 0 { break; }
             if let Some(s) = &mut self.slots[i] {
-                if s.item == item && s.state == state && s.count < 64 {
+                if s.item == item && s.state == state && s.damage == 0 && s.count < 64 {
                     let moved = (64 - s.count).min(left);
                     s.count += moved;
                     left -= moved;
@@ -1397,7 +1401,7 @@ impl LocalInventory {
             if left <= 0 { break; }
             if self.slots[i].is_none() {
                 let moved = left.min(64);
-                self.slots[i] = Some(LocalStack { item: item.to_string(), state, count: moved });
+                self.slots[i] = Some(LocalStack { item: item.to_string(), state, count: moved, ..Default::default()});
                 left -= moved;
             }
         }
@@ -3587,6 +3591,74 @@ fn local_block_can_harvest(block: &str, held: Option<&str>) -> bool {
     held.map(|h| local_tool_kind(h).0 == "pickaxe").unwrap_or(false)
 }
 
+/// 26.4 工具的默认最大耐久（来自官方数据报告 max_damage 组件；仅可损坏的挖掘/近战工具）。
+fn local_tool_max_damage(item: &str) -> Option<i32> {
+    let s = item.strip_prefix("minecraft:").unwrap_or(item);
+    match s {
+        "copper_axe" => Some(190),
+        "copper_hoe" => Some(190),
+        "copper_pickaxe" => Some(190),
+        "copper_shovel" => Some(190),
+        "copper_spear" => Some(190),
+        "copper_sword" => Some(190),
+        "diamond_axe" => Some(1561),
+        "diamond_hoe" => Some(1561),
+        "diamond_pickaxe" => Some(1561),
+        "diamond_shovel" => Some(1561),
+        "diamond_spear" => Some(1561),
+        "diamond_sword" => Some(1561),
+        "golden_axe" => Some(32),
+        "golden_hoe" => Some(32),
+        "golden_pickaxe" => Some(32),
+        "golden_shovel" => Some(32),
+        "golden_spear" => Some(32),
+        "golden_sword" => Some(32),
+        "iron_axe" => Some(250),
+        "iron_hoe" => Some(250),
+        "iron_pickaxe" => Some(250),
+        "iron_shovel" => Some(250),
+        "iron_spear" => Some(250),
+        "iron_sword" => Some(250),
+        "netherite_axe" => Some(2031),
+        "netherite_hoe" => Some(2031),
+        "netherite_pickaxe" => Some(2031),
+        "netherite_shovel" => Some(2031),
+        "netherite_spear" => Some(2031),
+        "netherite_sword" => Some(2031),
+        "shears" => Some(238),
+        "stone_axe" => Some(131),
+        "stone_hoe" => Some(131),
+        "stone_pickaxe" => Some(131),
+        "stone_shovel" => Some(131),
+        "stone_spear" => Some(131),
+        "stone_sword" => Some(131),
+        "wooden_axe" => Some(59),
+        "wooden_hoe" => Some(59),
+        "wooden_pickaxe" => Some(59),
+        "wooden_shovel" => Some(59),
+        "wooden_spear" => Some(59),
+        "wooden_sword" => Some(59),
+        _ => None,
+    }
+}
+
+/// 手持工具消耗 1 点耐久；返回因本次消耗而损坏的物品名。非工具或已空手返回 None。
+fn local_damage_held_tool(inventory: &mut LocalInventory, hotbar: i32) -> Option<String> {
+    if !(0..9).contains(&hotbar) { return None; }
+    let index = 36 + hotbar as usize;
+    let max = inventory.slots.get(index).and_then(|s| s.as_ref()).and_then(|s| local_tool_max_damage(&s.item))?;
+    let mut broken = None;
+    if let Some(s) = inventory.slots[index].as_mut() {
+        s.damage = s.damage.saturating_add(1);
+        if s.damage >= max {
+            broken = Some(s.item.clone());
+        }
+    }
+    if broken.is_some() { inventory.slots[index] = None; }
+    broken
+}
+
+
 /// 单机落地伤害：下落超过 3 格后按 ceil(距离 - 3) 计算，1 点 = 半颗心。
 fn local_fall_damage(drop: f64) -> f32 {
     if !drop.is_finite() || drop <= 3.0 { 0.0 } else { (drop - 3.0).ceil() as f32 }
@@ -3900,7 +3972,7 @@ fn run_local_loop(
         inventory.slots = vec![None; 46];
         for s in &save.inventory {
             if (0..46).contains(&s.slot) {
-                inventory.slots[s.slot as usize] = Some(LocalStack { item: s.item.clone(), state: s.state as u32, count: s.count as i32 });
+                inventory.slots[s.slot as usize] = Some(LocalStack { item: s.item.clone(), state: s.state as u32, count: s.count as i32, damage: s.damage.clamp(0, i32::MAX as i64) as i32, ..Default::default() });
             }
         }
     }
@@ -3910,7 +3982,7 @@ fn run_local_loop(
         let mut slots: Vec<Option<LocalStack>> = vec![None; 27];
         for s in &chest.slots {
             if (0..27).contains(&s.slot) {
-                slots[s.slot as usize] = Some(LocalStack { item: s.item.clone(), state: s.state as u32, count: s.count as i32 });
+                slots[s.slot as usize] = Some(LocalStack { item: s.item.clone(), state: s.state as u32, count: s.count as i32, damage: s.damage.clamp(0, i32::MAX as i64) as i32, ..Default::default() });
             }
         }
         local_chests.insert([chest.x as i32, chest.y as i32, chest.z as i32], slots);
@@ -4553,6 +4625,13 @@ fn run_local_loop(
             if attacked {
                 mining_timer = 0.0;
                 mining_target = None;
+                if !local_creative {
+                    if let Some(broken_tool) = local_damage_held_tool(&mut inventory, local_held) {
+                        local_chat.push(format!("{} 已损坏", broken_tool.strip_prefix("minecraft:").unwrap_or(&broken_tool)));
+                        while local_chat.len() > 50 { local_chat.remove(0); }
+                        status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                    }
+                }
             } else {
             mining_timer += dt;
             if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {
@@ -4574,6 +4653,13 @@ fn run_local_loop(
                         settle_falling_blocks(&mut world, &table, hx, hy, hz, &mut edits, 64);
                         local_particles.spawn_burst([hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.62, 0.62, 0.62], 14, 1.8, Some("particle/poof"));
                         destroyed += 1;
+                        if !local_creative {
+                            if let Some(broken_tool) = local_damage_held_tool(&mut inventory, local_held) {
+                                local_chat.push(format!("{} 已损坏", broken_tool.strip_prefix("minecraft:").unwrap_or(&broken_tool)));
+                                while local_chat.len() > 50 { local_chat.remove(0); }
+                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                            }
+                        }
                         if let Some(name) = table.block_name(broken) {
                             if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel") {
                                 if open_chest_pos != Some([hx, hy, hz]) {
@@ -4743,11 +4829,11 @@ fn run_local_loop(
             }
         }
         let inv_save: Vec<LocalSaveStack> = inventory.slots.iter().enumerate().filter_map(|(i, s)| {
-            s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64 })
+            s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, ..Default::default() })
         }).collect();
         let mut chest_save: Vec<LocalChestSave> = local_chests.iter().filter_map(|(pos, contents)| {
             let slots: Vec<LocalSaveStack> = contents.iter().enumerate().filter_map(|(i, s)| {
-                s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64 })
+                s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, ..Default::default() })
             }).collect();
             if slots.is_empty() { None } else { Some(LocalChestSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, slots }) }
         }).collect();
@@ -4771,7 +4857,7 @@ fn local_save_snapshot(
     }
     let to_save = |slots: &[Option<LocalStack>]| -> Vec<LocalSaveStack> {
         slots.iter().enumerate().filter_map(|(i, s)| {
-            s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64 })
+            s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, ..Default::default() })
         }).collect()
     };
     let inv_save = to_save(&inventory.slots);
@@ -5685,10 +5771,10 @@ mod tests {
         let path = dir.join("saves").join("xycl_local.json");
         let player = xycl_game::Player::new([1.5, 70.0, -2.5], 0.0, 0.0);
         let edits = vec![[1, 69, -3, 10]];
-        let inventory = vec![LocalSaveStack { slot: 36, item: "minecraft:dirt".to_string(), state: 10, count: 64 }];
+        let inventory = vec![LocalSaveStack { slot: 36, item: "minecraft:iron_pickaxe".to_string(), state: 0, count: 1, damage: 17, ..Default::default()}];
         let chests = vec![LocalChestSave {
             x: 2, y: 69, z: -4,
-            slots: vec![LocalSaveStack { slot: 3, item: "minecraft:bread".to_string(), state: 0, count: 5 }],
+            slots: vec![LocalSaveStack { slot: 3, item: "minecraft:bread".to_string(), state: 0, count: 5, ..Default::default()}],
         }];
         let drops = vec![LocalDropSave {
             item: "minecraft:stone".to_string(),
@@ -5706,6 +5792,8 @@ mod tests {
         assert_eq!(parsed.blocks, edits);
         assert_eq!(parsed.player, [1.5, 70.0, -2.5, 45.0, -10.0]);
         assert_eq!(parsed.inventory, inventory);
+        let legacy_stack: LocalSaveStack = serde_json::from_str("{\"slot\":0,\"item\":\"minecraft:dirt\",\"state\":0,\"count\":1}").unwrap();
+        assert_eq!(legacy_stack.damage, 0);
         assert_eq!(parsed.chests, chests);
         assert_eq!(parsed.drops, drops);
         assert_eq!(parsed.weather, weather);
@@ -5822,13 +5910,13 @@ mod tests {
     #[test]
     fn local_save_snapshot_keeps_held_chest_and_skips_cursor() {
         let mut inv = LocalInventory::new(&[]);
-        inv.slots[36] = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 10, count: 64 });
+        inv.slots[36] = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 10, count: 64, ..Default::default()});
         let mut closed = vec![None; 27];
-        closed[4] = Some(LocalStack { item: "minecraft:bread".to_string(), state: 0, count: 3 });
+        closed[4] = Some(LocalStack { item: "minecraft:bread".to_string(), state: 0, count: 3, ..Default::default()});
         let mut chests = std::collections::HashMap::new();
         chests.insert([1, 70, 2], closed);
         let mut open = vec![None; 27];
-        open[9] = Some(LocalStack { item: "minecraft:apple".to_string(), state: 0, count: 2 });
+        open[9] = Some(LocalStack { item: "minecraft:apple".to_string(), state: 0, count: 2, ..Default::default()});
         inv.chest = Some(open);
         let (inv_save, chest_save) = local_save_snapshot(&inv, &chests, Some([5, 70, 6])).unwrap();
         assert_eq!(inv_save.len(), 1);
@@ -5841,7 +5929,7 @@ mod tests {
         assert_eq!(chest_save[1].slots[0].slot, 9);
         assert_eq!(chest_save[1].slots[0].item, "minecraft:apple");
         // 光标拿着物品时跳过快照，避免存档丢失光标上的物品。
-        inv.cursor = Some(LocalStack { item: "minecraft:stone".to_string(), state: 0, count: 1 });
+        inv.cursor = Some(LocalStack { item: "minecraft:stone".to_string(), state: 0, count: 1, ..Default::default()});
         assert!(local_save_snapshot(&inv, &chests, Some([5, 70, 6])).is_none());
     }
 
@@ -5897,8 +5985,8 @@ mod tests {
         assert!(inv.slots[9].is_none());
         assert_eq!(inv.slots[36].as_ref().map(|s| s.count), Some(64));
         // pickup partial merge: cursor 10, slot has 64 -> fills 64 cap
-        inv.slots[10] = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 10, count: 60 });
-        inv.cursor = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 10, count: 10 });
+        inv.slots[10] = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 10, count: 60, ..Default::default()});
+        inv.cursor = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 10, count: 10, ..Default::default()});
         inv.click(10, 0);
         assert_eq!(inv.slots[10].as_ref().map(|s| s.count), Some(64));
         assert_eq!(inv.cursor.as_ref().map(|s| s.count), Some(6));
@@ -5916,6 +6004,34 @@ mod tests {
         assert_eq!(inv.slots[38].as_ref().map(|s| s.count), Some(6));
         inv.add("minecraft:glass", 0, 5);
         assert_eq!(inv.slots[39].as_ref().map(|s| s.item.as_str()), Some("minecraft:glass"));
+    }
+
+    #[test]
+    fn tool_durability_consumes_breaks_and_preserves_damage() {
+        assert_eq!(local_tool_max_damage("minecraft:wooden_pickaxe"), Some(59));
+        assert_eq!(local_tool_max_damage("minecraft:diamond_pickaxe"), Some(1561));
+        assert_eq!(local_tool_max_damage("minecraft:shears"), Some(238));
+        assert_eq!(local_tool_max_damage("minecraft:dirt"), None);
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(LocalStack { item: "minecraft:wooden_pickaxe".to_string(), state: 0, count: 1, damage: 57, ..Default::default() });
+        assert_eq!(local_damage_held_tool(&mut inv, 0), None);
+        assert_eq!(inv.slots[36].as_ref().map(|s| s.damage), Some(58));
+        assert_eq!(local_damage_held_tool(&mut inv, 0), Some("minecraft:wooden_pickaxe".to_string()));
+        assert!(inv.slots[36].is_none());
+        inv.slots[37] = Some(LocalStack { item: "minecraft:dirt".to_string(), state: 0, count: 4, ..Default::default() });
+        assert_eq!(local_damage_held_tool(&mut inv, 1), None);
+        assert_eq!(inv.slots[37].as_ref().map(|s| (s.count, s.damage)), Some((4, 0)));
+        inv.slots[10] = Some(LocalStack { item: "minecraft:iron_sword".to_string(), state: 0, count: 1, damage: 7, ..Default::default() });
+        inv.cursor = Some(LocalStack { item: "minecraft:iron_sword".to_string(), state: 0, count: 1, damage: 9, ..Default::default() });
+        inv.return_cursor();
+        assert!(inv.cursor.is_none());
+        assert_eq!(inv.slots[10].as_ref().map(|s| (s.count, s.damage)), Some((1, 7)));
+        assert_eq!(inv.slots[9].as_ref().map(|s| (s.count, s.damage)), Some((1, 9)));
+        inv.slots[12] = Some(LocalStack { item: "minecraft:iron_sword".to_string(), state: 0, count: 1, damage: 3, ..Default::default() });
+        inv.cursor = Some(LocalStack { item: "minecraft:iron_sword".to_string(), state: 0, count: 1, damage: 3, ..Default::default() });
+        inv.return_cursor();
+        assert!(inv.cursor.is_none());
+        assert_eq!(inv.slots[12].as_ref().map(|s| (s.count, s.damage)), Some((2, 3)));
     }
 
     #[test]
@@ -5956,7 +6072,7 @@ mod tests {
         assert!(inv.slots[0].is_none());
         let total: i32 = (9..=44).filter_map(|i| inv.slots[i].as_ref()).filter(|s| s.item == "minecraft:oak_planks").map(|s| s.count).sum();
         assert_eq!(total, 252);
-        inv.slots[2] = Some(LocalStack { item: "minecraft:stick".to_string(), state: 0, count: 5 });
+        inv.slots[2] = Some(LocalStack { item: "minecraft:stick".to_string(), state: 0, count: 5, ..Default::default()});
         inv.return_craft(&recipes, &state_of);
         assert!(inv.slots[2].is_none());
         assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:stick" && s.count == 5)));
@@ -5986,9 +6102,9 @@ mod tests {
         {
             let table = inv.table.as_mut().unwrap();
             for slot in [1, 2, 3, 4, 6, 7, 8, 9] {
-                table[slot] = Some(LocalStack { item: "minecraft:arrow".into(), state: 0, count: 5 });
+                table[slot] = Some(LocalStack { item: "minecraft:arrow".into(), state: 0, count: 5, ..Default::default()});
             }
-            table[5] = Some(LocalStack { item: "minecraft:lingering_potion".into(), state: 0, count: 2 });
+            table[5] = Some(LocalStack { item: "minecraft:lingering_potion".into(), state: 0, count: 2, ..Default::default()});
         }
         inv.recompute_table(&recipes, &state_of);
         assert_eq!(inv.table.as_ref().unwrap()[0].as_ref().map(|s| (s.item.as_str(), s.state, s.count)), Some(("minecraft:tipped_arrow", 11, 8)));
@@ -6008,18 +6124,18 @@ mod tests {
         ], &[]);
         let state_of = |item: &str| if item == "minecraft:crafting_table" { 9 } else { 7 };
         let mut inv = LocalInventory::new(&[]);
-        inv.slots[9] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 8 });
+        inv.slots[9] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 8, ..Default::default()});
         // 2x2 合成格里的物品在打开合成台时退回背包
-        inv.slots[1] = Some(LocalStack { item: "minecraft:stick".into(), state: 3, count: 2 });
+        inv.slots[1] = Some(LocalStack { item: "minecraft:stick".into(), state: 3, count: 2, ..Default::default()});
         inv.open_table(&recipes, &state_of);
         assert!(inv.slots[1].is_none());
         assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:stick" && s.count == 2)));
         {
             let table = inv.table.as_mut().unwrap();
-            table[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
-            table[2] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
-            table[4] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
-            table[5] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
+            table[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1, ..Default::default()});
+            table[2] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1, ..Default::default()});
+            table[4] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1, ..Default::default()});
+            table[5] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1, ..Default::default()});
         }
         inv.recompute_table(&recipes, &state_of);
         assert_eq!(inv.table.as_ref().unwrap()[0].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:crafting_table", 1)));
@@ -6038,10 +6154,10 @@ mod tests {
         assert!(screen.slots.iter().all(|(slot, ..)| (0..=45).contains(slot)));
         assert!(screen.slots.iter().any(|(slot, item, ..)| *slot == 10 && item == "minecraft:oak_planks"));
         // 关闭合成台退回输入格物品并恢复 2x2 合成
-        inv.table.as_mut().unwrap()[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 2 });
+        inv.table.as_mut().unwrap()[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 2, ..Default::default()});
         inv.return_table(&recipes, &state_of);
         assert!(inv.table.is_none());
-        inv.slots[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
+        inv.slots[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1, ..Default::default()});
         inv.recompute_craft(&recipes, &state_of);
         assert!(inv.slots[0].is_none());
     }
@@ -6244,7 +6360,7 @@ mod tests {
         };
         assert_eq!(recipes.stonecutting_count(), 3);
         let mut inv = LocalInventory::new(&[]);
-        inv.slots[9] = Some(LocalStack { item: "minecraft:stone".into(), state: 3, count: 16 });
+        inv.slots[9] = Some(LocalStack { item: "minecraft:stone".into(), state: 3, count: 16, ..Default::default()});
         inv.open_stonecutter(&recipes, &state_of);
         assert!(inv.stonecutter_open());
         // 屏幕槽 2 映射到背包槽 9：拿起石头放入输入槽 0。
@@ -6291,10 +6407,10 @@ mod tests {
         };
         assert_eq!(recipes.smithing_count(), 1);
         let mut inv = LocalInventory::new(&[]);
-        inv.slots[9] = Some(LocalStack { item: "minecraft:netherite_upgrade_smithing_template".into(), state: 10, count: 2 });
-        inv.slots[10] = Some(LocalStack { item: "minecraft:diamond_axe".into(), state: 11, count: 1 });
-        inv.slots[11] = Some(LocalStack { item: "minecraft:netherite_ingot".into(), state: 12, count: 3 });
-        inv.slots[12] = Some(LocalStack { item: "minecraft:diamond_axe".into(), state: 11, count: 1 });
+        inv.slots[9] = Some(LocalStack { item: "minecraft:netherite_upgrade_smithing_template".into(), state: 10, count: 2, ..Default::default()});
+        inv.slots[10] = Some(LocalStack { item: "minecraft:diamond_axe".into(), state: 11, count: 1, ..Default::default()});
+        inv.slots[11] = Some(LocalStack { item: "minecraft:netherite_ingot".into(), state: 12, count: 3, ..Default::default()});
+        inv.slots[12] = Some(LocalStack { item: "minecraft:diamond_axe".into(), state: 11, count: 1, ..Default::default()});
         inv.open_smithing(&recipes, &state_of);
         assert!(inv.smithing_open());
         // 屏幕槽 4/5/6 映射到背包 9/10/11：依次放入模板、钻石斧、下界合金锭。
@@ -6341,8 +6457,8 @@ mod tests {
             _ => 0,
         };
         let mut inv = LocalInventory::new(&[]);
-        inv.slots[9] = Some(LocalStack { item: "minecraft:raw_iron".into(), state: 5, count: 5 });
-        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 6, count: 6 });
+        inv.slots[9] = Some(LocalStack { item: "minecraft:raw_iron".into(), state: 5, count: 5, ..Default::default()});
+        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 6, count: 6, ..Default::default()});
         inv.open_furnace(craft::CookingStation::Furnace, &recipes, &state_of);
         assert!(inv.furnace_open());
         // 屏幕槽 3..=38 映射到背包 9..=44：拿起矿铁放入输入槽。
@@ -6396,8 +6512,8 @@ mod tests {
         ], &[]);
         let state_of = |_item: &str| 0u32;
         let mut inv = LocalInventory::new(&[]);
-        inv.slots[9] = Some(LocalStack { item: "minecraft:raw_iron".into(), state: 0, count: 1 });
-        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 0, count: 2 });
+        inv.slots[9] = Some(LocalStack { item: "minecraft:raw_iron".into(), state: 0, count: 1, ..Default::default()});
+        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 0, count: 2, ..Default::default()});
         inv.open_furnace(craft::CookingStation::BlastFurnace, &recipes, &state_of);
         inv.click_furnace(3, 0); inv.click_furnace(0, 0);
         inv.click_furnace(4, 0); inv.click_furnace(1, 0);
@@ -6413,8 +6529,8 @@ mod tests {
         inv.return_furnace();
         assert!(!inv.furnace_open());
         // 烟熏炉只接受 smoking 配方：牛肉烤熟，生铁不烧。
-        inv.slots[9] = Some(LocalStack { item: "minecraft:beef".into(), state: 0, count: 1 });
-        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 0, count: 4 });
+        inv.slots[9] = Some(LocalStack { item: "minecraft:beef".into(), state: 0, count: 1, ..Default::default()});
+        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 0, count: 4, ..Default::default()});
         inv.open_furnace(craft::CookingStation::Smoker, &recipes, &state_of);
         assert_eq!(local_screen_snapshot(&inv).0.unwrap().title, "container.smoker");
         inv.click_furnace(3, 0); inv.click_furnace(0, 0);
@@ -6426,8 +6542,8 @@ mod tests {
         let (screen, _) = local_screen_snapshot(&inv);
         assert_eq!(screen.unwrap().menu, 23);
         inv.return_furnace();
-        inv.slots[9] = Some(LocalStack { item: "minecraft:raw_iron".into(), state: 0, count: 1 });
-        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 0, count: 4 });
+        inv.slots[9] = Some(LocalStack { item: "minecraft:raw_iron".into(), state: 0, count: 1, ..Default::default()});
+        inv.slots[10] = Some(LocalStack { item: "minecraft:coal".into(), state: 0, count: 4, ..Default::default()});
         inv.open_furnace(craft::CookingStation::Smoker, &recipes, &state_of);
         inv.click_furnace(3, 0); inv.click_furnace(0, 0);
         inv.click_furnace(4, 0); inv.click_furnace(1, 0);
@@ -6441,7 +6557,7 @@ mod tests {
         let recipes = craft::Recipes::default();
         let state_of = |_item: &str| 0u32;
         let mut inv = LocalInventory::new(&[]);
-        inv.slots[9] = Some(LocalStack { item: "minecraft:cobblestone".into(), state: 4, count: 12 });
+        inv.slots[9] = Some(LocalStack { item: "minecraft:cobblestone".into(), state: 4, count: 12, ..Default::default()});
         inv.open_chest(vec![], &recipes, &state_of);
         assert!(inv.chest_open());
         assert_eq!(inv.chest.as_ref().map(|c| c.len()), Some(27));
@@ -6708,10 +6824,10 @@ mod tests {
     fn inventory_add_returns_leftover_when_full() {
         let mut inv = LocalInventory::new(&[]);
         for i in 9..=44 {
-            inv.slots[i] = Some(LocalStack { item: "minecraft:stone".to_string(), state: 0, count: 64 });
+            inv.slots[i] = Some(LocalStack { item: "minecraft:stone".to_string(), state: 0, count: 64, ..Default::default()});
         }
         assert_eq!(inv.add("minecraft:stone", 0, 10), 10);
-        inv.slots[9] = Some(LocalStack { item: "minecraft:stone".to_string(), state: 0, count: 60 });
+        inv.slots[9] = Some(LocalStack { item: "minecraft:stone".to_string(), state: 0, count: 60, ..Default::default()});
         assert_eq!(inv.add("minecraft:stone", 0, 10), 6);
         assert_eq!(inv.slots[9].as_ref().unwrap().count, 64);
         inv.slots[10] = None;
