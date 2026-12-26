@@ -1647,10 +1647,22 @@ impl LocalInventory {
     /// 按 26.4 锻造台规则重算结果槽：模板/基底/附加材料齐全且匹配变换配方时产出结果（数量通常为 1）。
     fn refresh_smithing(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
         let Some(screen) = self.smithing.as_mut() else { return; };
+        let base = screen[1].clone();
         let names: Vec<Option<&str>> = screen[..3].iter().map(|s| s.as_ref().map(|st| st.item.as_str())).collect();
         let result = recipes
             .smith(names[0], names[1], names[2])
-            .map(|(item, count)| LocalStack { state: state_of(&item), item, count, ..Default::default()});
+            .map(|(item, count)| {
+                let mut stack = LocalStack { state: state_of(&item), item, count, ..Default::default() };
+                // 26.4 smithing_transform 会把基底的组件补丁（伤害、附魔、自定义名等）套到结果上。
+                if let Some(base) = base.clone() {
+                    stack.components = base.components;
+                    stack.damage = match local_tool_max_damage(&stack.item) {
+                        Some(max) => base.damage.max(0).min(max - 1),
+                        None => 0,
+                    };
+                }
+                stack
+            });
         screen[3] = result;
     }
 
@@ -8246,7 +8258,7 @@ mod tests {
         assert_eq!(recipes.smithing_count(), 1);
         let mut inv = LocalInventory::new(&[]);
         inv.slots[9] = Some(LocalStack { item: "minecraft:netherite_upgrade_smithing_template".into(), state: 10, count: 2, ..Default::default()});
-        inv.slots[10] = Some(LocalStack { item: "minecraft:diamond_axe".into(), state: 11, count: 1, ..Default::default()});
+        inv.slots[10] = Some(LocalStack { item: "minecraft:diamond_axe".into(), state: 11, count: 1, damage: 5, components: LocalComponents { name: Some("Chopper".into()), enchantments: vec![("minecraft:sharpness".into(), 3)], ..Default::default() }, ..Default::default()});
         inv.slots[11] = Some(LocalStack { item: "minecraft:netherite_ingot".into(), state: 12, count: 3, ..Default::default()});
         inv.slots[12] = Some(LocalStack { item: "minecraft:diamond_axe".into(), state: 11, count: 1, ..Default::default()});
         inv.open_smithing(&recipes, &state_of);
@@ -8264,6 +8276,10 @@ mod tests {
         assert_eq!(screen.title, "container.smithing");
         assert_eq!(screen.count, 40);
         assert!(screen.slots.iter().any(|(slot, item, _, count)| *slot == 3 && item == "minecraft:netherite_axe" && *count == 1));
+        let forged = inv.smithing.as_ref().unwrap()[3].clone().unwrap();
+        assert_eq!(forged.damage, 5);
+        assert_eq!(forged.components.name.as_deref(), Some("Chopper"));
+        assert_eq!(forged.components.enchantments, vec![("minecraft:sharpness".to_string(), 3)]);
         // 结果槽快速移动：直接进背包并消耗三件原料各 1 个。
         inv.click_smithing(3, 1, &recipes, &state_of);
         let inv_has_axe = (9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:netherite_axe"));
