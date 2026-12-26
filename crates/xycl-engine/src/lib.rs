@@ -6526,6 +6526,9 @@ fn run_local_loop(
         Some(LocalTntSave { pos: t.pos, velocity, fuse: t.fuse.clamp(1.0, LOCAL_TNT_FUSE) })
     }).collect();
     let mut local_tnt_rng: u64 = 0x7F4A_7C15_9E37_79B9;
+    let mut local_projectiles: Vec<LocalProjectile> = Vec::new();
+    let mut local_projectile_ticks = 0.0f64;
+    let mut local_projectile_rng: u64 = 0x94D0_49BB_1331_11EB;
     let mut local_fuel_ticks = 0.0f64;
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
@@ -7065,6 +7068,98 @@ fn run_local_loop(
                 }
             }
         }
+        if !local_projectiles.is_empty() {
+            local_projectile_ticks = (local_projectile_ticks + dt * 20.0).min(4.0);
+            let mut simulated = 0;
+            while local_projectile_ticks >= 1.0 && simulated < 4 {
+                local_projectile_ticks -= 1.0;
+                simulated += 1;
+                let events = {
+                    let world_ref = &world;
+                    let solid = |x: i32, y: i32, z: i32| {
+                        let state = world_ref.block_state(x, y, z);
+                        state != 0 && *solid_states.get(state as usize).unwrap_or(&true)
+                    };
+                    let fluid = |x: i32, y: i32, z: i32| {
+                        fluid_states.get(world_ref.block_state(x, y, z) as usize).copied().unwrap_or(0)
+                    };
+                    local_projectile_tick(&mut local_projectiles, &solid, &fluid, &local_mobs.entities)
+                };
+                for ev in events {
+                    match ev.kind {
+                        0 => {
+                            if let Some(id) = ev.entity {
+                                if let Some(entity) = local_mobs.entities.get(&id) {
+                                    let target_kind = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("");
+                                    let damage = local_snowball_damage(target_kind);
+                                    if damage > 0.0 && local_mobs.damage(id, damage) {
+                                        if let Some(entity) = local_mobs.entities.remove(&id) {
+                                            local_mobs.health.remove(&id);
+                                            if !local_creative {
+                                                let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:blaze");
+                                                let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                                local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        1 => {
+                            local_projectile_rng = local_projectile_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                            let roll = local_projectile_rng >> 33;
+                            if roll % 8 == 0 {
+                                local_projectile_rng = local_projectile_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                let roll2 = local_projectile_rng >> 33;
+                                let count = local_egg_chicken_count(roll, roll2);
+                                if let Some(kind) = xycl_game::builtin::entity_type_id("minecraft:chicken") {
+                                    for n in 0..count {
+                                        let offset = (n as f64 - (count as f64 - 1.0) * 0.5) * 0.35;
+                                        let id = local_mobs.spawn_at(kind as i32, [ev.pos[0] + offset, ev.pos[1], ev.pos[2]]);
+                                        if let Some(chicken) = local_mobs.entities.get_mut(&id) {
+                                            chicken.yaw = ((local_projectile_rng >> 8) % 360) as f32;
+                                            chicken.goal_yaw = chicken.yaw;
+                                            chicken.head_yaw = chicken.yaw;
+                                            chicken.goal_head_yaw = chicken.yaw;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            if !player_dead {
+                                player.position = ev.old_pos;
+                                player.velocity = [0.0; 3];
+                                player.on_ground = false;
+                                prev_pos = ev.old_pos;
+                                fall_peak = None;
+                                let teleport_eye = player.eye_position();
+                                play_local_sound(&mut sound_registry, "minecraft:entity.player.teleport", teleport_eye, teleport_eye, 1.0, 1.0);
+                                if !local_creative {
+                                    let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                                    let raw = 5.0 * potion::damage_multiplier(&local_effects) as f32 * protection;
+                                    let remaining = local_absorb_damage(&mut local_absorption, raw);
+                                    local_health = (local_health - remaining).max(0.0);
+                                    play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", teleport_eye, teleport_eye, 1.0, 1.0);
+                                    if local_health <= 0.0 {
+                                        player_dead = true;
+                                        respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                                        local_drop_inventory(&mut inventory, &mut local_drops, player.position);
+                                        if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
+                                            if let Some(pos) = open_chest_pos.take() {
+                                                local_chests.remove(&pos);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            local_projectile_ticks = 0.0;
+        }
         let (feet_kind, head_kind) = {
             let fx = player.position[0].floor() as i32;
             let fy = player.position[1].floor() as i32;
@@ -7499,8 +7594,27 @@ fn run_local_loop(
                     status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                 }
             } else if let Some(st) = inventory.held(local_held).cloned() {
-                // 对着空气按“放”键：药水直接饮用，食物在饥饿值未满时吃一个。
-                if st.count > 0 && st.item == "minecraft:potion" {
+                // 对着空气按“放”键：投掷物投出，药水直接饮用，食物在饥饿值未满时吃一个。
+                let throw_kind = match st.item.as_str() {
+                    "minecraft:snowball" => Some(0u8),
+                    "minecraft:egg" => Some(1),
+                    "minecraft:ender_pearl" => Some(2),
+                    _ => None,
+                };
+                if let (Some(kind), true) = (throw_kind, st.count > 0) {
+                    local_projectiles.push(local_projectile_spawn(kind, eye, dir));
+                    if !local_creative {
+                        inventory.consume_held(local_held);
+                    }
+                    let sound = match kind {
+                        0 => "minecraft:entity.snowball.throw",
+                        1 => "minecraft:entity.egg.throw",
+                        _ => "minecraft:entity.ender_pearl.throw",
+                    };
+                    let throw_eye = player.eye_position();
+                    play_local_sound(&mut sound_registry, sound, throw_eye, throw_eye, 0.5, 1.0);
+                    uses += 1;
+                } else if st.count > 0 && st.item == "minecraft:potion" {
                     let potion_id = st.components.potion.clone().unwrap_or_else(|| "minecraft:water".to_string());
                     inventory.consume_held(local_held);
                     if !local_creative {
@@ -7936,6 +8050,93 @@ fn local_tnt_random(rng: &mut u64) -> u64 {
 /// 连锁爆炸时 TNT 使用的短引信：26.4 `getRandomShortFuse` 的取值范围，简化为 10..29 刻。
 fn local_tnt_short_fuse(rng: &mut u64) -> f64 {
     (local_tnt_random(rng) % 20 + 10) as f64
+}
+
+/// 单机投掷物：雪球 0、鸡蛋 1、末影珍珠 2。只存在于当前会话，不写入存档。
+#[derive(Clone, Copy, Debug)]
+struct LocalProjectile {
+    kind: u8,
+    pos: [f64; 3],
+    velocity: [f64; 3],
+    age: f64,
+}
+
+/// 固定刻模拟中的一次投掷物命中。
+struct LocalProjectileHit {
+    kind: u8,
+    entity: Option<i32>,
+    old_pos: [f64; 3],
+    pos: [f64; 3],
+}
+
+/// 雪球/鸡蛋/末影珍珠初速 1.5，从眼睛下方 0.1 格投出（`ThrowableItemProjectile`）。
+fn local_projectile_spawn(kind: u8, eye: [f64; 3], dir: [f64; 3]) -> LocalProjectile {
+    LocalProjectile {
+        kind,
+        pos: [eye[0], eye[1] - 0.1, eye[2]],
+        velocity: [dir[0] * 1.5, dir[1] * 1.5, dir[2] * 1.5],
+        age: 0.0,
+    }
+}
+
+/// 推进投掷物一刻：重力 0.03、空气阻力 0.99（水中 0.8），沿移动路径以 0.2 格步长
+/// 检测实心方块与实体 AABB。命中的投掷物被移除并返回事件，寿命 1200 刻后直接消失。
+fn local_projectile_tick(
+    projectiles: &mut Vec<LocalProjectile>,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
+    fluid: &dyn Fn(i32, i32, i32) -> u8,
+    entities: &std::collections::HashMap<i32, xycl_game::Entity>,
+) -> Vec<LocalProjectileHit> {
+    let mut hits = Vec::new();
+    let mut i = 0;
+    while i < projectiles.len() {
+        let p = &mut projectiles[i];
+        let old_pos = p.pos;
+        p.age += 1.0;
+        p.velocity[1] -= 0.03;
+        let in_water = fluid(p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32) == 1;
+        let inertia = if in_water { 0.8 } else { 0.99 };
+        p.velocity = [p.velocity[0] * inertia, p.velocity[1] * inertia, p.velocity[2] * inertia];
+        let delta = p.velocity;
+        let distance = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        let steps = ((distance / 0.2).ceil() as i32).max(1);
+        let step = [delta[0] / steps as f64, delta[1] / steps as f64, delta[2] / steps as f64];
+        let step_len = distance / steps as f64;
+        let mut hit: Option<(Option<i32>, [f64; 3])> = None;
+        if distance > 1e-9 {
+            for _ in 0..steps {
+                let next = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
+                if solid(next[0].floor() as i32, next[1].floor() as i32, next[2].floor() as i32) {
+                    hit = Some((None, p.pos));
+                    break;
+                }
+                if let Some(id) = local_entity_target(entities, p.pos, step, step_len) {
+                    hit = Some((Some(id), p.pos));
+                    break;
+                }
+                p.pos = next;
+            }
+        }
+        if let Some((entity, pos)) = hit {
+            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos });
+            projectiles.swap_remove(i);
+        } else if p.age >= 1200.0 {
+            projectiles.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
+/// 26.4 `Snowball.getDamage`：命中烈焰人 3 点，其余实体 0 点。
+fn local_snowball_damage(target_kind: &str) -> f32 {
+    if target_kind == "minecraft:blaze" { 3.0 } else { 0.0 }
+}
+
+/// 26.4 `ThrownEgg`：1/8 概率生成 1 只鸡，若再命中 1/32 则生成 4 只。
+fn local_egg_chicken_count(first_roll: u64, second_roll: u64) -> usize {
+    if first_roll % 8 != 0 { 0 } else if second_roll % 32 == 0 { 4 } else { 1 }
 }
 
 fn local_tnt_prime(tnts: &mut Vec<LocalTntSave>, pos: [f64; 3], velocity: [f64; 3], fuse: f64) {
@@ -11794,6 +11995,70 @@ mod tests {
         assert_eq!(saved.tnts[0].fuse, 42.0);
         let legacy: LocalSave = serde_json::from_str("{}").unwrap();
         assert!(legacy.tnts.is_empty());
+    }
+
+    #[test]
+    fn local_projectiles_follow_throwable_physics_and_hit_blocks() {
+        let spawned = local_projectile_spawn(0, [1.0, 65.0, 2.0], [0.0, 0.0, 1.0]);
+        assert_eq!(spawned.pos, [1.0, 64.9, 2.0]);
+        assert_eq!(spawned.velocity, [0.0, 0.0, 1.5]);
+        let mut projectiles = vec![spawned];
+        let no_solid = |_: i32, _: i32, _: i32| false;
+        let no_fluid = |_: i32, _: i32, _: i32| 0u8;
+        let entities = std::collections::HashMap::new();
+        let hits = local_projectile_tick(&mut projectiles, &no_solid, &no_fluid, &entities);
+        assert!(hits.is_empty());
+        assert_eq!(projectiles.len(), 1);
+        assert!(projectiles[0].velocity[0].abs() < 1e-12);
+        assert!((projectiles[0].velocity[1] + 0.0297).abs() < 1e-9);
+        assert!((projectiles[0].velocity[2] - 1.485).abs() < 1e-9);
+        assert!((projectiles[0].pos[2] - 3.485).abs() < 1e-9);
+        // 水中阻力 0.8。
+        let water = |_: i32, _: i32, _: i32| 1u8;
+        let before = projectiles[0].velocity[2];
+        let _ = local_projectile_tick(&mut projectiles, &no_solid, &water, &entities);
+        assert!((projectiles[0].velocity[2] - before * 0.8).abs() < 1e-9);
+        // 撞到实心方块后移除并给出命中事件。
+        let mut projectiles = vec![local_projectile_spawn(2, [0.5, 65.0, 0.5], [1.0, 0.0, 0.0])];
+        let wall = |x: i32, _: i32, _: i32| x >= 2;
+        let mut last = None;
+        for _ in 0..10 {
+            let mut hits = local_projectile_tick(&mut projectiles, &wall, &no_fluid, &entities);
+            if !hits.is_empty() { last = Some(hits.remove(0)); break; }
+        }
+        let hit = last.expect("wall hit");
+        assert_eq!(hit.kind, 2);
+        assert!(hit.entity.is_none());
+        assert!(hit.pos[0] < 2.0 && hit.old_pos[0] < 2.0);
+        assert!(projectiles.is_empty());
+    }
+
+    #[test]
+    fn local_projectile_hits_mob_and_egg_and_pearl_rules_follow_26_4() {
+        let blaze = xycl_game::builtin::entity_type_id("minecraft:blaze").unwrap() as i32;
+        let zombie = xycl_game::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([4.5, 65.0, 6.5], &[], 0, 1);
+        let id = mobs.spawn_at(blaze, [2.5, 65.0, 6.5]);
+        let mut projectiles = vec![local_projectile_spawn(0, [0.5, 66.0, 6.5], [1.0, 0.0, 0.0])];
+        let no_solid = |_: i32, _: i32, _: i32| false;
+        let no_fluid = |_: i32, _: i32, _: i32| 0u8;
+        let mut hit = None;
+        for _ in 0..10 {
+            let mut hits = local_projectile_tick(&mut projectiles, &no_solid, &no_fluid, &mobs.entities);
+            if !hits.is_empty() { hit = Some(hits.remove(0)); break; }
+        }
+        let hit = hit.expect("entity hit");
+        assert_eq!(hit.entity, Some(id));
+        let name = xycl_game::builtin::entity_type_name(mobs.entities[&id].kind as u32).unwrap();
+        assert_eq!(local_snowball_damage(name), 3.0);
+        assert!(!mobs.damage(id, local_snowball_damage(name)));
+        let zombie_id = mobs.spawn_at(zombie, [2.5, 65.0, 6.5]);
+        assert_eq!(local_snowball_damage("minecraft:zombie"), 0.0);
+        assert_eq!(local_snowball_damage("minecraft:blaze"), 3.0);
+        assert_eq!(local_egg_chicken_count(0, 0), 4);
+        assert_eq!(local_egg_chicken_count(8, 1), 1);
+        assert_eq!(local_egg_chicken_count(1, 0), 0);
+        let _ = zombie_id;
     }
 
 }
