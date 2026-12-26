@@ -242,6 +242,25 @@ const SB_PLAY_SELECT_TRADE: i32 = 52;
 const SB_PLAY_SET_BEACON: i32 = 53;
 const SB_PLAY_PLAYER_COMMAND: i32 = 42;
 const SB_PLAY_CUSTOM_CLICK_ACTION: i32 = 68;
+const SB_PLAY_BLOCK_ENTITY_TAG_QUERY: i32 = 2;
+const SB_PLAY_BUNDLE_ITEM_SELECTED: i32 = 3;
+const SB_PLAY_CHANGE_DIFFICULTY: i32 = 4;
+const SB_PLAY_CHANGE_GAME_MODE: i32 = 5;
+const SB_PLAY_CHAT_ACK: i32 = 6;
+const SB_PLAY_CLIENT_INFORMATION: i32 = 14;
+const SB_PLAY_CUSTOM_PAYLOAD: i32 = 22;
+const SB_PLAY_DEBUG_SUBSCRIPTION_REQUEST: i32 = 23;
+const SB_PLAY_EDIT_BOOK: i32 = 24;
+const SB_PLAY_ENTITY_TAG_QUERY: i32 = 25;
+const SB_PLAY_JIGSAW_GENERATE: i32 = 27;
+const SB_PLAY_LOCK_DIFFICULTY: i32 = 29;
+const SB_PLAY_MOVE_VEHICLE: i32 = 34;
+const SB_PLAY_PADDLE_BOAT: i32 = 35;
+const SB_PLAY_PLAYER_ABILITIES: i32 = 40;
+const SB_PLAY_SET_CREATIVE_MODE_SLOT: i32 = 57;
+const SB_PLAY_SET_GAME_RULE: i32 = 58;
+const SB_PLAY_SPECTATOR_ACTION: i32 = 63;
+const SB_PLAY_TELEPORT_TO_ENTITY: i32 = 64;
 
 pub const TICK_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -1551,6 +1570,134 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     /// Take server resource pack pushes received since the last call.
     pub fn take_resource_packs(&mut self) -> Vec<([u8; 16], String, String)> {
         std::mem::take(&mut self.pending_resource_packs)
+    }
+
+    fn send_play_packet(&mut self, id: i32, bytes: &[u8]) -> Result<()> {
+        if self.state != State::Play {
+            return Err(Error::Protocol("packet can only be sent in play state".into()));
+        }
+        self.conn.send_packet(id, bytes)
+    }
+
+    /// Select a slot inside a bundle (ServerboundSelectBundleItem).
+    pub fn select_bundle_item(&mut self, slot_id: i32, selected_item_index: i32) -> Result<()> {
+        let bytes = crate::serverbound::encode_select_bundle_item(slot_id, selected_item_index)?;
+        self.send_play_packet(SB_PLAY_BUNDLE_ITEM_SELECTED, &bytes)
+    }
+
+    /// Change the world difficulty while sitting in the pause menu (0..=3).
+    pub fn change_difficulty(&mut self, difficulty: i32) -> Result<()> {
+        let bytes = crate::serverbound::encode_change_difficulty(difficulty)?;
+        self.log(&format!("send change difficulty {difficulty}"));
+        self.send_play_packet(SB_PLAY_CHANGE_DIFFICULTY, &bytes)
+    }
+
+    /// Change the local player's game mode (0 survival, 1 creative, 2 adventure, 3 spectator).
+    pub fn change_game_mode(&mut self, mode: i32) -> Result<()> {
+        let bytes = crate::serverbound::encode_change_game_mode(mode)?;
+        self.log(&format!("send change game mode {mode}"));
+        self.send_play_packet(SB_PLAY_CHANGE_GAME_MODE, &bytes)
+    }
+
+    /// Acknowledge chat messages up to an offset (ServerboundChatAck).
+    pub fn acknowledge_chat(&mut self, offset: i32) -> Result<()> {
+        let bytes = crate::serverbound::encode_chat_ack(offset)?;
+        self.send_play_packet(SB_PLAY_CHAT_ACK, &bytes)
+    }
+
+    /// Resend the default client information (locale en_us, view distance 2, full chat).
+    pub fn send_client_information(&mut self) -> Result<()> {
+        let bytes = crate::serverbound::encode_client_information("en_us", 2, 0, true, 0, 1, false, false, 0)?;
+        self.send_play_packet(SB_PLAY_CLIENT_INFORMATION, &bytes)
+    }
+
+    /// Send a custom payload on a plugin channel (payload bytes are sent verbatim).
+    pub fn send_custom_payload(&mut self, channel: &str, payload: &[u8]) -> Result<()> {
+        let bytes = crate::serverbound::encode_custom_payload(channel, payload)?;
+        self.log(&format!("send custom payload {channel} ({} bytes)", payload.len()));
+        self.send_play_packet(SB_PLAY_CUSTOM_PAYLOAD, &bytes)
+    }
+
+    /// Request debug subscriptions by registry id; the server only then sends debug value packets.
+    pub fn request_debug_subscriptions(&mut self, ids: &[i32]) -> Result<()> {
+        let bytes = crate::serverbound::encode_debug_subscription_request(ids)?;
+        self.log(&format!("send debug subscriptions {ids:?}"));
+        self.send_play_packet(SB_PLAY_DEBUG_SUBSCRIPTION_REQUEST, &bytes)
+    }
+
+    /// Send edited book pages and an optional title for a slot.
+    pub fn edit_book(&mut self, slot: i32, pages: &[String], title: Option<&str>) -> Result<()> {
+        let bytes = crate::serverbound::encode_edit_book(slot, pages, title)?;
+        self.log(&format!("send edit book slot={slot} pages={}", pages.len()));
+        self.send_play_packet(SB_PLAY_EDIT_BOOK, &bytes)
+    }
+
+    /// Query a block entity's NBT (server answers with ClientboundTagQuery).
+    pub fn query_block_entity_tag(&mut self, transaction_id: i32, pos: [i32; 3]) -> Result<()> {
+        let bytes = crate::serverbound::encode_block_entity_tag_query(transaction_id, pos)?;
+        self.send_play_packet(SB_PLAY_BLOCK_ENTITY_TAG_QUERY, &bytes)
+    }
+
+    /// Query an entity's NBT (server answers with ClientboundTagQuery).
+    pub fn query_entity_tag(&mut self, transaction_id: i32, entity_id: i32) -> Result<()> {
+        let bytes = crate::serverbound::encode_entity_tag_query(transaction_id, entity_id)?;
+        self.send_play_packet(SB_PLAY_ENTITY_TAG_QUERY, &bytes)
+    }
+
+    /// Ask a jigsaw block to generate its structure for the given number of levels.
+    pub fn jigsaw_generate(&mut self, pos: [i32; 3], levels: i32, keep_jigsaws: bool) -> Result<()> {
+        let bytes = crate::serverbound::encode_jigsaw_generate(pos, levels, keep_jigsaws)?;
+        self.send_play_packet(SB_PLAY_JIGSAW_GENERATE, &bytes)
+    }
+
+    /// Toggle the difficulty lock in the pause menu.
+    pub fn lock_difficulty(&mut self, locked: bool) -> Result<()> {
+        let bytes = crate::serverbound::encode_lock_difficulty(locked);
+        self.send_play_packet(SB_PLAY_LOCK_DIFFICULTY, &bytes)
+    }
+
+    /// Move the vehicle the player is riding (position, yaw, pitch, onGround).
+    pub fn move_vehicle(&mut self, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, on_ground: bool) -> Result<()> {
+        let bytes = crate::serverbound::encode_move_vehicle(x, y, z, y_rot, x_rot, on_ground);
+        self.send_play_packet(SB_PLAY_MOVE_VEHICLE, &bytes)
+    }
+
+    /// Send the current left/right paddle input while riding a boat.
+    pub fn paddle_boat(&mut self, left: bool, right: bool) -> Result<()> {
+        let bytes = crate::serverbound::encode_paddle_boat(left, right);
+        self.send_play_packet(SB_PLAY_PADDLE_BOAT, &bytes)
+    }
+
+    /// Report whether the local player is flying (creative/spectator abilities).
+    pub fn send_player_abilities(&mut self, flying: bool) -> Result<()> {
+        let bytes = crate::serverbound::encode_player_abilities(flying);
+        self.send_play_packet(SB_PLAY_PLAYER_ABILITIES, &bytes)
+    }
+
+    /// Set a slot in the creative inventory (slot as sent on the wire; count 0 clears it).
+    pub fn set_creative_mode_slot(&mut self, slot: i16, item_id: i32, count: i32) -> Result<()> {
+        let bytes = crate::serverbound::encode_set_creative_mode_slot(slot, item_id, count)?;
+        self.log(&format!("send creative slot {slot} item={item_id} count={count}"));
+        self.send_play_packet(SB_PLAY_SET_CREATIVE_MODE_SLOT, &bytes)
+    }
+
+    /// Change game rules by identifier (e.g. minecraft:do_daylight_cycle = false).
+    pub fn set_game_rules(&mut self, rules: &[(String, String)]) -> Result<()> {
+        let bytes = crate::serverbound::encode_set_game_rule(rules)?;
+        self.log(&format!("send game rules ({})", rules.len()));
+        self.send_play_packet(SB_PLAY_SET_GAME_RULE, &bytes)
+    }
+
+    /// Spectate an entity (Some(id)) or stop spectating (None).
+    pub fn spectator_action(&mut self, entity_id: Option<i32>) -> Result<()> {
+        let bytes = crate::serverbound::encode_spectator_action(entity_id)?;
+        self.send_play_packet(SB_PLAY_SPECTATOR_ACTION, &bytes)
+    }
+
+    /// Teleport to another player by UUID.
+    pub fn teleport_to_entity(&mut self, uuid: [u8; 16]) -> Result<()> {
+        let bytes = crate::serverbound::encode_teleport_to_entity(uuid);
+        self.send_play_packet(SB_PLAY_TELEPORT_TO_ENTITY, &bytes)
     }
 
     /// Select a hotbar slot (0..=8) by sending `ServerboundSetCarriedItem`.

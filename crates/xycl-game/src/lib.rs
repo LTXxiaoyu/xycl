@@ -24,6 +24,7 @@ pub mod player;
 pub mod recipe;
 pub mod registry;
 pub mod scoreboard;
+pub mod serverbound;
 pub mod sounds;
 pub mod stats;
 pub mod tablist;
