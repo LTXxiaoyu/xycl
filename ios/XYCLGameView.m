@@ -123,8 +123,8 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 3; s <= 29; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 30; s <= 38; s++) [order addObject:@(s)];
-    } else if (local && craft == 3) {
-        // 本地 3x3 合成台：槽 0 结果、槽 1..=9 输入格，背包映射到屏幕槽 10..=45
+    } else if (craft == 3) {
+        // 3x3 合成台（本地工作台与在线 menu 13）：槽 0 结果、槽 1..=9 输入格，背包映射到屏幕槽 10..=45
         [order addObjectsFromArray:@[@0, @(-1), @1, @2, @3, @(-1), @(-1), @(-1), @(-1)]];
         [order addObjectsFromArray:@[@(-1), @(-1), @(-1), @4, @5, @6, @(-1), @(-1), @(-1)]];
         [order addObjectsFromArray:@[@(-1), @(-1), @(-1), @7, @8, @9, @(-1), @(-1), @(-1)]];
