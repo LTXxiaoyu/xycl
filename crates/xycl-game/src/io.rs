@@ -80,6 +80,15 @@ impl Writer {
             v >>= 7;
         }
     }
+    /// Signed 64-bit varint (Minecraft `writeVarLong`).
+    pub fn varlong(&mut self, value: i64) {
+        let mut v = value as u64;
+        loop {
+            if v & !0x7f == 0 { self.buf.push(v as u8); return; }
+            self.buf.push(((v & 0x7f) | 0x80) as u8);
+            v >>= 7;
+        }
+    }
     pub fn u8(&mut self, v: u8) { self.buf.push(v); }
     pub fn bool(&mut self, v: bool) { self.buf.push(if v { 1 } else { 0 }); }
     pub fn u16(&mut self, v: u16) { self.buf.extend_from_slice(&v.to_be_bytes()); }

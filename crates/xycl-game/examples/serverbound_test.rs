@@ -89,6 +89,74 @@ fn main() {
     println!("edit_book: {:?}", book.map(|_| "ok"));
     run_for(&mut client, 600);
     println!("selected_item: {}", rcon(&format!("data get entity {name} SelectedItem")));
+
+    // Ping round trip (PongResponse echoes the request time).
+    let ping_time = 1_234_567_890i64;
+    println!("ping_request: {:?}", client.ping_request(ping_time).map(|_| "ok"));
+    let pong = wait_until(&mut client, 3000, |c| c.pong_time() == Some(ping_time));
+    println!("PONG arrived={pong} time={:?}", client.pong_time());
+
+    // Position / rotation / status move packets using the current position.
+    let (px, py, pz) = client.position().map_or((8.5, 71.0, 8.5), |p| (p[0], p[1], p[2]));
+    println!("move_pos: {:?}", client.send_move_player_pos(px, py, pz, true, false).map(|_| "ok"));
+    println!("move_rot: {:?}", client.send_move_player_rot(180.0, 0.0, true, false).map(|_| "ok"));
+    println!("move_status: {:?}", client.send_move_player_status(true, false).map(|_| "ok"));
+    run_for(&mut client, 300);
+    println!("AFTER_MOVE play={} pos={:?}", client.is_play(), client.position());
+
+    // Command block data update.
+    println!("setblock command_block: {}", rcon("setblock 8 70 8 command_block replace"));
+    run_for(&mut client, 400);
+    println!("set_command_block: {:?}", client.set_command_block([8, 70, 8], "say xycl-cmd", 0, true, false, false).map(|_| "ok"));
+    run_for(&mut client, 400);
+    println!("command_block_data: {}", rcon("data get block 8 70 8"));
+
+    // Structure block data update.
+    println!("setblock structure_block: {}", rcon("setblock 8 70 8 structure_block replace"));
+    run_for(&mut client, 400);
+    let structure = xycl_game::serverbound::StructureBlockUpdate {
+        pos: [8, 70, 8], update_type: 0, mode: 3, name: "xycl:demo", offset: [0, 1, 0], size: [2, 3, 4],
+        mirror: 1, rotation: 1, data: "xycl-meta", ignore_entities: true, strict: false,
+        show_air: true, show_bounding_box: false, integrity: 0.5, seed: 300,
+    };
+    println!("set_structure_block: {:?}", client.set_structure_block(&structure).map(|_| "ok"));
+    run_for(&mut client, 400);
+    println!("structure_block_data: {}", rcon("data get block 8 70 8"));
+
+    // Jigsaw block data update.
+    println!("setblock jigsaw: {}", rcon("setblock 8 70 8 jigsaw replace"));
+    run_for(&mut client, 400);
+    println!("set_jigsaw_block: {:?}", client.set_jigsaw_block([8, 70, 8], "minecraft:bottom", "minecraft:building", "minecraft:woodland_mansion", "minecraft:planks", "rollable", 5, 2).map(|_| "ok"));
+    run_for(&mut client, 400);
+    println!("jigsaw_block_data: {}", rcon("data get block 8 70 8"));
+
+    // Test block message/mode update.
+    println!("setblock test_block: {}", rcon("setblock 8 70 8 test_block replace"));
+    run_for(&mut client, 400);
+    println!("set_test_block: {:?}", client.set_test_block([8, 70, 8], 0, "xycl-msg").map(|_| "ok"));
+    run_for(&mut client, 400);
+    println!("test_block_data: {}", rcon("data get block 8 70 8"));
+
+    // Test instance block action (SET = 2).
+    println!("setblock test_instance_block: {}", rcon("setblock 8 70 8 test_instance_block replace"));
+    run_for(&mut client, 400);
+    println!("test_instance_action: {:?}", client.test_instance_block_action([8, 70, 8], 2, Some("minecraft:default"), [3, 4, 5], 0, true, 0, None).map(|_| "ok"));
+    run_for(&mut client, 600);
+    println!("test_instance_data: {}", rcon("data get block 8 70 8"));
+    println!("test_instance_status: {:?}", client.test_instance_status());
+
+    // Command block minecart data update.
+    println!("summon command_block_minecart: {}", rcon(&format!("summon command_block_minecart {px} {py} {pz}")));
+    run_for(&mut client, 600);
+    if let Some((id, kind)) = client.entities().iter().find(|(_, e)| client.entity_type_name(e.kind as u32) == Some("minecraft:command_block_minecart")).map(|(id, e)| (*id, e.kind)) {
+        println!("cart entity id={id} kind={kind}");
+        println!("set_command_minecart: {:?}", client.set_command_minecart(id, "say xycl-cart", true).map(|_| "ok"));
+        run_for(&mut client, 400);
+        println!("cart_data: {}", rcon(&format!("data get entity @e[type=minecraft:command_block_minecart,limit=1]")));
+    } else {
+        println!("cart entity not found");
+    }
+
     println!("setblock air: {}", rcon("setblock 8 70 8 air replace"));
     println!("DONE play={} pos={:?}", client.is_play(), client.position());
 }

@@ -261,6 +261,18 @@ const SB_PLAY_SET_CREATIVE_MODE_SLOT: i32 = 57;
 const SB_PLAY_SET_GAME_RULE: i32 = 58;
 const SB_PLAY_SPECTATOR_ACTION: i32 = 63;
 const SB_PLAY_TELEPORT_TO_ENTITY: i32 = 64;
+const SB_PLAY_CHAT_COMMAND_SIGNED: i32 = 8;
+const SB_PLAY_CHAT_SESSION_UPDATE: i32 = 10;
+const SB_PLAY_MOVE_PLAYER_POS: i32 = 30;
+const SB_PLAY_MOVE_PLAYER_ROT: i32 = 32;
+const SB_PLAY_MOVE_PLAYER_STATUS_ONLY: i32 = 33;
+const SB_PLAY_PING_REQUEST: i32 = 38;
+const SB_PLAY_SET_COMMAND_BLOCK: i32 = 55;
+const SB_PLAY_SET_COMMAND_MINECART: i32 = 56;
+const SB_PLAY_SET_JIGSAW_BLOCK: i32 = 59;
+const SB_PLAY_SET_STRUCTURE_BLOCK: i32 = 60;
+const SB_PLAY_SET_TEST_BLOCK: i32 = 61;
+const SB_PLAY_TEST_INSTANCE_BLOCK_ACTION: i32 = 65;
 
 pub const TICK_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -546,6 +558,7 @@ pub struct GameClient {
     tag_query: Option<(i32, Option<Nbt>)>,
     /// Test instance block status: (status text, optional size).
     test_instance_status: Option<(String, Option<[i32; 3]>)>,
+    pong_time: Option<i64>,
     /// Custom report details sent by the server: key -> value.
     custom_report_details: std::collections::HashMap<String, String>,
     /// SHOW_DIALOG: the dialog currently shown with resolved buttons and input values.
@@ -1037,6 +1050,7 @@ impl GameClient {
             selected_advancement_tab: None,
             tag_query: None,
             test_instance_status: None,
+            pong_time: None,
             custom_report_details: std::collections::HashMap::new(),
             dialog_screen: None,
             dialog_revision: 0,
@@ -1191,6 +1205,8 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn selected_advancement_tab(&self) -> Option<&str> { self.selected_advancement_tab.as_deref() }
     pub fn tag_query(&self) -> Option<&(i32, Option<Nbt>)> { self.tag_query.as_ref() }
     pub fn test_instance_status(&self) -> Option<&(String, Option<[i32; 3]>)> { self.test_instance_status.as_ref() }
+    /// Last timestamp echoed back by the server in a PongResponse packet.
+    pub fn pong_time(&self) -> Option<i64> { self.pong_time }
     pub fn custom_report_details(&self) -> &std::collections::HashMap<String, String> { &self.custom_report_details }
     /// Feature identifiers enabled by ClientboundUpdateEnabledFeaturesPacket.
     pub fn enabled_features(&self) -> &[String] { &self.enabled_features }
@@ -1726,6 +1742,83 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
     pub fn teleport_to_entity(&mut self, uuid: [u8; 16]) -> Result<()> {
         let bytes = crate::serverbound::encode_teleport_to_entity(uuid);
         self.send_play_packet(SB_PLAY_TELEPORT_TO_ENTITY, &bytes)
+    }
+
+    /// Send a position-only player movement packet (ServerboundMovePlayerPacket.Pos).
+    pub fn send_move_player_pos(&mut self, x: f64, y: f64, z: f64, on_ground: bool, horizontal_collision: bool) -> Result<()> {
+        let bytes = crate::serverbound::encode_move_player_pos(x, y, z, on_ground, horizontal_collision);
+        self.send_play_packet(SB_PLAY_MOVE_PLAYER_POS, &bytes)
+    }
+
+    /// Send a rotation-only player movement packet (ServerboundMovePlayerPacket.Rot).
+    pub fn send_move_player_rot(&mut self, y_rot: f32, x_rot: f32, on_ground: bool, horizontal_collision: bool) -> Result<()> {
+        let bytes = crate::serverbound::encode_move_player_rot(y_rot, x_rot, on_ground, horizontal_collision);
+        self.send_play_packet(SB_PLAY_MOVE_PLAYER_ROT, &bytes)
+    }
+
+    /// Send only the on-ground/collision flags (ServerboundMovePlayerPacket.StatusOnly).
+    pub fn send_move_player_status(&mut self, on_ground: bool, horizontal_collision: bool) -> Result<()> {
+        let bytes = crate::serverbound::encode_move_player_status(on_ground, horizontal_collision);
+        self.send_play_packet(SB_PLAY_MOVE_PLAYER_STATUS_ONLY, &bytes)
+    }
+
+    /// Request a latency ping with the given request time (echoed in PongResponse).
+    pub fn ping_request(&mut self, time: i64) -> Result<()> {
+        let bytes = crate::serverbound::encode_ping_request(time);
+        self.pong_time = None;
+        self.send_play_packet(SB_PLAY_PING_REQUEST, &bytes)
+    }
+
+    /// Update the chat session's profile public key (no signature is sent by vanilla for
+    /// unsigned chat, but servers with enforce-secure-profile expect this to precede signed chat).
+    pub fn chat_session_update(&mut self, session_uuid: [u8; 16], expires_at_millis: i64, public_key_x509: &[u8], key_signature: &[u8]) -> Result<()> {
+        let bytes = crate::serverbound::encode_chat_session_update(session_uuid, expires_at_millis, public_key_x509, key_signature)?;
+        self.send_play_packet(SB_PLAY_CHAT_SESSION_UPDATE, &bytes)
+    }
+
+    /// Send a signed chat command with argument signatures and a last-seen acknowledgement.
+    pub fn send_signed_chat_command(&mut self, command: &str, timestamp_millis: i64, salt: i64, argument_signatures: &[(String, [u8; 256])], last_seen_offset: i32, acknowledged: [u8; 3], checksum: u8) -> Result<()> {
+        let bytes = crate::serverbound::encode_chat_command_signed(command, timestamp_millis, salt, argument_signatures, last_seen_offset, acknowledged, checksum)?;
+        self.log(&format!("send signed command /{command}"));
+        self.send_play_packet(SB_PLAY_CHAT_COMMAND_SIGNED, &bytes)
+    }
+
+    /// Update a command block (mode 0 sequence, 1 auto, 2 redstone).
+    pub fn set_command_block(&mut self, pos: [i32; 3], command: &str, mode: i32, track_output: bool, conditional: bool, automatic: bool) -> Result<()> {
+        let bytes = crate::serverbound::encode_set_command_block(pos, command, mode, track_output, conditional, automatic)?;
+        self.send_play_packet(SB_PLAY_SET_COMMAND_BLOCK, &bytes)
+    }
+
+    /// Update a command block minecart's command.
+    pub fn set_command_minecart(&mut self, entity_id: i32, command: &str, track_output: bool) -> Result<()> {
+        let bytes = crate::serverbound::encode_set_command_minecart(entity_id, command, track_output)?;
+        self.send_play_packet(SB_PLAY_SET_COMMAND_MINECART, &bytes)
+    }
+
+    /// Update a jigsaw block's pool/target/joint and priorities.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_jigsaw_block(&mut self, pos: [i32; 3], name: &str, target: &str, pool: &str, final_state: &str, joint: &str, selection_priority: i32, placement_priority: i32) -> Result<()> {
+        let bytes = crate::serverbound::encode_set_jigsaw_block(pos, name, target, pool, final_state, joint, selection_priority, placement_priority)?;
+        self.send_play_packet(SB_PLAY_SET_JIGSAW_BLOCK, &bytes)
+    }
+
+    /// Update a structure block (see [`crate::serverbound::StructureBlockUpdate`]).
+    pub fn set_structure_block(&mut self, update: &crate::serverbound::StructureBlockUpdate<'_>) -> Result<()> {
+        let bytes = crate::serverbound::encode_set_structure_block(update)?;
+        self.send_play_packet(SB_PLAY_SET_STRUCTURE_BLOCK, &bytes)
+    }
+
+    /// Update a test block (mode 0 start, 1 log, 2 fail, 3 accept).
+    pub fn set_test_block(&mut self, pos: [i32; 3], mode: i32, message: &str) -> Result<()> {
+        let bytes = crate::serverbound::encode_set_test_block(pos, mode, message)?;
+        self.send_play_packet(SB_PLAY_SET_TEST_BLOCK, &bytes)
+    }
+
+    /// Control a test instance block (action 0 init .. 6 run).
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_instance_block_action(&mut self, pos: [i32; 3], action: i32, test: Option<&str>, size: [i32; 3], rotation: i32, ignore_entities: bool, status: i32, error_message: Option<&str>) -> Result<()> {
+        let bytes = crate::serverbound::encode_test_instance_block_action(pos, action, test, size, rotation, ignore_entities, status, error_message)?;
+        self.send_play_packet(SB_PLAY_TEST_INSTANCE_BLOCK_ACTION, &bytes)
     }
 
     /// Select a hotbar slot (0..=8) by sending `ServerboundSetCarriedItem`.
@@ -2831,7 +2924,8 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 Ok(())
             }
             CB_PLAY_PONG_RESPONSE => {
-                let _time = r.read_i64()?;
+                let time = r.read_i64()?;
+                self.pong_time = Some(time);
                 Ok(())
             }
             CB_PLAY_PLAYER_COMBAT_END => {
