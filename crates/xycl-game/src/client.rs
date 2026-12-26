@@ -285,6 +285,7 @@ const ACTION_ABORT_DESTROY_BLOCK: u8 = 2;
 const ACTION_STOP_DESTROY_BLOCK: u8 = 3;
 const ACTION_DROP_ALL_ITEMS: u8 = 4;
 const ACTION_DROP_ITEM: u8 = 5;
+const ACTION_RELEASE_USE_ITEM: u8 = 6;
 
 /// Result of a voxel ray cast from the player's eye.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2298,6 +2299,11 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         self.conn.send_packet(SB_PLAY_PUNCH, &[])?;
         self.uses += 1;
         Ok(())
+    }
+
+    /// Release the use key (bow draw / crossbow charge) with a zeroed player action.
+    pub fn release_use_item(&mut self) -> Result<()> {
+        self.send_player_action(ACTION_RELEASE_USE_ITEM, [0, 0, 0], 0, 0)
     }
 
     /// Right click: place/use against the targeted block, or use the held item

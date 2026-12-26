@@ -52,6 +52,8 @@ struct Status {
     burning: bool,
     /// Local absorption shield points from the absorption effect.
     absorption: f32,
+    /// Use-key charge progress 0..1 while drawing a bow or charging a crossbow.
+    use_charge: f32,
     /// Hotbar slots 0..8: (slot, item id, display name, count) for non-empty slots.
     hotbar: Vec<(i32, String, String, i32)>,
     /// Currently open screen (server container, or the player inventory with container id 0).
@@ -162,6 +164,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     air_supply: 300.0,
     burning: false,
     absorption: 0.0,
+    use_charge: 0.0,
     hotbar: Vec::new(),
     screen: None,
     cursor: None,
@@ -212,8 +215,8 @@ static INPUT: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
 /// 虚拟摇杆/按钮输入：forward/strafe 取 -1..1；flags 位 0 跳、1 潜行、2 冲刺。
 static MOVE_INPUT: Mutex<(f32, f32, u32)> = Mutex::new((0.0, 0.0, 0));
 
-/// 交互输入：(按住挖掘, 待处理的一次使用/放置)。
-static ACTION_INPUT: Mutex<(bool, bool)> = Mutex::new((false, false));
+/// 交互输入：(按住挖掘, 待处理的一次使用/放置, 使用键按下, 使用键松开)。
+static ACTION_INPUT: Mutex<(bool, bool, bool, bool)> = Mutex::new((false, false, false, false));
 
 /// 丢弃输入：0 无、1 丢一个、2 丢整组。
 static DROP_REQUEST: AtomicU8 = AtomicU8::new(0);
@@ -4572,6 +4575,8 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_change = Instant::now();
     let anim_start = Instant::now();
     let mut mining_was = false;
+    let mut use_held = false;
+    let mut use_started: Option<Instant> = None;
     let mut jump_was_down = false;
     let mut last_jump_tap: Option<Instant> = None;
         let mut last_cracks: Vec<([i32; 3], u8)> = Vec::new();
@@ -5131,9 +5136,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 }
             }
         }
-        let (want_mine, want_place) = match ACTION_INPUT.lock() {
-            Ok(mut a) => { let p = a.1; a.1 = false; (a.0, p) }
-            Err(_) => (false, false),
+        let (want_mine, want_place, want_use_down, want_use_up) = match ACTION_INPUT.lock() {
+            Ok(mut a) => { let p = a.1; a.1 = false; let d = a.2; a.2 = false; let u = a.3; a.3 = false; (a.0, p, d, u) }
+            Err(_) => (false, false, false, false),
         };
         if want_mine && !mining_was {
             // Pressing dig with an entity under the crosshair attacks it instead of mining.
@@ -5148,7 +5153,37 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             client.set_mining(false);
         }
         mining_was = want_mine;
-        if want_place {
+        let charge_kind = match client.held_item().and_then(|s| s.item_id_name()) {
+            Some("minecraft:bow") => 1u8,
+            Some("minecraft:crossbow") => 2u8,
+            _ => 0u8,
+        };
+        if charge_kind == 0 {
+            use_held = false;
+            use_started = None;
+        } else {
+            if want_use_down && !use_held {
+                use_held = true;
+                use_started = Some(Instant::now());
+                if let Err(e) = client.use_item() {
+                    log_line(&format!("use item failed: {e}"));
+                }
+            }
+            if want_use_up && use_held {
+                use_held = false;
+                use_started = None;
+                if let Err(e) = client.release_use_item() {
+                    log_line(&format!("release use failed: {e}"));
+                }
+            }
+        }
+        let use_charge = match (use_held, use_started, charge_kind) {
+            (true, Some(started), 1) => local_bow_power(started.elapsed().as_secs_f32() * 20.0),
+            (true, Some(started), 2) => (started.elapsed().as_secs_f32() / 1.25).min(1.0),
+            _ => 0.0,
+        };
+        status_with(|s| s.use_charge = use_charge);
+        if want_place && charge_kind == 0 {
             // Right-click a targeted entity (villager trade, animal breeding) when it is
             // closer than the targeted block; otherwise place/use against the block or air.
             let eye = {
@@ -5765,6 +5800,8 @@ fn local_tool_max_damage(item: &str) -> Option<i32> {
         "netherite_spear" => Some(2031),
         "netherite_sword" => Some(2031),
         "flint_and_steel" => Some(64),
+        "bow" => Some(384),
+        "crossbow" => Some(465),
         "chainmail_boots" => Some(195),
         "chainmail_chestplate" => Some(240),
         "chainmail_helmet" => Some(165),
@@ -6530,6 +6567,7 @@ fn run_local_loop(
     let mut local_projectile_ticks = 0.0f64;
     let mut local_projectile_rng: u64 = 0x94D0_49BB_1331_11EB;
     let mut local_potion_clouds: Vec<LocalPotionCloud> = Vec::new();
+    let mut local_charging: Option<(u8, Instant)> = None;
     let mut local_fuel_ticks = 0.0f64;
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
@@ -7201,6 +7239,23 @@ fn run_local_loop(
                         4 => {
                             local_potion_clouds.push(LocalPotionCloud::new(ev.pos, &ev.potion));
                         }
+                        5 => {
+                            if let Some(id) = ev.entity {
+                                let kind = local_mobs.entities.get(&id).map(|e| e.kind);
+                                if let Some(kind) = kind {
+                                    let raw = ev.damage * potion::damage_multiplier(&local_effects) as f32;
+                                    if raw > 0.0 && local_mobs.damage(id, raw) {
+                                        local_mobs.entities.remove(&id);
+                                        local_mobs.health.remove(&id);
+                                        if !local_creative {
+                                            let kind_name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("minecraft:zombie");
+                                            let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                            local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -7464,11 +7519,76 @@ fn run_local_loop(
         let yr = (yaw as f64).to_radians();
         let pr = (pitch as f64).to_radians();
         let dir = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
-        let (mine, place) = match ACTION_INPUT.lock() {
-            Ok(mut a) => { let p = a.1; a.1 = false; (a.0, p) }
-            Err(_) => (false, false),
+        let (mine, place, use_down, use_up) = match ACTION_INPUT.lock() {
+            Ok(mut a) => { let p = a.1; a.1 = false; let d = a.2; a.2 = false; let u = a.3; a.3 = false; (a.0, p, d, u) }
+            Err(_) => (false, false, false, false),
         };
-        if place {
+        let charge_weapon = match inventory.held(local_held).map(|s| s.item.as_str()) {
+            Some("minecraft:bow") => Some(1u8),
+            Some("minecraft:crossbow") => Some(2u8),
+            _ => None,
+        };
+        if player_dead || charge_weapon.is_none() {
+            local_charging = None;
+        } else if let Some(kind) = charge_weapon {
+            if use_down && local_charging.is_none() {
+                local_charging = Some((kind, Instant::now()));
+            }
+            if let Some((started_kind, _)) = local_charging {
+                if started_kind != kind {
+                    local_charging = Some((kind, Instant::now()));
+                }
+            }
+        }
+        if use_up {
+            if let Some((kind, started)) = local_charging.take() {
+                if !player_dead {
+                    if let Some(st) = inventory.held(local_held).cloned() {
+                        if st.count > 0 {
+                            let elapsed = started.elapsed().as_secs_f64();
+                            let quick = local_held_enchantment(&inventory, local_held, "minecraft:quick_charge");
+                            let power_level = local_held_enchantment(&inventory, local_held, "minecraft:power");
+                            let infinity = local_held_enchantment(&inventory, local_held, "minecraft:infinity") > 0;
+                            let multishot = local_held_enchantment(&inventory, local_held, "minecraft:multishot") > 0;
+                            let (power, speed, damage, ready) = match kind {
+                                1 => {
+                                    let power = local_bow_power((elapsed * 20.0) as f32) as f64;
+                                    (power, power * 3.0, local_bow_arrow_damage(power_level), power >= 0.1)
+                                }
+                                _ => {
+                                    let charge_seconds = local_crossbow_charge_seconds(quick);
+                                    let power = (elapsed / charge_seconds).min(1.0);
+                                    (power, 3.15, 2.0, elapsed >= charge_seconds)
+                                }
+                            };
+                            if ready {
+                                if let Some(slot) = local_arrow_slot(&inventory) {
+                                    let shots = if kind == 2 && multishot { 3 } else { 1 };
+                                    for shot in 0..shots {
+                                        let offset = if shots == 1 { 0.0 } else { (shot as f32 - 1.0) * 10.0 };
+                                        local_projectiles.push(local_arrow_projectile(player.eye_position(), yaw + offset, pitch, speed, damage));
+                                    }
+                                    local_consume_arrow(&mut inventory, slot, local_creative, kind == 1 && infinity);
+                                    if !local_creative {
+                                        if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                            while local_chat.len() > 50 { local_chat.remove(0); }
+                                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                        }
+                                    }
+                                    let sound = if kind == 1 { "minecraft:entity.arrow.shoot" } else { "minecraft:item.crossbow.shoot" };
+                                    let sound_pitch = if kind == 1 { 1.0 + power as f32 * 0.5 } else { 1.0 };
+                                    let shot_eye = player.eye_position();
+                                    play_local_sound(&mut sound_registry, sound, shot_eye, shot_eye, 0.5, sound_pitch);
+                                    uses += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if place && charge_weapon.is_none() {
             // 右键护甲：对应护甲槽为空时穿上（生存模式从快捷栏移出）。
             if let Some(st) = inventory.held(local_held).cloned() {
                 if st.count > 0 {
@@ -7970,6 +8090,14 @@ fn run_local_loop(
             mining_timer = 0.0;
             mining_target = None;
         }
+        let use_charge = match local_charging {
+            Some((1, started)) => local_bow_power(started.elapsed().as_secs_f32() * 20.0),
+            Some((_, started)) => {
+                let quick = local_held_enchantment(&inventory, local_held, "minecraft:quick_charge");
+                (started.elapsed().as_secs_f64() / local_crossbow_charge_seconds(quick)).min(1.0) as f32
+            }
+            None => 0.0,
+        };
         let (exp_level, exp_progress) = local_xp_progress(local_xp);
         status_with(|s| {
             s.blocks = 1;
@@ -7984,6 +8112,7 @@ fn run_local_loop(
             s.air_supply = (local_environment.air.max(0.0) as f32).min(300.0);
             s.burning = local_environment.fire_ticks > 0.0;
             s.absorption = local_absorption.max(0.0);
+            s.use_charge = use_charge;
             if player_dead {
                 if s.death_message.is_empty() { s.death_message = "你被僵尸击杀了".to_string(); }
             } else {
@@ -8173,7 +8302,60 @@ fn local_tnt_short_fuse(rng: &mut u64) -> f64 {
     (local_tnt_random(rng) % 20 + 10) as f64
 }
 
-/// 单机投掷物：雪球 0、鸡蛋 1、末影珍珠 2、喷溅药水 3、滞留药水 4。只存在于当前会话，不写入存档。
+/// 26.4 `BowItem.getPowerForTime`：拉弓刻数换算为 0..1 的力度。
+fn local_bow_power(ticks: f32) -> f32 {
+    let x = (ticks / 20.0).clamp(0.0, 1.0);
+    ((x * x + x * 2.0) / 3.0).min(1.0)
+}
+
+/// 26.4 弓的 `minecraft:power`：箭基础伤害 2 点；每级 +0.5，首级额外 +0.5。
+fn local_bow_arrow_damage(power_level: i32) -> f32 {
+    2.0 + if power_level > 0 { 0.5 * power_level as f32 + 0.5 } else { 0.0 }
+}
+
+/// 26.4 弩蓄力时间：1.25 秒，`quick_charge` 每级 -0.25 秒，最低 0.25 秒。
+fn local_crossbow_charge_seconds(quick_charge: i32) -> f64 {
+    (1.25 - 0.25 * quick_charge.clamp(0, 5) as f64).max(0.25)
+}
+
+/// 搜索背包（9..=45，含快捷栏与副手）中的箭，返回第一个匹配的槽位。
+fn local_arrow_slot(inventory: &LocalInventory) -> Option<usize> {
+    (9..=45).find(|&i| inventory.slots.get(i).and_then(|s| s.as_ref()).map_or(false, |s| {
+        matches!(s.item.as_str(), "minecraft:arrow" | "minecraft:tipped_arrow" | "minecraft:spectral_arrow")
+    }))
+}
+
+/// 射箭时消耗一支箭；创造模式、或 `infinity` 加普通箭时不消耗。返回是否消耗。
+fn local_consume_arrow(inventory: &mut LocalInventory, slot: usize, creative: bool, infinity: bool) -> bool {
+    let mut remove = false;
+    if let Some(stack) = inventory.slots.get_mut(slot).and_then(|s| s.as_mut()) {
+        if creative || (infinity && stack.item == "minecraft:arrow") { return false; }
+        stack.count -= 1;
+        remove = stack.count <= 0;
+    } else {
+        return false;
+    }
+    if remove { inventory.slots[slot] = None; }
+    true
+}
+
+/// 26.4 `Arrow`：从眼下方 0.1 格沿视线射出，重力 0.05，水中阻力 0.6（见 `local_projectile_tick`），命中即停。
+fn local_arrow_projectile(eye: [f64; 3], yaw: f32, pitch: f32, speed: f64, damage: f32) -> LocalProjectile {
+    let yr = (yaw as f64).to_radians();
+    let pr = (pitch as f64).to_radians();
+    let dir = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+    LocalProjectile {
+        kind: 5,
+        pos: [eye[0], eye[1] - 0.1, eye[2]],
+        velocity: [dir[0] * speed, dir[1] * speed, dir[2] * speed],
+        age: 0.0,
+        gravity: 0.05,
+        potion: String::new(),
+        damage,
+    }
+}
+
+/// 单机投掷物：雪球 0、鸡蛋 1、末影珍珠 2、喷溅药水 3、滞留药水 4、箭 5。只存在于当前会话，不写入存档。
 #[derive(Clone, Debug)]
 struct LocalProjectile {
     kind: u8,
@@ -8182,6 +8364,7 @@ struct LocalProjectile {
     age: f64,
     gravity: f64,
     potion: String,
+    damage: f32,
 }
 
 /// 固定刻模拟中的一次投掷物命中。
@@ -8191,6 +8374,7 @@ struct LocalProjectileHit {
     old_pos: [f64; 3],
     pos: [f64; 3],
     potion: String,
+    damage: f32,
 }
 
 /// 雪球/鸡蛋/末影珍珠初速 1.5，从眼睛下方 0.1 格投出（`ThrowableItemProjectile`）。
@@ -8202,6 +8386,7 @@ fn local_projectile_spawn(kind: u8, eye: [f64; 3], dir: [f64; 3]) -> LocalProjec
         age: 0.0,
         gravity: 0.03,
         potion: String::new(),
+        damage: 0.0,
     }
 }
 
@@ -8218,6 +8403,7 @@ fn local_potion_projectile_spawn(kind: u8, potion_id: &str, eye: [f64; 3], yaw: 
         age: 0.0,
         gravity: 0.05,
         potion: potion_id.to_string(),
+        damage: 0.0,
     }
 }
 
@@ -8237,7 +8423,7 @@ fn local_projectile_tick(
         p.age += 1.0;
         p.velocity[1] -= p.gravity;
         let in_water = fluid(p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32) == 1;
-        let inertia = if in_water { 0.8 } else { 0.99 };
+        let inertia = if in_water { if p.kind == 5 { 0.6 } else { 0.8 } } else { 0.99 };
         p.velocity = [p.velocity[0] * inertia, p.velocity[1] * inertia, p.velocity[2] * inertia];
         let delta = p.velocity;
         let distance = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
@@ -8260,7 +8446,7 @@ fn local_projectile_tick(
             }
         }
         if let Some((entity, pos)) = hit {
-            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone() });
+            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone(), damage: p.damage });
             projectiles.swap_remove(i);
         } else if p.age >= 1200.0 {
             projectiles.swap_remove(i);
@@ -8820,6 +9006,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     COMMAND_REQUEST_ID.store(1, Ordering::SeqCst);
     CLOSE_SCREEN.store(false, Ordering::SeqCst);
     DROP_REQUEST.store(0, Ordering::SeqCst);
+    if let Ok(mut input) = ACTION_INPUT.lock() { *input = (false, false, false, false); }
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
         s.uses = 0; s.destroyed = 0; s.health = 20.0; s.food = 20; s.held_slot = 0;
@@ -8828,7 +9015,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.boss_bars.clear();
         s.dead = false; s.death_message.clear();
         s.raining = false; s.rain_level = 0.0; s.thunder_level = 0.0;
-        s.air_supply = 300.0; s.burning = false; s.absorption = 0.0;
+        s.air_supply = 300.0; s.burning = false; s.absorption = 0.0; s.use_charge = 0.0;
         s.hotbar.clear();
         s.screen = None; s.cursor = None;
         s.sounds.clear();
@@ -8922,7 +9109,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (title, subtitle, action_bar) = STATUS.lock().map(|s| (s.title.clone(), s.subtitle.clone(), s.action_bar.clone())).unwrap_or_default();
     let boss_bars: Vec<serde_json::Value> = STATUS.lock().map(|s| s.boss_bars.iter().map(|(name, progress, color)| serde_json::json!({"name": name, "progress": progress, "color": color})).collect()).unwrap_or_default();
     let (raining, rain_level, thunder_level) = STATUS.lock().map(|s| (s.raining, s.rain_level, s.thunder_level)).unwrap_or((false, 0.0, 0.0));
-    let (air_supply, burning, absorption) = STATUS.lock().map(|s| (s.air_supply, s.burning, s.absorption)).unwrap_or((300.0, false, 0.0));
+    let (air_supply, burning, absorption, use_charge) = STATUS.lock().map(|s| (s.air_supply, s.burning, s.absorption, s.use_charge)).unwrap_or((300.0, false, 0.0, 0.0));
     let (effects, cooldowns) = STATUS.lock().map(|s| (s.effects.clone(), s.cooldowns.clone())).unwrap_or_default();
     let effects_json: Vec<serde_json::Value> = effects.iter().map(|(name, amplifier, duration)| serde_json::json!({"name": name, "amplifier": amplifier, "duration": duration})).collect();
     let cooldowns_json: Vec<serde_json::Value> = cooldowns.iter().map(|(group, ticks)| serde_json::json!({"group": group, "ticks": ticks})).collect();
@@ -8973,6 +9160,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "airSupply": air_supply,
         "burning": burning,
         "absorption": absorption,
+        "useCharge": use_charge,
         "tabHeader": tab_header,
         "tabFooter": tab_footer,
         "tabPlayers": tab_json,
@@ -9034,7 +9222,7 @@ pub extern "C" fn xycl_game_drop_item(all: i32) {
     DROP_REQUEST.store(if all != 0 { 2 } else { 1 }, Ordering::SeqCst);
 }
 
-/// 交互输入：action 0=松开挖掘，1=按住挖掘，2=使用/放置一次。
+/// 交互输入：action 0=松开挖掘，1=按住挖掘，2=使用/放置一次，3=使用键按下，4=使用键松开。
 #[no_mangle]
 pub extern "C" fn xycl_game_action(action: u32) {
     if let Ok(mut a) = ACTION_INPUT.lock() {
@@ -9042,6 +9230,8 @@ pub extern "C" fn xycl_game_action(action: u32) {
             0 => a.0 = false,
             1 => a.0 = true,
             2 => a.1 = true,
+            3 => a.2 = true,
+            4 => a.3 = true,
             _ => {}
         }
     }
@@ -12264,6 +12454,94 @@ mod tests {
         assert!(legacy.tnts.is_empty());
     }
 
+    #[test]
+    fn local_bow_power_and_arrow_damage_follow_26_4() {
+        assert_eq!(local_bow_power(0.0), 0.0);
+        assert!((local_bow_power(10.0) - 0.416_666_7).abs() < 1e-5);
+        assert_eq!(local_bow_power(20.0), 1.0);
+        assert_eq!(local_bow_power(40.0), 1.0);
+        assert_eq!(local_bow_arrow_damage(0), 2.0);
+        assert_eq!(local_bow_arrow_damage(1), 3.0);
+        assert_eq!(local_bow_arrow_damage(5), 5.0);
+        assert_eq!(local_crossbow_charge_seconds(0), 1.25);
+        assert_eq!(local_crossbow_charge_seconds(3), 0.5);
+        assert_eq!(local_crossbow_charge_seconds(9), 0.25);
+        let arrow = local_arrow_projectile([0.5, 66.0, 6.5], -90.0, 0.0, 3.0, 5.0);
+        assert_eq!(arrow.kind, 5);
+        assert_eq!(arrow.damage, 5.0);
+        assert_eq!(arrow.gravity, 0.05);
+        assert!((arrow.velocity[0] - 3.0).abs() < 1e-9 && arrow.velocity[1].abs() < 1e-9);
+        let no_solid = |_: i32, _: i32, _: i32| false;
+        let water = |_: i32, _: i32, _: i32| 1u8;
+        let entities = std::collections::HashMap::new();
+        let mut list = vec![arrow];
+        let hits = local_projectile_tick(&mut list, &no_solid, &water, &entities);
+        assert!(hits.is_empty());
+        let moved = &list[0];
+        assert!((moved.velocity[0] - 1.8).abs() < 1e-9);
+        assert!((moved.velocity[1] + 0.03).abs() < 1e-9);
+    }
+
+    #[test]
+    fn local_arrow_ammo_selection_and_infinity_consumption() {
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[40] = Some(LocalStack { item: "minecraft:arrow".to_string(), state: 0, count: 2, ..Default::default() });
+        let slot = local_arrow_slot(&inv).expect("arrow slot");
+        assert_eq!(slot, 40);
+        assert!(!local_consume_arrow(&mut inv, slot, false, true));
+        assert_eq!(inv.slots[40].as_ref().map(|s| s.count), Some(2));
+        assert!(local_consume_arrow(&mut inv, slot, false, false));
+        assert_eq!(inv.slots[40].as_ref().map(|s| s.count), Some(1));
+        assert!(!local_consume_arrow(&mut inv, slot, true, false));
+        assert_eq!(inv.slots[40].as_ref().map(|s| s.count), Some(1));
+        assert!(local_consume_arrow(&mut inv, slot, false, false));
+        assert!(inv.slots[40].is_none());
+        inv.slots[41] = Some(LocalStack { item: "minecraft:tipped_arrow".to_string(), state: 0, count: 1, ..Default::default() });
+        inv.slots[45] = Some(LocalStack { item: "minecraft:spectral_arrow".to_string(), state: 0, count: 1, ..Default::default() });
+        let slot = local_arrow_slot(&inv).expect("tipped arrow slot");
+        assert_eq!(slot, 41);
+        assert!(local_consume_arrow(&mut inv, slot, false, true));
+        assert!(inv.slots[41].is_none());
+        assert_eq!(local_arrow_slot(&inv), Some(45));
+        assert!(local_consume_arrow(&mut inv, 45, false, false));
+        assert!(local_arrow_slot(&inv).is_none());
+    }
+
+    #[test]
+    fn local_arrow_flies_hits_mob_and_stops_at_blocks() {
+        let no_solid = |_: i32, _: i32, _: i32| false;
+        let no_fluid = |_: i32, _: i32, _: i32| 0u8;
+        let entities = std::collections::HashMap::new();
+        let wall = |x: i32, _: i32, _: i32| x >= 2;
+        let mut list = vec![local_arrow_projectile([0.5, 66.0, 6.5], -90.0, 0.0, 3.0, 2.0)];
+        let mut last = None;
+        for _ in 0..20 {
+            let mut hits = local_projectile_tick(&mut list, &wall, &no_fluid, &entities);
+            if !hits.is_empty() { last = Some(hits.remove(0)); break; }
+        }
+        let hit = last.expect("arrow wall hit");
+        assert_eq!(hit.kind, 5);
+        assert!(hit.entity.is_none());
+        assert_eq!(hit.damage, 2.0);
+        assert!(hit.pos[0] < 2.0 && list.is_empty());
+        let zombie = xycl_game::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([4.5, 65.0, 6.5], &[], 0, 1);
+        let id = mobs.spawn_at(zombie, [2.5, 65.0, 6.5]);
+        let mut list = vec![local_arrow_projectile([0.5, 66.0, 6.5], -90.0, 0.0, 3.0, local_bow_arrow_damage(5))];
+        let mut last = None;
+        for _ in 0..20 {
+            let mut hits = local_projectile_tick(&mut list, &no_solid, &no_fluid, &mobs.entities);
+            if !hits.is_empty() { last = Some(hits.remove(0)); break; }
+        }
+        let hit = last.expect("arrow mob hit");
+        assert_eq!(hit.kind, 5);
+        assert_eq!(hit.entity, Some(id));
+        assert_eq!(hit.damage, 5.0);
+        assert!(!mobs.damage(id, hit.damage));
+        assert_eq!(mobs.health[&id], 15.0);
+    }
+
+    #[test]
     #[test]
     fn local_projectiles_follow_throwable_physics_and_hit_blocks() {
         let spawned = local_projectile_spawn(0, [1.0, 65.0, 2.0], [0.0, 0.0, 1.0]);

@@ -51,6 +51,7 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, assign) NSInteger expLevel;
 @property (nonatomic, assign) float airSupply;
 @property (nonatomic, assign) float absorption;
+@property (nonatomic, assign) float useCharge;
 @property (nonatomic, assign) BOOL burning;
 @property (nonatomic, assign) NSInteger heldSlot;
 @property (nonatomic, copy) NSArray<NSString *> *chatLines;
@@ -612,6 +613,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, strong) UITouch *moveTouch;
 @property (nonatomic, strong) UITouch *jumpTouch;
 @property (nonatomic, strong) UITouch *mineTouch;
+@property (nonatomic, strong) UITouch *useTouch;
 @property (nonatomic, assign) CGPoint lastLook;
 @property (nonatomic, strong) UIView *joyBase;
 @property (nonatomic, strong) UIView *joyKnob;
@@ -760,6 +762,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if ([v isKindOfClass:[NSNumber class]]) self.hud.airSupply = [v floatValue];
     v = status[@"absorption"];
     if ([v isKindOfClass:[NSNumber class]]) self.hud.absorption = [v floatValue];
+    v = status[@"useCharge"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.useCharge = [v floatValue];
     v = status[@"burning"];
     if ([v isKindOfClass:[NSNumber class]]) self.hud.burning = [v boolValue];
     v = status[@"heldSlot"];
@@ -1311,6 +1315,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.sprintButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
     self.lastDropTap = 0.0;
     self.mineTouch = nil;
+    self.useTouch = nil;
+    xycl_game_action(4);
     [self pushMove];
     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
     CGSize size = layer.drawableSize;
@@ -2470,7 +2476,9 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
             self.lastDropTap = dropAll ? 0.0 : now;
             xycl_game_drop_item(dropAll ? 1 : 0);
         } else if ([self inButton:self.useButton point:p]) {
+            self.useTouch = touch;
             xycl_game_action(2);
+            xycl_game_action(3);
         } else if ([self inButton:self.chatButton point:p]) {
             [self promptChat];
         } else if ([self inButton:self.bagButton point:p]) {
@@ -2527,6 +2535,9 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         } else if (touch == self.mineTouch) {
             self.mineTouch = nil;
             xycl_game_action(0);
+        } else if (touch == self.useTouch) {
+            self.useTouch = nil;
+            xycl_game_action(4);
         } else if (touch == self.lookTouch) {
             self.lookTouch = nil;
         }
@@ -2543,6 +2554,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @synthesize expLevel = _expLevel;
 @synthesize airSupply = _airSupply;
 @synthesize absorption = _absorption;
+@synthesize useCharge = _useCharge;
 @synthesize burning = _burning;
 @synthesize heldSlot = _heldSlot;
 @synthesize chatLines = _chatLines;
@@ -2603,7 +2615,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         _expProgress = 0.0f;
         _expLevel = 0;
         _airSupply = 300.0f;
-    _absorption = 0.0f;
+        _absorption = 0.0f;
+        _useCharge = 0.0f;
         _burning = NO;
         _heldSlot = 0;
         _chatLines = @[];
@@ -2674,6 +2687,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 - (void)setExpLevel:(NSInteger)expLevel { _expLevel = expLevel; [self setNeedsDisplay]; }
 - (void)setAirSupply:(float)airSupply { if (_airSupply == airSupply) return; _airSupply = airSupply; [self setNeedsDisplay]; }
 - (void)setAbsorption:(float)absorption { if (_absorption == absorption) return; _absorption = absorption; [self setNeedsDisplay]; }
+- (void)setUseCharge:(float)useCharge { if (_useCharge == useCharge) return; _useCharge = useCharge; [self setNeedsDisplay]; }
 - (void)setBurning:(BOOL)burning { if (_burning == burning) return; _burning = burning; [self setNeedsDisplay]; }
 - (void)setHeldSlot:(NSInteger)heldSlot { _heldSlot = heldSlot; [self setNeedsDisplay]; }
 - (void)setChatLines:(NSArray<NSString *> *)chatLines { _chatLines = [chatLines copy] ?: @[]; [self setNeedsDisplay]; }
@@ -2739,6 +2753,19 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     CGContextMoveToPoint(ctx, cx, cy - 9.0);
     CGContextAddLineToPoint(ctx, cx, cy + 9.0);
     CGContextStrokePath(ctx);
+
+    // 弓/弩蓄力条：准星下方 60x4，进度 0..1。
+    if (self.useCharge > 0.01f) {
+        float charge = self.useCharge;
+        if (charge > 1.0f) charge = 1.0f;
+        if (charge < 0.0f) charge = 0.0f;
+        CGRect chargeBg = CGRectMake(cx - 30.0, cy + 18.0, 60.0, 4.0);
+        [[UIColor colorWithWhite:0.0 alpha:0.45] setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:chargeBg cornerRadius:2.0] fill];
+        CGRect chargeFill = CGRectMake(cx - 30.0, cy + 18.0, 60.0 * charge, 4.0);
+        [[UIColor colorWithRed:1.0 green:0.82 blue:0.3 alpha:0.95] setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:chargeFill cornerRadius:2.0] fill];
+    }
 
     // 标题 / 副标题
     if (self.titleText.length > 0 || self.subtitleText.length > 0) {
