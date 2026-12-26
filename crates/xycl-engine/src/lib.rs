@@ -3420,6 +3420,14 @@ fn local_fall_damage(drop: f64) -> f32 {
     if !drop.is_finite() || drop <= 3.0 { 0.0 } else { (drop - 3.0).ceil() as f32 }
 }
 
+/// 单机简化睡觉：仅原版夜晚时段（12542..=23460 刻）可用床，入睡后时间跳到下一个清晨（24000 的倍数）。
+fn local_sleep(day_time: &mut f64) -> bool {
+    let ticks = day_time.rem_euclid(24000.0);
+    if !(12542.0..=23460.0).contains(&ticks) { return false; }
+    *day_time += 24000.0 - ticks;
+    true
+}
+
 /// 单机简化重力方块（沙子、红沙、沙砾、可疑的沙/沙砾）：方块被破坏后让上方整列下落。
 /// 返回移动的方块数量；每次移动都写入存档修改列表。
 fn settle_falling_blocks(
@@ -4139,6 +4147,7 @@ fn run_local_loop(
                 let is_stonecutter = hit_name == Some("minecraft:stonecutter");
                 let is_smithing = hit_name == Some("minecraft:smithing_table");
                 let is_crafter = hit_name == Some("minecraft:crafter");
+                let is_bed = hit_name.map(|name| name.ends_with("_bed")).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
                 let px = player.position[0];
@@ -4148,7 +4157,7 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_bed && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -4187,6 +4196,12 @@ fn run_local_loop(
                 }
                 if is_crafter && !inventory.crafter_open() && !inventory.chest_open() {
                     inventory.open_crafter(&recipes, &item_state);
+                }
+                if is_bed && !player_dead {
+                    let message = if local_sleep(&mut day_time) { "已睡到天亮" } else { "只能在夜晚睡觉" };
+                    local_chat.push(message.to_string());
+                    while local_chat.len() > 50 { local_chat.remove(0); }
+                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                 }
             } else if let Some(st) = inventory.held(local_held).cloned() {
                 // 对着空气按“放”键：如果手持食物且饥饿值未满，吃一个并恢复饥饿值。
@@ -5187,6 +5202,23 @@ mod tests {
         assert!(world.set_block_state(4, 61, 7, sand));
         assert_eq!(settle_placed_falling_block(&mut world, &table, 4, 61, 7, &mut edits), 0);
         assert_eq!(world.block_state(4, 61, 7), sand);
+    }
+
+    #[test]
+    fn local_sleep_skips_night_to_dawn() {
+        use super::local_sleep;
+        let mut noon = 6000.0;
+        assert!(!local_sleep(&mut noon));
+        assert_eq!(noon, 6000.0);
+        let mut night = 13000.0;
+        assert!(local_sleep(&mut night));
+        assert_eq!(night, 24000.0);
+        let mut midnight = 18000.0;
+        assert!(local_sleep(&mut midnight));
+        assert_eq!(midnight, 24000.0);
+        let mut too_late = 23461.0;
+        assert!(!local_sleep(&mut too_late));
+        assert_eq!(too_late, 23461.0);
     }
 
     #[test]
