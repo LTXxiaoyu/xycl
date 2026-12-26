@@ -1755,7 +1755,7 @@ fn local_command(
     let mut parts = text.trim().split_whitespace();
     let Some(name) = parts.next() else { return String::new(); };
     match name {
-        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数]".to_string(),
+        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /kill".to_string(),
         "give" => {
             let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
             let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
@@ -4133,6 +4133,7 @@ fn run_local_loop(
                     if let Some(command) = message.strip_prefix('/') {
                         let summon_tail = command.strip_prefix("summon").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let weather_tail = command.strip_prefix("weather").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                        let kill_tail = command.strip_prefix("kill").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let response = if let Some(rest) = summon_tail {
                             match parse_local_summon(rest, player.position) {
                                 Ok((kind, pos)) => {
@@ -4145,6 +4146,27 @@ fn run_local_loop(
                             }
                         } else if let Some(rest) = weather_tail {
                             parse_local_weather(rest, &mut local_weather)
+                        } else if let Some(rest) = kill_tail {
+                            if !rest.trim().is_empty() {
+                                "用法: /kill".to_string()
+                            } else if local_creative {
+                                "创造模式下不会死亡".to_string()
+                            } else if player_dead {
+                                "玩家已经死亡".to_string()
+                            } else {
+                                local_health = 0.0;
+                                player_dead = true;
+                                respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                                local_drop_inventory(&mut inventory, &mut local_drops, player.position);
+                                if local_drop_open_containers(&mut inventory, &mut local_drops, player.position) {
+                                    if let Some(pos) = open_chest_pos.take() {
+                                        local_chests.remove(&pos);
+                                    }
+                                }
+                                let eye = player.eye_position();
+                                play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                                "玩家已死亡".to_string()
+                            }
                         } else {
                             local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &item_state)
                         };
