@@ -22,6 +22,7 @@ mod fishing;
 mod redstone;
 mod fluid;
 mod maps;
+mod doors;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -8168,6 +8169,7 @@ fn run_local_loop(
                 let is_bed = hit_name.map(|name| name.ends_with("_bed")).unwrap_or(false);
                 let is_lever = hit_name == Some("minecraft:lever");
                 let is_button = hit_name.map(redstone::is_button_name).unwrap_or(false);
+                let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
                 let px = player.position[0];
@@ -8311,7 +8313,21 @@ fn run_local_loop(
                         used_on_block = true;
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_bed && !is_lever && !is_button && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !used_on_block && is_openable {
+                    if let Some(toggled) = doors::toggle(&mut world, &table, [hx, hy, hz]) {
+                        if let Some(name) = hit_name {
+                            let event = doors::sound_event(name, toggled.open);
+                            play_local_sound(&mut sound_registry, &event, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], eye, 1.0, 1.0);
+                        }
+                        for p in &toggled.changed {
+                            let state = world.block_state(p[0], p[1], p[2]);
+                            record_edit(&mut edits, p[0], p[1], p[2], state);
+                        }
+                        uses += 1;
+                        used_on_block = true;
+                    }
+                }
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         let place_state = redstone::default_placement(&table, st.state);
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
@@ -8320,6 +8336,11 @@ fn run_local_loop(
                                 inventory.consume_held(local_held);
                             }
                             record_edit(&mut edits, tx, ty, tz, place_state);
+                            if let Some((_, upper)) = doors::door_placement(&table, place_state) {
+                                if world.block_state(tx, ty + 1, tz) == 0 && world.set_block_state(tx, ty + 1, tz, upper) {
+                                    record_edit(&mut edits, tx, ty + 1, tz, upper);
+                                }
+                            }
                             settle_placed_falling_block(&mut world, &table, tx, ty, tz, &mut edits);
                             let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(tx, ty, tz)]);
                             local_particles.spawn_burst([tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], [0.72, 0.72, 0.72], 6, 1.0, Some("particle/poof"));
