@@ -295,6 +295,9 @@ struct LocalInventory {
     stonecutter_input: Option<String>,
     /// 打开的锻造台：槽 0 模板、1 基底、2 附加材料、3 结果（由配方计算）。
     smithing: Option<Vec<Option<LocalStack>>>,
+    /// 打开的单机合成器：槽 0..=8 输入格、槽 9 结果；每格可单独禁用（禁用格物品不参与匹配）。
+    crafter: Option<Vec<Option<LocalStack>>>,
+    crafter_disabled: [bool; 9],
 }
 
 impl LocalInventory {
@@ -303,7 +306,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64 });
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9] }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -586,6 +589,128 @@ impl LocalInventory {
             self.recompute_craft(recipes, state_of);
         } else {
             self.table = Some(table);
+        }
+    }
+
+    fn crafter_open(&self) -> bool { self.crafter.is_some() }
+
+    fn crafter_result(crafter: &[Option<LocalStack>], disabled: &[bool; 9], recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) -> Option<LocalStack> {
+        let grid: Vec<Option<String>> = (0..9)
+            .map(|i| if disabled[i] { None } else { crafter[i].as_ref().map(|s| s.item.clone()) })
+            .collect();
+        recipes.match_grid(&grid, 3, 3).map(|(item, count)| LocalStack { state: state_of(&item), item, count })
+    }
+
+    fn recompute_crafter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut crafter) = self.crafter.take() else { return; };
+        crafter[9] = Self::crafter_result(&crafter, &self.crafter_disabled, recipes, state_of);
+        self.crafter = Some(crafter);
+    }
+
+    /// 打开单机合成器：先退回其他站台打开着的格子物品。
+    fn open_crafter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.crafter.is_some() { return; }
+        if self.table.is_some() { self.return_table(recipes, state_of); }
+        if self.furnace.is_some() { self.return_furnace(); }
+        if self.stonecutter.is_some() { self.return_stonecutter(recipes, state_of); }
+        if self.smithing.is_some() { self.return_smithing(recipes, state_of); }
+        self.return_craft(recipes, state_of);
+        self.crafter_disabled = [false; 9];
+        self.crafter = Some(vec![None; 10]);
+        self.recompute_crafter(recipes, state_of);
+    }
+
+    /// 启用/禁用合成器格子：只有空槽可以禁用（与原版一致）。
+    fn set_crafter_slot(&mut self, slot: i32, enabled: bool, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.crafter.is_none() || !(0..9).contains(&slot) { return; }
+        let idx = slot as usize;
+        if enabled {
+            self.crafter_disabled[idx] = false;
+        } else if self.crafter.as_ref().is_some_and(|c| c[idx].is_none()) {
+            self.crafter_disabled[idx] = true;
+        }
+        self.recompute_crafter(recipes, state_of);
+    }
+
+    fn consume_crafter_inputs(crafter: &mut [Option<LocalStack>], disabled: &[bool; 9]) {
+        for i in 0..9 {
+            if disabled[i] { continue; }
+            if let Some(s) = &mut crafter[i] {
+                s.count -= 1;
+                if s.count <= 0 { crafter[i] = None; }
+            }
+        }
+    }
+
+    /// 单机合成器点击：槽 0..=8 输入格（禁用格不可操作）、槽 9..=44 玩家背包、槽 45 结果。
+    fn click_crafter(&mut self, slot: i32, mode: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if (9..=44).contains(&slot) {
+            self.click(slot, mode);
+            return;
+        }
+        if !(0..=45).contains(&slot) { return; }
+        let Some(mut crafter) = self.crafter.take() else { return; };
+        if slot == 45 {
+            match mode {
+                0 => {
+                    if let Some(result) = crafter[9].clone() {
+                        let take = match &mut self.cursor {
+                            None => { self.cursor = Some(result.clone()); true }
+                            Some(c) => {
+                                c.item == result.item && c.state == result.state && c.count + result.count <= 64 && { c.count += result.count; true }
+                            }
+                        };
+                        if take { Self::consume_crafter_inputs(&mut crafter, &self.crafter_disabled); }
+                    }
+                }
+                1 => loop {
+                    let Some(result) = crafter[9].clone() else { break; };
+                    if !self.can_fit(&result.item, result.state, result.count) { break; }
+                    self.add(&result.item, result.state, result.count);
+                    Self::consume_crafter_inputs(&mut crafter, &self.crafter_disabled);
+                    crafter[9] = Self::crafter_result(&crafter, &self.crafter_disabled, recipes, state_of);
+                },
+                _ => {}
+            }
+        } else {
+            let idx = slot as usize;
+            if !self.crafter_disabled[idx] {
+                match mode {
+                    0 => Self::stack_click(&mut self.cursor, &mut crafter[idx]),
+                    1 => {
+                        if let Some(stack) = crafter[idx].take() {
+                            if self.can_fit(&stack.item, stack.state, stack.count) {
+                                self.add(&stack.item, stack.state, stack.count);
+                            } else {
+                                crafter[idx] = Some(stack);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.crafter = Some(crafter);
+        self.recompute_crafter(recipes, state_of);
+    }
+
+    /// 关闭合成器：把输入格物品放回背包；全部放回后才关闭。
+    fn return_crafter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut crafter) = self.crafter.take() else { return; };
+        for i in 0..9 {
+            if let Some(stack) = crafter[i].take() {
+                if self.can_fit(&stack.item, stack.state, stack.count) {
+                    self.add(&stack.item, stack.state, stack.count);
+                } else {
+                    crafter[i] = Some(stack);
+                }
+            }
+        }
+        if crafter.iter().take(9).all(|c| c.is_none()) {
+            self.recompute_craft(recipes, state_of);
+        } else {
+            self.crafter = Some(crafter);
+            self.recompute_crafter(recipes, state_of);
         }
     }
 
@@ -1166,6 +1291,26 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
         }
         menu = 22;
         ("container.smithing", smith.len() + 36, 0)
+    } else if let Some(crafter) = &inv.crafter {
+        for (i, s) in crafter.iter().enumerate().take(9) {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        if let Some(st) = &crafter[9] {
+            slots.push((45, st.item.clone(), st.item.clone(), st.count));
+        }
+        for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        menu = 7;
+        for (i, disabled) in inv.crafter_disabled.iter().enumerate() {
+            properties.push((i as i16, if *disabled { 1 } else { 0 }));
+        }
+        properties.push((9, 0));
+        ("container.crafter", 46, 0)
     } else if let Some(table) = &inv.table {
         for (i, s) in table.iter().enumerate() {
             if let Some(st) = s {
@@ -3413,6 +3558,8 @@ fn run_local_loop(
             for (slot, _button, mode) in clicks {
                 if inventory.chest_open() {
                     inventory.click_chest(slot, mode);
+                } else if inventory.crafter_open() {
+                    inventory.click_crafter(slot, mode, &recipes, &item_state);
                 } else if inventory.table_open() {
                     inventory.click_table(slot, mode, &recipes, &item_state);
                 } else if inventory.furnace_open() {
@@ -3434,6 +3581,8 @@ fn run_local_loop(
                         local_chests.insert(pos, contents);
                     }
                 }
+            } else if inventory.crafter_open() {
+                inventory.return_crafter(&recipes, &item_state);
             } else if inventory.table_open() {
                 inventory.return_table(&recipes, &item_state);
             } else if inventory.furnace_open() {
@@ -3452,6 +3601,9 @@ fn run_local_loop(
                 match action {
                     ContainerAction::Button(button) if inventory.stonecutter_open() => {
                         inventory.select_stonecutter(button, &recipes, &item_state);
+                    }
+                    ContainerAction::SlotState { slot, enabled } if inventory.crafter_open() => {
+                        inventory.set_crafter_slot(slot, enabled, &recipes, &item_state);
                     }
                     _ => {}
                 }
@@ -3617,6 +3769,7 @@ fn run_local_loop(
                 let is_chest = matches!(hit_name, Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel"));
                 let is_stonecutter = hit_name == Some("minecraft:stonecutter");
                 let is_smithing = hit_name == Some("minecraft:smithing_table");
+                let is_crafter = hit_name == Some("minecraft:crafter");
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
                 let px = player.position[0];
@@ -3626,7 +3779,7 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -3662,6 +3815,9 @@ fn run_local_loop(
                 }
                 if is_smithing && !inventory.smithing_open() && !inventory.chest_open() {
                     inventory.open_smithing(&recipes, &item_state);
+                }
+                if is_crafter && !inventory.crafter_open() && !inventory.chest_open() {
+                    inventory.open_crafter(&recipes, &item_state);
                 }
             } else if let Some(st) = inventory.held(local_held).cloned() {
                 // 对着空气按“放”键：如果手持食物且饥饿值未满，吃一个并恢复饥饿值。
@@ -3901,6 +4057,7 @@ fn run_local_loop(
         inventory.return_furnace();
         inventory.return_stonecutter(&recipes, &item_state);
         inventory.return_smithing(&recipes, &item_state);
+        inventory.return_crafter(&recipes, &item_state);
         inventory.return_cursor();
         if let Some(pos) = open_chest_pos.take() {
             if let Some(contents) = inventory.take_chest() {
@@ -4966,6 +5123,43 @@ mod tests {
         inv.slots[1] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1 });
         inv.recompute_craft(&recipes, &state_of);
         assert!(inv.slots[0].is_none());
+    }
+
+    #[test]
+    fn local_crafter_crafts_and_only_disables_empty_cells() {
+        let recipes = craft::Recipes::from_json(&[
+            ("p".to_string(), r###"{"type":"minecraft:crafting_shaped","key":{"#":"minecraft:oak_log"},"pattern":["#"],"result":{"count":4,"id":"minecraft:oak_planks"}}"###.to_string()),
+        ], &[]);
+        let state_of = |item: &str| if item == "minecraft:oak_planks" { 7 } else { 6 };
+        let mut inv = LocalInventory::new(&[("minecraft:oak_log".to_string(), 6)]);
+        inv.open_crafter(&recipes, &state_of);
+        // 屏幕槽 36 = 快捷栏 0（背包槽 36）；把原木放到合成器格 1。
+        inv.click_crafter(36, 0, &recipes, &state_of);
+        inv.click_crafter(1, 0, &recipes, &state_of);
+        let result = inv.crafter.as_ref().unwrap()[9].clone().unwrap();
+        assert_eq!((result.item.as_str(), result.count), ("minecraft:oak_planks", 4));
+        // 空槽 0 可禁用；已有物品的槽 1 禁用会被忽略。
+        inv.set_crafter_slot(0, false, &recipes, &state_of);
+        assert!(inv.crafter_disabled[0]);
+        inv.set_crafter_slot(1, false, &recipes, &state_of);
+        assert!(!inv.crafter_disabled[1]);
+        inv.set_crafter_slot(0, true, &recipes, &state_of);
+        assert!(!inv.crafter_disabled[0]);
+        assert_eq!(inv.crafter.as_ref().unwrap()[9].as_ref().map(|s| s.count), Some(4));
+        // 取结果：光标得到 4 块木板，输入格原木 64 → 63。
+        inv.click_crafter(45, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:oak_planks", 4)));
+        assert_eq!(inv.crafter.as_ref().unwrap()[1].as_ref().map(|s| s.count), Some(63));
+        let (screen, _) = local_screen_snapshot(&inv);
+        let screen = screen.unwrap();
+        assert_eq!((screen.menu, screen.count, screen.craft_width), (7, 46, 0));
+        assert_eq!(screen.properties.iter().filter(|(_, v)| *v == 0).count() >= 9, true);
+        assert!(screen.slots.iter().any(|(slot, item, ..)| *slot == 45 && item == "minecraft:oak_planks"));
+        // 把结果放回快捷栏，关闭合成器时输入格原木退回背包。
+        inv.click_crafter(36, 0, &recipes, &state_of);
+        inv.return_crafter(&recipes, &state_of);
+        assert!(inv.crafter.is_none());
+        assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:oak_log")));
     }
 
     #[test]

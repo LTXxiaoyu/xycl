@@ -106,8 +106,8 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 27; s <= 53; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 54; s <= 62; s++) [order addObject:@(s)];
-    } else if (server && menu == 7) {
-        // 在线合成器：槽 0..=8 为 3x3 输入格、45 为结果，背包映射到屏幕槽 9..=44
+    } else if ((local || server) && menu == 7) {
+        // 在线/单机合成器：槽 0..=8 为 3x3 输入格、45 为结果，背包映射到屏幕槽 9..=44
         [order addObjectsFromArray:@[@0, @1, @2, @(-1), @45, @(-1), @(-1), @(-1), @(-1)]];
         [order addObjectsFromArray:@[@3, @4, @5, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
         [order addObjectsFromArray:@[@6, @7, @8, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
@@ -601,8 +601,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, assign) BOOL crafterToggle;
 @property (nonatomic, assign) BOOL showInventory;
 @property (nonatomic, assign) NSInteger containerCraft;
-@property (nonatomic, assign) BOOL containerFurnace;
-@property (nonatomic, assign) BOOL containerChest;
+@property (nonatomic, assign) BOOL containerLocalMenu;
 @property (nonatomic, assign) BOOL signPrompting;
 @property (nonatomic, strong) UIView *bagButton;
 @property (nonatomic, strong) UIView *exitButton;
@@ -733,9 +732,23 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     }
     v = status[@"screen"];
     NSDictionary *screen = [v isKindOfClass:[NSDictionary class]] ? (NSDictionary *)v : nil;
-    NSInteger oldId = [self.containerScreen isKindOfClass:[NSDictionary class]] ? [self.containerScreen[@"id"] integerValue] : 0;
+    NSDictionary *oldScreen = [self.containerScreen isKindOfClass:[NSDictionary class]] ? self.containerScreen : nil;
+    NSInteger oldId = oldScreen ? [oldScreen[@"id"] integerValue] : 0;
     NSInteger newId = screen ? [screen[@"id"] integerValue] : 0;
-    if (newId != oldId) {
+    // 单机界面的 id 恒为 0，所以还要比较菜单类型、本地标记、合成格宽度与槽位数来判断界面是否切换。
+    BOOL screenChanged = newId != oldId;
+    if (!screenChanged) {
+        NSInteger oldMenu = oldScreen ? [oldScreen[@"menu"] integerValue] : -1;
+        NSInteger newMenu = screen ? [screen[@"menu"] integerValue] : -1;
+        BOOL oldLocal = oldScreen ? [oldScreen[@"local"] boolValue] : NO;
+        BOOL newLocal = screen ? [screen[@"local"] boolValue] : NO;
+        NSInteger oldCraft = oldScreen ? [oldScreen[@"craft"] integerValue] : 0;
+        NSInteger newCraft = screen ? [screen[@"craft"] integerValue] : 0;
+        NSInteger oldCount = oldScreen ? [oldScreen[@"count"] integerValue] : 0;
+        NSInteger newCount = screen ? [screen[@"count"] integerValue] : 0;
+        screenChanged = oldMenu != newMenu || oldLocal != newLocal || oldCraft != newCraft || oldCount != newCount;
+    }
+    if (screenChanged) {
         self.showInventory = NO;
         self.containerMode = 0;
         self.hud.containerMode = 0;
@@ -764,14 +777,11 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if (craft == 3 && self.containerCraft != 3) self.showInventory = YES;
     if (craft != 3 && self.containerCraft == 3) self.showInventory = NO;
     self.containerCraft = craft;
-    BOOL localFurnace = screen && [screen[@"local"] boolValue] && [screen[@"menu"] integerValue] == 15;
-    if (localFurnace && !self.containerFurnace) self.showInventory = YES;
-    if (!localFurnace && self.containerFurnace) self.showInventory = NO;
-    self.containerFurnace = localFurnace;
-    BOOL localChest = screen && [screen[@"local"] boolValue] && [screen[@"menu"] integerValue] == 2;
-    if (localChest && !self.containerChest) self.showInventory = YES;
-    if (!localChest && self.containerChest) self.showInventory = NO;
-    self.containerChest = localChest;
+    // 任何本地站台菜单（箱子、熔炉、高炉、烟熏炉、切石机、锻造台、合成器等）打开时自动弹出背包界面。
+    BOOL localMenu = screen && [screen[@"local"] boolValue] && [screen[@"menu"] integerValue] >= 2;
+    if (localMenu && !self.containerLocalMenu) self.showInventory = YES;
+    if (!localMenu && self.containerLocalMenu) self.showInventory = NO;
+    self.containerLocalMenu = localMenu;
     self.containerScreen = screen;
     self.hud.menuScreen = screen;
     self.hud.inventoryOpen = self.showInventory;
@@ -1196,8 +1206,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.commandServerRevision = 0;
     self.commandLoadedRevision = -1;
     self.containerCraft = 0;
-    self.containerFurnace = NO;
-    self.containerChest = NO;
+    self.containerLocalMenu = NO;
     self.moveForward = 0.0f;
     self.moveStrafe = 0.0f;
     self.jumping = NO;
@@ -1251,8 +1260,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     self.commandServerRevision = 0;
     self.commandLoadedRevision = -1;
     self.containerCraft = 0;
-    self.containerFurnace = NO;
-    self.containerChest = NO;
+    self.containerLocalMenu = NO;
     self.lookTouch = nil;
     self.moveTouch = nil;
     self.jumpTouch = nil;
