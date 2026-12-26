@@ -6347,6 +6347,7 @@ fn local_block_drop(block: &str) -> Option<&'static str> {
         "diamond_ore" | "deepslate_diamond_ore" => Some("minecraft:diamond"),
         "redstone_ore" | "deepslate_redstone_ore" => Some("minecraft:redstone"),
         "redstone_wire" => Some("minecraft:redstone"),
+        "redstone_wall_torch" => Some("minecraft:redstone_torch"),
         "oak_leaves" => Some("minecraft:oak_sapling"),
         _ => None,
     }
@@ -6496,6 +6497,7 @@ fn local_block_hardness(block: &str) -> f32 {
         | "pumpkin_stem" | "melon_stem" | "attached_pumpkin_stem" | "attached_melon_stem") { return 0.0; }
     if s == "ancient_debris" { return 30.0; }
     if s == "ender_chest" { return 22.5; }
+    if matches!(s, "redstone_torch" | "redstone_wall_torch") { return 0.0; }
     if s == "cauldron" || s.ends_with("_cauldron") { return 2.0; }
     if matches!(s, "anvil" | "chipped_anvil" | "damaged_anvil") { return 5.0; }
     if s == "deepslate" || s == "reinforced_deepslate" { return 3.0; }
@@ -9276,6 +9278,21 @@ fn run_local_loop(
                 if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         let mut place_state = redstone::orient_placement(&table, redstone::default_placement(&table, st.state), yaw);
+                        if st.item == "minecraft:redstone_torch" {
+                            // 26.4 torch placement: a side click attaches a wall torch
+                            // facing away from the clicked face; clicking a ceiling
+                            // fails (floor torches need a floor below).
+                            if off.1 == 0 {
+                                let facing = if off.0 == 1 { "east" } else if off.0 == -1 { "west" } else if off.2 == 1 { "south" } else if off.2 == -1 { "north" } else { "" };
+                                if !facing.is_empty() {
+                                    if let Some(wall) = table.find_state("minecraft:redstone_wall_torch", &[("facing", facing), ("lit", "true")]) {
+                                        place_state = wall;
+                                    }
+                                }
+                            } else if off.1 == -1 {
+                                place_state = 0;
+                            }
+                        }
                         if table.block_name(place_state) == Some("minecraft:hopper") {
                             // HopperBlock.getStateForPlacement：FACING 为点击面反方向，轴为 Y 时朝下；默认 ENABLED。
                             let facing = if off.1 != 0 { "down" } else if off.0 == 1 { "west" } else if off.0 == -1 { "east" } else if off.2 == 1 { "north" } else { "south" };
@@ -17411,5 +17428,124 @@ mod tests {
         let _ = redstone::click(&mut world, &table, [1, 70, 4]);
         let _ = redstone::update(&mut world, &table, &[(1, 70, 4)]);
         assert_eq!(world.note_fired, vec![[2, 70, 4]]);
+    }
+
+    #[test]
+    fn local_redstone_torches_invert_support_power_and_refuse_after_burnout() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let lit = |world: &xycl_game::world::World, p: [i32; 3]| -> bool {
+            prop(world, p, "lit").as_deref() == Some("true")
+        };
+        let tick = |world: &mut xycl_game::world::World, n: usize| {
+            for _ in 0..n {
+                world.game_time += 1;
+                let _ = redstone::update(world, table, &[]);
+            }
+        };
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let lever = table.state_with(table.find_state("minecraft:lever", &[]).unwrap(), &[("powered", "false")]).unwrap();
+        let torch_off = table.find_state("minecraft:redstone_torch", &[]).unwrap();
+        let torch_on = table.find_state("minecraft:redstone_torch", &[("lit", "true")]).unwrap();
+        assert_eq!(redstone::default_placement(table, torch_off), torch_on);
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        let wire = table.find_state("minecraft:redstone_wire", &[]).unwrap();
+        world.set_block_state(2, 70, 2, stone);
+        world.set_block_state(1, 70, 2, lever);
+        world.set_block_state(2, 71, 2, torch_on);
+        world.set_block_state(3, 71, 2, lamp);
+        world.set_block_state(2, 72, 2, wire);
+        let _ = redstone::update(&mut world, &table, &[(2, 71, 2)]);
+        assert!(lit(&world, [2, 71, 2]));
+        assert!(lit(&world, [3, 71, 2]));
+        // A floor torch does not power the block above it.
+        assert_eq!(prop(&world, [2, 72, 2], "power").as_deref(), Some("0"));
+        assert_eq!(redstone::click(&mut world, &table, [1, 70, 2]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, &table, &[(1, 70, 2)]);
+        tick(&mut world, 1);
+        assert!(lit(&world, [2, 71, 2]));
+        tick(&mut world, 1);
+        assert!(!lit(&world, [2, 71, 2]));
+        assert!(!lit(&world, [3, 71, 2]));
+        let _ = redstone::click(&mut world, &table, [1, 70, 2]);
+        let _ = redstone::update(&mut world, &table, &[(1, 70, 2)]);
+        tick(&mut world, 2);
+        assert!(lit(&world, [2, 71, 2]));
+        assert!(lit(&world, [3, 71, 2]));
+        // Three more fast pulses hit the eight-toggle limit (60 ticks): the
+        // torch then refuses to relight even though the input is off.
+        for _ in 0..3 {
+            let _ = redstone::click(&mut world, &table, [1, 70, 2]);
+            let _ = redstone::update(&mut world, &table, &[(1, 70, 2)]);
+            tick(&mut world, 2);
+            assert!(!lit(&world, [2, 71, 2]));
+            let _ = redstone::click(&mut world, &table, [1, 70, 2]);
+            let _ = redstone::update(&mut world, &table, &[(1, 70, 2)]);
+            tick(&mut world, 2);
+        }
+        assert!(!lit(&world, [2, 71, 2]));
+        assert!(!lit(&world, [3, 71, 2]));
+        tick(&mut world, 62);
+        assert!(!lit(&world, [2, 71, 2]));
+        let _ = redstone::click(&mut world, &table, [1, 70, 2]);
+        let _ = redstone::update(&mut world, &table, &[(1, 70, 2)]);
+        tick(&mut world, 2);
+        assert!(!lit(&world, [2, 71, 2]));
+        let _ = redstone::click(&mut world, &table, [1, 70, 2]);
+        let _ = redstone::update(&mut world, &table, &[(1, 70, 2)]);
+        tick(&mut world, 2);
+        assert!(lit(&world, [2, 71, 2]));
+        assert!(lit(&world, [3, 71, 2]));
+    }
+
+    #[test]
+    fn redstone_wall_torches_power_sides_but_not_facing_and_drop_floor_torch_item() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let lit = |world: &xycl_game::world::World, p: [i32; 3]| -> bool {
+            prop(world, p, "lit").as_deref() == Some("true")
+        };
+        let tick = |world: &mut xycl_game::world::World, n: usize| {
+            for _ in 0..n {
+                world.game_time += 1;
+                let _ = redstone::update(world, table, &[]);
+            }
+        };
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let lever = table.state_with(table.find_state("minecraft:lever", &[]).unwrap(), &[("powered", "false")]).unwrap();
+        let wall_on = table.find_state("minecraft:redstone_wall_torch", &[("facing", "east"), ("lit", "true")]).unwrap();
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        world.set_block_state(6, 70, 4, stone);
+        world.set_block_state(7, 70, 4, wall_on);
+        world.set_block_state(8, 70, 4, lamp);
+        world.set_block_state(7, 71, 4, lamp);
+        world.set_block_state(5, 70, 4, lever);
+        let _ = redstone::update(&mut world, &table, &[(7, 70, 4)]);
+        assert!(lit(&world, [7, 70, 4]));
+        // FACING (east) gets no signal; the lamp above does.
+        assert!(!lit(&world, [8, 70, 4]));
+        assert!(lit(&world, [7, 71, 4]));
+        let _ = redstone::click(&mut world, &table, [5, 70, 4]);
+        let _ = redstone::update(&mut world, &table, &[(5, 70, 4)]);
+        tick(&mut world, 2);
+        assert!(!lit(&world, [7, 70, 4]));
+        assert!(!lit(&world, [7, 71, 4]));
+        let _ = redstone::click(&mut world, &table, [5, 70, 4]);
+        let _ = redstone::update(&mut world, &table, &[(5, 70, 4)]);
+        tick(&mut world, 2);
+        assert!(lit(&world, [7, 70, 4]));
+        assert!(lit(&world, [7, 71, 4]));
+        assert_eq!(local_block_drop("minecraft:redstone_wall_torch"), Some("minecraft:redstone_torch"));
+        assert_eq!(local_block_hardness("minecraft:redstone_torch"), 0.0);
+        assert_eq!(local_block_hardness("minecraft:redstone_wall_torch"), 0.0);
+        assert_eq!(prop(&world, [7, 70, 4], "facing").as_deref(), Some("east"));
     }
 }

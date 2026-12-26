@@ -216,6 +216,12 @@ pub struct World {
     pub note_powered: HashSet<[i32; 3]>,
     /// Note blocks whose rising power edge played a note; drained by the engine.
     pub note_fired: Vec<[i32; 3]>,
+    /// Recent redstone torch toggles (game times) used for the eight-toggle
+    /// burnout window. Out-of-band because the client blockstate table has no
+    /// torch scheduling state.
+    pub torch_toggles: HashMap<[i32; 3], Vec<u64>>,
+    /// Redstone torches that cannot relight until this game time (160-tick burnout).
+    pub torch_burned_until: HashMap<[i32; 3], u64>,
 }
 
 impl Default for World {
@@ -240,6 +246,8 @@ impl Default for World {
             lectern_powered: HashSet::new(),
             note_powered: HashSet::new(),
             note_fired: Vec::new(),
+            torch_toggles: HashMap::new(),
+            torch_burned_until: HashMap::new(),
         }
     }
 }

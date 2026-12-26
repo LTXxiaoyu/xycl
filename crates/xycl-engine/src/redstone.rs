@@ -12,8 +12,11 @@
 //! `World::jukebox_signals` or a lectern's page strength from `World::lectern_signals`,
 //! and emit `World::comparator_outputs`. Held item frames and comparator block-entity
 //! output are not modelled, and diodes do not power the block they are placed on.
-//! Redstone torches are not inverted or burned out,
-//! wires only connect horizontally except along a diode's axis; pistons extend
+//! Redstone torches sit out-of-band in the 26.4 client blockstate table: they
+//! invert power received by their supporting block and burn out after eight
+//! toggles within 60 ticks, relighting 160 ticks after a burnout. Delayed ticks
+//! are kept in `World::scheduled_ticks` and are not saved to disk. Wires only
+//! connect horizontally except along a diode's axis; pistons extend
 //! and retract instantly (see `crate::piston`); observers face the direction the
 //! player was looking when placed (detecting side), pulse for two ticks when the
 //! block on that side changes and output 15 towards the opposite side (wires
@@ -69,6 +72,50 @@ pub fn is_diode_name(name: &str) -> bool {
     matches!(name, "minecraft:repeater" | "minecraft:comparator")
 }
 
+/// Floor and wall redstone torches.
+pub fn is_redstone_torch(name: &str) -> bool {
+    matches!(name, "minecraft:redstone_torch" | "minecraft:redstone_wall_torch")
+}
+
+/// Position of the block a redstone torch is attached to.
+fn torch_support_pos(table: &BlockStateTable, state: u32, pos: [i32; 3]) -> Option<[i32; 3]> {
+    let name = table.block_name(state)?;
+    if name == "minecraft:redstone_torch" {
+        Some([pos[0], pos[1] - 1, pos[2]])
+    } else if name == "minecraft:redstone_wall_torch" {
+        let f = facing_vec(table, state);
+        Some([pos[0] - f[0], pos[1] - f[1], pos[2] - f[2]])
+    } else {
+        None
+    }
+}
+
+/// Whether a redstone torch's supporting block receives power from any
+/// neighbour other than the torch itself. Floor torches look at the block
+/// below; wall torches look at the block on their facing-opposite side.
+fn torch_neighbor_signal(
+    world: &World,
+    table: &BlockStateTable,
+    pos: [i32; 3],
+    state: u32,
+    power: Option<&HashMap<[i32; 3], i32>>,
+) -> bool {
+    let Some(support) = torch_support_pos(table, state, pos) else { return false; };
+    DIRECTIONS.iter().any(|d| {
+        let q = [support[0] + d[0], support[1] + d[1], support[2] + d[2]];
+        if q == pos {
+            return false;
+        }
+        let s = world.block_state(q[0], q[1], q[2]);
+        if is_wire(s, table) {
+            power.and_then(|p| p.get(&q).copied())
+                .unwrap_or_else(|| prop_i32(table, s, "power")) > 0
+        } else {
+            emitted_now(world, table, q, [-d[0], -d[1], -d[2]]) > 0
+        }
+    })
+}
+
 /// Observers pulse on changes in front of their `facing` side.
 pub fn is_observer_name(name: &str) -> bool {
     name == "minecraft:observer"
@@ -96,6 +143,7 @@ fn is_connector(name: &str) -> bool {
             name,
             "minecraft:redstone_block"
                 | "minecraft:redstone_torch"
+                | "minecraft:redstone_wall_torch"
                 | "minecraft:lever"
                 | "minecraft:repeater"
                 | "minecraft:comparator"
@@ -110,7 +158,9 @@ pub fn source_power(table: &BlockStateTable, state: u32) -> i32 {
     let Some(name) = table.block_name(state) else { return 0; };
     match name {
         "minecraft:redstone_block" => 15,
-        "minecraft:redstone_torch" => if prop_true(table, state, "lit") { 15 } else { 0 },
+        "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" => {
+            if prop_true(table, state, "lit") { 15 } else { 0 }
+        }
         "minecraft:lever" => if prop_true(table, state, "powered") { 15 } else { 0 },
         _ if is_button_name(name) => if prop_true(table, state, "powered") { 15 } else { 0 },
         _ if crate::plates::is_plate(name) => crate::plates::state_signal(table, state),
@@ -126,6 +176,8 @@ pub fn default_placement(table: &BlockStateTable, state: u32) -> u32 {
         crate::plates::default_state(table, state)
     } else if name == "minecraft:lever" || is_button_name(name) || is_diode_name(name) || is_observer_name(name) {
         table.state_with(state, &[("powered", "false")]).unwrap_or(state)
+    } else if is_redstone_torch(name) {
+        table.state_with(state, &[("lit", "true")]).unwrap_or(state)
     } else if name == "minecraft:redstone_lamp" {
         table.state_with(state, &[("lit", "false")]).unwrap_or(state)
     } else {
@@ -289,6 +341,21 @@ fn emitted_now(world: &World, table: &BlockStateTable, src: [i32; 3], toward: [i
             }
         } else {
             0
+        }
+    } else if name == "minecraft:redstone_torch" {
+        // 26.4 RedstoneTorchBlock.getSignal: everything except UP.
+        if toward == [0, 1, 0] || !prop_true(table, state, "lit") {
+            0
+        } else {
+            15
+        }
+    } else if name == "minecraft:redstone_wall_torch" {
+        // 26.4 RedstoneWallTorchBlock.getSignal: everything except FACING.
+        let f = facing_vec(table, state);
+        if toward == f || !prop_true(table, state, "lit") {
+            0
+        } else {
+            15
         }
     } else if name == "minecraft:jukebox" {
         // 26.4 JukeboxBlock.ownSignal: a playing jukebox is a 15 signal source on every side.
@@ -463,6 +530,51 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             }
             continue;
         }
+        if is_redstone_torch(name) {
+            // 26.4 RedstoneTorchBlock.tick: invert the supporting block's power;
+            // eight toggles within 60 ticks burn the torch out for 160 ticks.
+            let lit = prop_true(table, state, "lit");
+            let powered = torch_neighbor_signal(world, table, p, state, None);
+            let mut toggles = world.torch_toggles.remove(&p).unwrap_or_default();
+            toggles.retain(|&t| now.saturating_sub(t) <= 60);
+            let mut desired = lit;
+            let mut restart = false;
+            if lit {
+                if powered {
+                    toggles.push(now);
+                    desired = false;
+                    if toggles.len() >= 8 {
+                        world.torch_burned_until.insert(p, now.saturating_add(160));
+                        restart = true;
+                    }
+                }
+            } else if !powered {
+                let burned = world.torch_burned_until.get(&p).copied().unwrap_or(0) > now;
+                if !burned {
+                    toggles.push(now);
+                    if toggles.len() < 8 {
+                        desired = true;
+                    }
+                }
+            }
+            if toggles.is_empty() {
+                world.torch_toggles.remove(&p);
+            } else {
+                world.torch_toggles.insert(p, toggles);
+            }
+            if desired != lit {
+                if let Some(next) = table.state_with(state, &[("lit", if desired { "true" } else { "false" })]) {
+                    if next != state && world.set_block_state(p[0], p[1], p[2], next) {
+                        changes.push((p[0], p[1], p[2], next));
+                        fired.push(p);
+                    }
+                }
+            }
+            if restart {
+                schedule(world, p, 160);
+            }
+            continue;
+        }
         if !is_diode_name(name) {
             continue;
         }
@@ -611,6 +723,34 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
     let mut diodes: Vec<[i32; 3]> = consumers.iter().copied().collect();
     diodes.sort_unstable();
     diodes.dedup();
+    // A torch reacts to power reaching its support block, so check torches in
+    // the consumer set plus torches attached to any consumer (for example a
+    // lever next to a stone block with a torch on top).
+    let mut torch_positions: Vec<[i32; 3]> = Vec::new();
+    for &c in &consumers {
+        if is_redstone_torch(table.block_name(world.block_state(c[0], c[1], c[2])).unwrap_or("")) {
+            torch_positions.push(c);
+        }
+        for d in DIRECTIONS {
+            let q = [c[0] + d[0], c[1] + d[1], c[2] + d[2]];
+            if is_redstone_torch(table.block_name(world.block_state(q[0], q[1], q[2])).unwrap_or("")) {
+                torch_positions.push(q);
+            }
+        }
+    }
+    torch_positions.sort_unstable();
+    torch_positions.dedup();
+    for &p in &torch_positions {
+        let state = world.block_state(p[0], p[1], p[2]);
+        let Some(name) = table.block_name(state) else { continue; };
+        if !is_redstone_torch(name) {
+            continue;
+        }
+        let powered = torch_neighbor_signal(world, table, p, state, Some(&power));
+        if prop_true(table, state, "lit") == powered {
+            schedule(world, p, 2);
+        }
+    }
     for p in diodes {
         let state = world.block_state(p[0], p[1], p[2]);
         let Some(name) = table.block_name(state) else { continue; };
