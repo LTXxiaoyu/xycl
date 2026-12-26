@@ -4620,10 +4620,52 @@ fn local_mining_seconds(block: &str, held: Option<&str>) -> f32 {
     hardness * if harvest { 1.5 } else { 5.0 } / effective
 }
 
-/// 单机挖掘耗时（含创造模式）：创造模式瞬间破坏可破坏方块，基岩等无硬度上限方块仍不可破坏。
-fn local_mining_seconds_mode(block: &str, held: Option<&str>, creative: bool) -> f32 {
-    let seconds = local_mining_seconds(block, held);
+/// 单机挖掘耗时（含创造模式与效率附魔）：创造模式瞬间破坏可破坏方块，基岩等无硬度上限方块仍不可破坏。
+fn local_mining_seconds_mode(block: &str, held: Option<&str>, creative: bool, efficiency: i32) -> f32 {
+    let hardness = local_block_hardness(block);
+    let mut seconds = local_mining_seconds(block, held);
+    if efficiency > 0 && hardness.is_finite() {
+        let (kind, speed) = held.map(local_tool_kind).unwrap_or(("", 1.0));
+        let material = local_block_tool(block);
+        if !material.is_empty() && kind == material {
+            let harvest = material != "pickaxe" || kind == "pickaxe";
+            let level = efficiency.min(255) as f32;
+            let bonus = 1.0 + level * level;
+            seconds = hardness * if harvest { 1.5 } else { 5.0 } / (speed + bonus);
+        }
+    }
     if creative && seconds.is_finite() { 0.0 } else { seconds }
+}
+
+/// 读取快捷栏物品上某个附魔的等级（单机组件，id 需带 minecraft: 前缀）。
+fn local_held_enchantment(inventory: &LocalInventory, hotbar: i32, id: &str) -> i32 {
+    if !(0..9).contains(&hotbar) { return 0; }
+    inventory
+        .held(hotbar)
+        .and_then(|s| s.components.enchantments.iter().find(|(name, _)| name == id).map(|(_, level)| *level))
+        .unwrap_or(0)
+}
+
+/// 时运额外掉落：仅对原版矿石/荧光石类方块生效，使用坐标哈希决定 0..=level 的额外数量。
+fn local_fortune_extra(block: &str, level: i32, hx: i32, hy: i32, hz: i32) -> i32 {
+    if level <= 0 { return 0; }
+    let short = block.strip_prefix("minecraft:").unwrap_or(block);
+    let applies = matches!(
+        short,
+        "coal_ore" | "deepslate_coal_ore" | "iron_ore" | "deepslate_iron_ore" | "copper_ore"
+            | "deepslate_copper_ore" | "gold_ore" | "deepslate_gold_ore" | "redstone_ore"
+            | "deepslate_redstone_ore" | "emerald_ore" | "deepslate_emerald_ore" | "lapis_ore"
+            | "deepslate_lapis_ore" | "diamond_ore" | "deepslate_diamond_ore" | "nether_gold_ore"
+            | "nether_quartz_ore" | "glowstone"
+    );
+    if !applies { return 0; }
+    let mut hash = (hx as u32).wrapping_mul(73_856_093)
+        ^ (hy as u32).wrapping_mul(19_349_663)
+        ^ (hz as u32).wrapping_mul(83_492_791);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0x5BD1_E995);
+    hash ^= hash >> 15;
+    (hash % (level as u32 + 1)) as i32
 }
 
 /// 没有对应镐时石质/金属类方块不会掉落物品。
@@ -4709,11 +4751,25 @@ fn local_tool_repair_materials(item: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-/// 手持工具消耗 1 点耐久；返回因本次消耗而损坏的物品名。非工具或已空手返回 None。\n/// 手持工具消耗 1 点耐久；返回因本次消耗而损坏的物品名。非工具或已空手返回 None。
+/// 耐久附魔：roll % (level+1) != 0 时免于消耗耐久（与随机数 nextInt(level+1) > 0 等价，免消耗概率 level/(level+1)）。
+fn local_unbreaking_keeps(level: i32, roll: u64) -> bool {
+    level > 0 && roll % (level as u64 + 1) != 0
+}
+
+/// 手持工具消耗 1 点耐久；返回因本次消耗而损坏的物品名。非工具或已空手返回 None。
+/// 耐久附魔按概率免消耗（由系统时钟纳秒提供 roll）。
 fn local_damage_held_tool(inventory: &mut LocalInventory, hotbar: i32) -> Option<String> {
     if !(0..9).contains(&hotbar) { return None; }
     let index = 36 + hotbar as usize;
     let max = inventory.slots.get(index).and_then(|s| s.as_ref()).and_then(|s| local_tool_max_damage(&s.item))?;
+    let unbreaking = local_held_enchantment(inventory, hotbar, "minecraft:unbreaking");
+    if unbreaking > 0 {
+        let roll = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        if local_unbreaking_keeps(unbreaking, roll) { return None; }
+    }
     let mut broken = None;
     if let Some(s) = inventory.slots[index].as_mut() {
         s.damage = s.damage.saturating_add(1);
@@ -5937,8 +5993,9 @@ fn run_local_loop(
                     mining_timer = 0.0;
                 }
                 let held_tool = inventory.held(local_held).map(|s| s.item.clone());
+                let efficiency = local_held_enchantment(&inventory, local_held, "minecraft:efficiency");
                 let seconds = if broken != 0 {
-                    local_mining_seconds_mode(table.block_name(broken).unwrap_or(""), held_tool.as_deref(), local_creative)
+                    local_mining_seconds_mode(table.block_name(broken).unwrap_or(""), held_tool.as_deref(), local_creative, efficiency)
                 } else {
                     f32::INFINITY
                 };
@@ -5970,7 +6027,14 @@ fn run_local_loop(
                             }
                             if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
                                 local_xp = local_xp.saturating_add(local_block_xp(name)).min(1_000_000_000);
-                                let drop_name = local_block_drop(name).unwrap_or(name);
+                                let silk = local_held_enchantment(&inventory, local_held, "minecraft:silk_touch") > 0;
+                                let fortune = local_held_enchantment(&inventory, local_held, "minecraft:fortune");
+                                let base_drop = local_block_drop(name).unwrap_or(name);
+                                let (drop_name, drop_count) = if silk && xycl_game::builtin::item_id(name).is_some() {
+                                    (name, 1)
+                                } else {
+                                    (base_drop, 1 + local_fortune_extra(name, fortune, hx, hy, hz))
+                                };
                                 let item = if xycl_game::builtin::item_id(drop_name).is_some() {
                                     Some(drop_name)
                                 } else if xycl_game::builtin::item_id(name).is_some() {
@@ -5980,7 +6044,7 @@ fn run_local_loop(
                                 };
                                 if let Some(item) = item {
                                     let drop_state = if item == name { broken } else { table.find_state(item, &[]).unwrap_or(0) };
-                                    local_drops.spawn(item, drop_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                    local_drops.spawn(item, drop_state, drop_count, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                 }
                             }
                             let event = format!("minecraft:block.{}.break", block_sound_kind(name));
@@ -7124,10 +7188,54 @@ mod tests {
         assert_eq!(local_gamemode("s"), Some(false));
         assert_eq!(local_gamemode("0"), Some(false));
         assert_eq!(local_gamemode("adventure"), None);
-        let stone = local_mining_seconds_mode("minecraft:stone", None, false);
+        let stone = local_mining_seconds_mode("minecraft:stone", None, false, 0);
         assert!(stone.is_finite() && stone > 0.0);
-        assert_eq!(local_mining_seconds_mode("minecraft:stone", None, true), 0.0);
-        assert!(local_mining_seconds_mode("minecraft:bedrock", Some("minecraft:diamond_pickaxe"), true).is_infinite());
+        assert_eq!(local_mining_seconds_mode("minecraft:stone", None, true, 0), 0.0);
+        assert!(local_mining_seconds_mode("minecraft:bedrock", Some("minecraft:diamond_pickaxe"), true, 0).is_infinite());
+    }
+
+    #[test]
+    fn local_enchantments_speed_mining_save_durability_and_boost_ore_drops() {
+        use super::{local_block_drop, local_fortune_extra, local_held_enchantment, local_mining_seconds_mode, local_unbreaking_keeps, LocalComponents, LocalInventory, LocalStack};
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(LocalStack {
+            item: "minecraft:diamond_pickaxe".to_string(),
+            state: 0,
+            count: 1,
+            components: LocalComponents {
+                enchantments: vec![("minecraft:efficiency".to_string(), 6), ("minecraft:unbreaking".to_string(), 3)],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(local_held_enchantment(&inv, 0, "minecraft:efficiency"), 6);
+        assert_eq!(local_held_enchantment(&inv, 0, "minecraft:fortune"), 0);
+        assert_eq!(local_held_enchantment(&inv, 1, "minecraft:efficiency"), 0);
+        let base = local_mining_seconds_mode("minecraft:stone", Some("minecraft:diamond_pickaxe"), false, 0);
+        let fast = local_mining_seconds_mode("minecraft:stone", Some("minecraft:diamond_pickaxe"), false, 6);
+        assert!(fast < base * 0.25, "base={base} fast={fast}");
+        // 工具不匹配（锹挖石头）时效率附魔不生效。
+        let shovel = local_mining_seconds_mode("minecraft:stone", Some("minecraft:diamond_shovel"), false, 0);
+        let shovel_fast = local_mining_seconds_mode("minecraft:stone", Some("minecraft:diamond_shovel"), false, 6);
+        assert_eq!(shovel, shovel_fast);
+        // 耐久附魔：level 3 时 4 次里有 3 次免消耗（roll % 4 != 0）。
+        assert!(!local_unbreaking_keeps(0, 1));
+        assert!(!local_unbreaking_keeps(3, 0));
+        assert!(!local_unbreaking_keeps(3, 4));
+        assert!(local_unbreaking_keeps(3, 1));
+        assert!(local_unbreaking_keeps(3, 3));
+        // 时运：矿石最多 level 个额外掉落，非矿石不受影响。
+        let mut positive = false;
+        for x in 0..40 {
+            let extra = local_fortune_extra("minecraft:diamond_ore", 3, x, 12, -7);
+            assert!((0..=3).contains(&extra));
+            positive |= extra > 0;
+            assert_eq!(local_fortune_extra("minecraft:dirt", 3, x, 12, -7), 0);
+            assert_eq!(local_fortune_extra("minecraft:diamond_ore", 0, x, 12, -7), 0);
+        }
+        assert!(positive);
+        // 精准采集走方块自身：钻石矿掉钻石矿而不是钻石。
+        assert_eq!(local_block_drop("minecraft:diamond_ore"), Some("minecraft:diamond"));
     }
 
     #[test]
