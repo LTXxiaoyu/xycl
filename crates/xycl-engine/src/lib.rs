@@ -33,6 +33,7 @@ mod campfire;
 mod cauldron;
 mod jukebox;
 mod lectern;
+mod note;
 mod plates;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -309,6 +310,9 @@ struct LocalSave {
     /// 单机讲台（书、页码与页数）；旧存档缺省为空。
     #[serde(default)]
     lecterns: Vec<LocalLecternSave>,
+    /// 单机音符盒（乐器、音高与红石供电锁存）；旧存档缺省为空。
+    #[serde(default)]
+    notes: Vec<LocalNoteSave>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -579,6 +583,38 @@ impl LocalLectern {
             page: self.page,
             page_count: self.page_count,
         })
+    }
+}
+
+/// 单机音符盒存档（位置、乐器、音高与红石供电锁存）。
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+struct LocalNoteSave {
+    x: i64,
+    y: i64,
+    z: i64,
+    #[serde(default)]
+    instrument: String,
+    #[serde(default)]
+    note: i32,
+    #[serde(default)]
+    powered: bool,
+}
+
+fn local_note_from_save(save: &LocalNoteSave) -> note::NoteBlock {
+    let mut entry = note::NoteBlock::new(&save.instrument);
+    entry.note = save.note.clamp(0, note::NOTE_COUNT as i32 - 1) as u8;
+    entry.powered = save.powered;
+    entry
+}
+
+fn local_note_to_save(pos: [i32; 3], entry: &note::NoteBlock) -> LocalNoteSave {
+    LocalNoteSave {
+        x: pos[0] as i64,
+        y: pos[1] as i64,
+        z: pos[2] as i64,
+        instrument: entry.instrument.clone(),
+        note: entry.note as i32,
+        powered: entry.powered,
     }
 }
 
@@ -7450,6 +7486,8 @@ fn run_local_loop(
             local_lecterns.insert([lectern_save.x as i32, lectern_save.y as i32, lectern_save.z as i32], entry);
         }
     }
+    let mut local_notes: std::collections::HashMap<[i32; 3], note::NoteBlock> = save.notes.iter().map(|entry| ([entry.x as i32, entry.y as i32, entry.z as i32], local_note_from_save(entry))).collect();
+    let mut local_note_scan: usize = 0;
     let mut open_chest_pos: Option<[i32; 3]> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let mut local_plates: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32).map(plates::is_plate).unwrap_or(false)).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
@@ -7536,6 +7574,11 @@ fn run_local_loop(
         ensure_around_ores(&mut world, &ids, &ores, start_center, 2);
     }
     apply_save_edits(&mut world, &edits);
+    for (pos, entry) in &local_notes {
+        if entry.powered && table.block_name(world.block_state(pos[0], pos[1], pos[2])) == Some("minecraft:note_block") {
+            world.note_powered.insert(*pos);
+        }
+    }
     xycl_game::light::relight_region(&mut world, start_center.0, start_center.1, 2, &|state| local_light_props(state, &table, &solid_states));
     let chunks_total = world.chunks.len() as u64;
     let (mut yaw, mut pitch) = (player.yaw, player.pitch);
@@ -8798,6 +8841,7 @@ fn run_local_loop(
         let is_campfire = hit_name.map(campfire::is_campfire).unwrap_or(false);
         let is_jukebox = hit_name == Some("minecraft:jukebox");
         let is_lectern = hit_name.map(lectern::is_lectern).unwrap_or(false);
+        let is_note_block = hit_name == Some("minecraft:note_block");
         let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
@@ -8955,6 +8999,28 @@ fn run_local_loop(
                             uses += 1;
                             used_on_block = true;
                         }
+                    }
+                }
+                if !used_on_block && is_note_block {
+                    // 26.4：手持方块时 useItemOn 先在点击面外侧放方块；只有放不下才进入 useWithoutItem 调音。
+                    let held_places_block = world.block_state(tx, ty, tz) == 0
+                        && inventory.held(local_held).map(|st| st.state != 0).unwrap_or(false);
+                    if !held_places_block {
+                        let pos = [hx, hy, hz];
+                        let listener = [eye[0], eye[1], eye[2]];
+                        // 26.4 NoteBlock.useWithoutItem：循环 NOTE 0..=24，并按当前乐器播放（自定义头颅音效未建模时不播）。
+                        let instrument = note::instrument_at(&world, &table, pos);
+                        let entry = local_notes.entry(pos).or_insert_with(|| note::NoteBlock::new(instrument));
+                        entry.refresh_instrument(instrument);
+                        let instrument = entry.instrument.clone();
+                        let tuned = entry.tune();
+                        if note::can_play(&world, pos, &instrument) {
+                            if let Some((event, pitch)) = note::play_sound(&instrument, tuned) {
+                                play_local_sound(&mut sound_registry, event, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, note::VOLUME, pitch);
+                            }
+                        }
+                        uses += 1;
+                        used_on_block = true;
                     }
                 }
                 if !used_on_block && is_campfire {
@@ -9233,6 +9299,11 @@ fn run_local_loop(
                             }
                             if table.block_name(place_state).map(plates::is_plate).unwrap_or(false) {
                                 local_plates.insert([tx, ty, tz]);
+                            }
+                            if table.block_name(place_state) == Some("minecraft:note_block") {
+                                let instrument = note::instrument_at(&world, &table, [tx, ty, tz]);
+                                local_notes.insert([tx, ty, tz], note::NoteBlock::new(instrument));
+                                world.note_powered.remove(&[tx, ty, tz]);
                             }
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                             if !local_creative {
@@ -9662,6 +9733,10 @@ fn run_local_loop(
                                     }
                                 }
                             }
+                            if name == "minecraft:note_block" {
+                                local_notes.remove(&[hx, hy, hz]);
+                                world.note_powered.remove(&[hx, hy, hz]);
+                            }
                             if !local_creative && crops::is_crop(name) {
                                 if local_gamerules.block_drops {
                                     let fortune = local_held_enchantment(&inventory, local_held, "minecraft:fortune");
@@ -9765,6 +9840,37 @@ fn run_local_loop(
                     local_jukeboxes.entry([edit[0] as i32, edit[1] as i32, edit[2] as i32]).or_insert_with(jukebox::Jukebox::new);
                 }
             }
+            while local_note_scan < edits.len() {
+                let edit = edits[local_note_scan];
+                local_note_scan += 1;
+                if table.block_name(edit[3] as u32) == Some("minecraft:note_block") {
+                    let pos = [edit[0] as i32, edit[1] as i32, edit[2] as i32];
+                    if world.block_state(pos[0], pos[1], pos[2]) == edit[3] as u32 {
+                        let instrument = note::instrument_at(&world, &table, pos);
+                        local_notes.entry(pos).or_insert_with(|| note::NoteBlock::new(instrument)).refresh_instrument(instrument);
+                    } else {
+                        local_notes.remove(&pos);
+                        world.note_powered.remove(&pos);
+                    }
+                }
+            }
+            let mut note_stale: Vec<[i32; 3]> = Vec::new();
+            for (&pos, entry) in local_notes.iter_mut() {
+                if world.get(pos[0] >> 4, pos[2] >> 4).is_none() {
+                    continue;
+                }
+                if table.block_name(world.block_state(pos[0], pos[1], pos[2])) != Some("minecraft:note_block") {
+                    note_stale.push(pos);
+                    continue;
+                }
+                let instrument = note::instrument_at(&world, &table, pos);
+                entry.refresh_instrument(instrument);
+                entry.powered = world.note_powered.contains(&pos);
+            }
+            for pos in note_stale {
+                local_notes.remove(&pos);
+                world.note_powered.remove(&pos);
+            }
             let mut container_seeds = local_sync_container_signals(&mut world, &table, &local_chests);
             container_seeds.extend(local_sync_jukebox_signals(&mut world, &local_jukeboxes));
             while local_plate_scan < edits.len() {
@@ -9786,6 +9892,27 @@ fn run_local_loop(
                 }
             }
             let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &container_seeds);
+            for pos in std::mem::take(&mut world.note_fired) {
+                if world.get(pos[0] >> 4, pos[2] >> 4).is_none() {
+                    continue;
+                }
+                if table.block_name(world.block_state(pos[0], pos[1], pos[2])) != Some("minecraft:note_block") {
+                    continue;
+                }
+                // 26.4 NoteBlock.neighborChanged：供电上升沿播放一次；只有 BASE_BLOCK 要求上方为空气（MOB_HEAD/CUSTOM 可被覆盖）。
+                let instrument = note::instrument_at(&world, &table, pos);
+                let entry = local_notes.entry(pos).or_insert_with(|| note::NoteBlock::new(instrument));
+                entry.refresh_instrument(instrument);
+                entry.powered = world.note_powered.contains(&pos);
+                let instrument = entry.instrument.clone();
+                let tune = entry.note;
+                if note::can_play(&world, pos, &instrument) {
+                    if let Some((event, pitch)) = note::play_sound(&instrument, tune) {
+                        let listener = [eye[0], eye[1], eye[2]];
+                        play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], listener, note::VOLUME, pitch);
+                    }
+                }
+            }
             let fired = std::mem::take(&mut world.dispenser_fired);
             for pos in fired {
                 if !matches!(table.block_name(world.block_state(pos[0], pos[1], pos[2])), Some("minecraft:dispenser") | Some("minecraft:dropper")) {
@@ -10050,7 +10177,13 @@ fn run_local_loop(
                         jukebox_save.sort_by_key(|j| (j.x, j.y, j.z));
                         let mut lectern_save: Vec<LocalLecternSave> = local_lecterns.iter().filter_map(|(pos, l)| l.to_save(*pos)).collect();
                         lectern_save.sort_by_key(|l| (l.x, l.y, l.z));
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save);
+                        let mut note_save: Vec<LocalNoteSave> = local_notes.iter().map(|(pos, entry)| {
+                            let mut save = local_note_to_save(*pos, entry);
+                            save.powered = world.note_powered.contains(pos);
+                            save
+                        }).collect();
+                        note_save.sort_by_key(|n| (n.x, n.y, n.z));
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save);
                 last_autosave = Instant::now();
             }
         }
@@ -10184,10 +10317,16 @@ fn run_local_loop(
         jukebox_save.sort_by_key(|j| (j.x, j.y, j.z));
         let mut lectern_save: Vec<LocalLecternSave> = local_lecterns.iter().filter_map(|(pos, l)| l.to_save(*pos)).collect();
         lectern_save.sort_by_key(|l| (l.x, l.y, l.z));
+        let mut note_save: Vec<LocalNoteSave> = local_notes.iter().map(|(pos, entry)| {
+            let mut save = local_note_to_save(*pos, entry);
+            save.powered = world.note_powered.contains(pos);
+            save
+        }).collect();
+        note_save.sort_by_key(|n| (n.x, n.y, n.z));
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save);
     }
     Ok(())
 }
@@ -11453,7 +11592,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -11481,6 +11620,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         ender_chest: ender_chest.to_vec(),
         jukeboxes: jukeboxes.to_vec(),
         lecterns: lecterns.to_vec(),
+        notes: notes.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -12544,7 +12684,8 @@ mod tests {
         let ender_saves = vec![LocalSaveStack { slot: 2, item: "minecraft:diamond".to_string(), state: 0, count: 5, ..Default::default() }];
         let jukebox_saves = vec![LocalJukeboxSave { x: 4, y: 70, z: 5, stack: Some(LocalSaveStack { slot: 0, item: "minecraft:music_disc_13".to_string(), state: 0, count: 1, ..Default::default() }), song: Some("13".to_string()), ticks: 77, playlist_pos: 2 }];
         let lectern_saves = vec![LocalLecternSave { x: 4, y: 71, z: 5, book: Some(LocalSaveStack { slot: 0, item: "minecraft:written_book".to_string(), state: 0, count: 1, ..Default::default() }), page: 2, page_count: 5 }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves);
+        let note_saves = vec![LocalNoteSave { x: 6, y: 70, z: 5, instrument: "bass".to_string(), note: 12, powered: true }];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -12554,10 +12695,12 @@ mod tests {
         assert_eq!(parsed.ender_chest, ender_saves);
         assert_eq!(parsed.jukeboxes, jukebox_saves);
         assert_eq!(parsed.lecterns, lectern_saves);
+        assert_eq!(parsed.notes, note_saves);
         let legacy_save: LocalSave = serde_json::from_str("{}").unwrap();
         assert!(legacy_save.ender_chest.is_empty());
         assert!(legacy_save.jukeboxes.is_empty());
         assert!(legacy_save.lecterns.is_empty());
+        assert!(legacy_save.notes.is_empty());
         assert_eq!(legacy_save.enchant_seed, 0);
         assert!(legacy_save.effects.is_empty());
         assert_eq!(legacy_save.absorption, 0.0);
@@ -17227,5 +17370,46 @@ mod tests {
         assert!(!plates_set.contains(&[6, 70, 2]));
         assert_eq!(world.block_state(6, 70, 2), 0);
         assert!(drops.entities.values().any(|e| e.item.map(|(id, _)| id) == xycl_game::builtin::item_id("minecraft:stone_pressure_plate")));
+    }
+
+    #[test]
+    fn local_note_blocks_use_block_instruments_and_fire_on_power_edges() {
+        let (table, mut world, _solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let planks = table.find_state("minecraft:oak_planks", &[]).unwrap();
+        let note_state = table.find_state("minecraft:note_block", &[]).unwrap();
+        let skull = table.find_state("minecraft:skeleton_skull", &[]).unwrap();
+        let lever = table.state_with(table.find_state("minecraft:lever", &[]).unwrap(), &[("powered", "false")]).unwrap();
+        world.set_block_state(2, 69, 4, stone);
+        world.set_block_state(2, 70, 4, note_state);
+        assert_eq!(note::instrument_at(&world, &table, [2, 70, 4]), "basedrum");
+        world.set_block_state(2, 69, 4, planks);
+        assert_eq!(note::instrument_at(&world, &table, [2, 70, 4]), "bass");
+        world.set_block_state(2, 71, 4, skull);
+        assert_eq!(note::instrument_at(&world, &table, [2, 70, 4]), "skeleton");
+        assert!(note::can_play(&world, [2, 70, 4], "skeleton"));
+        assert_eq!(note::play_sound("skeleton", 24), Some(("minecraft:block.note_block.imitate.skeleton", 1.0)));
+        let mut entry = note::NoteBlock::new(note::instrument_at(&world, &table, [2, 70, 4]));
+        assert_eq!(entry.tune(), 1);
+        let saved = local_note_to_save([2, 70, 4], &entry);
+        let restored = local_note_from_save(&saved);
+        assert_eq!(restored.instrument, "skeleton");
+        assert_eq!(restored.note, 1);
+
+        world.set_block_state(1, 70, 4, lever);
+        let _ = redstone::click(&mut world, &table, [1, 70, 4]);
+        let _ = redstone::update(&mut world, &table, &[(1, 70, 4)]);
+        assert_eq!(world.note_fired, vec![[2, 70, 4]]);
+        assert!(world.note_powered.contains(&[2, 70, 4]));
+        world.note_fired.clear();
+        let _ = redstone::update(&mut world, &table, &[]);
+        assert!(world.note_fired.is_empty());
+        let _ = redstone::click(&mut world, &table, [1, 70, 4]);
+        let _ = redstone::update(&mut world, &table, &[(1, 70, 4)]);
+        assert!(!world.note_powered.contains(&[2, 70, 4]));
+        assert!(world.note_fired.is_empty());
+        let _ = redstone::click(&mut world, &table, [1, 70, 4]);
+        let _ = redstone::update(&mut world, &table, &[(1, 70, 4)]);
+        assert_eq!(world.note_fired, vec![[2, 70, 4]]);
     }
 }

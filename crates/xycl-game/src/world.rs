@@ -212,6 +212,10 @@ pub struct World {
     pub lectern_signals: HashMap<[i32; 3], i32>,
     /// Lecterns whose two-tick `powered` pulse (page change) is active.
     pub lectern_powered: HashSet<[i32; 3]>,
+    /// Note blocks that are currently powered (rising-edge latch).
+    pub note_powered: HashSet<[i32; 3]>,
+    /// Note blocks whose rising power edge played a note; drained by the engine.
+    pub note_fired: Vec<[i32; 3]>,
 }
 
 impl Default for World {
@@ -234,6 +238,8 @@ impl Default for World {
             jukebox_signals: HashMap::new(),
             lectern_signals: HashMap::new(),
             lectern_powered: HashSet::new(),
+            note_powered: HashSet::new(),
+            note_fired: Vec::new(),
         }
     }
 }

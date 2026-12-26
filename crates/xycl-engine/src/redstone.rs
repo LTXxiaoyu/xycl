@@ -21,6 +21,9 @@
 //! power edge and trigger four ticks later; hoppers keep their `enabled` blockstate in
 //! sync with adjacent power (moving items is done by the engine loop). Delayed
 //! ticks are kept in `World::scheduled_ticks` and are not saved to disk.
+//! Note blocks trigger on the rising edge of adjacent power (out-of-band state,
+//! because the 26.4 client blockstate table has no note_block properties) and
+//! push their positions to `World::note_fired` for the engine to play.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use crate::piston;
@@ -98,6 +101,7 @@ fn is_connector(name: &str) -> bool {
                 | "minecraft:comparator"
                 | "minecraft:target"
                 | "minecraft:daylight_detector"
+                | "minecraft:note_block"
         )
 }
 
@@ -760,6 +764,23 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
                     changes.push((p[0], p[1], p[2], next));
                 }
             }
+        }
+    }
+    // Note blocks trigger once on the rising edge of adjacent power; the engine
+    // plays their out-of-band instrument/note when it drains `note_fired`.
+    for &p in &consumers {
+        let state = world.block_state(p[0], p[1], p[2]);
+        if table.block_name(state) != Some("minecraft:note_block") {
+            world.note_powered.remove(&p);
+            continue;
+        }
+        let powered = signal(world, p);
+        let was = world.note_powered.contains(&p);
+        if powered && !was {
+            world.note_powered.insert(p);
+            world.note_fired.push(p);
+        } else if !powered && was {
+            world.note_powered.remove(&p);
         }
     }
     for p in consumers {
