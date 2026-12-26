@@ -32,6 +32,7 @@ extern char *xycl_game_command_suggestions(void);
 extern void xycl_game_container_button(int32_t buttonId);
 extern void xycl_game_rename_item(const char *name);
 extern void xycl_game_beacon_effects(int32_t primary, int32_t secondary);
+extern void xycl_game_container_slot_state(int32_t slot, int32_t enabled);
 extern char *xycl_game_beacon_choices(void);
 extern char *xycl_game_stonecutter_recipes(void);
 extern char *xycl_game_loom_patterns(void);
@@ -64,6 +65,7 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, copy) NSDictionary *cursor;
 @property (nonatomic, assign) BOOL inventoryOpen;
 @property (nonatomic, assign) NSInteger containerMode;
+@property (nonatomic, assign) BOOL crafterToggle;
 @property (nonatomic, copy) NSString *sidebarTitle;
 @property (nonatomic, copy) NSArray<NSDictionary *> *sidebarRows;
 @property (nonatomic, copy) NSString *tabHeader;
@@ -312,9 +314,10 @@ static CGRect XYCLCursorRect(CGRect panel) {
     return CGRectMake(CGRectGetMidX(panel) - 17.0, CGRectGetMinY(panel) - 42.0, 34.0, 34.0);
 }
 
-/// 带底部操作栏的站台类菜单（9 铁砧、10 信标、14 附魔台、18 讲台、19 织布机、25 切石机）。
+/// 带底部操作栏的站台类菜单（7 合成器、9 铁砧、10 信标、14 附魔台、18 讲台、19 织布机、25 切石机）。
 static NSArray<NSString *> *XYCLStationButtonTitles(NSInteger menuType) {
     switch (menuType) {
+        case 7: return @[@"开关格"];
         case 9: return @[@"改名"];
         case 10: return @[@"效果"];
         case 14: return @[@"附魔1", @"附魔2", @"附魔3"];
@@ -595,6 +598,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, assign) CGFloat iconCell;
 @property (nonatomic, copy) NSDictionary *containerScreen;
 @property (nonatomic, assign) NSInteger containerMode;
+@property (nonatomic, assign) BOOL crafterToggle;
 @property (nonatomic, assign) BOOL showInventory;
 @property (nonatomic, assign) NSInteger containerCraft;
 @property (nonatomic, assign) BOOL containerFurnace;
@@ -735,6 +739,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         self.showInventory = NO;
         self.containerMode = 0;
         self.hud.containerMode = 0;
+        self.crafterToggle = NO;
+        self.hud.crafterToggle = NO;
         if (self.showRecipeBook) {
             self.showRecipeBook = NO;
             self.hud.recipeBookOpen = NO;
@@ -1306,6 +1312,9 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                 xycl_game_container_button(i == 0 ? 1 : (i == 1 ? 2 : 3));
             } else if (menu == 19) {
                 [self promptLoomPatternsAtPoint:p];
+            } else if (menu == 7) {
+                self.crafterToggle = !self.crafterToggle;
+                self.hud.crafterToggle = self.crafterToggle;
             } else if (menu == 25) {
                 [self promptStonecutterRecipesAtPoint:p];
             }
@@ -1316,10 +1325,17 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     for (NSDictionary *e in layout) {
         if (CGRectContainsPoint([e[@"rect"] CGRectValue], p)) {
             NSInteger slot = [e[@"slot"] integerValue];
-            // 合成器的禁用格（属性 0..=8 为 1）不可交互。
+            // 合成器的格状态（属性 0..=8 为 1 表示禁用）：开关模式下点击切换启用，普通模式下禁用格不可交互。
             if (menu == 7 && slot >= 0 && slot <= 8) {
                 NSNumber *disabled = screenProps[[NSString stringWithFormat:@"%ld", (long)slot]];
-                if ([disabled isKindOfClass:[NSNumber class]] && disabled.integerValue != 0) return;
+                BOOL isDisabled = [disabled isKindOfClass:[NSNumber class]] && disabled.integerValue != 0;
+                if (self.crafterToggle) {
+                    xycl_game_container_slot_state((int32_t)slot, isDisabled ? 1 : 0);
+                    self.crafterToggle = NO;
+                    self.hud.crafterToggle = NO;
+                    return;
+                }
+                if (isDisabled) return;
             }
             xycl_game_click((int32_t)slot, 0, (int32_t)self.containerMode);
             return;
@@ -2356,6 +2372,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @synthesize cursor = _cursor;
 @synthesize inventoryOpen = _inventoryOpen;
 @synthesize containerMode = _containerMode;
+@synthesize crafterToggle = _crafterToggle;
 @synthesize sidebarTitle = _sidebarTitle;
 @synthesize sidebarRows = _sidebarRows;
 @synthesize tabHeader = _tabHeader;
@@ -2410,6 +2427,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         _cursor = nil;
         _inventoryOpen = NO;
         _containerMode = 0;
+        _crafterToggle = NO;
         _sidebarTitle = @"";
         _sidebarRows = @[];
         _tabHeader = @"";
@@ -2475,7 +2493,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 - (void)setMenuScreen:(NSDictionary *)screen { _menuScreen = [screen copy]; [self setNeedsDisplay]; }
 - (void)setCursor:(NSDictionary *)cursor { _cursor = [cursor copy]; [self setNeedsDisplay]; }
 - (void)setInventoryOpen:(BOOL)inventoryOpen { if (_inventoryOpen != inventoryOpen) { _inventoryOpen = inventoryOpen; [self setNeedsDisplay]; } }
-- (void)setContainerMode:(NSInteger)containerMode { if (_containerMode != containerMode) { _containerMode = containerMode; [self setNeedsDisplay]; } }
+ - (void)setContainerMode:(NSInteger)containerMode { if (_containerMode != containerMode) { _containerMode = containerMode; [self setNeedsDisplay]; } }
+ - (void)setCrafterToggle:(BOOL)crafterToggle { if (_crafterToggle != crafterToggle) { _crafterToggle = crafterToggle; [self setNeedsDisplay]; } }
  - (void)setSidebarTitle:(NSString *)sidebarTitle { _sidebarTitle = [sidebarTitle copy] ?: @""; [self setNeedsDisplay]; }
  - (void)setSidebarRows:(NSArray<NSDictionary *> *)sidebarRows { _sidebarRows = [sidebarRows copy] ?: @[]; [self setNeedsDisplay]; }
  - (void)setTabHeader:(NSString *)tabHeader { _tabHeader = [tabHeader copy] ?: @""; [self setNeedsDisplay]; }
@@ -2856,6 +2875,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
                         footer = [NSString stringWithFormat:@"已选图案 #%ld", (long)data0];
                     } else if (menu == 25 && data0 >= 0) {
                         footer = [NSString stringWithFormat:@"已选配方 #%ld", (long)data0];
+                    } else if (menu == 7) {
+                        footer = self.crafterToggle ? @"点一个合成格开关" : @"合成器";
                     }
                     if (footer.length > 0) {
                         CGFloat lx = CGRectGetMinX(panel) + 12.0;

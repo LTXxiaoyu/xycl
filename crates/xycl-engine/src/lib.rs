@@ -1210,6 +1210,7 @@ enum ContainerAction {
     Button(i32),
     Rename(String),
     Beacon { primary: Option<i32>, secondary: Option<i32> },
+    SlotState { slot: i32, enabled: bool },
 }
 static CONTAINER_QUEUE: Mutex<Vec<ContainerAction>> = Mutex::new(Vec::new());
 
@@ -2203,6 +2204,11 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                     ContainerAction::Beacon { primary, secondary } => {
                         if let Err(e) = client.set_beacon_effects(primary, secondary) {
                             log_line(&format!("beacon effects failed: {e}"));
+                        }
+                    }
+                    ContainerAction::SlotState { slot, enabled } => {
+                        if let Err(e) = client.container_slot_state_changed(slot, open_id, enabled) {
+                            log_line(&format!("container slot state failed: {e}"));
                         }
                     }
                 }
@@ -4464,6 +4470,17 @@ pub extern "C" fn xycl_game_container_button(button_id: i32) {
     if let Ok(mut queue) = CONTAINER_QUEUE.lock() {
         if queue.len() < 32 {
             queue.push(ContainerAction::Button(button_id));
+        }
+    }
+}
+
+/// 在线合成器：切换某个合成格的启用状态（ServerboundContainerSlotStateChanged）。
+#[no_mangle]
+pub extern "C" fn xycl_game_container_slot_state(slot: i32, enabled: i32) {
+    if !(0..=255).contains(&slot) { return; }
+    if let Ok(mut queue) = CONTAINER_QUEUE.lock() {
+        if queue.len() < 32 {
+            queue.push(ContainerAction::SlotState { slot, enabled: enabled != 0 });
         }
     }
 }
