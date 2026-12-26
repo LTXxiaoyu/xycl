@@ -3453,6 +3453,18 @@ fn local_gamemode(value: &str) -> Option<bool> {
     }
 }
 
+/// 单机创造飞行开关：300ms 内连续两次按下跳跃切换飞行，返回本次是否发生切换。
+fn local_flight_toggle(flying: &mut bool, last_jump_tap: &mut Option<Instant>, now: Instant) -> bool {
+    if last_jump_tap.map_or(false, |previous| now.duration_since(previous) <= Duration::from_millis(300)) {
+        *flying = !*flying;
+        *last_jump_tap = None;
+        true
+    } else {
+        *last_jump_tap = Some(now);
+        false
+    }
+}
+
 /// 单机简化重力方块（沙子、红沙、沙砾、可疑的沙/沙砾）：方块被破坏后让上方整列下落。
 /// 返回移动的方块数量；每次移动都写入存档修改列表。
 fn settle_falling_blocks(
@@ -3780,6 +3792,9 @@ fn run_local_loop(
     let mut local_health = save.health.clamp(1.0, 20.0);
     let mut local_food = save.food.clamp(0, 20);
     let mut local_creative = save.creative;
+    let mut local_flying = false;
+    let mut jump_was_down = false;
+    let mut last_jump_tap: Option<Instant> = None;
     let mut local_food_ticks = 0.0f64;
     let mut local_regen_ticks = 0.0f64;
     let mut local_starve_ticks = 0.0f64;
@@ -4050,6 +4065,24 @@ fn run_local_loop(
             input.sprint = m.2 & 4 != 0;
         }
         if player_dead { input = PlayerInput::default(); }
+        let jump_pressed = input.jump && !jump_was_down;
+        jump_was_down = input.jump;
+        if !local_creative || player_dead {
+            local_flying = false;
+            last_jump_tap = None;
+        }
+        if jump_pressed && local_creative && !player_dead {
+            if local_flight_toggle(&mut local_flying, &mut last_jump_tap, Instant::now()) {
+                let message = if local_flying {
+                    "飞行模式已开启：按住跳跃上升，潜行下降，双击跳跃关闭"
+                } else {
+                    "飞行模式已关闭"
+                };
+                local_chat.push(message.to_string());
+                while local_chat.len() > 50 { local_chat.remove(0); }
+                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+            }
+        }
         player.yaw = yaw;
         player.pitch = pitch;
         {
@@ -4062,7 +4095,11 @@ fn run_local_loop(
                 let state = world_ref.block_state(x, y, z);
                 fluid_states.get(state as usize).copied().unwrap_or(0)
             };
-            player.tick_with_fluid(dt, &input, &solid, &fluid);
+            if local_flying {
+                player.tick_with_fluid_and_flight(dt, &input, &solid, &fluid, true);
+            } else {
+                player.tick_with_fluid(dt, &input, &solid, &fluid);
+            }
         }
         let feet_fluid = {
             let fx = player.position[0].floor() as i32;
@@ -5276,6 +5313,29 @@ mod tests {
         assert!(stone.is_finite() && stone > 0.0);
         assert_eq!(local_mining_seconds_mode("minecraft:stone", None, true), 0.0);
         assert!(local_mining_seconds_mode("minecraft:bedrock", Some("minecraft:diamond_pickaxe"), true).is_infinite());
+    }
+
+    #[test]
+    fn creative_flight_toggles_on_double_tap_within_300ms() {
+        use super::local_flight_toggle;
+        use std::time::{Duration, Instant};
+        let base = Instant::now();
+        let mut flying = false;
+        let mut last = None;
+        assert!(!local_flight_toggle(&mut flying, &mut last, base));
+        assert!(!flying);
+        assert!(local_flight_toggle(&mut flying, &mut last, base + Duration::from_millis(100)));
+        assert!(flying);
+        assert!(!local_flight_toggle(&mut flying, &mut last, base + Duration::from_millis(500)));
+        assert!(flying);
+        assert!(local_flight_toggle(&mut flying, &mut last, base + Duration::from_millis(650)));
+        assert!(!flying);
+        // A slow second tap starts a new double-tap window rather than toggling. 
+        assert!(!local_flight_toggle(&mut flying, &mut last, base + Duration::from_millis(1200)));
+        assert!(!local_flight_toggle(&mut flying, &mut last, base + Duration::from_millis(1700)));
+        assert!(!flying);
+        assert!(local_flight_toggle(&mut flying, &mut last, base + Duration::from_millis(1800)));
+        assert!(flying);
     }
 
     #[test]

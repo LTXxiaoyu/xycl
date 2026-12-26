@@ -101,6 +101,19 @@ impl Player {
         solid: &dyn Fn(i32, i32, i32) -> bool,
         fluid: &dyn Fn(i32, i32, i32) -> u8,
     ) {
+        self.tick_with_fluid_and_flight(dt, input, solid, fluid, false);
+    }
+
+    /// Like [`Player::tick_with_fluid`], but `flying` enables creative flight: gravity is ignored,
+    /// jump ascends, sneak descends, and horizontal speed is faster.
+    pub fn tick_with_fluid_and_flight(
+        &mut self,
+        dt: f64,
+        input: &PlayerInput,
+        solid: &dyn Fn(i32, i32, i32) -> bool,
+        fluid: &dyn Fn(i32, i32, i32) -> u8,
+        flying: bool,
+    ) {
         let dt = dt.clamp(0.0, 0.1);
         let mut body_fluid = 0u8;
         {
@@ -138,8 +151,21 @@ impl Player {
             dir_z /= len;
         }
         let sprinting = input.sprint && input.forward;
-        let speed = if input.sneak { SNEAK_SPEED } else if sprinting { SPRINT_SPEED } else { WALK_SPEED };
-        if self.in_water {
+        let speed = if flying {
+            if sprinting { 21.84 } else { 10.92 }
+        } else if input.sneak {
+            SNEAK_SPEED
+        } else if sprinting {
+            SPRINT_SPEED
+        } else {
+            WALK_SPEED
+        };
+        if flying {
+            self.velocity[0] += (dir_x * speed - self.velocity[0]) * 0.35;
+            self.velocity[2] += (dir_z * speed - self.velocity[2]) * 0.35;
+            let vertical = (input.jump as i32 - input.sneak as i32) as f64 * 7.5;
+            self.velocity[1] += (vertical - self.velocity[1]) * 0.35;
+        } else if self.in_water {
             let swim_speed = speed * 0.55;
             self.velocity[0] += (dir_x * swim_speed - self.velocity[0]) * 0.22;
             self.velocity[2] += (dir_z * swim_speed - self.velocity[2]) * 0.22;
@@ -280,5 +306,33 @@ mod tests {
             swim.tick_with_fluid(0.05, &up, &solid, &water);
         }
         assert!(swim.position[1] > 66.5, "y={}", swim.position[1]);
+    }
+
+    #[test]
+    fn creative_flight_ignores_gravity_and_uses_jump_sneak() {
+        let solid = |_x: i32, y: i32, _z: i32| y <= 63;
+        let fluid = |_x: i32, _y: i32, _z: i32| 0u8;
+        let idle = PlayerInput::default();
+        let mut p = Player::new([0.5, 70.0, 0.5], 0.0, 0.0);
+        for _ in 0..40 {
+            p.tick_with_fluid_and_flight(0.05, &idle, &solid, &fluid, true);
+        }
+        assert!((p.position[1] - 70.0).abs() < 0.05, "y={}", p.position[1]);
+        let up = PlayerInput { jump: true, ..Default::default() };
+        for _ in 0..40 {
+            p.tick_with_fluid_and_flight(0.05, &up, &solid, &fluid, true);
+        }
+        let top = p.position[1];
+        assert!(top > 80.0, "y={top}");
+        let down = PlayerInput { sneak: true, ..Default::default() };
+        for _ in 0..40 {
+            p.tick_with_fluid_and_flight(0.05, &down, &solid, &fluid, true);
+        }
+        assert!(p.position[1] < top - 8.0, "y={}", p.position[1]);
+        assert!(p.position[1] > 64.0, "descended into the ground: y={}", p.position[1]);
+        for _ in 0..40 {
+            p.tick_with_fluid(0.05, &idle, &solid, &fluid);
+        }
+        assert!((p.position[1] - 64.0).abs() < 0.05, "y={}", p.position[1]);
     }
 }
