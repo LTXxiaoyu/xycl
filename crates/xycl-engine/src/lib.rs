@@ -4436,6 +4436,45 @@ mod tests {
     }
 
     #[test]
+    fn local_crafting_applies_transmute_and_imbue_recipes() {
+        let recipes = craft::Recipes::from_json(&[
+            ("t".to_string(), r##"{"type":"minecraft:crafting_transmute","input":"#minecraft:shulker_boxes","material":"minecraft:black_dye","result":{"id":"minecraft:black_shulker_box"}}"##.to_string()),
+            ("i".to_string(), r##"{"type":"minecraft:crafting_imbue","source":"minecraft:lingering_potion","material":"minecraft:arrow","result":{"id":"minecraft:tipped_arrow","count":8}}"##.to_string()),
+        ], &[("data/minecraft/tags/item/shulker_boxes.json".to_string(), r##"{"values":["minecraft:white_shulker_box"]}"##.to_string())]);
+        let state_of = |item: &str| if item == "minecraft:black_shulker_box" || item == "minecraft:tipped_arrow" { 11 } else { 0 };
+        // 2x2 染色变换：白潜影盒 + 黑染料 → 黑潜影盒。
+        let mut inv = LocalInventory::new(&[("minecraft:white_shulker_box".to_string(), 0), ("minecraft:black_dye".to_string(), 0)]);
+        inv.click_craft(36, 0, &recipes, &state_of);
+        inv.click_craft(1, 0, &recipes, &state_of);
+        inv.click_craft(37, 0, &recipes, &state_of);
+        inv.click_craft(2, 0, &recipes, &state_of);
+        assert_eq!(inv.slots[0].as_ref().map(|s| (s.item.as_str(), s.state, s.count)), Some(("minecraft:black_shulker_box", 11, 1)));
+        inv.click_craft(0, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:black_shulker_box", 1)));
+        assert_eq!(inv.slots[1].as_ref().map(|s| s.count), Some(63));
+        assert_eq!(inv.slots[2].as_ref().map(|s| s.count), Some(63));
+        // 3x3 灌注：中心滞留药水 + 8 支箭 → 8 支药水箭。
+        let mut inv = LocalInventory::new(&[]);
+        inv.open_table(&recipes, &state_of);
+        {
+            let table = inv.table.as_mut().unwrap();
+            for slot in [1, 2, 3, 4, 6, 7, 8, 9] {
+                table[slot] = Some(LocalStack { item: "minecraft:arrow".into(), state: 0, count: 5 });
+            }
+            table[5] = Some(LocalStack { item: "minecraft:lingering_potion".into(), state: 0, count: 2 });
+        }
+        inv.recompute_table(&recipes, &state_of);
+        assert_eq!(inv.table.as_ref().unwrap()[0].as_ref().map(|s| (s.item.as_str(), s.state, s.count)), Some(("minecraft:tipped_arrow", 11, 8)));
+        inv.click_table(0, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:tipped_arrow", 8)));
+        let table = inv.table.as_ref().unwrap();
+        assert!(table[1..=9].iter().enumerate().all(|(i, c)| {
+            let s = c.as_ref().unwrap();
+            if i == 4 { s.item == "minecraft:lingering_potion" && s.count == 1 } else { s.item == "minecraft:arrow" && s.count == 4 }
+        }));
+    }
+
+    #[test]
     fn local_crafting_table_uses_3x3_grid_and_remaps_inventory_slots() {
         let recipes = craft::Recipes::from_json(&[
             ("t".to_string(), r###"{"type":"minecraft:crafting_shaped","key":{"#":"minecraft:oak_planks"},"pattern":["##","##"],"result":{"count":1,"id":"minecraft:crafting_table"}}"###.to_string()),

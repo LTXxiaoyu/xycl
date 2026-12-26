@@ -75,6 +75,33 @@ pub struct SmithingRecipe {
     pub count: i32,
 }
 
+/// 染色变换配方（crafting_transmute）：一个输入物品加一个材料变成另一个物品（如染色潜影盒/收纳袋）。
+#[derive(Clone, Debug)]
+pub struct TransmuteRecipe {
+    pub input: Ingredient,
+    pub material: Ingredient,
+    pub result: String,
+    pub count: i32,
+}
+
+/// 皮革护甲染色配方（crafting_dye）：一个目标物品加任意数量染料。
+#[derive(Clone, Debug)]
+pub struct DyeRecipe {
+    pub target: Ingredient,
+    pub dye: Ingredient,
+    pub result: String,
+    pub count: i32,
+}
+
+/// 药水箭灌注配方（crafting_imbue）：3x3 中心为药水，其余八格为材料。
+#[derive(Clone, Debug)]
+pub struct ImbueRecipe {
+    pub source: Ingredient,
+    pub material: Ingredient,
+    pub result: String,
+    pub count: i32,
+}
+
 /// 已加载的合成/熔炼配方集合。
 #[derive(Default)]
 pub struct Recipes {
@@ -83,6 +110,9 @@ pub struct Recipes {
     smelting: Vec<SmeltingRecipe>,
     stonecutting: Vec<StonecuttingRecipe>,
     smithing: Vec<SmithingRecipe>,
+    transmute: Vec<TransmuteRecipe>,
+    dye: Vec<DyeRecipe>,
+    imbue: Vec<ImbueRecipe>,
     tags: HashMap<String, HashSet<String>>,
 }
 
@@ -92,6 +122,9 @@ impl Recipes {
     pub fn smelting_count(&self) -> usize { self.smelting.len() }
     pub fn stonecutting_count(&self) -> usize { self.stonecutting.len() }
     pub fn smithing_count(&self) -> usize { self.smithing.len() }
+    pub fn transmute_count(&self) -> usize { self.transmute.len() }
+    pub fn dye_count(&self) -> usize { self.dye.len() }
+    pub fn imbue_count(&self) -> usize { self.imbue.len() }
 
     /// 按输入物品寻找第一条匹配的熔炼配方。
     pub fn smelt(&self, item: &str) -> Option<&SmeltingRecipe> {
@@ -134,6 +167,40 @@ impl Recipes {
         for r in &self.shapeless {
             if items.len() == r.ingredients.len() && self.match_shapeless(&r.ingredients, &items) {
                 return Some((r.result.clone(), r.count));
+            }
+        }
+        // 特殊配方（26.4）：药水箭灌注（3x3 满格，中心药水）、染色变换（1 输入 + 1 材料）、皮革护甲染色（1 目标 + 任意染料）。
+        if width == 3 && height == 3 && items.len() == 9 {
+            for r in &self.imbue {
+                if r.source.matches(items[4], &self.tags)
+                    && items.iter().enumerate().all(|(i, item)| i == 4 || r.material.matches(item, &self.tags))
+                {
+                    return Some((r.result.clone(), r.count));
+                }
+            }
+        }
+        if items.len() == 2 {
+            for r in &self.transmute {
+                let input_item = if r.input.matches(items[0], &self.tags) && r.material.matches(items[1], &self.tags) {
+                    items[0]
+                } else if r.input.matches(items[1], &self.tags) && r.material.matches(items[0], &self.tags) {
+                    items[1]
+                } else { continue };
+                // 结果与输入同物品时原版视为无可变化（如白潜影盒+白染料），不合成。
+                if r.result != input_item {
+                    return Some((r.result.clone(), r.count));
+                }
+            }
+        }
+        if items.len() >= 2 {
+            for r in &self.dye {
+                for (i, target) in items.iter().enumerate() {
+                    if !r.target.matches(target, &self.tags) { continue; }
+                    let others_ok = items.iter().enumerate().all(|(j, item)| j == i || r.dye.matches(item, &self.tags));
+                    if others_ok {
+                        return Some((r.result.clone(), r.count));
+                    }
+                }
             }
         }
         None
@@ -196,6 +263,9 @@ impl Recipes {
         let mut smelting = Vec::new();
         let mut stonecutting = Vec::new();
         let mut smithing = Vec::new();
+        let mut transmute = Vec::new();
+        let mut dye = Vec::new();
+        let mut imbue = Vec::new();
         for (_, text) in recipes {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { continue };
             let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("").rsplit(':').next().unwrap_or("");
@@ -219,10 +289,36 @@ impl Recipes {
                     let Some((result, count)) = parse_result(&v) else { continue };
                     smithing.push(SmithingRecipe { template, base, addition, result, count });
                 }
+                "crafting_transmute" => {
+                    // 带 add_material_count_to_result 的配方（地图复制）会按材料数增加结果数量并依赖地图组件，本地无法表示，跳过。
+                    if v.get("add_material_count_to_result").and_then(|b| b.as_bool()).unwrap_or(false) { continue; }
+                    let (Some(input), Some(material)) = (
+                        v.get("input").and_then(ingredient_from_value),
+                        v.get("material").and_then(ingredient_from_value),
+                    ) else { continue };
+                    let Some((result, count)) = parse_result(&v) else { continue };
+                    transmute.push(TransmuteRecipe { input, material, result, count });
+                }
+                "crafting_dye" => {
+                    let (Some(target), Some(dye_ing)) = (
+                        v.get("target").and_then(ingredient_from_value),
+                        v.get("dye").and_then(ingredient_from_value),
+                    ) else { continue };
+                    let Some((result, count)) = parse_result(&v) else { continue };
+                    dye.push(DyeRecipe { target, dye: dye_ing, result, count });
+                }
+                "crafting_imbue" => {
+                    let (Some(source), Some(material)) = (
+                        v.get("source").and_then(ingredient_from_value),
+                        v.get("material").and_then(ingredient_from_value),
+                    ) else { continue };
+                    let Some((result, count)) = parse_result(&v) else { continue };
+                    imbue.push(ImbueRecipe { source, material, result, count });
+                }
                 _ => {}
             }
         }
-        Recipes { shaped, shapeless, smelting, stonecutting, smithing, tags: item_tags }
+        Recipes { shaped, shapeless, smelting, stonecutting, smithing, transmute, dye, imbue, tags: item_tags }
     }
 }
 
@@ -805,6 +901,14 @@ mod tests {
             Some(("minecraft:netherite_axe".to_string(), 1))
         );
         assert!(r.smith(Some("minecraft:netherite_upgrade_smithing_template"), Some("minecraft:oak_planks"), Some("minecraft:netherite_ingot")).is_none());
+        // 特殊配方：染色变换（跳过依赖材料数量加成的 map_cloning）、皮革染色、药水箭灌注。
+        assert_eq!(r.transmute_count(), 32, "transmute={}", r.transmute_count());
+        assert_eq!(r.dye_count(), 6);
+        assert_eq!(r.imbue_count(), 1);
+        assert_eq!(planks(grid(2, &[Some("minecraft:white_shulker_box"), Some("minecraft:black_dye"), None, None])), Some(("minecraft:black_shulker_box".to_string(), 1)));
+        assert_eq!(planks(grid(2, &[Some("minecraft:leather_boots"), Some("minecraft:red_dye"), None, None])), Some(("minecraft:leather_boots".to_string(), 1)));
+        let arrows = grid(3, &[Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:lingering_potion"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow")]);
+        assert_eq!(r.match_grid(&arrows, 3, 3), Some(("minecraft:tipped_arrow".to_string(), 8)));
         assert!(r.smelt("minecraft:diamond").is_none());
         assert_eq!(cooking_fuel_ticks("minecraft:coal"), 1600);
         assert_eq!(cooking_fuel_ticks("minecraft:coal_block"), 16000);
@@ -867,5 +971,35 @@ mod tests {
         assert!(r.smith(Some("minecraft:netherite_upgrade_smithing_template"), Some("minecraft:diamond_sword"), Some("minecraft:netherite_ingot")).is_none());
         assert!(r.smith(Some("minecraft:netherite_upgrade_smithing_template"), Some("minecraft:diamond_axe"), Some("minecraft:iron_ingot")).is_none());
         assert!(r.smith(None, Some("minecraft:diamond_axe"), Some("minecraft:netherite_ingot")).is_none());
+    }
+
+    #[test]
+    fn special_recipes_transmute_dye_and_imbue() {
+        let recipes = vec![
+            ("t.json".to_string(), r##"{"type":"minecraft:crafting_transmute","input":"#minecraft:shulker_boxes","material":"minecraft:black_dye","result":{"id":"minecraft:black_shulker_box"}}"##.to_string()),
+            ("skip.json".to_string(), r##"{"type":"minecraft:crafting_transmute","input":"minecraft:filled_map","material":"minecraft:paper","result":{"id":"minecraft:filled_map"},"material_count":{"min":1,"max":8},"add_material_count_to_result":true}"##.to_string()),
+            ("d.json".to_string(), r##"{"type":"minecraft:crafting_dye","target":"minecraft:leather_boots","dye":"#minecraft:dyes","result":{"id":"minecraft:leather_boots"}}"##.to_string()),
+            ("i.json".to_string(), r##"{"type":"minecraft:crafting_imbue","source":"minecraft:lingering_potion","material":"minecraft:arrow","result":{"id":"minecraft:tipped_arrow","count":8}}"##.to_string()),
+        ];
+        let tags = vec![
+            ("data/minecraft/tags/item/shulker_boxes.json".to_string(), r##"{"values":["minecraft:white_shulker_box"]}"##.to_string()),
+            ("data/minecraft/tags/item/dyes.json".to_string(), r##"{"values":["minecraft:black_dye","minecraft:red_dye"]}"##.to_string()),
+        ];
+        let r = Recipes::from_json(&recipes, &tags);
+        assert_eq!((r.transmute_count(), r.dye_count(), r.imbue_count()), (1, 1, 1));
+        assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:white_shulker_box"), Some("minecraft:black_dye"), None, None]), 2, 2), Some(("minecraft:black_shulker_box".to_string(), 1)));
+        assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:black_dye"), Some("minecraft:white_shulker_box"), None, None]), 2, 2), Some(("minecraft:black_shulker_box".to_string(), 1)));
+        // 输入不匹配材料（染料颜色不符）或只有染料时不能合成。
+        assert!(r.match_grid(&grid(2, &[Some("minecraft:white_shulker_box"), Some("minecraft:red_dye"), None, None]), 2, 2).is_none());
+        assert!(r.match_grid(&grid(2, &[Some("minecraft:black_dye"), Some("minecraft:black_dye"), None, None]), 2, 2).is_none());
+        // 染色：一个目标 + 至少一个染料；两个目标不合法。
+        assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:leather_boots"), Some("minecraft:red_dye"), None, None]), 2, 2), Some(("minecraft:leather_boots".to_string(), 1)));
+        assert!(r.match_grid(&grid(2, &[Some("minecraft:leather_boots"), Some("minecraft:leather_boots"), Some("minecraft:red_dye"), None]), 2, 2).is_none());
+        // 灌注：3x3 满格，中心药水，其余箭。
+        let arrows = grid(3, &[Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:lingering_potion"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow")]);
+        assert_eq!(r.match_grid(&arrows, 3, 3), Some(("minecraft:tipped_arrow".to_string(), 8)));
+        assert!(r.match_grid(&grid(2, &[Some("minecraft:arrow"), Some("minecraft:lingering_potion"), None, None]), 2, 2).is_none());
+        let missing_corner = grid(3, &[None, Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:lingering_potion"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow")]);
+        assert!(r.match_grid(&missing_corner, 3, 3).is_none());
     }
 }
