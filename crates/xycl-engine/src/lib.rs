@@ -5573,6 +5573,21 @@ fn local_held_enchantment(inventory: &LocalInventory, hotbar: i32, id: &str) -> 
         .unwrap_or(0)
 }
 
+/// 单机保护附魔减伤：每级 4%（与原版 protection 的 4% EPF 一致），最多 20 级。
+fn local_protection_multiplier(level: i32) -> f32 {
+    (1.0 - 0.04 * level.clamp(0, 20) as f32).max(0.0)
+}
+
+/// 单机摔落保护减伤：每级 12%（与原版 feather falling 一致），最多 4 级。
+fn local_feather_falling_multiplier(level: i32) -> f32 {
+    (1.0 - 0.12 * level.clamp(0, 4) as f32).max(0.0)
+}
+
+/// 单机抢夺额外掉落数量：0..=level 均匀分布（与 LootingEnchantFunction 的 nextInt(level+1) 一致）。
+fn local_looting_bonus(level: i32, roll: u64) -> i32 {
+    if level <= 0 { 0 } else { (roll % (level.clamp(1, 255) as u64 + 1)) as i32 }
+}
+
 /// 时运额外掉落：仅对原版矿石/荧光石类方块生效，使用坐标哈希决定 0..=level 的额外数量。
 fn local_fortune_extra(block: &str, level: i32, hx: i32, hy: i32, hz: i32) -> i32 {
     if level <= 0 { return 0; }
@@ -6257,6 +6272,7 @@ fn run_local_loop(
     let mut local_food = save.food.clamp(0, 20);
     let mut local_creative = save.creative;
     let mut local_xp = save.xp.max(0);
+    let mut local_loot_roll: u64 = 0x1234_5678_9ABC_DEF0;
     let mut local_effects: Vec<(String, i32, i32)> = save.effects.clone();
     let mut local_brew_ticks = 0.0f64;
     let mut local_beacon_ticks = 0.0f64;
@@ -6790,7 +6806,9 @@ fn run_local_loop(
             if let Some(peak) = fall_peak.take() {
                 let damage = local_fall_damage(peak - player.position[1]);
                 if damage > 0.0 {
-                    local_health = (local_health - damage * potion::damage_multiplier(&local_effects) as f32).max(0.0);
+                    let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                    let feather = local_feather_falling_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:feather_falling"));
+                    local_health = (local_health - damage * potion::damage_multiplier(&local_effects) as f32 * protection * feather).max(0.0);
                     let eye = player.eye_position();
                     play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 0.8);
                     if local_health <= 0.0 {
@@ -6812,7 +6830,8 @@ fn run_local_loop(
             let fire_resistant = potion::amplifier(&local_effects, "fire_resistance").is_some();
             let env_damage = local_environment.tick(dt, head_kind, feet_kind, fire_resistant, local_creative);
             if env_damage > 0.0 {
-                local_health = (local_health - env_damage * potion::damage_multiplier(&local_effects) as f32).max(0.0);
+                let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                local_health = (local_health - env_damage * potion::damage_multiplier(&local_effects) as f32 * protection).max(0.0);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
                 if local_health <= 0.0 {
@@ -6882,7 +6901,8 @@ fn run_local_loop(
         {
             let attacks = local_mobs.tick_with_target(dt, &world, Some(player.position));
             if !player_dead && !local_creative && !attacks.is_empty() {
-                local_health = (local_health - 3.0 * attacks.len() as f32 * potion::damage_multiplier(&local_effects) as f32).max(0.0);
+                let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                local_health = (local_health - 3.0 * attacks.len() as f32 * potion::damage_multiplier(&local_effects) as f32 * protection).max(0.0);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
                 if local_health <= 0.0 {
@@ -7137,7 +7157,14 @@ fn run_local_loop(
                     };
                     if let Some(drop) = drop {
                         if let Some(state) = table.find_state(drop, &[]) {
-                            local_drops.spawn(drop, state, 1, [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]], [0.0, 1.8, 0.0]);
+                            let looting = local_held_enchantment(&inventory, local_held, "minecraft:looting");
+                            let count = 1 + if looting > 0 {
+                                local_loot_roll = local_loot_roll.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                local_looting_bonus(looting, local_loot_roll >> 33)
+                            } else {
+                                0
+                            };
+                            local_drops.spawn(drop, state, count, [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]], [0.0, 1.8, 0.0]);
                         }
                     }
                     if !local_creative {
@@ -10870,5 +10897,30 @@ mod tests {
         inventory.slots[36] = Some(LocalStack { item: "minecraft:bow".to_string(), count: 1, ..Default::default() });
         let reply = local_enchant_command("power 4", &mut inventory, 0);
         assert!(reply.contains("power 4 级"), "{reply}");
+    }
+
+    #[test]
+    fn local_protection_feather_falling_and_looting_scale_with_enchantment_level() {
+        assert_eq!(local_protection_multiplier(0), 1.0);
+        assert!((local_protection_multiplier(4) - 0.84).abs() < 1e-6);
+        assert!((local_protection_multiplier(20) - 0.2).abs() < 1e-6);
+        assert!((local_protection_multiplier(99) - 0.2).abs() < 1e-6);
+        assert_eq!(local_feather_falling_multiplier(0), 1.0);
+        assert!((local_feather_falling_multiplier(4) - 0.52).abs() < 1e-6);
+        assert!((local_feather_falling_multiplier(9) - 0.52).abs() < 1e-6);
+        assert_eq!(local_looting_bonus(0, 123), 0);
+        assert_eq!(local_looting_bonus(3, 0), 0);
+        assert_eq!(local_looting_bonus(3, 3), 3);
+        assert_eq!(local_looting_bonus(3, 4), 0);
+        assert_eq!(local_looting_bonus(3, u64::MAX), 3);
+        let mut inv = LocalInventory::new(&[("minecraft:diamond_sword".to_string(), 0)]);
+        inv.slots[36].as_mut().unwrap().components.enchantments = vec![
+            ("minecraft:looting".to_string(), 3),
+            ("minecraft:protection".to_string(), 4),
+            ("minecraft:feather_falling".to_string(), 2),
+        ];
+        assert_eq!(local_held_enchantment(&inv, 0, "minecraft:looting"), 3);
+        assert!((local_protection_multiplier(local_held_enchantment(&inv, 0, "minecraft:protection")) - 0.84).abs() < 1e-6);
+        assert!((local_feather_falling_multiplier(local_held_enchantment(&inv, 0, "minecraft:feather_falling")) - 0.76).abs() < 1e-6);
     }
 }
