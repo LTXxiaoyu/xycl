@@ -3458,7 +3458,7 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
     let tokens: Vec<&str> = before.split_whitespace().collect();
     let mut entries: Vec<(String, Option<String>)> = Vec::new();
     if tokens.is_empty() {
-        let commands = ["clear", "effect", "fill", "gamemode", "give", "gm", "help", "kill", "setblock", "spawnpoint", "summon", "time", "tp", "weather", "xp"];
+        let commands = ["clear", "effect", "enchant", "fill", "gamemode", "give", "gm", "help", "kill", "setblock", "spawnpoint", "summon", "time", "tp", "weather", "xp"];
         for command in commands {
             if command.starts_with(&current.to_ascii_lowercase()) { entries.push((command.to_string(), None)); }
         }
@@ -3499,6 +3499,9 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
             "effect" if arg_index == 1 && matches!(tokens.get(1), Some(&"give") | Some(&"clear")) => {
                 let names = xycl_game::builtin::MOB_EFFECT_NAMES.iter().copied();
                 local_push_suggestions(&mut entries, names, current, 100);
+            }
+            "enchant" if arg_index == 0 => {
+                local_push_suggestions(&mut entries, enchant::ids(), current, 100);
             }
             "setblock" if arg_index == 3 => {
                 let blocks = xycl_render::blockstate::BlockStateTable::load().block_names();
@@ -3634,6 +3637,50 @@ fn local_effect_command(rest: &str, effects: &mut Vec<(String, i32, i32)>, healt
     }
 }
 
+/// 单机 /enchant：[@s] <附魔> [等级]，主手物品需在 26.4 supported_items 中且与已有附魔兼容。
+fn local_enchant_command(rest: &str, inventory: &mut LocalInventory, hotbar: i32) -> String {
+    let usage = "用法: /enchant <附魔> [等级]";
+    let mut parts = rest.split_whitespace();
+    let Some(first) = parts.next() else { return usage.to_string(); };
+    let raw_id = if first.starts_with('@') {
+        if first != "@s" { return "仅支持以自己为目标（@s）".to_string(); }
+        let Some(id) = parts.next() else { return usage.to_string(); };
+        id
+    } else {
+        first
+    };
+    let raw_level = parts.next();
+    if parts.next().is_some() { return usage.to_string(); }
+    let id = if raw_id.contains(':') { raw_id.to_ascii_lowercase() } else { format!("minecraft:{}", raw_id.to_ascii_lowercase()) };
+    let Some(def) = enchant::find(&id) else { return format!("未知附魔: {raw_id}"); };
+    let short = id.strip_prefix("minecraft:").unwrap_or(&id);
+    let level = match raw_level {
+        None => 1,
+        Some(value) => match value.parse::<i32>() {
+            Ok(n) if (1..=def.max_level).contains(&n) => n,
+            Ok(n) if n > def.max_level => return format!("等级 {n} 超过 {short} 的最大等级 {}", def.max_level),
+            _ => return format!("等级必须在 1 到 {} 之间", def.max_level),
+        },
+    };
+    if !(0..9).contains(&hotbar) { return "主手没有物品".to_string(); }
+    let idx = 36 + hotbar as usize;
+    let Some(stack) = inventory.slots.get(idx).and_then(|cell| cell.as_ref()) else { return "主手没有物品".to_string(); };
+    let item = stack.item.clone();
+    let item_name = friendly_item_name(&item);
+    if !enchant::can_enchant_item(&id, &item) {
+        return format!("{item_name} 不能附魔 {short}");
+    }
+    if let Some((other, _)) = stack.components.enchantments.iter().find(|(other, _)| other != &id && !enchant::compatible(other, &id)) {
+        return format!("与已有附魔 {} 不兼容", other.strip_prefix("minecraft:").unwrap_or(other));
+    }
+    let mut merged: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+    for (name, lvl) in &stack.components.enchantments { merged.insert(name.clone(), *lvl); }
+    merged.insert(id.clone(), level);
+    let Some(stack) = inventory.slots.get_mut(idx).and_then(|cell| cell.as_mut()) else { return "主手没有物品".to_string(); };
+    stack.components.enchantments = merged.into_iter().collect();
+    format!("已为 {item_name} 附魔 {short} {level} 级")
+}
+
 /// 单机命令：不发送网络包，直接修改本地玩家/背包/时间，返回要显示的聊天行。
 fn local_command(
     text: &str,
@@ -3647,7 +3694,7 @@ fn local_command(
     let mut parts = text.trim().split_whitespace();
     let Some(name) = parts.next() else { return String::new(); };
     match name {
-        "help" => "本地命令: /give <物品> [数量], /clear [物品] [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /setblock <x> <y> <z> <方块>, /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>, /xp <数量>[L] | /xp set <数量>[L] | /xp query, /effect give <效果> [秒数] [等级] | /effect clear [效果], /kill".to_string(),
+        "help" => "本地命令: /give <物品> [数量], /clear [物品] [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /setblock <x> <y> <z> <方块>, /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>, /xp <数量>[L] | /xp set <数量>[L] | /xp query, /effect give <效果> [秒数] [等级] | /effect clear [效果], /enchant <附魔> [等级], /kill".to_string(),
         "give" => {
             let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
             let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
@@ -6329,6 +6376,7 @@ fn run_local_loop(
                         let fill_tail = command.strip_prefix("fill").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let xp_tail = command.strip_prefix("xp").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let effect_tail = command.strip_prefix("effect").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                        let enchant_tail = command.strip_prefix("enchant").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let response = if let Some(rest) = summon_tail {
                             match parse_local_summon(rest, player.position) {
                                 Ok((kind, pos)) => {
@@ -6380,6 +6428,8 @@ fn run_local_loop(
                             local_xp_command(rest, &mut local_xp)
                         } else if let Some(rest) = effect_tail {
                             local_effect_command(rest, &mut local_effects, &mut local_health, local_creative)
+                        } else if let Some(rest) = enchant_tail {
+                            local_enchant_command(rest, &mut inventory, local_held)
                         } else {
                             local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &mut local_xp, &item_state)
                         };
@@ -9294,9 +9344,10 @@ mod tests {
         assert!(local_command_suggestions("give stone").entries.is_empty());
         let all = local_command_suggestions("/");
         assert_eq!((all.start, all.length), (0, 0));
-        assert_eq!(texts(&all).len(), 15);
+        assert_eq!(texts(&all).len(), 16);
         assert!(texts(&all).contains(&"give"));
         assert!(texts(&all).contains(&"effect"));
+        assert!(texts(&all).contains(&"enchant"));
         assert!(texts(&all).contains(&"clear"));
         assert!(texts(&all).contains(&"xp"));
         assert!(texts(&all).contains(&"weather"));
@@ -9311,6 +9362,13 @@ mod tests {
         let effect_filtered = local_command_suggestions("/effect give sp");
         assert_eq!(texts(&effect_filtered), vec!["minecraft:speed"]);
         assert_eq!((effect_filtered.start, effect_filtered.length), (12, 2));
+        let enchants = local_command_suggestions("/enchant ");
+        assert_eq!((enchants.start, enchants.length), (8, 0));
+        assert_eq!(texts(&enchants).len(), 43);
+        assert!(texts(&enchants).contains(&"minecraft:sharpness"));
+        let sharpness = local_command_suggestions("/enchant sh");
+        assert_eq!(texts(&sharpness), vec!["minecraft:sharpness"]);
+        assert_eq!((sharpness.start, sharpness.length), (8, 2));
         let commands = local_command_suggestions("/g");
         assert_eq!((commands.start, commands.length), (0, 1));
         assert_eq!(texts(&commands), vec!["gamemode", "give", "gm"]);
@@ -10774,5 +10832,43 @@ mod tests {
         assert!(effects.is_empty());
         assert!(local_effect_command("clear speed extra", &mut effects, &mut health, false).contains("用法"));
         assert!(local_effect_command("grant speed", &mut effects, &mut health, false).contains("用法"));
+    }
+
+    #[test]
+    fn local_enchant_command_applies_replaces_and_rejects_incompatible() {
+        let mut inventory = LocalInventory::new(&[]);
+        let mut sword = LocalStack { item: "minecraft:diamond_sword".to_string(), count: 1, damage: 7, ..Default::default() };
+        sword.components.name = Some("Blade".to_string());
+        inventory.slots[36] = Some(sword);
+        assert!(local_enchant_command("", &mut inventory, 0).contains("用法"));
+        assert!(local_enchant_command("sharpness 5", &mut inventory, 1).contains("主手没有物品"));
+        assert!(local_enchant_command("bogus 1", &mut inventory, 0).contains("未知附魔"));
+        assert!(local_enchant_command("sharpness 0", &mut inventory, 0).contains("等级必须在 1 到 5"));
+        assert!(local_enchant_command("sharpness 6", &mut inventory, 0).contains("超过"));
+        assert!(local_enchant_command("sharpness 2 extra", &mut inventory, 0).contains("用法"));
+        assert!(local_enchant_command("@e sharpness 1", &mut inventory, 0).contains("@s"));
+        let reply = local_enchant_command("sharpness 5", &mut inventory, 0);
+        assert!(reply.contains("sharpness 5 级"), "{reply}");
+        let held = inventory.held(0).unwrap();
+        assert_eq!(held.components.enchantments, vec![("minecraft:sharpness".to_string(), 5)]);
+        assert_eq!(held.damage, 7);
+        assert_eq!(held.components.name.as_deref(), Some("Blade"));
+        // 同名附魔按给定等级替换；不同 id 按 id 排序保留。
+        local_enchant_command("minecraft:sharpness 2", &mut inventory, 0);
+        let reply = local_enchant_command("@s unbreaking 3", &mut inventory, 0);
+        assert!(reply.contains("unbreaking 3 级"), "{reply}");
+        assert_eq!(inventory.held(0).unwrap().components.enchantments, vec![("minecraft:sharpness".to_string(), 2), ("minecraft:unbreaking".to_string(), 3)]);
+        // 互斥附魔被拒绝，已有附魔不变。
+        let reply = local_enchant_command("smite 1", &mut inventory, 0);
+        assert!(reply.contains("不兼容") && reply.contains("sharpness"), "{reply}");
+        assert_eq!(inventory.held(0).unwrap().components.enchantments.len(), 2);
+        // 不支持的物品与书被拒绝（26.4 supported_items）。
+        inventory.slots[36] = Some(LocalStack { item: "minecraft:dirt".to_string(), count: 1, ..Default::default() });
+        assert!(local_enchant_command("sharpness 1", &mut inventory, 0).contains("不能附魔"));
+        inventory.slots[36] = Some(LocalStack { item: "minecraft:book".to_string(), count: 1, ..Default::default() });
+        assert!(local_enchant_command("sharpness 1", &mut inventory, 0).contains("不能附魔"));
+        inventory.slots[36] = Some(LocalStack { item: "minecraft:bow".to_string(), count: 1, ..Default::default() });
+        let reply = local_enchant_command("power 4", &mut inventory, 0);
+        assert!(reply.contains("power 4 级"), "{reply}");
     }
 }

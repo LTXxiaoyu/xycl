@@ -597,6 +597,11 @@ pub fn find(id: &str) -> Option<&'static EnchantDef> {
     DEFS.iter().find(|d| d.id == id)
 }
 
+/// 全部 26.4 附魔 id（供本地命令补全）。
+pub fn ids() -> impl Iterator<Item = &'static str> {
+    DEFS.iter().map(|d| d.id)
+}
+
 /// 26.4 Enchantment.canEnchant(ItemStack): 物品在 supported_items 中。
 pub fn can_enchant_item(id: &str, item: &str) -> bool {
     find(id).map_or(false, |d| d.supported.contains(&item))
