@@ -483,6 +483,13 @@ struct LocalInventory {
     brew_fuel_total: i32,
     /// 当前酿造使用的原料物品（变化时重置进度）。
     brew_ingredient: Option<String>,
+    /// 打开的 26.4 信标：槽 0 支付物（最多 1 个）。
+    beacon: Option<Vec<Option<LocalStack>>>,
+    /// 最近一次打开的信标位置（关闭界面后仍每 80 刻应用效果）。
+    beacon_pos: Option<[i32; 3]>,
+    beacon_levels: i32,
+    beacon_primary: Option<i32>,
+    beacon_secondary: Option<i32>,
 }
 
 impl LocalStack {
@@ -498,7 +505,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64, ..Default::default()});
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: 0, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None, brewing: None, brew_time: 0, brew_total: 0, brew_fuel: 0, brew_fuel_total: 0, brew_ingredient: None }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: 0, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None, brewing: None, brew_time: 0, brew_total: 0, brew_fuel: 0, brew_fuel_total: 0, brew_ingredient: None, beacon: None, beacon_pos: None, beacon_levels: 0, beacon_primary: None, beacon_secondary: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -684,7 +691,7 @@ impl LocalInventory {
         let table_open = self.table.is_some();
         let grid_size = if table_open { 3 } else { 2 };
         // 2x2 合成格只在没有打开其他容器时可用。
-        if !table_open && (self.furnace.is_some() || self.chest.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some()) {
+        if !table_open && (self.furnace.is_some() || self.chest.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open()) {
             return false;
         }
         let placements: Vec<(usize, &craft::Ingredient)> = match recipe.kind {
@@ -774,7 +781,7 @@ impl LocalInventory {
 
     /// 打开附魔台：先关闭其他本地站台并退回其中的物品。
     fn open_enchanting(&mut self, power: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() { return; }
+        if self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -796,7 +803,7 @@ impl LocalInventory {
         } else {
             self.return_craft(recipes, state_of);
         }
-        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.grindstone.is_some() || self.brewing.is_some() {
+        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() {
             return;
         }
         self.enchanting = Some(vec![None; 2]);
@@ -913,7 +920,7 @@ impl LocalInventory {
 
     /// 打开砂轮：先关闭其他本地站台并退回其中的物品。
     fn open_grindstone(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.grindstone.is_some() || self.brewing.is_some() || self.anvil.is_some() || self.enchanting.is_some() { return; }
+        if self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() || self.anvil.is_some() || self.enchanting.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1036,20 +1043,96 @@ impl LocalInventory {
         }
     }
 
-    fn brewing_open(&self) -> bool { self.brewing.is_some() }
+    fn beacon_open(&self) -> bool { self.beacon.is_some() }
 
-    fn brewing_slot_accepts(index: usize, stack: &LocalStack, recipes: &craft::Recipes) -> bool {
-        match index {
-            0..=2 => matches!(stack.item.as_str(), "minecraft:potion" | "minecraft:splash_potion" | "minecraft:lingering_potion"),
-            3 => recipes.is_brewing_reagent(&stack.item),
-            4 => stack.item == "minecraft:blaze_powder",
-            _ => false,
+    /// 选择信标效果：要求支付格有物品并通过 26.4 validateEffects；支付格消耗 1 个。
+    fn select_beacon_effect(&mut self, primary: Option<i32>, secondary: Option<i32>) {
+        let Some(screen) = self.beacon.as_ref() else { return; };
+        if screen.first().and_then(|s| s.as_ref()).is_none() { return; }
+        if !local_beacon_valid(primary, secondary, self.beacon_levels) { return; }
+        self.beacon_primary = primary;
+        self.beacon_secondary = secondary;
+        if let Some(screen) = self.beacon.as_mut() {
+            screen[0] = None;
         }
     }
 
-    /// 打开酿造台：先关闭其他本地站台并退回其中的物品。
-    fn open_brewing(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.brewing.is_some() { return; }
+    /// 信标点击：槽 0 支付物（只能放 1 个支付物品），1..=36 映射背包 9..=44。
+    fn click_beacon(&mut self, slot: i32, mode: i32) {
+        if (1..=36).contains(&slot) {
+            let idx = (slot + 8) as usize;
+            if mode == 1 {
+                let pay_empty = self.beacon.as_ref().and_then(|s| s.first()).map_or(true, |s| s.is_none());
+                let stack = self.slots.get(idx).and_then(|s| s.as_ref());
+                if pay_empty && stack.map_or(false, |s| local_beacon_payment(&s.item) && s.count >= 1) {
+                    let mut moved = self.slots[idx].take().unwrap();
+                    moved.count = 1;
+                    if let Some(st) = self.slots[idx].as_mut() {
+                        st.count -= 1;
+                        if st.count <= 0 { self.slots[idx] = None; }
+                    }
+                    if let Some(screen) = self.beacon.as_mut() {
+                        screen[0] = Some(moved);
+                    }
+                    return;
+                }
+            }
+            self.click(slot + 8, mode);
+            return;
+        }
+        if slot != 0 { return; }
+        let Some(mut screen) = self.beacon.take() else { return; };
+        match mode {
+            0 => {
+                if screen[0].is_none() {
+                    if let Some(cur) = self.cursor.as_mut() {
+                        if local_beacon_payment(&cur.item) && cur.count > 0 {
+                            let one = LocalStack { count: 1, ..cur.clone() };
+                            cur.count -= 1;
+                            if cur.count <= 0 { self.cursor = None; }
+                            screen[0] = Some(one);
+                        }
+                    }
+                } else if self.cursor.is_none() {
+                    self.cursor = screen[0].take();
+                } else if let Some(cur) = self.cursor.as_ref() {
+                    if local_beacon_payment(&cur.item) && cur.count == 1 {
+                        let previous = screen[0].take();
+                        screen[0] = self.cursor.take();
+                        self.cursor = previous;
+                    }
+                }
+            }
+            1 => {
+                if let Some(stack) = screen[0].take() {
+                    let left = self.add_stack(&stack);
+                    if left > 0 {
+                        screen[0] = Some(LocalStack { count: left, ..stack });
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.beacon = Some(screen);
+    }
+
+    /// 关闭信标界面：支付物退回背包（26.4 原版是掉在玩家脚下，这里简化为放回背包）。
+    fn return_beacon(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut screen) = self.beacon.take() else { return; };
+        if let Some(stack) = screen[0].take() {
+            let left = self.add_stack(&stack);
+            if left > 0 {
+                screen[0] = Some(LocalStack { count: left, ..stack });
+                self.beacon = Some(screen);
+                return;
+            }
+        }
+        self.recompute_craft(recipes, state_of);
+    }
+
+    /// 打开信标：先关闭其他本地站台并退回其中的物品。
+    fn open_beacon(&mut self, levels: i32, pos: [i32; 3], recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.beacon.is_some() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1071,13 +1154,69 @@ impl LocalInventory {
         } else if self.enchanting.is_some() {
             self.return_enchanting(recipes, state_of);
             if self.enchanting.is_some() { return; }
-        } else if self.grindstone.is_some() || self.brewing.is_some() {
+        } else if self.grindstone.is_some() {
             self.return_grindstone(recipes, state_of);
-            if self.grindstone.is_some() || self.brewing.is_some() { return; }
+            if self.grindstone.is_some() { return; }
+        } else if self.brewing.is_some() {
+            self.return_brewing(recipes, state_of);
+            if self.brewing.is_some() { return; }
         } else {
             self.return_craft(recipes, state_of);
         }
         if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() {
+            return;
+        }
+        if self.beacon_pos != Some(pos) {
+            self.beacon_primary = None;
+            self.beacon_secondary = None;
+        }
+        self.beacon = Some(vec![None]);
+        self.beacon_pos = Some(pos);
+        self.beacon_levels = levels.clamp(0, 4);
+    }
+
+    fn brewing_open(&self) -> bool { self.brewing.is_some() }
+
+    fn brewing_slot_accepts(index: usize, stack: &LocalStack, recipes: &craft::Recipes) -> bool {
+        match index {
+            0..=2 => matches!(stack.item.as_str(), "minecraft:potion" | "minecraft:splash_potion" | "minecraft:lingering_potion"),
+            3 => recipes.is_brewing_reagent(&stack.item),
+            4 => stack.item == "minecraft:blaze_powder",
+            _ => false,
+        }
+    }
+
+    /// 打开酿造台：先关闭其他本地站台并退回其中的物品。
+    fn open_brewing(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.brewing.is_some() || self.beacon_open() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else if self.furnace.is_some() {
+            self.return_furnace();
+            if self.furnace.is_some() { return; }
+        } else if self.stonecutter.is_some() {
+            self.return_stonecutter(recipes, state_of);
+            if self.stonecutter.is_some() { return; }
+        } else if self.smithing.is_some() {
+            self.return_smithing(recipes, state_of);
+            if self.smithing.is_some() { return; }
+        } else if self.crafter.is_some() {
+            self.return_crafter(recipes, state_of);
+            if self.crafter.is_some() { return; }
+        } else if self.anvil.is_some() {
+            self.return_anvil(recipes, state_of);
+            if self.anvil.is_some() { return; }
+        } else if self.enchanting.is_some() {
+            self.return_enchanting(recipes, state_of);
+            if self.enchanting.is_some() { return; }
+        } else if self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() {
+            self.return_grindstone(recipes, state_of);
+            if self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() { return; }
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() {
             return;
         }
         self.brewing = Some(vec![None; 5]);
@@ -1283,7 +1422,7 @@ impl LocalInventory {
 
     /// 打开铁砧：先关闭其他本地站台并退回其中的物品。
     fn open_anvil(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() { return; }
+        if self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1302,7 +1441,7 @@ impl LocalInventory {
         } else {
             self.return_craft(recipes, state_of);
         }
-        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.grindstone.is_some() || self.brewing.is_some() {
+        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() {
             return;
         }
         self.anvil = Some(vec![None; 3]);
@@ -1544,7 +1683,7 @@ impl LocalInventory {
 
     /// 打开 3x3 合成台（先退回 2x2 合成格里的物品）。
     fn open_table(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.table.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() { return; }
+        if self.table.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() { return; }
         self.return_furnace();
         if self.furnace.is_some() { return; }
         self.return_craft(recipes, state_of);
@@ -1669,7 +1808,7 @@ impl LocalInventory {
 
     /// 打开单机合成器：先退回其他站台打开着的格子物品。
     fn open_crafter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() { return; }
+        if self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() { return; }
         if self.table.is_some() { self.return_table(recipes, state_of); }
         if self.furnace.is_some() { self.return_furnace(); }
         if self.stonecutter.is_some() { self.return_stonecutter(recipes, state_of); }
@@ -1798,7 +1937,7 @@ impl LocalInventory {
 
     /// 打开切石机（先退回当前合成格/工作台/熔炉界面里的物品）。
     fn open_stonecutter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.stonecutter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() { return; }
+        if self.stonecutter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -1930,7 +2069,7 @@ impl LocalInventory {
 
     /// 打开锻造台（先退回当前打开的其他本地容器/合成格中的物品）。
     fn open_smithing(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.smithing.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() { return; }
+        if self.smithing.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -2037,7 +2176,7 @@ impl LocalInventory {
 
     /// 打开熔炉（先退回当前合成格/工作台里的物品，退回失败则保持原界面）。
     fn open_furnace(&mut self, kind: craft::CookingStation, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.furnace.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() { return; }
+        if self.furnace.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -2202,7 +2341,7 @@ impl LocalInventory {
 
     /// 打开箱子（先退回当前合成格/工作台/熔炉里的物品，仍需保持原界面时放弃打开）。
     fn open_chest(&mut self, contents: Vec<Option<LocalStack>>, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
-        if self.chest.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() { return; }
+        if self.chest.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon_open() { return; }
         if self.table.is_some() {
             self.return_table(recipes, state_of);
             if self.table.is_some() { return; }
@@ -2321,6 +2460,101 @@ fn local_bookshelf_power(world: &xycl_game::world::World, table: &xycl_render::b
         }
     }
     count
+}
+
+
+/// 26.4 信标底座方块（#minecraft:beacon_base_blocks）。
+fn local_beacon_base(name: &str) -> bool {
+    matches!(name, "minecraft:iron_block" | "minecraft:gold_block" | "minecraft:diamond_block" | "minecraft:emerald_block" | "minecraft:netherite_block")
+}
+
+/// 26.4 信标支付物品（#minecraft:beacon_payment_items）。
+fn local_beacon_payment(item: &str) -> bool {
+    matches!(item, "minecraft:iron_ingot" | "minecraft:gold_ingot" | "minecraft:diamond" | "minecraft:emerald" | "minecraft:netherite_ingot")
+}
+
+/// 26.4 BeaconBlockEntity.updateBase：从 y-1 起每层 (2*step+1)^2 都必须是底座方块。
+fn local_beacon_levels(world: &xycl_game::world::World, table: &xycl_render::blockstate::BlockStateTable, pos: [i32; 3]) -> i32 {
+    let mut levels = 0;
+    for step in 1..=4i32 {
+        let ly = pos[1] - step;
+        if ly < -64 { break; }
+        let mut ok = true;
+        'layer: for lx in (pos[0] - step)..=(pos[0] + step) {
+            for lz in (pos[2] - step)..=(pos[2] + step) {
+                if !table.block_name(world.block_state(lx, ly, lz)).map(local_beacon_base).unwrap_or(false) {
+                    ok = false;
+                    break 'layer;
+                }
+            }
+        }
+        if !ok { break; }
+        levels = step;
+    }
+    levels
+}
+
+/// 26.4 BeaconBlockEntity 光束判定：信标上方直到世界顶都必须可透光（lightDampening < 15 或基岩）。
+fn local_beacon_beam_clear(world: &xycl_game::world::World, table: &xycl_render::blockstate::BlockStateTable, solids: &[bool], pos: [i32; 3]) -> bool {
+    for y in (pos[1] + 1)..=319 {
+        let state = world.block_state(pos[0], y, pos[2]);
+        if local_light_props(state, table, solids).0 >= 15 && table.block_name(state) != Some("minecraft:bedrock") {
+            return false;
+        }
+    }
+    true
+}
+
+/// 信标有效层级：光束被遮挡时层级按 0 处理（原版此时不应用效果）。
+fn local_beacon_active_levels(world: &xycl_game::world::World, table: &xycl_render::blockstate::BlockStateTable, solids: &[bool], pos: [i32; 3]) -> i32 {
+    if local_beacon_beam_clear(world, table, solids, pos) { local_beacon_levels(world, table, pos) } else { 0 }
+}
+
+/// 信标效果所需层级（0 = 无效果；未知或不可选效果返回 i32::MAX）。
+fn local_beacon_required(effect: Option<i32>) -> i32 {
+    match effect {
+        None => 0,
+        Some(id) => match xycl_game::builtin::mob_effect_name(id as u32) {
+            Some("minecraft:speed") | Some("minecraft:haste") => 1,
+            Some("minecraft:resistance") | Some("minecraft:jump_boost") => 2,
+            Some("minecraft:strength") => 3,
+            Some("minecraft:regeneration") => 4,
+            _ => i32::MAX,
+        },
+    }
+}
+
+/// 26.4 BeaconBlockEntity.validateEffects。
+fn local_beacon_valid(primary: Option<i32>, secondary: Option<i32>, levels: i32) -> bool {
+    if secondary.is_some() && levels < 4 { return false; }
+    let primary_level = local_beacon_required(primary);
+    let secondary_level = local_beacon_required(secondary);
+    if primary_level == i32::MAX || secondary_level == i32::MAX { return false; }
+    if primary_level > levels || secondary_level > levels { return false; }
+    if primary_level >= 4 { return false; }
+    secondary_level == 0 || secondary_level >= 4 || primary == secondary
+}
+
+/// 26.4 BeaconBlockEntity.applyEffects：每 80 刻给范围内玩家施加主效果与（4 级且不同时）次要效果。
+fn local_beacon_apply(effects: &mut Vec<(String, i32, i32)>, primary: Option<i32>, secondary: Option<i32>, levels: i32, beacon: [i32; 3], player: [f64; 3]) {
+    let Some(primary) = primary else { return; };
+    if levels <= 0 { return; }
+    let range = (levels * 10 + 10) as f64;
+    if player[0] < beacon[0] as f64 - range || player[0] > beacon[0] as f64 + 1.0 + range
+        || player[2] < beacon[2] as f64 - range || player[2] > beacon[2] as f64 + 1.0 + range
+        || player[1] < beacon[1] as f64 - range || player[1] > beacon[1] as f64 + 1.0 + range + 384.0 {
+        return;
+    }
+    let duration = (9 + levels * 2) * 20;
+    let base_amp = if levels >= 4 && secondary == Some(primary) { 1 } else { 0 };
+    if let Some(name) = xycl_game::builtin::mob_effect_name(primary as u32) {
+        potion::apply(effects, name.strip_prefix("minecraft:").unwrap_or(name), base_amp, duration);
+    }
+    if levels >= 4 && secondary.is_some() && secondary != Some(primary) {
+        if let Some(name) = secondary.and_then(|id| xycl_game::builtin::mob_effect_name(id as u32)) {
+            potion::apply(effects, name.strip_prefix("minecraft:").unwrap_or(name), 0, duration);
+        }
+    }
 }
 
 
@@ -2549,6 +2783,24 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
             (3, inv.brew_fuel_total as i16),
         ];
         ("container.brewing", brewing.len() + 36, 0)
+    } else if let Some(beacon) = &inv.beacon {
+        for (i, s) in beacon.iter().enumerate() {
+            if let Some(st) = s {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
+            if let Some(st) = s {
+                slots.push(((i - 8) as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        menu = 10;
+        properties = vec![
+            (0, inv.beacon_levels.clamp(0, 4) as i16),
+            (1, inv.beacon_primary.map(|id| (id + 1).min(i16::MAX as i32) as i16).unwrap_or(0)),
+            (2, inv.beacon_secondary.map(|id| (id + 1).min(i16::MAX as i32) as i16).unwrap_or(0)),
+        ];
+        ("container.beacon", 37, 0)
     } else if let Some(table) = &inv.table {
         for (i, s) in table.iter().enumerate() {
             if let Some(st) = s {
@@ -5617,6 +5869,7 @@ fn run_local_loop(
     let mut local_xp = save.xp.max(0);
     let mut local_effects: Vec<(String, i32, i32)> = save.effects.clone();
     let mut local_brew_ticks = 0.0f64;
+    let mut local_beacon_ticks = 0.0f64;
     let mut local_effect_ticks = 0.0f64;
     let mut local_regen_effect_ticks = 0.0f64;
     let mut local_poison_effect_ticks = 0.0f64;
@@ -5846,6 +6099,8 @@ fn run_local_loop(
                     inventory.click_grindstone(slot, mode, &mut local_xp, &item_state);
                 } else if inventory.brewing_open() {
                     inventory.click_brewing(slot, mode, &recipes);
+                } else if inventory.beacon_open() {
+                    inventory.click_beacon(slot, mode);
                 } else {
                     inventory.click_craft(slot, mode, &recipes, &item_state);
                 }
@@ -5895,6 +6150,8 @@ fn run_local_loop(
                 inventory.return_grindstone(&recipes, &item_state);
             } else if inventory.brewing_open() {
                 inventory.return_brewing(&recipes, &item_state);
+            } else if inventory.beacon_open() {
+                inventory.return_beacon(&recipes, &item_state);
             } else {
                 inventory.return_craft(&recipes, &item_state);
             }
@@ -5915,6 +6172,9 @@ fn run_local_loop(
                     ContainerAction::Rename(name) if inventory.anvil_open() => {
                         inventory.set_anvil_name(&name, &item_state);
                     }
+                    ContainerAction::Beacon { primary, secondary } if inventory.beacon_open() => {
+                        inventory.select_beacon_effect(primary, secondary);
+                    }
                     _ => {}
                 }
             }
@@ -5934,6 +6194,17 @@ fn run_local_loop(
         brew_steps = brew_steps.min(4);
         if brew_steps > 0 && inventory.brewing_open() {
             inventory.tick_brewing(&recipes, brew_steps);
+        }
+        local_beacon_ticks += dt * 20.0;
+        if local_beacon_ticks >= 80.0 {
+            local_beacon_ticks %= 80.0;
+            if let Some(pos) = inventory.beacon_pos {
+                let levels = local_beacon_active_levels(&world, &table, &solid_states, pos);
+                inventory.beacon_levels = levels;
+                if levels > 0 {
+                    local_beacon_apply(&mut local_effects, inventory.beacon_primary, inventory.beacon_secondary, levels, pos, player.position);
+                }
+            }
         }
         local_effect_ticks += dt * 20.0;
         let mut effect_steps = local_effect_ticks.floor() as i32;
@@ -6273,6 +6544,7 @@ fn run_local_loop(
                 let is_enchanting = hit_name == Some("minecraft:enchanting_table");
                 let is_grindstone = matches!(hit_name, Some("minecraft:grindstone"));
                 let is_brewing = hit_name == Some("minecraft:brewing_stand");
+                let is_beacon = hit_name == Some("minecraft:beacon");
                 let is_bed = hit_name.map(|name| name.ends_with("_bed")).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
@@ -6283,7 +6555,7 @@ fn run_local_loop(
                 let overlaps = (tx as f64) < px + half && (tx as f64 + 1.0) > px - half
                     && (ty as f64) < py + xycl_game::player::PLAYER_HEIGHT && (ty as f64 + 1.0) > py
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
-                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_bed && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_bed && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
@@ -6314,41 +6586,48 @@ fn run_local_loop(
                 if inventory.brewing_open() && !is_brewing && !is_bed {
                     inventory.return_brewing(&recipes, &item_state);
                 }
-                if is_chest && !inventory.chest_open() {
+                if inventory.beacon_open() && !is_beacon && !is_bed {
+                    inventory.return_beacon(&recipes, &item_state);
+                }
+                if is_chest && !inventory.chest_open()  && !inventory.beacon_open() {
                     let pos = [hx, hy, hz];
                     let contents = local_chests.remove(&pos).unwrap_or_else(|| vec![None; 27]);
                     inventory.open_chest(contents, &recipes, &item_state);
                     if inventory.chest_open() { open_chest_pos = Some(pos); }
                 }
-                if is_crafting_table && !inventory.table_open() && !inventory.chest_open() && !inventory.brewing_open() {
+                if is_crafting_table && !inventory.table_open() && !inventory.chest_open() && !inventory.brewing_open()  && !inventory.beacon_open() {
                     inventory.open_table(&recipes, &item_state);
                 }
                 if let Some(kind) = cooking_station {
-                    if !inventory.furnace_open() && !inventory.chest_open() && !inventory.brewing_open() {
+                    if !inventory.furnace_open() && !inventory.chest_open() && !inventory.brewing_open() && !inventory.beacon_open() {
                         inventory.open_furnace(kind, &recipes, &item_state);
                     }
                 }
-                if is_stonecutter && !inventory.stonecutter_open() && !inventory.chest_open() && !inventory.brewing_open() {
+                if is_stonecutter && !inventory.stonecutter_open() && !inventory.chest_open() && !inventory.brewing_open()  && !inventory.beacon_open() {
                     inventory.open_stonecutter(&recipes, &item_state);
                 }
-                if is_smithing && !inventory.smithing_open() && !inventory.chest_open() && !inventory.brewing_open() {
+                if is_smithing && !inventory.smithing_open() && !inventory.chest_open() && !inventory.brewing_open()  && !inventory.beacon_open() {
                     inventory.open_smithing(&recipes, &item_state);
                 }
-                if is_crafter && !inventory.crafter_open() && !inventory.chest_open() && !inventory.brewing_open() {
+                if is_crafter && !inventory.crafter_open() && !inventory.chest_open() && !inventory.brewing_open()  && !inventory.beacon_open() {
                     inventory.open_crafter(&recipes, &item_state);
                 }
-                if is_anvil && !inventory.anvil_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.brewing_open() {
+                if is_anvil && !inventory.anvil_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.brewing_open()  && !inventory.beacon_open() {
                     inventory.open_anvil(&recipes, &item_state);
                 }
-                if is_enchanting && !inventory.enchanting_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.grindstone_open() && !inventory.brewing_open() {
+                if is_enchanting && !inventory.enchanting_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.grindstone_open() && !inventory.brewing_open()  && !inventory.beacon_open() {
                     let power = local_bookshelf_power(&world, &table, [hx, hy, hz]);
                     inventory.open_enchanting(power, &recipes, &item_state);
                 }
-                if is_grindstone && !inventory.grindstone_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.brewing_open() {
+                if is_grindstone && !inventory.grindstone_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.brewing_open()  && !inventory.beacon_open() {
                     inventory.open_grindstone(&recipes, &item_state);
                 }
-                if is_brewing && !inventory.brewing_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() {
+                if is_brewing && !inventory.brewing_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open()  && !inventory.beacon_open() {
                     inventory.open_brewing(&recipes, &item_state);
+                }
+                if is_beacon && !inventory.beacon_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() {
+                    let levels = local_beacon_active_levels(&world, &table, &solid_states, [hx, hy, hz]);
+                    inventory.open_beacon(levels, [hx, hy, hz], &recipes, &item_state);
                 }
                 if is_bed && !player_dead {
                     let message = if local_sleep(&mut day_time) { "已睡到天亮" } else { "只能在夜晚睡觉" };
@@ -6664,6 +6943,7 @@ fn run_local_loop(
         inventory.return_enchanting(&recipes, &item_state);
         inventory.return_grindstone(&recipes, &item_state);
         inventory.return_brewing(&recipes, &item_state);
+        inventory.return_beacon(&recipes, &item_state);
         inventory.return_furnace();
         inventory.return_stonecutter(&recipes, &item_state);
         inventory.return_smithing(&recipes, &item_state);
@@ -6835,6 +7115,9 @@ fn local_drop_open_containers(inventory: &mut LocalInventory, drops: &mut xycl_g
         inventory.brew_fuel = 0;
         inventory.brew_fuel_total = 0;
         inventory.brew_ingredient = None;
+    }
+    if let Some(beacon) = inventory.beacon.take() {
+        stacks.extend(beacon.into_iter().flatten());
     }
     for (offset, stack) in stacks.into_iter().enumerate() {
         if stack.count <= 0 || stack.item.is_empty() { continue; }
@@ -9816,4 +10099,146 @@ mod tests {
         world.set_block_state(9, 64, 8, stone);
         assert_eq!(local_bookshelf_power(&world, table, [8, 64, 8]), 2);
     }
+    fn beacon_test_world() -> (&'static xycl_render::blockstate::BlockStateTable, xycl_game::world::World, Vec<bool>) {
+        let table = xycl_render::blockstate::BlockStateTable::load();
+        let mut solids = vec![false; table.len()];
+        for name in ["minecraft:stone", "minecraft:beacon", "minecraft:iron_block", "minecraft:gold_block", "minecraft:diamond_block", "minecraft:emerald_block", "minecraft:netherite_block"] {
+            solids[table.find_state(name, &[]).unwrap() as usize] = true;
+        }
+        let mut world = xycl_game::world::World::default();
+        let sections = (0..24).map(|_| xycl_game::world::ChunkSection {
+            non_empty_blocks: 0, fluid_count: 0,
+            states: xycl_game::world::PalettedContainer::from_values(&[0; 4096]),
+            biomes: xycl_game::world::PalettedContainer::from_values(&[0]),
+        }).collect();
+        world.insert_chunk(xycl_game::world::Chunk {
+            x: 0, z: 0, heightmaps: std::collections::HashMap::new(), sections,
+            block_entities: Vec::new(), light: None,
+            sky_light: vec![None; 24], block_light: vec![None; 24],
+        });
+        (table, world, solids)
+    }
+
+    #[test]
+    fn local_beacon_pyramid_levels_beams_and_effects_follow_26_4() {
+        let (table, mut world, solids) = beacon_test_world();
+        let iron = table.find_state("minecraft:iron_block", &[]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        world.set_block_state(8, 64, 8, table.find_state("minecraft:beacon", &[]).unwrap());
+        for step in 1..=2i32 {
+            for x in (8 - step)..=(8 + step) {
+                for z in (8 - step)..=(8 + step) {
+                    world.set_block_state(x, 64 - step, z, iron);
+                }
+            }
+        }
+        assert_eq!(local_beacon_levels(&world, table, [8, 64, 8]), 2);
+        for step in 3..=4i32 {
+            for x in (8 - step)..=(8 + step) {
+                for z in (8 - step)..=(8 + step) {
+                    world.set_block_state(x, 64 - step, z, iron);
+                }
+            }
+        }
+        assert_eq!(local_beacon_levels(&world, table, [8, 64, 8]), 4);
+        world.set_block_state(5, 61, 5, 0);
+        assert_eq!(local_beacon_levels(&world, table, [8, 64, 8]), 2);
+        world.set_block_state(5, 61, 5, iron);
+        assert_eq!(local_beacon_active_levels(&world, table, &solids, [8, 64, 8]), 4);
+        world.set_block_state(8, 75, 8, stone);
+        assert_eq!(local_beacon_active_levels(&world, table, &solids, [8, 64, 8]), 0);
+        world.set_block_state(8, 75, 8, 0);
+        assert_eq!(local_beacon_active_levels(&world, table, &solids, [8, 64, 8]), 4);
+
+        // speed=0, haste=2, strength=4, jump_boost=7, regeneration=9, resistance=10
+        assert_eq!(local_beacon_required(None), 0);
+        assert_eq!(local_beacon_required(Some(0)), 1);
+        assert_eq!(local_beacon_required(Some(2)), 1);
+        assert_eq!(local_beacon_required(Some(7)), 2);
+        assert_eq!(local_beacon_required(Some(4)), 3);
+        assert_eq!(local_beacon_required(Some(9)), 4);
+        assert!(local_beacon_valid(Some(0), None, 1));
+        assert!(local_beacon_valid(None, None, 0));
+        assert!(!local_beacon_valid(Some(0), None, 0));
+        assert!(!local_beacon_valid(Some(4), None, 2));
+        assert!(!local_beacon_valid(Some(4), Some(9), 3));
+        assert!(!local_beacon_valid(Some(0), Some(2), 4));
+        assert!(!local_beacon_valid(Some(9), None, 4));
+        assert!(!local_beacon_valid(Some(0), Some(0), 3));
+        assert!(local_beacon_valid(Some(4), Some(9), 4));
+        assert!(local_beacon_valid(None, Some(9), 4));
+        assert!(!local_beacon_valid(Some(999_999), None, 4));
+
+        let mut effects = Vec::new();
+        local_beacon_apply(&mut effects, Some(0), None, 1, [8, 64, 8], [8.5, 64.0, 8.5]);
+        assert_eq!(effects, vec![("minecraft:speed".to_string(), 0, 220)]);
+        local_beacon_apply(&mut effects, Some(0), None, 1, [8, 64, 8], [100.0, 64.0, 8.5]);
+        assert_eq!(effects.len(), 1);
+        let mut effects = Vec::new();
+        local_beacon_apply(&mut effects, Some(4), Some(9), 4, [8, 64, 8], [8.5, 64.0, 8.5]);
+        assert_eq!(effects, vec![("minecraft:regeneration".to_string(), 0, 340), ("minecraft:strength".to_string(), 0, 340)]);
+        let mut effects = Vec::new();
+        local_beacon_apply(&mut effects, Some(0), Some(0), 4, [8, 64, 8], [8.5, 64.0, 8.5]);
+        assert_eq!(effects, vec![("minecraft:speed".to_string(), 1, 340)]);
+    }
+
+    #[test]
+    fn local_beacon_accepts_payment_validates_effects_and_returns_payment() {
+        let recipes = crate::craft::Recipes::default();
+        let state_of = |_item: &str| 0u32;
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[10] = Some(LocalStack { item: "minecraft:iron_ingot".into(), state: 0, count: 1, damage: 0, components: Default::default() });
+        inv.slots[12] = Some(LocalStack { item: "minecraft:gold_ingot".into(), state: 0, count: 2, damage: 0, components: Default::default() });
+        inv.open_beacon(2, [8, 64, 8], &recipes, &state_of);
+        assert!(inv.beacon_open());
+        assert_eq!(inv.beacon_levels, 2);
+        let screen = inv.beacon.as_ref().unwrap();
+        assert_eq!(screen.len(), 1);
+        inv.click_beacon(2, 1);
+        assert!(inv.slots[10].is_none());
+        assert_eq!(inv.beacon.as_ref().unwrap()[0].as_ref().unwrap().item, "minecraft:iron_ingot");
+        inv.select_beacon_effect(Some(0), None);
+        assert_eq!(inv.beacon_primary, Some(0));
+        assert!(inv.beacon_secondary.is_none());
+        assert!(inv.beacon.as_ref().unwrap()[0].is_none());
+        // 无支付物时不能改效果
+        inv.select_beacon_effect(Some(2), None);
+        assert_eq!(inv.beacon_primary, Some(0));
+        inv.click_beacon(4, 1);
+        assert!(inv.slots[12].is_none());
+        // 2 级不能选力量(3 级)
+        inv.select_beacon_effect(Some(4), None);
+        assert_eq!(inv.beacon_primary, Some(0));
+        inv.beacon_levels = 4;
+        inv.select_beacon_effect(Some(4), Some(9));
+        assert_eq!((inv.beacon_primary, inv.beacon_secondary), (Some(4), Some(9)));
+        assert!(inv.beacon.as_ref().unwrap()[0].is_none());
+        // 光标拆 1 个从 2 个金锭放入支付格
+        inv.cursor = Some(LocalStack { item: "minecraft:gold_ingot".into(), state: 0, count: 2, damage: 0, components: Default::default() });
+        inv.click_beacon(0, 0);
+        assert_eq!(inv.beacon.as_ref().unwrap()[0].as_ref().unwrap().count, 1);
+        assert_eq!(inv.cursor.as_ref().unwrap().count, 1);
+        // 光标空时拿起，光标的非支付物不能放入
+        inv.cursor = Some(LocalStack { item: "minecraft:dirt".into(), state: 0, count: 1, damage: 0, components: Default::default() });
+        inv.click_beacon(0, 0);
+        assert_eq!(inv.cursor.as_ref().unwrap().item, "minecraft:dirt");
+        assert!(inv.beacon.as_ref().unwrap()[0].is_some());
+        inv.cursor = None;
+        inv.click_beacon(0, 0);
+        assert_eq!(inv.cursor.as_ref().unwrap().item, "minecraft:gold_ingot");
+        assert!(inv.beacon.as_ref().unwrap()[0].is_none());
+        inv.click_beacon(0, 0);
+        assert!(inv.cursor.is_none());
+        assert!(inv.beacon.as_ref().unwrap()[0].is_some());
+        inv.click_beacon(0, 1);
+        assert!(inv.beacon.as_ref().unwrap()[0].is_none());
+        assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:gold_ingot")));
+        // 关闭界面退回支付物
+        inv.beacon.as_mut().unwrap()[0] = Some(LocalStack { item: "minecraft:emerald".into(), state: 0, count: 1, damage: 0, components: Default::default() });
+        inv.return_beacon(&recipes, &state_of);
+        assert!(!inv.beacon_open());
+        assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:emerald")));
+        assert_eq!(inv.beacon_pos, Some([8, 64, 8]));
+    }
+
 }
