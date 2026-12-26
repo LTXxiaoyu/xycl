@@ -2858,6 +2858,38 @@ fn local_block_drop(block: &str) -> Option<&'static str> {
     }
 }
 
+/// 单机简化重力方块（沙子、红沙、沙砾、可疑的沙/沙砾）：方块被破坏后让上方整列下落。
+/// 返回移动的方块数量；每次移动都写入存档修改列表。
+fn settle_falling_blocks(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    x: i32, y: i32, z: i32,
+    edits: &mut Vec<[i64; 4]>,
+    max_distance: i32,
+) -> usize {
+    let mut moved = 0;
+    for yy in (y + 1)..=(y + max_distance) {
+        let state = world.block_state(x, yy, z);
+        if state == 0 { continue; }
+        let Some(name) = table.block_name(state) else { continue; };
+        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+        if !matches!(short, "sand" | "red_sand" | "gravel" | "suspicious_sand" | "suspicious_gravel") {
+            continue;
+        }
+        let mut dest = yy;
+        while dest > y && world.block_state(x, dest - 1, z) == 0 {
+            dest -= 1;
+        }
+        if dest == yy { continue; }
+        if world.set_block_state(x, yy, z, 0) && world.set_block_state(x, dest, z, state) {
+            record_edit(edits, x, yy, z, 0);
+            record_edit(edits, x, dest, z, state);
+            moved += 1;
+        }
+    }
+    moved
+}
+
 /// 单机简化饥饿：每 30 秒消耗 1 点饥饿值；饥饿值 >= 18 时每 4 秒回复 1 点生命；
 /// 饥饿值为 0 时每 4 秒流失 1 点生命（最低保留 1 点，不致死）。
 fn local_food_tick(
@@ -3529,6 +3561,7 @@ fn run_local_loop(
                     if broken != 0 && world.set_block_state(hx, hy, hz, 0) {
                         xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                         record_edit(&mut edits, hx, hy, hz, 0);
+                        settle_falling_blocks(&mut world, &table, hx, hy, hz, &mut edits, 64);
                         local_particles.spawn_burst([hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.62, 0.62, 0.62], 14, 1.8, Some("particle/poof"));
                         destroyed += 1;
                         if let Some(name) = table.block_name(broken) {
@@ -4330,6 +4363,37 @@ mod tests {
         assert_eq!(local_block_drop("minecraft:iron_ore"), Some("minecraft:raw_iron"));
         assert_eq!(local_block_drop("minecraft:deepslate_diamond_ore"), Some("minecraft:diamond"));
         assert_eq!(local_block_drop("minecraft:oak_log"), None);
+    }
+
+    #[test]
+    fn falling_blocks_drop_into_broken_column() {
+        let table = xycl_render::blockstate::BlockStateTable::load();
+        let sand = table.find_state("minecraft:sand", &[]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let mut world = xycl_game::world::World::default();
+        let sections = (0..24).map(|_| xycl_game::world::ChunkSection {
+            non_empty_blocks: 0, fluid_count: 0,
+            states: xycl_game::world::PalettedContainer::from_values(&[0; 4096]),
+            biomes: xycl_game::world::PalettedContainer::from_values(&[0]),
+        }).collect();
+        world.insert_chunk(xycl_game::world::Chunk {
+            x: 0, z: 0, heightmaps: std::collections::HashMap::new(), sections,
+            block_entities: Vec::new(), light: None,
+            sky_light: vec![None; 24], block_light: vec![None; 24],
+        });
+        for y in 61..=63 { assert!(world.set_block_state(4, y, 7, sand)); }
+        assert!(world.set_block_state(4, 64, 7, stone));
+        let mut edits = Vec::new();
+        let moved = settle_falling_blocks(&mut world, &table, 4, 60, 7, &mut edits, 64);
+        assert_eq!(moved, 3);
+        for y in 60..=62 { assert_eq!(world.block_state(4, y, 7), sand, "sand at {y}"); }
+        assert_eq!(world.block_state(4, 63, 7), 0);
+        assert_eq!(world.block_state(4, 64, 7), stone);
+        assert!(edits.iter().any(|e| e == &[4, 60, 7, sand as i64]));
+        assert!(edits.iter().any(|e| e == &[4, 63, 7, 0]));
+        // 下方是实心方块时不再下落。
+        assert!(world.set_block_state(4, 59, 7, stone));
+        assert_eq!(settle_falling_blocks(&mut world, &table, 4, 60, 7, &mut edits, 64), 0);
     }
 
     use super::*;
