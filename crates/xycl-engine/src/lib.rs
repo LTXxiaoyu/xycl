@@ -245,6 +245,9 @@ struct LocalSave {
     /// 单机总经验点（原版公式换算等级与进度）；旧存档缺省为 0。
     #[serde(default)]
     xp: i64,
+    /// 单机生物实体（类型、位置、朝向与是否由 /summon 召唤）；旧存档缺省为空。
+    #[serde(default)]
+    mobs: Vec<LocalMobSave>,
 }
 
 fn default_local_food() -> i32 {
@@ -267,6 +270,16 @@ struct LocalSaveStack {
     count: i64,
     #[serde(default)]
     damage: i64,
+}
+
+/// 单机生物实体的存档表示；`summoned` 标记 /summon 召唤的敌对生物（白天不被清场）。
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+struct LocalMobSave {
+    kind: i32,
+    pos: [f64; 3],
+    yaw: f32,
+    #[serde(default)]
+    summoned: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -4344,9 +4357,14 @@ fn run_local_loop(
         .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
         .collect();
     let mob_count = if java_save.is_some() { 0 } else { 14 };
-    let mut local_mobs = xycl_game::mobs::LocalMobs::spawn(spawn, &mob_kinds, mob_count, 0x5EED_1234_ABCD_9876);
+    let mut local_mobs = if save.mobs.is_empty() {
+        xycl_game::mobs::LocalMobs::spawn(spawn, &mob_kinds, mob_count, 0x5EED_1234_ABCD_9876)
+    } else {
+        xycl_game::mobs::LocalMobs::spawn(spawn, &[], 0, 0x5EED_1234_ABCD_9876)
+    };
     // Hostile mobs summoned by command survive the daylight cull that clears night spawns.
     let mut summoned_hostiles: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    local_mobs_restore(&mut local_mobs, &save.mobs, &mut summoned_hostiles);
     let hostile_kinds: Vec<i32> = xycl_game::mobs::HOSTILE_IDS
         .iter()
         .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
@@ -5150,7 +5168,7 @@ fn run_local_loop(
         if last_autosave.elapsed() >= Duration::from_secs(30) {
             if let Some((inv_save, chest_save)) = local_save_snapshot(&inventory, &local_chests, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles));
                 last_autosave = Instant::now();
             }
         }
@@ -5256,7 +5274,7 @@ fn run_local_loop(
         }).collect();
         chest_save.sort_by_key(|c| (c.x, c.y, c.z));
         let drop_save = local_drops_snapshot(&local_drops);
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles));
     }
     Ok(())
 }
@@ -5434,7 +5452,35 @@ fn local_drops_from_save(saved: &[LocalDropSave]) -> xycl_game::drops::LocalDrop
     drops
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64) {
+/// 把单机生物实体转换为存档条目（按 id 排序，跳过非有限坐标/朝向）。
+fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Entity>, summoned: &std::collections::HashSet<i32>) -> Vec<LocalMobSave> {
+    let mut ids: Vec<i32> = entities.keys().copied().collect();
+    ids.sort_unstable();
+    ids.into_iter().filter_map(|id| {
+        let e = entities.get(&id)?;
+        if !e.pos.iter().all(|v| v.is_finite()) || !e.yaw.is_finite() { return None; }
+        Some(LocalMobSave { kind: e.kind, pos: e.pos, yaw: e.yaw, summoned: summoned.contains(&id) })
+    }).collect()
+}
+
+/// 从存档恢复单机生物实体；返回的 id 与存档 id 无关，/summon 召唤的敌对生物重新登记以免被白天清场。
+fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSave], summoned: &mut std::collections::HashSet<i32>) {
+    for s in saved {
+        if !s.pos.iter().all(|v| v.is_finite()) || !s.yaw.is_finite() { continue; }
+        if xycl_game::builtin::entity_type_name(s.kind as u32).is_none() { continue; }
+        let pos = [s.pos[0].clamp(-2.999e7, 2.999e7), s.pos[1].clamp(-64.0, 320.0), s.pos[2].clamp(-2.999e7, 2.999e7)];
+        let id = mobs.spawn_at(s.kind, pos);
+        if let Some(e) = mobs.entities.get_mut(&id) {
+            e.yaw = s.yaw;
+            e.goal_yaw = s.yaw;
+            e.head_yaw = s.yaw;
+            e.goal_head_yaw = s.yaw;
+        }
+        if s.summoned { summoned.insert(id); }
+    }
+}
+
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -5451,6 +5497,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         weather: weather.clone(),
         spawn: spawn.map(|p| [p[0].clamp(-2.999e7, 2.999e7), p[1].clamp(-64.0, 320.0), p[2].clamp(-2.999e7, 2.999e7)]),
         xp: xp.max(0),
+        mobs: mobs.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -6317,7 +6364,11 @@ mod tests {
             pickup_delay: 0.25,
         }];
         let weather = LocalWeatherSave { kind: 2, rain: 0.7, thunder: 0.25, ticks: 1234.0, seed: 99 };
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42);
+        let mobs = vec![
+            LocalMobSave { kind: 1, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false },
+            LocalMobSave { kind: 2, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true },
+        ];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -6332,6 +6383,7 @@ mod tests {
         assert_eq!(parsed.weather, weather);
         assert_eq!(parsed.spawn, Some([2.5, 72.0, 3.5]));
         assert_eq!(parsed.xp, 42);
+        assert_eq!(parsed.mobs, mobs);
         assert_eq!(parsed.food, 13);
         assert!((parsed.health - 7.5).abs() < 1e-4);
         assert!((parsed.day_time - 7000.0).abs() < 1e-4);
@@ -6347,7 +6399,29 @@ mod tests {
         assert_eq!(parsed_legacy.weather, LocalWeatherSave::default());
         assert_eq!(parsed_legacy.spawn, None);
         assert_eq!(parsed_legacy.xp, 0);
+        assert!(parsed_legacy.mobs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_mobs_snapshot_and_restore_keep_kind_position_yaw_and_summoned_hostiles() {
+        let pig = xycl_game::builtin::entity_type_id("minecraft:pig").unwrap() as i32;
+        let zombie = xycl_game::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
+        let saved = vec![
+            LocalMobSave { kind: pig, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false },
+            LocalMobSave { kind: zombie, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true },
+            LocalMobSave { kind: pig, pos: [f64::NAN, 66.0, 0.0], yaw: 0.0, summoned: false },
+            LocalMobSave { kind: 999_999, pos: [0.0, 66.0, 0.0], yaw: 0.0, summoned: false },
+        ];
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let mut summoned = std::collections::HashSet::new();
+        local_mobs_restore(&mut mobs, &saved, &mut summoned);
+        assert_eq!(mobs.entities.len(), 2);
+        assert_eq!(summoned.len(), 1);
+        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned);
+        assert_eq!(snapshot, saved[..2].to_vec());
+        assert!(snapshot[1].summoned);
+        assert!(!snapshot[0].summoned);
     }
 
     #[test]
