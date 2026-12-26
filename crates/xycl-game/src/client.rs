@@ -318,6 +318,34 @@ pub struct OpenContainer {
     /// Container property values from ClientboundContainerSetData (for example
     /// beacon levels/primary/secondary or lectern page). Cleared when the menu closes.
     pub properties: std::collections::HashMap<i16, i16>,
+    /// Storage column count for mount screens (ClientboundMountScreenOpenPacket).
+    /// Always 0 for menus opened by ClientboundOpenScreenPacket.
+    pub columns: i32,
+}
+
+/// Synthetic menu type used for AbstractHorse-style mount inventories: slots 0/1
+/// are saddle and body armor, followed by `columns * 3` storage slots and then
+/// the 36 player inventory slots.
+pub const MOUNT_MENU_HORSE: i32 = 1000;
+/// Synthetic menu type used for AbstractNautilus mount inventories: slots 0/1
+/// are saddle and armor, followed by the 36 player inventory slots.
+pub const MOUNT_MENU_NAUTILUS: i32 = 1001;
+
+/// Map an entity type identifier to the mount menu vanilla opens for it.
+pub fn mount_menu_for_entity(name: &str) -> Option<i32> {
+    match name {
+        "minecraft:camel"
+        | "minecraft:camel_husk"
+        | "minecraft:donkey"
+        | "minecraft:horse"
+        | "minecraft:llama"
+        | "minecraft:trader_llama"
+        | "minecraft:mule"
+        | "minecraft:skeleton_horse"
+        | "minecraft:zombie_horse" => Some(MOUNT_MENU_HORSE),
+        "minecraft:nautilus" | "minecraft:zombie_nautilus" => Some(MOUNT_MENU_NAUTILUS),
+        _ => None,
+    }
 }
 
 /// One boss bar as sent by ClientboundBossEventPacket.
@@ -3424,7 +3452,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 self.open_container = if id == 0 {
                     None
                 } else {
-                    Some(OpenContainer { id, menu_type, title, slots: Vec::new(), state_id: 0, properties: std::collections::HashMap::new() })
+                    Some(OpenContainer { id, menu_type, title, slots: Vec::new(), state_id: 0, properties: std::collections::HashMap::new(), columns: 0 })
                 };
                 Ok(())
             }
@@ -3627,7 +3655,31 @@ CB_PLAY_SET_EQUIPMENT => self.entities.set_equipment(r),
             CB_PLAY_MOUNT_SCREEN_OPEN => {
                 let (id, columns, entity) = decode_mount_open(r)?;
                 self.log(&format!("mount screen id={id} columns={columns} entity={entity}"));
-                self.open_container = Some(OpenContainer { id, menu_type: -1, title: "骑乘".to_string(), slots: Vec::new(), state_id: 0, properties: std::collections::HashMap::new() });
+                let kind = self.entities.map.get(&entity).map(|e| e.kind);
+                let name = kind.and_then(|kind| {
+                    self.entity_type_name(kind as u32)
+                        .map(str::to_string)
+                        .or_else(|| crate::builtin::entity_type_name(kind as u32).map(str::to_string))
+                });
+                match name.as_deref().and_then(mount_menu_for_entity) {
+                    Some(menu_type) => {
+                        self.set_merchant_offers(None);
+                        self.open_container = if id == 0 {
+                            None
+                        } else {
+                            Some(OpenContainer {
+                                id,
+                                menu_type,
+                                title: "骑乘".to_string(),
+                                slots: Vec::new(),
+                                state_id: 0,
+                                properties: std::collections::HashMap::new(),
+                                columns: if menu_type == MOUNT_MENU_HORSE { columns.clamp(0, 5) } else { 0 },
+                            })
+                        };
+                    }
+                    None => self.log(&format!("ignoring mount screen for unsupported entity {entity}")),
+                }
                 Ok(())
             }
             CB_PLAY_DEBUG_SAMPLE => {
@@ -4229,6 +4281,27 @@ mod packet_decoder_tests {
         w.varint(7); w.varint(5); w.i32(42);
         let buf = w.into_vec();
         assert_eq!(decode_mount_open(&mut Reader::new(&buf)).unwrap(), (7, 5, 42));
+    }
+
+    #[test]
+    fn mount_menu_kinds_match_vanilla_horse_and_nautilus_families() {
+        for name in [
+            "minecraft:camel",
+            "minecraft:camel_husk",
+            "minecraft:donkey",
+            "minecraft:horse",
+            "minecraft:llama",
+            "minecraft:trader_llama",
+            "minecraft:mule",
+            "minecraft:skeleton_horse",
+            "minecraft:zombie_horse",
+        ] {
+            assert_eq!(mount_menu_for_entity(name), Some(MOUNT_MENU_HORSE), "{name}");
+        }
+        assert_eq!(mount_menu_for_entity("minecraft:nautilus"), Some(MOUNT_MENU_NAUTILUS));
+        assert_eq!(mount_menu_for_entity("minecraft:zombie_nautilus"), Some(MOUNT_MENU_NAUTILUS));
+        assert_eq!(mount_menu_for_entity("minecraft:llama_spit"), None);
+        assert_eq!(mount_menu_for_entity("minecraft:pig"), None);
     }
 
     #[test]

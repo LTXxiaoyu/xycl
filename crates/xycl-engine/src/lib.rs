@@ -119,6 +119,8 @@ struct ContainerScreen {
     local: bool,
     /// Width of the local crafting grid (3 while a crafting table is open, 2 for the inventory, 0 for server screens).
     craft_width: i32,
+    /// Storage column count of a mount screen (0 for all other screens).
+    columns: i32,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -1171,7 +1173,7 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
         ("container.inventory", inv.slots.len(), 2)
     };
     (
-        Some(ContainerScreen { id: 0, title: title.to_string(), count, slots, menu, properties, local: true, craft_width }),
+        Some(ContainerScreen { id: 0, title: title.to_string(), count, slots, menu, properties, local: true, craft_width, columns: 0 }),
         inv.cursor.as_ref().map(|c| (c.item.clone(), c.item.clone(), c.count)),
     )
 }
@@ -1292,7 +1294,7 @@ fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, 
         let mut properties: Vec<(i16, i16)> = open.properties.iter().map(|(k, v)| (*k, *v)).collect();
         properties.sort_unstable();
         let craft_width = if open.menu_type == 13 { 3 } else { 0 };
-        Some(ContainerScreen { id: open.id, title: open.title.clone(), count: open.slots.len(), slots, menu: open.menu_type, properties, local: false, craft_width })
+        Some(ContainerScreen { id: open.id, title: open.title.clone(), count: open.slots.len(), slots, menu: open.menu_type, properties, local: false, craft_width, columns: open.columns })
     } else {
         let mut slots = Vec::new();
         for inv in 0..=40 {
@@ -1304,7 +1306,7 @@ fn screen_snapshot(client: &xycl_game::GameClient) -> (Option<ContainerScreen>, 
                 }
             }
         }
-        Some(ContainerScreen { id: 0, title: "container.inventory".into(), count: 46, slots, menu: -1, properties: Vec::new(), local: false, craft_width: 0 })
+        Some(ContainerScreen { id: 0, title: "container.inventory".into(), count: 46, slots, menu: -1, properties: Vec::new(), local: false, craft_width: 0, columns: 0 })
     };
     (screen, cursor)
 }
@@ -4113,6 +4115,7 @@ fn container_screen_json(sc: &ContainerScreen, slots: Vec<serde_json::Value>) ->
         "slots": slots,
         "local": sc.local,
         "craft": sc.craft_width,
+        "columns": sc.columns,
     })
 }
 
@@ -4882,6 +4885,7 @@ mod tests {
             properties: vec![(0, 4), (1, 0), (2, -1)],
             local: false,
             craft_width: 0,
+            columns: 0,
         };
         let value = container_screen_json(&sc, vec![serde_json::json!({"slot": 0, "id": "minecraft:iron_ingot", "name": "Iron Ingot", "count": 5})]);
         assert_eq!(value["id"], 3);
@@ -4892,6 +4896,7 @@ mod tests {
         assert_eq!(value["slots"][0]["name"], "Iron Ingot");
         assert_eq!(value["local"], false);
         assert_eq!(value["craft"], 0);
+        assert_eq!(value["columns"], 0);
     }
 
     #[test]

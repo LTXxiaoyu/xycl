@@ -95,7 +95,7 @@ static const CGFloat kJoyRadius = 46.0;
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout;
 @end
 
-static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOOL local, NSInteger craft, NSInteger menu, CGRect bounds, UIEdgeInsets safe) {
+static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOOL local, NSInteger craft, NSInteger menu, NSInteger columns, CGRect bounds, UIEdgeInsets safe) {
     NSMutableArray<NSNumber *> *order = [NSMutableArray array];
     if (local && menu == 2) {
         // 本地箱子：0..=26 容器，27..=53 主背包（槽 9..=35），54..=62 快捷栏（槽 36..=44）。
@@ -113,6 +113,29 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 9; s <= 35; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 36; s <= 44; s++) [order addObject:@(s)];
+    } else if (server && menu == 1000) {
+        // 在线坐骑（马/驴/骡/骆驼/羊驼）：槽 0 鞍、1 护甲，2..=2+3*columns-1 储物，其余为玩家背包
+        NSInteger cols = columns;
+        if (cols < 0) cols = 0;
+        if (cols > 5) cols = 5;
+        NSInteger storage = 2 + cols * 3;
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 9; c++) {
+                NSInteger slot = -1;
+                if (c == 0 && r == 0) slot = 0;
+                else if (c == 0 && r == 1) slot = 1;
+                else if (c >= 4 && c - 4 < cols) slot = 2 + r * cols + (c - 4);
+                [order addObject:@(slot)];
+            }
+        }
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = storage; s < count; s++) [order addObject:@(s)];
+    } else if (server && menu == 1001) {
+        // 在线鹦鹉螺坐骑：槽 0 鞍、1 护甲，其余为玩家背包
+        [order addObjectsFromArray:@[@0, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        [order addObjectsFromArray:@[@1, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 2; s < count; s++) [order addObject:@(s)];
     } else if (server && craft != 3) {
         NSInteger containerSlots = count - 36;
         if (containerSlots < 0) containerSlots = 0;
@@ -2356,8 +2379,9 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     BOOL local = [screen[@"local"] boolValue];
     NSInteger craft = screen[@"craft"] ? [screen[@"craft"] integerValue] : 0;
     NSInteger menu = screen[@"menu"] ? [screen[@"menu"] integerValue] : -1;
+    NSInteger columns = screen[@"columns"] ? [screen[@"columns"] integerValue] : 0;
     BOOL server = [screen[@"id"] integerValue] != 0;
-    return XYCLSlotLayout(count, server, local, craft, menu, bounds, safe);
+    return XYCLSlotLayout(count, server, local, craft, menu, columns, bounds, safe);
 }
 
 + (CGRect)panelRectForLayout:(NSArray<NSDictionary *> *)layout {
