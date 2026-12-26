@@ -87,6 +87,20 @@ impl BlockStateTable {
         self.states.len()
     }
 
+    /// Same block as `state` with the given variants overridden, keeping all other properties.
+    pub fn state_with(&self, state: u32, overrides: &[(&str, &str)]) -> Option<u32> {
+        let name = self.block_name(state)?;
+        let mut props: Vec<(&str, &str)> = parse_props(self.variant_key(state)).into_iter().collect();
+        for (key, value) in overrides {
+            if let Some(slot) = props.iter_mut().find(|(k, _)| k == key) {
+                slot.1 = value;
+            } else {
+                props.push((key, value));
+            }
+        }
+        self.find_state(name, &props)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.states.is_empty()
     }

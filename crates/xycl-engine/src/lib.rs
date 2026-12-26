@@ -19,6 +19,7 @@ mod loom;
 mod food;
 mod potion;
 mod fishing;
+mod redstone;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -3402,6 +3403,7 @@ fn local_setblock(
     if changed {
         xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|s| local_light_props(s, table, solids));
     }
+    let _ = local_redstone_refresh(world, table, solids, edits, &[(pos[0], pos[1], pos[2])]);
     let name = table.block_name(state).unwrap_or("minecraft:air").trim_start_matches("minecraft:");
     format!("已将方块设为 {name} ({} {} {})", pos[0], pos[1], pos[2])
 }
@@ -3448,8 +3450,36 @@ fn local_fill(
     for (cx, cz) in chunks {
         xycl_game::light::relight_region(world, cx, cz, 1, &|s| local_light_props(s, table, solids));
     }
+    let seeds: Vec<(i32, i32, i32)> = changes.iter().map(|&(x, y, z, _)| (x, y, z)).collect();
+    let _ = local_redstone_refresh(world, table, solids, edits, &seeds);
     let name = table.block_name(state).unwrap_or("minecraft:air").trim_start_matches("minecraft:");
     format!("已填充 {volume} 个 {name} 方块")
+}
+
+/// 重新计算种子附近的红石线/红石灯，写入存档编辑并重算受影响区块光照。返回改变的坐标。
+fn local_redstone_refresh(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    edits: &mut Vec<[i64; 4]>,
+    seeds: &[(i32, i32, i32)],
+) -> Vec<(i32, i32, i32)> {
+    let changes = redstone::update(world, table, seeds);
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    merge_local_edits(edits, &changes);
+    let mut chunks: Vec<(i32, i32)> = Vec::new();
+    for &(x, _, z, _) in &changes {
+        let chunk = (x.div_euclid(16), z.div_euclid(16));
+        if !chunks.contains(&chunk) {
+            chunks.push(chunk);
+        }
+    }
+    for (cx, cz) in chunks {
+        xycl_game::light::relight_region(world, cx, cz, 1, &|s| local_light_props(s, table, solid_states));
+    }
+    changes.into_iter().map(|(x, y, z, _)| (x, y, z)).collect()
 }
 
 fn local_push_suggestions(
@@ -5469,6 +5499,7 @@ fn local_block_drop(block: &str) -> Option<&'static str> {
         "lapis_ore" | "deepslate_lapis_ore" => Some("minecraft:lapis_lazuli"),
         "diamond_ore" | "deepslate_diamond_ore" => Some("minecraft:diamond"),
         "redstone_ore" | "deepslate_redstone_ore" => Some("minecraft:redstone"),
+        "redstone_wire" => Some("minecraft:redstone"),
         "oak_leaves" => Some("minecraft:oak_sapling"),
         _ => None,
     }
@@ -5565,6 +5596,12 @@ fn local_tool_kind(item: &str) -> (&'static str, f32) {
 /// 方块偏好的工具类别；pickaxe 类方块没有镐时挖掘更慢且不掉落。
 fn local_block_tool(block: &str) -> &'static str {
     let s = block.strip_prefix("minecraft:").unwrap_or(block);
+    if matches!(s, "redstone_wire" | "redstone_torch" | "lever") {
+        return "";
+    }
+    if s == "redstone_lamp" {
+        return "pickaxe";
+    }
     if s.contains("ore") || s.contains("stone") || s.contains("deepslate") || s.contains("granite")
         || s.contains("diorite") || s.contains("andesite") || s.contains("basalt") || s.contains("blackstone")
         || s.contains("brick") || s.contains("terracotta") || s.contains("furnace") || s.contains("anvil")
@@ -6573,6 +6610,7 @@ fn run_local_loop(
     let mut local_fishing_ticks = 0.0f64;
     let mut local_fishing_rng: u64 = 0x2545_F491_4F6C_DD1D;
     let mut local_fishing: Option<fishing::FishingBobber> = None;
+    let mut local_button_timers: Vec<((i32, i32, i32), f64)> = Vec::new();
     let mut local_fuel_ticks = 0.0f64;
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
@@ -7736,6 +7774,8 @@ fn run_local_loop(
                 let is_beacon = hit_name == Some("minecraft:beacon");
                 let is_loom = hit_name == Some("minecraft:loom");
                 let is_bed = hit_name.map(|name| name.ends_with("_bed")).unwrap_or(false);
+                let is_lever = hit_name == Some("minecraft:lever");
+                let is_button = hit_name.map(redstone::is_button_name).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
                 let px = player.position[0];
@@ -7846,18 +7886,47 @@ fn run_local_loop(
                         }
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_bed && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.loom_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !used_on_block && (is_lever || is_button) {
+                    let mut handled = false;
+                    match redstone::click(&mut world, &table, [hx, hy, hz]) {
+                        Some(redstone::Click::Lever { powered }) => {
+                            handled = true;
+                            play_local_sound(&mut sound_registry, "minecraft:block.lever.click", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], eye, 0.3, if powered { 0.6 } else { 0.5 });
+                        }
+                        Some(redstone::Click::Button { ticks, wooden }) => {
+                            handled = true;
+                            if ticks > 0 {
+                                local_button_timers.retain(|(p, _)| *p != (hx, hy, hz));
+                                local_button_timers.push(((hx, hy, hz), ticks as f64));
+                            }
+                            let event = if wooden { "minecraft:block.wooden_button.click_on" } else { "minecraft:block.stone_button.click_on" };
+                            play_local_sound(&mut sound_registry, event, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], eye, 0.3, 0.5);
+                        }
+                        Some(redstone::Click::Consumed) => {
+                            handled = true;
+                        }
+                        None => {}
+                    }
+                    if handled {
+                        let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                        uses += 1;
+                        used_on_block = true;
+                    }
+                }
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_bed && !is_lever && !is_button && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
-                        if st.state != 0 && world.set_block_state(tx, ty, tz, st.state) {
+                        let place_state = redstone::default_placement(&table, st.state);
+                        if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                             if !local_creative {
                                 inventory.consume_held(local_held);
                             }
-                            record_edit(&mut edits, tx, ty, tz, st.state);
+                            record_edit(&mut edits, tx, ty, tz, place_state);
                             settle_placed_falling_block(&mut world, &table, tx, ty, tz, &mut edits);
+                            let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(tx, ty, tz)]);
                             local_particles.spawn_burst([tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], [0.72, 0.72, 0.72], 6, 1.0, Some("particle/poof"));
                             uses += 1;
-                            if let Some(block) = table.block_name(st.state) {
+                            if let Some(block) = table.block_name(place_state) {
                                 let event = format!("minecraft:block.{}.place", block_sound_kind(block));
                                 let listener = [player.eye_position()[0], player.eye_position()[1], player.eye_position()[2]];
                                 play_local_sound(&mut sound_registry, &event, [tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], listener, 1.0, 0.8 + 0.4 * ((uses % 5) as f32 / 4.0));
@@ -8138,6 +8207,8 @@ fn run_local_loop(
                         xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                         record_edit(&mut edits, hx, hy, hz, 0);
                         settle_falling_blocks(&mut world, &table, hx, hy, hz, &mut edits, 64);
+                        local_button_timers.retain(|(p, _)| *p != (hx, hy, hz));
+                        let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
                         local_particles.spawn_burst([hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.62, 0.62, 0.62], 14, 1.8, Some("particle/poof"));
                         destroyed += 1;
                         if !local_creative {
@@ -8196,6 +8267,24 @@ fn run_local_loop(
         } else {
             mining_timer = 0.0;
             mining_target = None;
+        }
+        let mut expired_buttons: Vec<(i32, i32, i32)> = Vec::new();
+        local_button_timers.retain_mut(|(pos, remaining)| {
+            *remaining -= dt * 20.0;
+            if *remaining <= 0.0 {
+                expired_buttons.push(*pos);
+                false
+            } else {
+                true
+            }
+        });
+        for pos in expired_buttons {
+            let p = [pos.0, pos.1, pos.2];
+            if let Some(wooden) = redstone::release_button(&mut world, &table, p) {
+                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[pos]);
+                let event = if wooden { "minecraft:block.wooden_button.click_off" } else { "minecraft:block.stone_button.click_off" };
+                play_local_sound(&mut sound_registry, event, [p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5], player.eye_position(), 0.3, 0.5);
+            }
         }
         let use_charge = match local_charging {
             Some((1, started)) => local_bow_power(started.elapsed().as_secs_f32() * 20.0),
@@ -8825,6 +8914,8 @@ fn local_tnt_explode_blocks(
     for (cx, cz) in chunks {
         xycl_game::light::relight_region(world, cx, cz, 1, &|state| local_light_props(state, table, solids));
     }
+    let seeds: Vec<(i32, i32, i32)> = changes.iter().map(|&(x, y, z, _)| (x, y, z)).collect();
+    let _ = local_redstone_refresh(world, table, solids, edits, &seeds);
     destroyed
 }
 
@@ -12843,5 +12934,88 @@ mod tests {
             }
         }
         assert!(crate::fishing::open_water(&world2, table2, [8, 63, 8]));
+    }
+    #[test]
+    fn local_redstone_lever_wire_lamp_and_button_follow_simplified_rules() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let lever = table.state_with(table.find_state("minecraft:lever", &[]).unwrap(), &[("powered", "false")]).unwrap();
+        let wire = table.find_state("minecraft:redstone_wire", &[]).unwrap();
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        let stone_button = table.find_state("minecraft:stone_button", &[("powered", "false")]).unwrap();
+        let oak_button = table.find_state("minecraft:oak_button", &[("powered", "false")]).unwrap();
+        let redstone = table.find_state("minecraft:redstone_block", &[]).unwrap();
+        assert_eq!(redstone::default_placement(table, table.find_state("minecraft:lever", &[]).unwrap()), lever);
+        assert_eq!(redstone::default_placement(table, table.find_state("minecraft:redstone_lamp", &[]).unwrap()), lamp);
+        assert_eq!(redstone::default_placement(table, table.find_state("minecraft:stone_button", &[]).unwrap()), stone_button);
+        assert_eq!(redstone::default_placement(table, redstone), redstone);
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let power_at = |world: &xycl_game::world::World, p: [i32; 3]| -> i32 {
+            prop(world, p, "power").and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        let lit_at = |world: &xycl_game::world::World, p: [i32; 3]| -> bool {
+            prop(world, p, "lit").as_deref() == Some("true")
+        };
+        world.set_block_state(8, 65, 8, lever);
+        world.set_block_state(9, 65, 8, wire);
+        world.set_block_state(10, 65, 8, wire);
+        world.set_block_state(11, 65, 8, lamp);
+        let _ = redstone::update(&mut world, table, &[(8, 65, 8)]);
+        assert_eq!(power_at(&world, [9, 65, 8]), 0);
+        assert!(!lit_at(&world, [11, 65, 8]));
+        assert_eq!(redstone::click(&mut world, table, [8, 65, 8]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(8, 65, 8)]);
+        assert_eq!(power_at(&world, [9, 65, 8]), 15);
+        assert_eq!(power_at(&world, [10, 65, 8]), 14);
+        assert!(lit_at(&world, [11, 65, 8]));
+        assert_eq!(redstone::click(&mut world, table, [8, 65, 8]), Some(redstone::Click::Lever { powered: false }));
+        let changed = redstone::update(&mut world, table, &[(8, 65, 8)]);
+        assert!(changed.contains(&(11, 65, 8, lamp)));
+        assert_eq!(power_at(&world, [9, 65, 8]), 0);
+        assert!(!lit_at(&world, [11, 65, 8]));
+        assert!(changed.iter().any(|&(x, y, z, state)| {
+            (x, y, z) == (9, 65, 8)
+                && parse_props(table.variant_key(state)).get("power").copied() == Some("0")
+        }));
+        assert_eq!(redstone::click(&mut world, table, [8, 65, 8]), Some(redstone::Click::Lever { powered: true }));
+        let _ = redstone::update(&mut world, table, &[(8, 65, 8)]);
+        world.set_block_state(10, 66, 8, redstone);
+        let _ = redstone::update(&mut world, table, &[(10, 66, 8)]);
+        assert_eq!(power_at(&world, [10, 65, 8]), 15);
+        world.set_block_state(10, 66, 8, 0);
+        let _ = redstone::update(&mut world, table, &[(10, 66, 8)]);
+        assert_eq!(power_at(&world, [10, 65, 8]), 14);
+
+        world.set_block_state(8, 70, 8, stone_button);
+        world.set_block_state(9, 70, 8, lamp);
+        assert_eq!(redstone::click(&mut world, table, [8, 70, 8]), Some(redstone::Click::Button { ticks: 20, wooden: false }));
+        let _ = redstone::update(&mut world, table, &[(8, 70, 8)]);
+        assert!(lit_at(&world, [9, 70, 8]));
+        assert_eq!(redstone::click(&mut world, table, [8, 70, 8]), Some(redstone::Click::Consumed));
+        assert_eq!(redstone::release_button(&mut world, table, [8, 70, 8]), Some(false));
+        let _ = redstone::update(&mut world, table, &[(8, 70, 8)]);
+        assert!(!lit_at(&world, [9, 70, 8]));
+        assert_eq!(redstone::release_button(&mut world, table, [8, 70, 8]), None);
+        world.set_block_state(8, 75, 8, oak_button);
+        world.set_block_state(9, 75, 8, lamp);
+        assert_eq!(redstone::click(&mut world, table, [8, 75, 8]), Some(redstone::Click::Button { ticks: 30, wooden: true }));
+        let _ = redstone::update(&mut world, table, &[(8, 75, 8)]);
+        assert!(lit_at(&world, [9, 75, 8]));
+        assert_eq!(redstone::release_button(&mut world, table, [8, 75, 8]), Some(true));
+        let _ = redstone::update(&mut world, table, &[(8, 75, 8)]);
+        assert!(!lit_at(&world, [9, 75, 8]));
+        assert!(local_block_drop("minecraft:redstone_wire") == Some("minecraft:redstone"));
+        assert!(local_block_can_harvest("minecraft:redstone_wire", None));
+
+        world.set_block_state(2, 65, 2, wire);
+        world.set_block_state(3, 65, 2, redstone);
+        let changed = redstone::update(&mut world, table, &[(2, 65, 2)]);
+        assert!(!changed.is_empty());
+        assert_eq!(power_at(&world, [2, 65, 2]), 15);
+        assert_eq!(prop(&world, [2, 65, 2], "east").as_deref(), Some("side"));
+        assert_eq!(prop(&world, [2, 65, 2], "west").as_deref(), Some("none"));
     }
 }
