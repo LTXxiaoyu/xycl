@@ -1759,6 +1759,75 @@ fn parse_local_spawnpoint(rest: &str, origin: [f64; 3]) -> Result<Option<[f64; 3
     Ok(Some([x.clamp(-2.999e7, 2.999e7), y.clamp(-64.0, 320.0), z.clamp(-2.999e7, 2.999e7)]))
 }
 
+fn local_push_suggestions(
+    entries: &mut Vec<(String, Option<String>)>,
+    candidates: impl Iterator<Item = &'static str>,
+    current: &str,
+    limit: usize,
+) {
+    let typed = current.to_ascii_lowercase();
+    for candidate in candidates {
+        if entries.len() >= limit { break; }
+        let short = candidate.strip_prefix("minecraft:").unwrap_or(candidate);
+        if candidate.starts_with(&typed) || (!typed.contains(':') && short.starts_with(&typed)) {
+            entries.push((candidate.to_string(), None));
+        }
+    }
+}
+
+/// 单机本地命令补全：只提示本地真正支持的命令与参数，start/length 是按去掉前导 / 后
+/// 命令体的 UTF-16 偏移（与 iOS 宿主的 NSRange、以及在线 CommandSuggestions 一致）。
+fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestions {
+    use xycl_game::client::CommandSuggestions;
+    let Some(body) = text.strip_prefix('/') else { return CommandSuggestions::default(); };
+    let last_ws = body.char_indices().rev().find(|(_, c)| c.is_whitespace()).map(|(i, c)| (i, c.len_utf8()));
+    let (start, current) = match last_ws {
+        Some((i, len)) => (i + len, &body[i + len..]),
+        None => (0, body),
+    };
+    let before = &body[..start];
+    let tokens: Vec<&str> = before.split_whitespace().collect();
+    let mut entries: Vec<(String, Option<String>)> = Vec::new();
+    if tokens.is_empty() {
+        let commands = ["gamemode", "give", "gm", "help", "kill", "spawnpoint", "summon", "time", "tp", "weather"];
+        for command in commands {
+            if command.starts_with(&current.to_ascii_lowercase()) { entries.push((command.to_string(), None)); }
+        }
+    } else {
+        let command = tokens[0];
+        let arg_index = tokens.len() - 1;
+        match command {
+            "give" if arg_index == 0 => {
+                let items = xycl_game::builtin::ITEM_NAMES.iter().copied().filter(|name| *name != "minecraft:air");
+                local_push_suggestions(&mut entries, items, current, 100);
+            }
+            "summon" if arg_index == 0 => {
+                let mobs = xycl_game::mobs::MOB_IDS.iter().chain(xycl_game::mobs::HOSTILE_IDS.iter()).copied();
+                local_push_suggestions(&mut entries, mobs, current, 100);
+            }
+            "weather" if arg_index == 0 => {
+                local_push_suggestions(&mut entries, ["clear", "rain", "thunder"].iter().copied(), current, 8);
+            }
+            "time" if arg_index == 0 => {
+                local_push_suggestions(&mut entries, ["set", "add"].iter().copied(), current, 8);
+            }
+            "time" if arg_index == 1 && tokens.get(1) == Some(&"set") => {
+                local_push_suggestions(&mut entries, ["day", "noon", "night", "midnight"].iter().copied(), current, 8);
+            }
+            "gamemode" | "gm" if arg_index == 0 => {
+                local_push_suggestions(&mut entries, ["survival", "creative"].iter().copied(), current, 8);
+            }
+            _ => {}
+        }
+    }
+    CommandSuggestions {
+        id: 0,
+        start: body[..start].encode_utf16().count() as i32,
+        length: current.encode_utf16().count() as i32,
+        entries,
+    }
+}
+
 /// 单机命令：不发送网络包，直接修改本地玩家/背包/时间，返回要显示的聊天行。
 fn local_command(
     text: &str,
@@ -4055,6 +4124,7 @@ fn run_local_loop(
     let mut local_flying = false;
     let mut jump_was_down = false;
     let mut last_jump_tap: Option<Instant> = None;
+    let mut local_command_revision: u64 = 0;
     let mut local_food_ticks = 0.0f64;
     let mut local_regen_ticks = 0.0f64;
     let mut local_starve_ticks = 0.0f64;
@@ -4215,6 +4285,20 @@ fn run_local_loop(
                 while local_chat.len() > 50 { local_chat.remove(0); }
                 status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
             }
+        }
+        if let Some(text) = COMMAND_QUEUE.lock().ok().and_then(|mut q| q.take()) {
+            let suggestions = local_command_suggestions(&text);
+            local_command_revision = local_command_revision.wrapping_add(1);
+            let json = command_suggestions_json(Some(&suggestions), local_command_revision);
+            if let Ok(mut cache) = COMMAND_CACHE.lock() { *cache = json; }
+            let (id, start, length, count) = (suggestions.id, suggestions.start, suggestions.length, suggestions.entries.len());
+            status_with(|s| {
+                s.command_suggestions_revision = local_command_revision;
+                s.command_suggestion_id = id;
+                s.command_suggestion_start = start;
+                s.command_suggestion_length = length;
+                s.command_suggestion_count = count;
+            });
         }
         if let Ok(mut slot) = SLOT_QUEUE.lock() {
             if let Some(index) = slot.take() {
@@ -6474,6 +6558,47 @@ mod tests {
         assert_eq!(parse_local_spawnpoint("10 -999 -3", [0.0; 3]), Ok(Some([10.0, -64.0, -3.0])));
         assert!(parse_local_spawnpoint("1 2", [0.0; 3]).unwrap_err().contains("用法"));
         assert!(parse_local_spawnpoint("1 x 3", [0.0; 3]).unwrap_err().contains("坐标"));
+    }
+
+    #[test]
+    fn local_command_suggestions_cover_supported_commands_and_utf16_ranges() {
+        fn texts(s: &xycl_game::client::CommandSuggestions) -> Vec<&str> { s.entries.iter().map(|(t, _)| t.as_str()).collect() }
+        assert!(local_command_suggestions("give stone").entries.is_empty());
+        let all = local_command_suggestions("/");
+        assert_eq!((all.start, all.length), (0, 0));
+        assert_eq!(texts(&all).len(), 10);
+        assert!(texts(&all).contains(&"give"));
+        assert!(texts(&all).contains(&"weather"));
+        let commands = local_command_suggestions("/g");
+        assert_eq!((commands.start, commands.length), (0, 1));
+        assert_eq!(texts(&commands), vec!["gamemode", "give", "gm"]);
+        let items = local_command_suggestions("/give ");
+        assert_eq!((items.start, items.length), (5, 0));
+        assert_eq!(texts(&items).len(), 100);
+        assert!(texts(&items).contains(&"minecraft:stone"));
+        assert!(!texts(&items).contains(&"minecraft:air"));
+        let filtered = local_command_suggestions("/give oak_p");
+        assert_eq!((filtered.start, filtered.length), (5, 5));
+        assert!(texts(&filtered).contains(&"minecraft:oak_planks"));
+        assert!(texts(&filtered).iter().all(|name| name.starts_with("minecraft:oak_p")));
+        let mobs = local_command_suggestions("/summon zom");
+        assert_eq!((mobs.start, mobs.length), (7, 3));
+        assert!(texts(&mobs).contains(&"minecraft:zombie"));
+        let weather = local_command_suggestions("/weather th");
+        assert_eq!(texts(&weather), vec!["thunder"]);
+        assert_eq!((weather.start, weather.length), (8, 2));
+        let weather = local_command_suggestions("/weather ");
+        assert_eq!(texts(&weather), vec!["clear", "rain", "thunder"]);
+        let time = local_command_suggestions("/time set ");
+        assert_eq!((time.start, time.length), (9, 0));
+        assert_eq!(texts(&time), vec!["day", "noon", "night", "midnight"]);
+        assert!(local_command_suggestions("/time add ").entries.is_empty());
+        assert_eq!(texts(&local_command_suggestions("/gm cr")), vec!["creative"]);
+        assert_eq!(texts(&local_command_suggestions("/gamemode ")), vec!["survival", "creative"]);
+        let unicode = local_command_suggestions("/give 石头");
+        assert_eq!((unicode.start, unicode.length), (5, 2));
+        assert!(unicode.entries.is_empty());
+        assert!(local_command_suggestions("/kill ").entries.is_empty());
     }
 
     #[test]
