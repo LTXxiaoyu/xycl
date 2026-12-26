@@ -1762,6 +1762,115 @@ fn parse_local_spawnpoint(rest: &str, origin: [f64; 3]) -> Result<Option<[f64; 3
     Ok(Some([x.clamp(-2.999e7, 2.999e7), y.clamp(-64.0, 320.0), z.clamp(-2.999e7, 2.999e7)]))
 }
 
+/// 解析 `/setblock` 或 `/fill` 的三个方块坐标：先按 `/tp` 规则解析（`~` 相对玩家位置），
+/// 再向下取整并夹在 26.4 的世界边界与建筑高度（y -64..=319）内。
+fn parse_local_block_coords(parts: &[&str], origin: [f64; 3]) -> Result<[i32; 3], String> {
+    if parts.len() != 3 { return Err("坐标必须是数字或 ~偏移".to_string()); }
+    let (Some(x), Some(y), Some(z)) = (
+        parse_local_coord(parts[0], origin[0]),
+        parse_local_coord(parts[1], origin[1]),
+        parse_local_coord(parts[2], origin[2]),
+    ) else { return Err("坐标必须是数字或 ~偏移".to_string()); };
+    Ok([
+        x.floor().clamp(-29_999_999.0, 29_999_999.0) as i32,
+        y.floor().clamp(-64.0, 319.0) as i32,
+        z.floor().clamp(-29_999_999.0, 29_999_999.0) as i32,
+    ])
+}
+
+/// 本地方块名解析：短名补 `minecraft:`，必须存在于 26.4 方块状态表。
+fn local_block_id(table: &xycl_render::blockstate::BlockStateTable, raw: &str) -> Result<u32, String> {
+    let lower = raw.to_ascii_lowercase();
+    let name = if lower.contains(':') { lower } else { format!("minecraft:{lower}") };
+    table.find_state(&name, &[]).ok_or_else(|| format!("未知方块: {raw}"))
+}
+
+/// 批量合并保存编辑，避免 `/fill` 逐个 `record_edit` 的平方级扫描。
+fn merge_local_edits(edits: &mut Vec<[i64; 4]>, changes: &[(i32, i32, i32, u32)]) {
+    if changes.is_empty() { return; }
+    let mut positions: std::collections::HashMap<[i64; 3], usize> = std::collections::HashMap::with_capacity(edits.len());
+    for (index, edit) in edits.iter().enumerate() {
+        positions.insert([edit[0], edit[1], edit[2]], index);
+    }
+    for &(x, y, z, state) in changes {
+        let key = [x as i64, y as i64, z as i64];
+        if let Some(&index) = positions.get(&key) {
+            edits[index][3] = state as i64;
+        } else {
+            positions.insert(key, edits.len());
+            edits.push([key[0], key[1], key[2], state as i64]);
+        }
+    }
+}
+
+/// 单机 `/setblock <x> <y> <z> <方块>`：改本地已加载区块、记录存档编辑并重算光照。
+fn local_setblock(
+    rest: &str,
+    origin: [f64; 3],
+    table: &xycl_render::blockstate::BlockStateTable,
+    world: &mut xycl_game::world::World,
+    edits: &mut Vec<[i64; 4]>,
+    solids: &[bool],
+) -> String {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 4 { return "用法: /setblock <x> <y> <z> <方块>".to_string(); }
+    let pos = match parse_local_block_coords(&parts[..3], origin) { Ok(p) => p, Err(e) => return e };
+    let state = match local_block_id(table, parts[3]) { Ok(s) => s, Err(e) => return e };
+    let changed = world.set_block_state(pos[0], pos[1], pos[2], state);
+    record_edit(edits, pos[0], pos[1], pos[2], state);
+    if changed {
+        xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|s| local_light_props(s, table, solids));
+    }
+    let name = table.block_name(state).unwrap_or("minecraft:air").trim_start_matches("minecraft:");
+    format!("已将方块设为 {name} ({} {} {})", pos[0], pos[1], pos[2])
+}
+
+/// 单机 `/fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>`：最多 4096 个方块，两角可任意顺序。
+fn local_fill(
+    rest: &str,
+    origin: [f64; 3],
+    table: &xycl_render::blockstate::BlockStateTable,
+    world: &mut xycl_game::world::World,
+    edits: &mut Vec<[i64; 4]>,
+    solids: &[bool],
+) -> String {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 7 { return "用法: /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>".to_string(); }
+    let first = match parse_local_block_coords(&parts[..3], origin) { Ok(p) => p, Err(e) => return e };
+    let second = match parse_local_block_coords(&parts[3..6], origin) { Ok(p) => p, Err(e) => return e };
+    let state = match local_block_id(table, parts[6]) { Ok(s) => s, Err(e) => return e };
+    let min_x = first[0].min(second[0]);
+    let max_x = first[0].max(second[0]);
+    let min_y = first[1].min(second[1]);
+    let max_y = first[1].max(second[1]);
+    let min_z = first[2].min(second[2]);
+    let max_z = first[2].max(second[2]);
+    const MAX_FILL_VOLUME: i64 = 4096;
+    let volume = (max_x - min_x + 1) as i64 * (max_y - min_y + 1) as i64 * (max_z - min_z + 1) as i64;
+    if volume > MAX_FILL_VOLUME {
+        return format!("填充体积过大（{volume} 个方块，最多 {MAX_FILL_VOLUME}）");
+    }
+    let mut changes: Vec<(i32, i32, i32, u32)> = Vec::with_capacity(volume as usize);
+    let mut chunks: Vec<(i32, i32)> = Vec::new();
+    for x in min_x..=max_x {
+        for y in min_y..=max_y {
+            for z in min_z..=max_z {
+                if world.set_block_state(x, y, z, state) {
+                    let chunk = (x.div_euclid(16), z.div_euclid(16));
+                    if !chunks.contains(&chunk) { chunks.push(chunk); }
+                }
+                changes.push((x, y, z, state));
+            }
+        }
+    }
+    merge_local_edits(edits, &changes);
+    for (cx, cz) in chunks {
+        xycl_game::light::relight_region(world, cx, cz, 1, &|s| local_light_props(s, table, solids));
+    }
+    let name = table.block_name(state).unwrap_or("minecraft:air").trim_start_matches("minecraft:");
+    format!("已填充 {volume} 个 {name} 方块")
+}
+
 fn local_push_suggestions(
     entries: &mut Vec<(String, Option<String>)>,
     candidates: impl Iterator<Item = &'static str>,
@@ -1792,7 +1901,7 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
     let tokens: Vec<&str> = before.split_whitespace().collect();
     let mut entries: Vec<(String, Option<String>)> = Vec::new();
     if tokens.is_empty() {
-        let commands = ["gamemode", "give", "gm", "help", "kill", "spawnpoint", "summon", "time", "tp", "weather"];
+        let commands = ["fill", "gamemode", "give", "gm", "help", "kill", "setblock", "spawnpoint", "summon", "time", "tp", "weather"];
         for command in commands {
             if command.starts_with(&current.to_ascii_lowercase()) { entries.push((command.to_string(), None)); }
         }
@@ -1820,6 +1929,14 @@ fn local_command_suggestions(text: &str) -> xycl_game::client::CommandSuggestion
             "gamemode" | "gm" if arg_index == 0 => {
                 local_push_suggestions(&mut entries, ["survival", "creative"].iter().copied(), current, 8);
             }
+            "setblock" if arg_index == 3 => {
+                let blocks = xycl_render::blockstate::BlockStateTable::load().block_names();
+                local_push_suggestions(&mut entries, blocks, current, 100);
+            }
+            "fill" if arg_index == 6 => {
+                let blocks = xycl_render::blockstate::BlockStateTable::load().block_names();
+                local_push_suggestions(&mut entries, blocks, current, 100);
+            }
             _ => {}
         }
     }
@@ -1843,7 +1960,7 @@ fn local_command(
     let mut parts = text.trim().split_whitespace();
     let Some(name) = parts.next() else { return String::new(); };
     match name {
-        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /kill".to_string(),
+        "help" => "本地命令: /give <物品> [数量], /tp <x> <y> <z>, /time set|add <值>, /gamemode survival|creative, /summon <生物> [x y z], /weather clear|rain|thunder [秒数], /spawnpoint [x y z], /setblock <x> <y> <z> <方块>, /fill <x1> <y1> <z1> <x2> <y2> <z2> <方块>, /kill".to_string(),
         "give" => {
             let Some(raw_item) = parts.next() else { return "用法: /give <物品> [数量]".to_string(); };
             let item = if raw_item.contains(':') { raw_item.to_string() } else { format!("minecraft:{raw_item}") };
@@ -4239,6 +4356,8 @@ fn run_local_loop(
                         let weather_tail = command.strip_prefix("weather").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let kill_tail = command.strip_prefix("kill").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let spawnpoint_tail = command.strip_prefix("spawnpoint").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                        let setblock_tail = command.strip_prefix("setblock").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                        let fill_tail = command.strip_prefix("fill").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
                         let response = if let Some(rest) = summon_tail {
                             match parse_local_summon(rest, player.position) {
                                 Ok((kind, pos)) => {
@@ -4282,6 +4401,10 @@ fn run_local_loop(
                                 Ok(None) => format!("当前重生点: {:.2} {:.2} {:.2}", spawn[0], spawn[1], spawn[2]),
                                 Err(message) => message,
                             }
+                        } else if let Some(rest) = setblock_tail {
+                            local_setblock(rest, player.position, &table, &mut world, &mut edits, &solid_states)
+                        } else if let Some(rest) = fill_tail {
+                            local_fill(rest, player.position, &table, &mut world, &mut edits, &solid_states)
                         } else {
                             local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &item_state)
                         };
@@ -6642,6 +6765,7 @@ mod tests {
         let reply = local_command("help", &mut player, &mut inventory, &mut day_time, &mut creative, &state_of);
         assert!(reply.contains("/give") && reply.contains("/tp") && reply.contains("/time") && reply.contains("/gamemode"));
         assert!(reply.contains("/kill") && reply.contains("/spawnpoint"), "reply={reply}");
+        assert!(reply.contains("/setblock") && reply.contains("/fill"), "reply={reply}");
     }
 
     #[test]
@@ -6655,14 +6779,63 @@ mod tests {
     }
 
     #[test]
+    fn local_setblock_and_fill_edit_world_and_save_edits() {
+        let table = xycl_render::blockstate::BlockStateTable::load();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let dirt = table.find_state("minecraft:dirt", &[]).unwrap();
+        let mut world = xycl_game::world::World::default();
+        let sections = (0..24).map(|_| xycl_game::world::ChunkSection {
+            non_empty_blocks: 0, fluid_count: 0,
+            states: xycl_game::world::PalettedContainer::from_values(&[0; 4096]),
+            biomes: xycl_game::world::PalettedContainer::from_values(&[0]),
+        }).collect();
+        world.insert_chunk(xycl_game::world::Chunk {
+            x: 0, z: 0, heightmaps: std::collections::HashMap::new(), sections,
+            block_entities: Vec::new(), light: None,
+            sky_light: vec![None; 24], block_light: vec![None; 24],
+        });
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let reply = local_setblock("~ ~ ~ stone", [4.9, 65.2, 7.8], &table, &mut world, &mut edits, &[]);
+        assert!(reply.contains("已将方块设为 stone"), "{reply}");
+        assert_eq!(world.block_state(4, 65, 7), stone);
+        assert!(edits.iter().any(|e| e == &[4, 65, 7, stone as i64]));
+        let reply = local_setblock("100 70 0 air", [0.0; 3], &table, &mut world, &mut edits, &[]);
+        assert!(reply.contains("已将方块设为 air"), "{reply}");
+        assert!(edits.iter().any(|e| e == &[100, 70, 0, 0]));
+        let before = edits.len();
+        let reply = local_setblock("4 66 7 no_such_block", [0.0; 3], &table, &mut world, &mut edits, &[]);
+        assert!(reply.contains("未知方块"), "{reply}");
+        assert_eq!(edits.len(), before);
+        assert!(local_setblock("4 66 7", [0.0; 3], &table, &mut world, &mut edits, &[]).contains("用法"));
+        let reply = local_fill("2 66 3 0 67 1 dirt", [0.0; 3], &table, &mut world, &mut edits, &[]);
+        assert!(reply.contains("已填充 18 个 dirt"), "{reply}");
+        for x in 0..=2 {
+            for y in 66..=67 {
+                for z in 1..=3 { assert_eq!(world.block_state(x, y, z), dirt, "dirt at {x} {y} {z}"); }
+            }
+        }
+        assert!(edits.iter().any(|e| e == &[0, 66, 1, dirt as i64]));
+        local_setblock("4 65 7 dirt", [0.0; 3], &table, &mut world, &mut edits, &[]);
+        assert_eq!(edits.iter().filter(|e| e[0] == 4 && e[1] == 65 && e[2] == 7).count(), 1);
+        assert!(edits.iter().any(|e| e == &[4, 65, 7, dirt as i64]));
+        let before = edits.len();
+        let reply = local_fill("0 -64 0 5000 0 0 stone", [0.0; 3], &table, &mut world, &mut edits, &[]);
+        assert!(reply.contains("体积过大"), "{reply}");
+        assert_eq!(edits.len(), before);
+        assert!(local_fill("0 0 0 1 1 1", [0.0; 3], &table, &mut world, &mut edits, &[]).contains("用法"));
+    }
+
+    #[test]
     fn local_command_suggestions_cover_supported_commands_and_utf16_ranges() {
         fn texts(s: &xycl_game::client::CommandSuggestions) -> Vec<&str> { s.entries.iter().map(|(t, _)| t.as_str()).collect() }
         assert!(local_command_suggestions("give stone").entries.is_empty());
         let all = local_command_suggestions("/");
         assert_eq!((all.start, all.length), (0, 0));
-        assert_eq!(texts(&all).len(), 10);
+        assert_eq!(texts(&all).len(), 12);
         assert!(texts(&all).contains(&"give"));
         assert!(texts(&all).contains(&"weather"));
+        assert!(texts(&all).contains(&"fill"));
+        assert!(texts(&all).contains(&"setblock"));
         let commands = local_command_suggestions("/g");
         assert_eq!((commands.start, commands.length), (0, 1));
         assert_eq!(texts(&commands), vec!["gamemode", "give", "gm"]);
@@ -6689,6 +6862,15 @@ mod tests {
         assert!(local_command_suggestions("/time add ").entries.is_empty());
         assert_eq!(texts(&local_command_suggestions("/gm cr")), vec!["creative"]);
         assert_eq!(texts(&local_command_suggestions("/gamemode ")), vec!["survival", "creative"]);
+        let setblock = local_command_suggestions("/setblock 1 2 3 st");
+        assert_eq!((setblock.start, setblock.length), (15, 2));
+        assert!(texts(&setblock).contains(&"minecraft:stone"));
+        let blocks = local_command_suggestions("/setblock 1 2 3 ");
+        assert_eq!((blocks.start, blocks.length), (15, 0));
+        assert_eq!(texts(&blocks).len(), 100);
+        let fill = local_command_suggestions("/fill 1 2 3 4 5 6 st");
+        assert_eq!((fill.start, fill.length), (17, 2));
+        assert!(texts(&fill).contains(&"minecraft:stone"));
         let unicode = local_command_suggestions("/give 石头");
         assert_eq!((unicode.start, unicode.length), (5, 2));
         assert!(unicode.entries.is_empty());

@@ -57,6 +57,11 @@ impl BlockStateTable {
         self.blocks.get(e.block as usize).map(|s| s.as_str())
     }
 
+    /// All block names in registry-id order (first state id order).
+    pub fn block_names(&self) -> impl Iterator<Item = &str> {
+        self.blocks.iter().map(String::as_str)
+    }
+
     pub fn variant_key(&self, id: u32) -> &str {
         self.state(id).map(|e| e.key.as_str()).unwrap_or("")
     }
