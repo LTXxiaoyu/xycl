@@ -9,7 +9,8 @@
 //! is a boolean 15 signal; comparators read analog container strength from
 //! `World::container_signals` (filled by the engine), a composter's level, a
 //! cauldron's level or a playing jukebox's record strength from
-//! `World::jukebox_signals`, and emit `World::comparator_outputs`. Held item frames and comparator block-entity
+//! `World::jukebox_signals` or a lectern's page strength from `World::lectern_signals`,
+//! and emit `World::comparator_outputs`. Held item frames and comparator block-entity
 //! output are not modelled, and diodes do not power the block they are placed on.
 //! Redstone torches are not inverted or burned out,
 //! wires only connect horizontally except along a diode's axis; pistons extend
@@ -284,6 +285,9 @@ fn emitted_now(world: &World, table: &BlockStateTable, src: [i32; 3], toward: [i
     } else if name == "minecraft:jukebox" {
         // 26.4 JukeboxBlock.ownSignal: a playing jukebox is a 15 signal source on every side.
         if world.jukebox_signals.contains_key(&src) { 15 } else { 0 }
+    } else if name == "minecraft:lectern" {
+        // 26.4 LecternBlock.ownSignal: the two-tick page-change pulse is a 15 source on every side.
+        if world.lectern_powered.contains(&src) { 15 } else { 0 }
     } else {
         source_power(table, state)
     }
@@ -308,6 +312,12 @@ fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u3
             return signal.clamp(0, 15);
         }
         if table.block_name(src_state) == Some("minecraft:jukebox") {
+            return 0;
+        }
+        if let Some(&signal) = world.lectern_signals.get(&src) {
+            return signal.clamp(0, 15);
+        }
+        if table.block_name(src_state) == Some("minecraft:lectern") {
             return 0;
         }
     }
@@ -435,6 +445,13 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
                 changes.push((p[0], p[1], p[2], next));
                 fired.push(p);
                 world.composter_ready.push(p);
+            }
+            continue;
+        }
+        if name == "minecraft:lectern" {
+            // 26.4 LecternBlock.tick: the page-change pulse clears two ticks later.
+            if world.lectern_powered.remove(&p) {
+                fired.push(p);
             }
             continue;
         }

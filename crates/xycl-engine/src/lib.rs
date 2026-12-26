@@ -32,6 +32,7 @@ mod composter;
 mod campfire;
 mod cauldron;
 mod jukebox;
+mod lectern;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -304,6 +305,9 @@ struct LocalSave {
     /// 单机唱片机（唱片、播放进度与播放列表游标）。
     #[serde(default)]
     jukeboxes: Vec<LocalJukeboxSave>,
+    /// 单机讲台（书、页码与页数）；旧存档缺省为空。
+    #[serde(default)]
+    lecterns: Vec<LocalLecternSave>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -488,6 +492,92 @@ impl LocalCampfire {
         }).collect();
         if slots.is_empty() { return None; }
         Some(LocalCampfireSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, slots, progress: self.progress.to_vec(), total: self.total.to_vec() })
+    }
+}
+
+/// 单机讲台存档（位置、书、页码与页数）。
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+struct LocalLecternSave {
+    x: i64,
+    y: i64,
+    z: i64,
+    #[serde(default)]
+    book: Option<LocalSaveStack>,
+    #[serde(default)]
+    page: i32,
+    #[serde(default)]
+    page_count: i32,
+}
+
+/// 单机讲台（26.4 客户端方块状态只有 facing；书/页码/页数保存在旁路状态中）。
+#[derive(Clone, Debug, Default)]
+struct LocalLectern {
+    book: Option<LocalStack>,
+    page: i32,
+    page_count: i32,
+}
+
+impl LocalLectern {
+    fn has_book(&self) -> bool { self.book.is_some() }
+
+    fn set_book(&mut self, book: Option<LocalStack>) {
+        match book {
+            Some(book) => {
+                self.page_count = lectern::page_count(&book);
+                self.page = 0;
+                self.book = Some(book);
+            }
+            None => {
+                self.book = None;
+                self.page = 0;
+                self.page_count = 0;
+            }
+        }
+    }
+
+    fn has_book_pages(&self) -> bool { self.page_count > 0 }
+
+    fn set_page(&mut self, page: i32) {
+        self.page = lectern::clamp_page(page, self.page_count);
+    }
+
+    fn signal(&self) -> i32 { lectern::redstone_signal(self.page, self.page_count, self.book.is_some()) }
+
+    fn from_save(save: &LocalLecternSave) -> Self {
+        let mut entry = Self::default();
+        if let Some(saved) = &save.book {
+            let book = LocalStack {
+                item: saved.item.clone(),
+                state: saved.state as u32,
+                count: saved.count as i32,
+                damage: saved.damage as i32,
+                components: saved.components.clone(),
+            };
+            let pages = if save.page_count > 0 { save.page_count } else { lectern::page_count(&book) };
+            entry.book = Some(book);
+            entry.page_count = pages;
+            entry.page = lectern::clamp_page(save.page, pages);
+        }
+        entry
+    }
+
+    fn to_save(&self, pos: [i32; 3]) -> Option<LocalLecternSave> {
+        let book = self.book.as_ref()?;
+        Some(LocalLecternSave {
+            x: pos[0] as i64,
+            y: pos[1] as i64,
+            z: pos[2] as i64,
+            book: Some(LocalSaveStack {
+                slot: 0,
+                item: book.item.clone(),
+                state: book.state as i64,
+                count: book.count as i64,
+                damage: book.damage as i64,
+                components: book.components.clone(),
+            }),
+            page: self.page,
+            page_count: self.page_count,
+        })
     }
 }
 
@@ -737,6 +827,10 @@ struct LocalInventory {
     loom_selected: i32,
     /// 打开的 26.4 制图台：槽 0 地图、槽 1 纸张/空地图/玻璃板、槽 2 结果（由前两格计算）。
     cartography: Option<Vec<Option<LocalStack>>>,
+    /// 打开的 26.4 讲台：26.4 LecternMenu 只有槽 0 的书，没有玩家背包槽。
+    lectern: Option<LocalLectern>,
+    /// 打开的讲台方块位置（关闭时写回 local_lecterns）。
+    lectern_pos: Option<[i32; 3]>,
 }
 
 impl LocalStack {
@@ -752,7 +846,7 @@ impl LocalInventory {
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64, ..Default::default()});
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, chest_menu: 2, chest_title: "container.chest".to_string(), stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: 0, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None, brewing: None, brew_time: 0, brew_total: 0, brew_fuel: 0, brew_fuel_total: 0, brew_ingredient: None, beacon: None, beacon_pos: None, beacon_levels: 0, beacon_primary: None, beacon_secondary: None, loom: None, loom_patterns: Vec::new(), loom_selected: -1, cartography: None }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, chest_menu: 2, chest_title: "container.chest".to_string(), stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: 0, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None, brewing: None, brew_time: 0, brew_total: 0, brew_fuel: 0, brew_fuel_total: 0, brew_ingredient: None, beacon: None, beacon_pos: None, beacon_levels: 0, beacon_primary: None, beacon_secondary: None, loom: None, loom_patterns: Vec::new(), loom_selected: -1, cartography: None, lectern: None, lectern_pos: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -1547,6 +1641,86 @@ impl LocalInventory {
     }
 
     fn cartography_open(&self) -> bool { self.cartography.is_some() }
+
+    fn lectern_open(&self) -> bool { self.lectern.is_some() }
+
+    /// 关闭讲台：把书、页码和方块位置交给调用方写回世界。
+    fn take_lectern(&mut self) -> Option<([i32; 3], LocalLectern)> {
+        let lectern = self.lectern.take()?;
+        let pos = self.lectern_pos.take()?;
+        Some((pos, lectern))
+    }
+
+    /// 打开讲台：先关闭其他本地站台并退回其中的物品。
+    fn open_lectern(&mut self, pos: [i32; 3], lectern: LocalLectern, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        if self.lectern.is_some() || self.chest.is_some() { return; }
+        if self.table.is_some() {
+            self.return_table(recipes, state_of);
+            if self.table.is_some() { return; }
+        } else if self.furnace.is_some() {
+            self.return_furnace();
+            if self.furnace.is_some() { return; }
+        } else if self.stonecutter.is_some() {
+            self.return_stonecutter(recipes, state_of);
+            if self.stonecutter.is_some() { return; }
+        } else if self.smithing.is_some() {
+            self.return_smithing(recipes, state_of);
+            if self.smithing.is_some() { return; }
+        } else if self.crafter.is_some() {
+            self.return_crafter(recipes, state_of);
+            if self.crafter.is_some() { return; }
+        } else if self.anvil.is_some() {
+            self.return_anvil(recipes, state_of);
+            if self.anvil.is_some() { return; }
+        } else if self.enchanting.is_some() {
+            self.return_enchanting(recipes, state_of);
+            if self.enchanting.is_some() { return; }
+        } else if self.grindstone.is_some() {
+            self.return_grindstone(recipes, state_of);
+            if self.grindstone.is_some() { return; }
+        } else if self.brewing.is_some() {
+            self.return_brewing(recipes, state_of);
+            if self.brewing.is_some() { return; }
+        } else if self.beacon.is_some() {
+            self.return_beacon(recipes, state_of);
+            if self.beacon.is_some() { return; }
+        } else if self.loom.is_some() {
+            self.return_loom(recipes, state_of);
+            if self.loom.is_some() { return; }
+        } else if self.cartography.is_some() {
+            self.return_cartography(recipes, state_of);
+            if self.cartography.is_some() { return; }
+        } else {
+            self.return_craft(recipes, state_of);
+        }
+        if self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon.is_some() || self.loom.is_some() || self.cartography.is_some() {
+            return;
+        }
+        self.return_cursor();
+        self.lectern = Some(lectern);
+        self.lectern_pos = Some(pos);
+    }
+
+    /// 讲台点击：26.4 LecternMenu 只有槽 0；空光标拿走书（拿走即清页码），不能放书或换书。
+    fn click_lectern(&mut self, slot: i32, mode: i32) {
+        let Some(screen) = self.lectern.as_mut() else { return; };
+        if slot != 0 || mode != 0 || self.cursor.is_some() { return; }
+        self.cursor = screen.book.take();
+        screen.page = 0;
+        screen.page_count = 0;
+    }
+
+    /// 讲台按钮：1 上一页、2 下一页、>=100 跳到 button-100 页；返回页码是否改变。
+    fn lectern_button(&mut self, button: i32) -> bool {
+        let Some(screen) = self.lectern.as_mut() else { return false; };
+        let next = lectern::button_page(screen.page, screen.page_count, button);
+        if next != screen.page {
+            screen.page = next;
+            true
+        } else {
+            false
+        }
+    }
 
     /// 制图台结果格：纸张缩放、玻璃板锁定、空地图复制两份（26.4 CartographyTableMenu.setupResultSlot）。
     fn refresh_cartography(&mut self, maps: &[maps::LocalMap]) {
@@ -3589,6 +3763,13 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
         }
         menu = 24;
         ("container.cartography_table", 3 + 36, 0)
+    } else if let Some(lectern_screen) = &inv.lectern {
+        if let Some(st) = &lectern_screen.book {
+            slots.push((0, st.item.clone(), st.item.clone(), st.count));
+        }
+        menu = 18;
+        properties = vec![(0, lectern_screen.page as i16)];
+        ("container.lectern", 1, 0)
     } else if let Some(table) = &inv.table {
         for (i, s) in table.iter().enumerate() {
             if let Some(st) = s {
@@ -7168,6 +7349,13 @@ fn run_local_loop(
         local_jukeboxes.insert([jukebox_save.x as i32, jukebox_save.y as i32, jukebox_save.z as i32], local_jukebox_from_save(jukebox_save));
     }
     let mut local_jukebox_scan: usize = 0;
+    let mut local_lecterns: std::collections::HashMap<[i32; 3], LocalLectern> = std::collections::HashMap::new();
+    for lectern_save in &save.lecterns {
+        let entry = LocalLectern::from_save(lectern_save);
+        if entry.has_book() {
+            local_lecterns.insert([lectern_save.x as i32, lectern_save.y as i32, lectern_save.z as i32], entry);
+        }
+    }
     let mut open_chest_pos: Option<[i32; 3]> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let ores = OreIds {
@@ -7502,6 +7690,8 @@ fn run_local_loop(
                     inventory.click_loom(slot, mode);
                 } else if inventory.cartography_open() {
                     inventory.click_cartography(slot, mode, &mut local_maps);
+                } else if inventory.lectern_open() {
+                    inventory.click_lectern(slot, mode);
                 } else {
                     inventory.click_craft(slot, mode, &recipes, &item_state);
                 }
@@ -7559,6 +7749,19 @@ fn run_local_loop(
                 inventory.return_loom(&recipes, &item_state);
             } else if inventory.cartography_open() {
                 inventory.return_cartography(&recipes, &item_state);
+            } else if inventory.lectern_open() {
+                if let Some((pos, entry)) = inventory.take_lectern() {
+                    if entry.has_book() {
+                        local_lecterns.insert(pos, entry);
+                    } else {
+                        local_lecterns.remove(&pos);
+                        world.lectern_powered.remove(&pos);
+                    }
+                }
+                let seeds = local_sync_lectern_signals(&mut world, &local_lecterns);
+                if !seeds.is_empty() {
+                    let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
+                }
             } else {
                 inventory.return_craft(&recipes, &item_state);
             }
@@ -7585,8 +7788,56 @@ fn run_local_loop(
                     ContainerAction::Button(button) if inventory.loom_open() => {
                         inventory.select_loom_pattern(button);
                     }
+                    ContainerAction::Button(button) if inventory.lectern_open() => {
+                        // 26.4 LecternMenu：1 上一页、2 下一页、>=100 跳页、3 取书（满背包掉落）。翻页触发 2 刻 powered 脉冲。
+                        let mut page_changed = false;
+                        let mut taken: Option<LocalStack> = None;
+                        if let Some(screen) = inventory.lectern.as_mut() {
+                            if button == 3 {
+                                taken = screen.book.take();
+                                screen.page = 0;
+                                screen.page_count = 0;
+                            } else {
+                                let next = lectern::button_page(screen.page, screen.page_count, button);
+                                if next != screen.page {
+                                    screen.page = next;
+                                    page_changed = true;
+                                }
+                            }
+                        }
+                        if let Some(book) = taken {
+                            let left = inventory.add_stack(&book);
+                            if left > 0 {
+                                local_drops.spawn_with_components(&book.item, book.state, left, book.damage, book.components.clone(), player.position, [0.0, 0.2, 0.0]);
+                            }
+                        }
+                        if page_changed {
+                            if let Some(pos) = inventory.lectern_pos {
+                                world.lectern_powered.insert(pos);
+                                redstone::schedule(&mut world, pos, 2);
+                                let page = inventory.lectern.as_ref().map(|l| l.page).unwrap_or(0);
+                                let eye = player.eye_position();
+                                play_local_sound(&mut sound_registry, "minecraft:item.book.page_turn", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], eye, 1.0, 0.9 + 0.1 * page as f32);
+                            }
+                        }
+                    }
                     _ => {}
                 }
+            }
+        }
+        // 把打开的讲台屏幕（书被拿走、页码变化、翻页按钮）同步回世界旁路状态与比较器信号。
+        if inventory.lectern_open() {
+            if let (Some(pos), Some(screen)) = (inventory.lectern_pos, inventory.lectern.as_ref()) {
+                if screen.has_book() {
+                    local_lecterns.insert(pos, screen.clone());
+                } else {
+                    local_lecterns.remove(&pos);
+                    world.lectern_powered.remove(&pos);
+                }
+            }
+            let seeds = local_sync_lectern_signals(&mut world, &local_lecterns);
+            if !seeds.is_empty() {
+                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
             }
         }
         local_fuel_ticks += dt * 20.0;
@@ -8449,6 +8700,7 @@ fn run_local_loop(
         let is_cauldron = hit_name.map(cauldron::is_cauldron).unwrap_or(false);
         let is_campfire = hit_name.map(campfire::is_campfire).unwrap_or(false);
         let is_jukebox = hit_name == Some("minecraft:jukebox");
+        let is_lectern = hit_name.map(lectern::is_lectern).unwrap_or(false);
         let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
                 let (tx, ty, tz) = (hx + off.0, hy + off.1, hz + off.2);
@@ -8570,6 +8822,36 @@ fn run_local_loop(
                                 play_local_sound(&mut sound_registry, &jukebox::sound_event(&song), [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 3.0, 1.0);
                             }
                             let seeds = local_sync_jukebox_signals(&mut world, &local_jukeboxes);
+                            if !seeds.is_empty() {
+                                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
+                            }
+                            uses += 1;
+                            used_on_block = true;
+                        }
+                    }
+                }
+                if !used_on_block && is_lectern {
+                    let pos = [hx, hy, hz];
+                    let listener = [eye[0], eye[1], eye[2]];
+                    // 26.4 LecternBlock.useItemOn/useWithoutItem：有书时打开讲台；无书且手持成书/书与笔时放书并播 item.book.put。
+                    let current = local_lecterns.get(&pos).cloned().unwrap_or_default();
+                    if current.has_book() {
+                        if !inventory.lectern_open() && !inventory.chest_open() && !inventory.beacon_open() && !inventory.loom_open() {
+                            inventory.open_lectern(pos, current, &recipes, &item_state);
+                        }
+                        used_on_block = true;
+                    } else if let Some(stack) = inventory.held(local_held).cloned() {
+                        if lectern::is_lectern_book(&stack.item) {
+                            let mut book = stack;
+                            book.count = 1;
+                            if !local_creative {
+                                inventory.consume_held(local_held);
+                            }
+                            let mut entry = current;
+                            entry.set_book(Some(book));
+                            local_lecterns.insert(pos, entry);
+                            play_local_sound(&mut sound_registry, "minecraft:item.book.put", [hx as f64 + 0.5, hy as f64 + 1.0, hz as f64 + 0.5], listener, 1.0, 1.0);
+                            let seeds = local_sync_lectern_signals(&mut world, &local_lecterns);
                             if !seeds.is_empty() {
                                 let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
                             }
@@ -8828,7 +9110,7 @@ fn run_local_loop(
                         used_on_block = true;
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         let mut place_state = redstone::orient_placement(&table, redstone::default_placement(&table, st.state), yaw);
                         if table.block_name(place_state) == Some("minecraft:hopper") {
@@ -8839,6 +9121,12 @@ fn run_local_loop(
                         if table.block_name(place_state).map(campfire::is_campfire).unwrap_or(false) {
                             // 26.4 CampfireBlock.getStateForPlacement：FACING 为玩家水平朝向（引擎 yaw 0 朝南），默认点燃。
                             if let Some(placed) = campfire::placement_state(&table, &st.item, yaw) {
+                                place_state = placed;
+                            }
+                        }
+                        if table.block_name(place_state) == Some("minecraft:lectern") {
+                            // 26.4 LecternBlock.getStateForPlacement：FACING 为玩家水平朝向的反方向（引擎 yaw 0 朝北 → facing south）。
+                            if let Some(placed) = lectern::placement_state(&table, yaw) {
                                 place_state = placed;
                             }
                         }
@@ -8889,6 +9177,20 @@ fn run_local_loop(
                 if inventory.cartography_open() && !is_cartography && !is_bed {
                     inventory.return_cartography(&recipes, &item_state);
                 }
+                if inventory.lectern_open() && !is_lectern && !is_bed {
+                    if let Some((pos, entry)) = inventory.take_lectern() {
+                        if entry.has_book() {
+                            local_lecterns.insert(pos, entry);
+                        } else {
+                            local_lecterns.remove(&pos);
+                            world.lectern_powered.remove(&pos);
+                        }
+                    }
+                    let seeds = local_sync_lectern_signals(&mut world, &local_lecterns);
+                    if !seeds.is_empty() {
+                        let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
+                    }
+                }
                 if is_chest && !inventory.chest_open()  && !inventory.beacon_open() && !inventory.loom_open() {
                     let pos = [hx, hy, hz];
                     let contents = local_chests.remove(&pos).unwrap_or_else(|| vec![None; 27]);
@@ -8919,6 +9221,14 @@ fn run_local_loop(
                     while contents.len() < 27 { contents.push(None); }
                     inventory.open_shulker(contents, &recipes, &item_state);
                     if inventory.chest_open() { open_chest_pos = Some(pos); }
+                }
+                if is_lectern && !inventory.lectern_open() && !inventory.chest_open() && !inventory.beacon_open() && !inventory.loom_open() {
+                    let pos = [hx, hy, hz];
+                    if let Some(entry) = local_lecterns.get(&pos).cloned() {
+                        if entry.has_book() {
+                            inventory.open_lectern(pos, entry, &recipes, &item_state);
+                        }
+                    }
                 }
                 if is_ender_chest && !inventory.chest_open() && !inventory.beacon_open() && !inventory.loom_open() {
                     let contents = local_ender_chest.clone();
@@ -9237,6 +9547,18 @@ fn run_local_loop(
                                 if let Some(entry) = local_jukeboxes.remove(&[hx, hy, hz]) {
                                     if let Some(stack) = entry.stack {
                                         local_drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components.clone(), [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
+                                    }
+                                }
+                            }
+                            if name == "minecraft:lectern" {
+                                if let Some(entry) = local_lecterns.remove(&[hx, hy, hz]) {
+                                    if let Some(book) = entry.book {
+                                        local_drops.spawn_with_components(&book.item, book.state, book.count.max(1), book.damage, book.components.clone(), [hx as f64 + 0.5, hy as f64 + 1.0, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
+                                    }
+                                    world.lectern_powered.remove(&[hx, hy, hz]);
+                                    let seeds = local_sync_lectern_signals(&mut world, &local_lecterns);
+                                    if !seeds.is_empty() {
+                                        let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
                                     }
                                 }
                             }
@@ -9608,7 +9930,9 @@ fn run_local_loop(
                         campfire_save.sort_by_key(|c| (c.x, c.y, c.z));
                         let mut jukebox_save: Vec<LocalJukeboxSave> = local_jukeboxes.iter().map(|(pos, jb)| local_jukebox_to_save(*pos, jb)).filter(|j| j.stack.is_some() || j.song.is_some()).collect();
                         jukebox_save.sort_by_key(|j| (j.x, j.y, j.z));
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save);
+                        let mut lectern_save: Vec<LocalLecternSave> = local_lecterns.iter().filter_map(|(pos, l)| l.to_save(*pos)).collect();
+                        lectern_save.sort_by_key(|l| (l.x, l.y, l.z));
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save);
                 last_autosave = Instant::now();
             }
         }
@@ -9700,6 +10024,16 @@ fn run_local_loop(
         inventory.return_beacon(&recipes, &item_state);
         inventory.return_loom(&recipes, &item_state);
         inventory.return_cartography(&recipes, &item_state);
+        if inventory.lectern_open() {
+            if let Some((pos, entry)) = inventory.take_lectern() {
+                if entry.has_book() {
+                    local_lecterns.insert(pos, entry);
+                } else {
+                    local_lecterns.remove(&pos);
+                    world.lectern_powered.remove(&pos);
+                }
+            }
+        }
         inventory.return_furnace();
         inventory.return_stonecutter(&recipes, &item_state);
         inventory.return_smithing(&recipes, &item_state);
@@ -9730,10 +10064,12 @@ fn run_local_loop(
         campfire_save.sort_by_key(|c| (c.x, c.y, c.z));
         let mut jukebox_save: Vec<LocalJukeboxSave> = local_jukeboxes.iter().map(|(pos, jb)| local_jukebox_to_save(*pos, jb)).filter(|j| j.stack.is_some() || j.song.is_some()).collect();
         jukebox_save.sort_by_key(|j| (j.x, j.y, j.z));
+        let mut lectern_save: Vec<LocalLecternSave> = local_lecterns.iter().filter_map(|(pos, l)| l.to_save(*pos)).collect();
+        lectern_save.sort_by_key(|l| (l.x, l.y, l.z));
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save);
     }
     Ok(())
 }
@@ -10293,6 +10629,31 @@ fn local_sync_jukebox_signals(world: &mut xycl_game::world::World, jukeboxes: &s
         }
     }
     world.jukebox_signals = next;
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
+/// 广播讲台对比较器的模拟信号（26.4 LecternBlockEntity.getRedstoneSignal：按页码进度 1..=15）。
+fn local_sync_lectern_signals(world: &mut xycl_game::world::World, lecterns: &std::collections::HashMap<[i32; 3], LocalLectern>) -> Vec<(i32, i32, i32)> {
+    let mut next: std::collections::HashMap<[i32; 3], i32> = std::collections::HashMap::new();
+    for (pos, entry) in lecterns {
+        if !entry.has_book() { continue; }
+        let level = entry.signal();
+        if level > 0 { next.insert(*pos, level); }
+    }
+    let mut changed: Vec<(i32, i32, i32)> = Vec::new();
+    for (pos, level) in &next {
+        if world.lectern_signals.get(pos) != Some(level) {
+            changed.push((pos[0], pos[1], pos[2]));
+        }
+    }
+    for pos in world.lectern_signals.keys() {
+        if !next.contains_key(pos) {
+            changed.push((pos[0], pos[1], pos[2]));
+        }
+    }
+    world.lectern_signals = next;
     changed.sort();
     changed.dedup();
     changed
@@ -10974,7 +11335,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -11001,6 +11362,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         campfires: campfires.to_vec(),
         ender_chest: ender_chest.to_vec(),
         jukeboxes: jukeboxes.to_vec(),
+        lecterns: lecterns.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -12063,7 +12425,8 @@ mod tests {
         let campfire_saves = vec![LocalCampfireSave { x: 1, y: 2, z: 3, slots: vec![LocalSaveStack { slot: 0, item: "minecraft:potato".to_string(), state: 0, count: 1, ..Default::default() }], progress: vec![123, 0, 0, 0], total: vec![600, 0, 0, 0] }];
         let ender_saves = vec![LocalSaveStack { slot: 2, item: "minecraft:diamond".to_string(), state: 0, count: 5, ..Default::default() }];
         let jukebox_saves = vec![LocalJukeboxSave { x: 4, y: 70, z: 5, stack: Some(LocalSaveStack { slot: 0, item: "minecraft:music_disc_13".to_string(), state: 0, count: 1, ..Default::default() }), song: Some("13".to_string()), ticks: 77, playlist_pos: 2 }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves);
+        let lectern_saves = vec![LocalLecternSave { x: 4, y: 71, z: 5, book: Some(LocalSaveStack { slot: 0, item: "minecraft:written_book".to_string(), state: 0, count: 1, ..Default::default() }), page: 2, page_count: 5 }];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -12072,9 +12435,11 @@ mod tests {
         assert_eq!(parsed.absorption, 6.0);
         assert_eq!(parsed.ender_chest, ender_saves);
         assert_eq!(parsed.jukeboxes, jukebox_saves);
+        assert_eq!(parsed.lecterns, lectern_saves);
         let legacy_save: LocalSave = serde_json::from_str("{}").unwrap();
         assert!(legacy_save.ender_chest.is_empty());
         assert!(legacy_save.jukeboxes.is_empty());
+        assert!(legacy_save.lecterns.is_empty());
         assert_eq!(legacy_save.enchant_seed, 0);
         assert!(legacy_save.effects.is_empty());
         assert_eq!(legacy_save.absorption, 0.0);
@@ -16528,5 +16893,118 @@ mod tests {
         assert_eq!(loaded.ticks, 77);
         assert_eq!(loaded.playlist_pos, 7);
         assert_eq!(loaded.comparator_output(), 15);
+    }
+
+    #[test]
+    fn local_lecterns_pages_feed_comparators_and_keep_book_and_page_in_saves() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let lectern_state = lectern::placement_state(&table, 0.0).unwrap();
+        let comparator = table.find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]).unwrap();
+        let wire = table.find_state("minecraft:redstone_wire", &[]).unwrap();
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        let pos = [2, 70, 5];
+        world.set_block_state(pos[0], pos[1], pos[2], lectern_state);
+        world.set_block_state(3, 70, 5, comparator);
+        world.set_block_state(4, 70, 5, wire);
+        world.set_block_state(5, 70, 5, lamp);
+        world.set_block_state(2, 70, 6, lamp);
+        let book = LocalStack {
+            item: "minecraft:written_book".into(),
+            count: 1,
+            components: LocalComponents { book_pages: vec!["a".into(), "b".into(), "c".into()], ..Default::default() },
+            ..Default::default()
+        };
+        let mut lecterns: std::collections::HashMap<[i32; 3], LocalLectern> = std::collections::HashMap::new();
+        let mut entry = LocalLectern::default();
+        entry.set_book(Some(book.clone()));
+        assert_eq!(entry.page_count, 3);
+        assert_eq!(entry.signal(), 1);
+        lecterns.insert(pos, entry.clone());
+        let seeds = local_sync_lectern_signals(&mut world, &lecterns);
+        assert_eq!(seeds, vec![(2, 70, 5)]);
+        assert_eq!(world.lectern_signals.get(&pos), Some(&1));
+        let _ = redstone::update(&mut world, table, &seeds);
+        for _ in 0..2 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+        }
+        assert_eq!(prop(&world, [3, 70, 5], "powered").as_deref(), Some("true"));
+        assert_eq!(world.comparator_outputs.get(&[3, 70, 5]), Some(&1));
+        assert_eq!(prop(&world, [4, 70, 5], "power").as_deref(), Some("1"));
+        assert_eq!(prop(&world, [5, 70, 5], "lit").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [2, 70, 6], "lit").as_deref(), Some("false"));
+
+        // Open the lectern menu with the book and flip to the next page.
+        let recipes = craft::Recipes::default();
+        let state_of = |_name: &str| 0u32;
+        let mut inventory = LocalInventory::new(&[]);
+        inventory.open_lectern(pos, entry, &recipes, &state_of);
+        assert!(inventory.lectern_open());
+        let (screen, _) = local_screen_snapshot(&inventory);
+        let screen = screen.expect("lectern screen");
+        assert_eq!(screen.menu, 18);
+        assert_eq!(screen.title, "container.lectern");
+        assert_eq!(screen.count, 1);
+        assert_eq!(screen.properties, vec![(0, 0)]);
+        assert_eq!(screen.slots.len(), 1);
+        assert_eq!(screen.slots[0], (0, "minecraft:written_book".to_string(), "minecraft:written_book".to_string(), 1));
+        assert!(inventory.lectern_button(2));
+        let screen = inventory.lectern.clone().unwrap();
+        assert_eq!(screen.page, 1);
+        lecterns.insert(pos, screen);
+        // A page change pulses 15 power for two ticks and updates the analog output to floor(1/2*14)+1 = 8.
+        world.lectern_powered.insert(pos);
+        redstone::schedule(&mut world, pos, 2);
+        let seeds = local_sync_lectern_signals(&mut world, &lecterns);
+        assert_eq!(seeds, vec![(2, 70, 5)]);
+        let _ = redstone::update(&mut world, table, &seeds);
+        assert_eq!(prop(&world, [2, 70, 6], "lit").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [5, 70, 5], "lit").as_deref(), Some("true"));
+        for _ in 0..2 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+        }
+        assert!(!world.lectern_powered.contains(&pos));
+        assert_eq!(prop(&world, [2, 70, 6], "lit").as_deref(), Some("false"));
+        assert_eq!(world.comparator_outputs.get(&[3, 70, 5]), Some(&8));
+        assert_eq!(prop(&world, [4, 70, 5], "power").as_deref(), Some("8"));
+        assert_eq!(prop(&world, [5, 70, 5], "lit").as_deref(), Some("true"));
+
+        // Taking the book clears the analog signal.
+        inventory.click_lectern(0, 0);
+        assert_eq!(inventory.cursor.as_ref().unwrap().item, "minecraft:written_book");
+        let (closed_pos, closed) = inventory.take_lectern().unwrap();
+        assert_eq!(closed_pos, pos);
+        assert!(!closed.has_book());
+        lecterns.remove(&pos);
+        let seeds = local_sync_lectern_signals(&mut world, &lecterns);
+        assert_eq!(seeds, vec![(2, 70, 5)]);
+        let _ = redstone::update(&mut world, table, &seeds);
+        for _ in 0..2 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+        }
+        assert_eq!(prop(&world, [3, 70, 5], "powered").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [4, 70, 5], "power").as_deref(), Some("0"));
+        assert_eq!(prop(&world, [5, 70, 5], "lit").as_deref(), Some("false"));
+
+        // Save round trip keeps the book, page and page count.
+        let mut saved_lectern = LocalLectern::default();
+        saved_lectern.set_book(Some(book.clone()));
+        saved_lectern.set_page(2);
+        let saved = saved_lectern.to_save(pos).expect("saved lectern");
+        assert_eq!(saved.page, 2);
+        assert_eq!(saved.page_count, 3);
+        let loaded = LocalLectern::from_save(&saved);
+        assert_eq!(loaded.page, 2);
+        assert_eq!(loaded.page_count, 3);
+        assert_eq!(loaded.signal(), 15);
+        assert_eq!(loaded.book.as_ref().unwrap().components.book_pages, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        assert!(LocalLectern::default().to_save(pos).is_none());
     }
 }

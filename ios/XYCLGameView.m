@@ -202,7 +202,7 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         for (NSInteger s = 1; s <= 27; s++) [order addObject:@(s)];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 28; s <= 36; s++) [order addObject:@(s)];
-    } else if (server && menu == 18) {
+} else if ((server || local) && menu == 18) {
         // 在线讲台：只有槽 0 一本书，没有玩家背包槽
         [order addObjectsFromArray:@[@0, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
     } else if ((server || local) && menu == 17) {

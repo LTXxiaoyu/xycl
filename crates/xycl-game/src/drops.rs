@@ -33,6 +33,9 @@ pub struct LocalItemComponents {
     /// Pending cartography post-processing: 0 = LOCK, 1 = SCALE.
     #[serde(default)]
     pub map_post_processing: Option<i32>,
+    /// Pages of a written/writable book, used by single-player lecterns.
+    #[serde(default)]
+    pub book_pages: Vec<String>,
 }
 
 /// Per-entity metadata that `Entity` itself does not carry (block state, age, pickup delay).

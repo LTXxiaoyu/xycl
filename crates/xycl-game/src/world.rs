@@ -208,6 +208,10 @@ pub struct World {
     pub comparator_outputs: HashMap<[i32; 3], i32>,
     /// Comparator strength of jukeboxes currently playing a record, keyed by position.
     pub jukebox_signals: HashMap<[i32; 3], i32>,
+    /// Analog comparator strength of lecterns holding a book (page progress), keyed by position.
+    pub lectern_signals: HashMap<[i32; 3], i32>,
+    /// Lecterns whose two-tick `powered` pulse (page change) is active.
+    pub lectern_powered: HashSet<[i32; 3]>,
 }
 
 impl Default for World {
@@ -228,6 +232,8 @@ impl Default for World {
             container_signals: HashMap::new(),
             comparator_outputs: HashMap::new(),
             jukebox_signals: HashMap::new(),
+            lectern_signals: HashMap::new(),
+            lectern_powered: HashSet::new(),
         }
     }
 }
