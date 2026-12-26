@@ -5585,6 +5585,66 @@ fn local_feather_falling_multiplier(level: i32) -> f32 {
     (1.0 - 0.12 * level.clamp(0, 4) as f32).max(0.0)
 }
 
+/// 26.4 护甲（`ArmorMaterials`/`ArmorType`）：返回 (装备槽 0=头/1=胸/2=腿/3=脚, 护甲值, 韧性)。
+fn local_armor_stats(item: &str) -> Option<(usize, i32, i32)> {
+    let s = item.strip_prefix("minecraft:").unwrap_or(item);
+    let (slot, material) = if let Some(m) = s.strip_suffix("_helmet") { (0usize, m) } else if let Some(m) = s.strip_suffix("_chestplate") { (1, m) } else if let Some(m) = s.strip_suffix("_leggings") { (2, m) } else if let Some(m) = s.strip_suffix("_boots") { (3, m) } else { return None; };
+    // 26.4 makeDefense(boots, legs, chest, helm, body)
+    let (helmet, chest, legs, boots, toughness) = match material {
+        "leather" => (1, 3, 2, 1, 0),
+        "copper" => (2, 4, 3, 1, 0),
+        "chainmail" => (2, 5, 4, 1, 0),
+        "iron" => (2, 6, 5, 2, 0),
+        "golden" => (2, 5, 3, 1, 0),
+        "diamond" => (3, 8, 6, 3, 2),
+        "turtle" => (2, 0, 0, 0, 0),
+        "netherite" => (3, 8, 6, 3, 3),
+        _ => return None,
+    };
+    let value = match slot { 0 => helmet, 1 => chest, 2 => legs, _ => boots };
+    if value <= 0 { return None; }
+    Some((slot, value, toughness))
+}
+
+/// 已穿装备的 (护甲值合计, 韧性合计)。
+fn local_armor_totals(inventory: &LocalInventory) -> (f32, f32) {
+    let mut armor = 0.0f32;
+    let mut toughness = 0.0f32;
+    for index in 5..=8 {
+        if let Some(stack) = inventory.slots.get(index).and_then(|s| s.as_ref()) {
+            if let Some((_, value, tough)) = local_armor_stats(&stack.item) {
+                armor += value as f32;
+                toughness += tough as f32;
+            }
+        }
+    }
+    (armor, toughness)
+}
+
+/// CombatRules.getDamageAfterAbsorb：toughness=2+toughness/4，real=clamp(armor-damage/toughness, armor*0.2, 20)。
+fn local_armor_reduce(armor: f32, toughness: f32, damage: f32) -> f32 {
+    if armor <= 0.0 || toughness < 0.0 || damage <= 0.0 { return damage; }
+    let scale = 2.0 + toughness / 4.0;
+    let real = (armor - damage / scale).clamp(armor * 0.2, 20.0);
+    damage * (1.0 - real / 25.0)
+}
+
+/// 护甲受击掉耐久：每件损失 max(1, damage/4)，耐久归零移除并返回损坏物品名。
+fn local_damage_armor(inventory: &mut LocalInventory, damage: f32) -> Vec<String> {
+    let loss = ((damage / 4.0).floor() as i32).max(1);
+    let mut broken = Vec::new();
+    for index in 5..=8 {
+        let Some(max) = inventory.slots.get(index).and_then(|s| s.as_ref()).and_then(|s| local_tool_max_damage(&s.item)) else { continue; };
+        let mut remove = false;
+        if let Some(s) = inventory.slots[index].as_mut() {
+            s.damage = s.damage.saturating_add(loss);
+            if s.damage >= max { broken.push(s.item.clone()); remove = true; }
+        }
+        if remove { inventory.slots[index] = None; }
+    }
+    broken
+}
+
 /// 单机抢夺额外掉落数量：0..=level 均匀分布（与 LootingEnchantFunction 的 nextInt(level+1) 一致）。
 fn local_looting_bonus(level: i32, roll: u64) -> i32 {
     if level <= 0 { 0 } else { (roll % (level.clamp(1, 255) as u64 + 1)) as i32 }
@@ -5672,6 +5732,35 @@ fn local_tool_max_damage(item: &str) -> Option<i32> {
         "netherite_spear" => Some(2031),
         "netherite_sword" => Some(2031),
         "flint_and_steel" => Some(64),
+        "chainmail_boots" => Some(195),
+        "chainmail_chestplate" => Some(240),
+        "chainmail_helmet" => Some(165),
+        "chainmail_leggings" => Some(225),
+        "copper_boots" => Some(143),
+        "copper_chestplate" => Some(176),
+        "copper_helmet" => Some(121),
+        "copper_leggings" => Some(165),
+        "diamond_boots" => Some(429),
+        "diamond_chestplate" => Some(528),
+        "diamond_helmet" => Some(363),
+        "diamond_leggings" => Some(495),
+        "golden_boots" => Some(91),
+        "golden_chestplate" => Some(112),
+        "golden_helmet" => Some(77),
+        "golden_leggings" => Some(105),
+        "iron_boots" => Some(195),
+        "iron_chestplate" => Some(240),
+        "iron_helmet" => Some(165),
+        "iron_leggings" => Some(225),
+        "leather_boots" => Some(65),
+        "leather_chestplate" => Some(80),
+        "leather_helmet" => Some(55),
+        "leather_leggings" => Some(75),
+        "netherite_boots" => Some(481),
+        "netherite_chestplate" => Some(592),
+        "netherite_helmet" => Some(407),
+        "netherite_leggings" => Some(555),
+        "turtle_helmet" => Some(275),
         "shears" => Some(238),
         "stone_axe" => Some(131),
         "stone_hoe" => Some(131),
@@ -6965,7 +7054,17 @@ fn run_local_loop(
             let attacks = local_mobs.tick_with_target(dt, &world, Some(player.position));
             if !player_dead && !local_creative && !attacks.is_empty() {
                 let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
-                local_health = (local_health - 3.0 * attacks.len() as f32 * potion::damage_multiplier(&local_effects) as f32 * protection).max(0.0);
+                let raw = 3.0 * attacks.len() as f32 * potion::damage_multiplier(&local_effects) as f32 * protection;
+                let (armor, toughness) = local_armor_totals(&inventory);
+                let reduced = local_armor_reduce(armor, toughness, raw);
+                if armor > 0.0 && reduced > 0.0 {
+                    for broken in local_damage_armor(&mut inventory, raw) {
+                        local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                        while local_chat.len() > 50 { local_chat.remove(0); }
+                        status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                    }
+                }
+                local_health = (local_health - reduced).max(0.0);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
                 if local_health <= 0.0 {
@@ -7032,6 +7131,25 @@ fn run_local_loop(
             Err(_) => (false, false),
         };
         if place {
+            // 右键护甲：对应护甲槽为空时穿上（生存模式从快捷栏移出）。
+            if let Some(st) = inventory.held(local_held).cloned() {
+                if st.count > 0 {
+                    if let Some((slot, _, _)) = local_armor_stats(&st.item) {
+                        let armor_index = 5 + slot;
+                        if armor_index < 9 && inventory.slots[armor_index].is_none() {
+                            inventory.slots[armor_index] = Some(st);
+                            if inventory.slots[36 + local_held as usize].as_ref().map_or(false, |h| h.count > 1) {
+                                if let Some(h) = inventory.slots[36 + local_held as usize].as_mut() { h.count -= 1; }
+                            } else {
+                                inventory.slots[36 + local_held as usize] = None;
+                            }
+                            let eye = player.eye_position();
+                            play_local_sound(&mut sound_registry, "minecraft:item.armor.equip_generic", eye, eye, 1.0, 1.0);
+                            uses += 1;
+                        }
+                    }
+                }
+            }
             if let Some((hx, hy, hz, face)) = raycast(&world, eye, dir, 5.0) {
                 let hit_name = table.block_name(world.block_state(hx, hy, hz));
                 let is_crafting_table = hit_name == Some("minecraft:crafting_table");
@@ -8678,6 +8796,44 @@ mod tests {
         assert_eq!(local_tool_max_damage("minecraft:flint_and_steel"), Some(64));
     }
 
+    #[test]
+    fn local_armor_stats_reduce_damage_and_wear_durability() {
+        use super::{local_armor_reduce, local_armor_stats, local_armor_totals, local_damage_armor, local_tool_max_damage};
+        assert_eq!(local_armor_stats("minecraft:iron_helmet"), Some((0, 2, 0)));
+        assert_eq!(local_armor_stats("minecraft:diamond_chestplate"), Some((1, 8, 2)));
+        assert_eq!(local_armor_stats("minecraft:netherite_boots"), Some((3, 3, 3)));
+        assert_eq!(local_armor_stats("minecraft:copper_leggings"), Some((2, 3, 0)));
+        assert_eq!(local_armor_stats("minecraft:golden_chestplate"), Some((1, 5, 0)));
+        assert_eq!(local_armor_stats("minecraft:chainmail_helmet"), Some((0, 2, 0)));
+        assert_eq!(local_armor_stats("minecraft:leather_boots"), Some((3, 1, 0)));
+        assert_eq!(local_armor_stats("minecraft:turtle_helmet"), Some((0, 2, 0)));
+        assert_eq!(local_armor_stats("minecraft:turtle_chestplate"), None);
+        assert_eq!(local_armor_stats("minecraft:diamond_sword"), None);
+        assert_eq!(local_armor_stats("minecraft:wolf_armor"), None);
+        assert_eq!(local_tool_max_damage("minecraft:diamond_chestplate"), Some(528));
+        assert_eq!(local_tool_max_damage("minecraft:leather_helmet"), Some(55));
+        assert_eq!(local_tool_max_damage("minecraft:turtle_helmet"), Some(275));
+        assert_eq!(local_tool_max_damage("minecraft:netherite_boots"), Some(481));
+        assert_eq!(local_tool_max_damage("minecraft:copper_leggings"), Some(165));
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[5] = Some(LocalStack { item: "minecraft:diamond_helmet".into(), count: 1, ..Default::default() });
+        inv.slots[6] = Some(LocalStack { item: "minecraft:diamond_chestplate".into(), count: 1, ..Default::default() });
+        inv.slots[8] = Some(LocalStack { item: "minecraft:netherite_boots".into(), count: 1, ..Default::default() });
+        assert_eq!(local_armor_totals(&inv), (14.0, 7.0));
+        assert_eq!(local_armor_reduce(0.0, 0.0, 12.0), 12.0);
+        let reduced = local_armor_reduce(14.0, 5.0, 12.0);
+        assert!((reduced - 12.0 * (1.0 - (14.0 - 12.0 / 3.25) / 25.0)).abs() < 1e-4, "reduced={reduced}");
+        let high = local_armor_reduce(14.0, 5.0, 200.0);
+        assert!((high - 200.0 * (1.0 - (14.0 * 0.2) / 25.0)).abs() < 1e-4, "high={high}");
+        assert_eq!(local_damage_armor(&mut inv, 12.0), Vec::<String>::new());
+        assert_eq!(inv.slots[5].as_ref().unwrap().damage, 3);
+        assert_eq!(inv.slots[6].as_ref().unwrap().damage, 3);
+        assert_eq!(inv.slots[8].as_ref().unwrap().damage, 3);
+        let broken = local_damage_armor(&mut inv, 2400.0);
+        assert_eq!(broken, vec!["minecraft:diamond_helmet".to_string(), "minecraft:diamond_chestplate".to_string(), "minecraft:netherite_boots".to_string()]);
+        assert!(inv.slots[5].is_none() && inv.slots[6].is_none() && inv.slots[8].is_none());
+        assert_eq!(local_armor_totals(&inv), (0.0, 0.0));
+    }
     #[test]
     fn creative_mining_is_instant_but_keeps_bedrock_unbreakable() {
         use super::{local_gamemode, local_mining_seconds_mode};
