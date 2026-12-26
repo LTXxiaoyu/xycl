@@ -136,6 +136,74 @@ static NSArray<NSDictionary *> *XYCLSlotLayout(NSInteger count, BOOL server, BOO
         [order addObjectsFromArray:@[@1, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
         for (int k = 0; k < 9; k++) [order addObject:@(-2)];
         for (NSInteger s = 2; s < count; s++) [order addObject:@(s)];
+    } else if (server && (menu == 15 || menu == 11 || menu == 23)) {
+        // 在线熔炉/高炉/烟熏炉：槽 0 输入、1 燃料、2 结果，背包映射到屏幕槽 3..=38
+        [order addObjectsFromArray:@[@0, @1, @2, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 3; s <= 29; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 30; s <= 38; s++) [order addObject:@(s)];
+    } else if (server && (menu == 9 || menu == 16 || menu == 20 || menu == 24)) {
+        // 在线铁砧/砂轮/商人/制图台：槽 0、1 输入，槽 2 结果，玩家背包从槽 3 开始
+        [order addObjectsFromArray:@[@0, @1, @(-1), @(-1), @2, @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 3; s <= 29; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 30; s <= 38; s++) [order addObject:@(s)];
+    } else if (server && menu == 22) {
+        // 在线锻造台：槽 0 模板、1 基底、2 附加材料、3 结果，背包从槽 4 开始
+        [order addObjectsFromArray:@[@0, @1, @2, @(-1), @3, @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 4; s <= 30; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 31; s <= 39; s++) [order addObject:@(s)];
+    } else if (server && menu == 12) {
+        // 在线酿造台：槽 3 原料、槽 0..=2 三瓶药水、槽 4 燃料，背包从槽 5 开始
+        [order addObjectsFromArray:@[@(-1), @(-1), @(-1), @(-1), @3, @(-1), @(-1), @(-1), @(-1)]];
+        [order addObjectsFromArray:@[@(-1), @(-1), @(-1), @0, @1, @2, @(-1), @(-1), @(-1)]];
+        [order addObjectsFromArray:@[@(-1), @(-1), @(-1), @(-1), @4, @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 5; s <= 31; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 32; s <= 40; s++) [order addObject:@(s)];
+    } else if (server && menu == 14) {
+        // 在线附魔台：槽 0 物品、槽 1 青金石，背包从槽 2 开始
+        [order addObjectsFromArray:@[@0, @1, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 2; s <= 28; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 29; s <= 37; s++) [order addObject:@(s)];
+    } else if (server && menu == 10) {
+        // 在线信标：槽 0 支付材料，背包从槽 1 开始
+        [order addObjectsFromArray:@[@0, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 1; s <= 27; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 28; s <= 36; s++) [order addObject:@(s)];
+    } else if (server && menu == 18) {
+        // 在线讲台：只有槽 0 一本书，没有玩家背包槽
+        [order addObjectsFromArray:@[@0, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+    } else if (server && menu == 17) {
+        // 在线漏斗：槽 0..=4，背包从槽 5 开始
+        [order addObjectsFromArray:@[@0, @1, @2, @3, @4, @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 5; s <= 31; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 32; s <= 40; s++) [order addObject:@(s)];
+    } else if (server && menu == 19) {
+        // 在线织布机：槽 0 旗帜、1 染料、2 图案物品、3 结果，背包从槽 4 开始
+        [order addObjectsFromArray:@[@0, @1, @2, @(-1), @3, @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 4; s <= 30; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 31; s <= 39; s++) [order addObject:@(s)];
+    } else if (server && menu == 25) {
+        // 在线切石机：槽 0 输入、1 结果，背包从槽 2 开始
+        [order addObjectsFromArray:@[@0, @1, @(-1), @(-1), @(-1), @(-1), @(-1), @(-1), @(-1)]];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 2; s <= 28; s++) [order addObject:@(s)];
+        for (int k = 0; k < 9; k++) [order addObject:@(-2)];
+        for (NSInteger s = 29; s <= 37; s++) [order addObject:@(s)];
     } else if (server && craft != 3) {
         NSInteger containerSlots = count - 36;
         if (containerSlots < 0) containerSlots = 0;
