@@ -26,6 +26,7 @@ mod maps;
 mod doors;
 mod nature;
 mod crops;
+mod saplings;
 mod fire;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -8360,6 +8361,21 @@ fn run_local_loop(
                         }
                     } else if item == "minecraft:bone_meal" {
                         if let Some(changes) = crops::bonemeal_any(&mut world, &table, [hx, hy, hz], &mut local_nature_rng) {
+                            for (cx, cy, cz, state) in changes {
+                                xycl_game::light::relight_region(&mut world, cx >> 4, cz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                                record_edit(&mut edits, cx, cy, cz, state);
+                                local_particles.spawn_burst([cx as f64 + 0.5, cy as f64 + 0.5, cz as f64 + 0.5], [0.3, 0.95, 0.35], 12, 1.2, Some("particle/generic_4"));
+                            }
+                            let listener = [eye[0], eye[1], eye[2]];
+                            play_local_sound(&mut sound_registry, "minecraft:item.bone_meal.use", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                            if !local_creative {
+                                inventory.consume_held(local_held);
+                            }
+                            uses += 1;
+                            used_on_block = true;
+                        }
+                    } else if saplings::is_sapling(table.block_name(world.block_state(hx, hy, hz)).unwrap_or("")) {
+                        if let Some(changes) = saplings::bone_meal(&mut world, &table, [hx, hy, hz], &mut local_nature_rng) {
                             for (cx, cy, cz, state) in changes {
                                 xycl_game::light::relight_region(&mut world, cx >> 4, cz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                                 record_edit(&mut edits, cx, cy, cz, state);

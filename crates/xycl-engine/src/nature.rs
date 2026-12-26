@@ -157,6 +157,18 @@ pub fn tick_block(
         }
         return;
     }
+    if crate::saplings::is_sapling(name) {
+        // Vanilla: light above >= 9 and a 1/7 chance; stage 0 becomes stage 1
+        // without growing, stage 1 grows the tree (2x2 for dark/pale oak).
+        if bright(world, x, y + 1, z) >= 9 && rng.chance(7) {
+            if let Some(changes) = crate::saplings::advance(world, table, pos, rng) {
+                for change in changes {
+                    out.changes.push(change);
+                }
+            }
+        }
+        return;
+    }
     if is_leaves(name) {
         if leaf_persistent(table, state) || log_within(world, table, pos, LEAF_LOG_DISTANCE) {
             return;

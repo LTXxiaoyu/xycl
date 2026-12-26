@@ -195,6 +195,9 @@ pub struct World {
     pub dispenser_fired: Vec<[i32; 3]>,
     /// Fire blocks whose scheduled tick is due; drained by the engine's fire simulation.
     pub fire_fired: Vec<[i32; 3]>,
+    /// Saplings that reached the mature stage (vanilla STAGE=1). The client
+    /// blockstate table has no stage property, so this is tracked out-of-band.
+    pub sapling_mature: HashSet<[i32; 3]>,
 }
 
 impl Default for World {
@@ -210,6 +213,7 @@ impl Default for World {
             dispenser_powered: HashSet::new(),
             dispenser_fired: Vec::new(),
             fire_fired: Vec::new(),
+            sapling_mature: HashSet::new(),
         }
     }
 }
