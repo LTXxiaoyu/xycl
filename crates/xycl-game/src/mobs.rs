@@ -209,12 +209,17 @@ impl LocalMobs {
                     let dz = tp[2] - m.pos[2];
                     let dist = (dx * dx + dz * dz).sqrt();
                     if dist < 20.0 && dist > 1e-3 {
-                        if dist > 1.5 {
+                        let kind_name = crate::builtin::entity_type_name(m.kind as u32);
+                        // 骷髅家族用弓远程攻击，保持约 9 格距离（26.4 RangedBowAttackGoal 20 格索敌、进入 9 格停下）；
+                        // 它们不进行近战攻击，由引擎侧的骷髅弓 AI 负责射箭。
+                        let is_skeleton = matches!(kind_name, Some("minecraft:skeleton" | "minecraft:stray" | "minecraft:wither_skeleton" | "minecraft:bogged" | "minecraft:parched"));
+                        let keep_distance = if is_skeleton { 9.0 } else { 1.5 };
+                        if dist > keep_distance {
                             m.velocity = [dx / dist * 1.9, 0.0, dz / dist * 1.9];
                         } else {
                             m.velocity = [0.0, 0.0, 0.0];
                             // 爬行者不进行近战攻击（26.4 doHurtTarget 只返回 true），由引擎侧引信膨胀/爆炸处理。
-                            if crate::builtin::entity_type_name(m.kind as u32) != Some("minecraft:creeper") {
+                            if kind_name != Some("minecraft:creeper") && !is_skeleton {
                                 let at = self.attack_timers.entry(*id).or_insert(0.0);
                                 *at -= dt as f32;
                                 if *at <= 0.0 {
@@ -222,11 +227,11 @@ impl LocalMobs {
                                     attacks.push(*id);
                                 }
                             }
-                            m.yaw = (dx as f32).atan2(dz as f32).to_degrees();
-                            m.goal_yaw = m.yaw;
-                            m.head_yaw = m.yaw;
-                            m.goal_head_yaw = m.yaw;
                         }
+                        m.yaw = (dx as f32).atan2(dz as f32).to_degrees();
+                        m.goal_yaw = m.yaw;
+                        m.head_yaw = m.yaw;
+                        m.goal_head_yaw = m.yaw;
                         *t = 2.0;
                         chasing = true;
                     }
@@ -388,5 +393,35 @@ mod tests {
         let dist = ((e.pos[0] - spawn[0]).powi(2) + (e.pos[2] - spawn[2]).powi(2)).sqrt();
         assert!(dist < 2.0, "creeper should have closed in: dist={dist}");
         assert_eq!(attacked, 0, "creeper must not land melee hits");
+    }
+
+    #[test]
+    fn skeleton_holds_bow_range_and_never_lands_melee_attacks() {
+        let ids = crate::local::TerrainIds {
+            stone: 1, dirt: 10, grass: 9, sand: 121, log: 140, leaves: 270, water: 89, snow: 8, gravel: 10,
+        };
+        let local = LocalWorld::new(ids, 2);
+        let spawn = local.spawn_point();
+        let skeleton = crate::builtin::entity_type_id("minecraft:skeleton").expect("skeleton kind") as i32;
+        let mut mobs = LocalMobs::spawn_hostile(spawn, &[skeleton], 1, 777);
+        let id = *mobs.entities.keys().next().unwrap();
+        // 放在 9 格内（8 格），骷髅进入驻足射箭距离后不应再靠近，也不应近战。
+        let (tx, tz) = (spawn[0] - 8.0, spawn[2]);
+        let h = height_at(tx.floor() as i32, tz.floor() as i32) as f64 + 1.0;
+        {
+            let e = mobs.entities.get_mut(&id).unwrap();
+            e.pos = [tx, h, tz];
+            e.goal_pos = e.pos;
+        }
+        let mut attacked = 0usize;
+        for _ in 0..80 {
+            attacked += mobs.tick_with_target(0.05, &local.world, Some(spawn)).len();
+        }
+        let e = mobs.entities.get(&id).unwrap();
+        let dist = ((e.pos[0] - spawn[0]).powi(2) + (e.pos[2] - spawn[2]).powi(2)).sqrt();
+        assert!((dist - 8.0).abs() < 1e-6, "skeleton should hold bow range: dist={dist}");
+        assert!((e.pos[0], e.pos[2]) == (tx, tz), "skeleton should not step closer");
+        assert!((e.yaw - 90.0).abs() < 1e-3, "skeleton should face the target: yaw={}", e.yaw);
+        assert_eq!(attacked, 0, "skeleton must not land melee hits");
     }
 }

@@ -7865,6 +7865,8 @@ fn run_local_loop(
     let mut local_shield_blocking = false;
     let mut local_creeper_swell: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
     let mut local_creeper_ticks = 0.0f64;
+    let mut local_skeleton_ai: std::collections::HashMap<i32, LocalSkeletonAi> = std::collections::HashMap::new();
+    let mut local_skeleton_ticks = 0.0f64;
     let mut local_fishing_ticks = 0.0f64;
     let mut local_fishing_rng: u64 = 0x2545_F491_4F6C_DD1D;
     let mut local_fishing: Option<fishing::FishingBobber> = None;
@@ -8497,7 +8499,11 @@ fn run_local_loop(
                     let fluid = |x: i32, y: i32, z: i32| {
                         fluid_states.get(world_ref.block_state(x, y, z) as usize).copied().unwrap_or(0)
                     };
-                    local_projectile_tick(&mut local_projectiles, &solid, &fluid, &local_mobs.entities)
+                    let player_box = Some((
+                        [player.position[0] - 0.3, player.position[1], player.position[2] - 0.3],
+                        [player.position[0] + 0.3, player.position[1] + 1.8, player.position[2] + 0.3],
+                    ));
+                    local_projectile_tick_inner(&mut local_projectiles, &solid, &fluid, &local_mobs.entities, player_box)
                 };
                 for ev in events {
                     match ev.kind {
@@ -8605,7 +8611,52 @@ fn run_local_loop(
                             local_potion_clouds.push(LocalPotionCloud::new(ev.pos, &ev.potion));
                         }
                         5 => {
-                            if let Some(id) = ev.entity {
+                            if ev.shooter.is_some() {
+                                // 敌对箭矢命中玩家：先判盾牌格挡（前方 90° 且已举盾 0.25 秒），
+                                // 未格挡才走护甲/保护/吸收/图腾结算；存活时沼泽骷髅箭施加 100 刻中毒。
+                                if !player_dead && !local_creative {
+                                    let raised_slot = match local_shield_using {
+                                        Some((slot, started)) if local_shield_raising(started.elapsed().as_secs_f64()) => Some(slot),
+                                        _ => None,
+                                    };
+                                    let blocking_slot = raised_slot.filter(|_| local_shield_faces(player.position, ev.old_pos, yaw as f64));
+                                    if let Some(slot) = blocking_slot {
+                                        let eye = player.eye_position();
+                                        let pitch = 0.8 + ((world.game_time % 101) as f32) * 0.004;
+                                        play_local_sound(&mut sound_registry, "minecraft:item.shield.block", eye, eye, 1.0, pitch);
+                                        if let Some(broken) = local_shield_hurt(&mut inventory, slot, ev.damage) {
+                                            play_local_sound(&mut sound_registry, "minecraft:item.shield.break", eye, eye, 0.8, 0.9);
+                                            local_shield_using = None;
+                                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                            while local_chat.len() > 50 { local_chat.remove(0); }
+                                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                        }
+                                    } else {
+                                        let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                                        let raw = ev.damage * potion::damage_multiplier(&local_effects) as f32 * protection;
+                                        let (armor, toughness) = local_armor_totals(&inventory);
+                                        let reduced = local_armor_reduce(armor, toughness, raw);
+                                        if armor > 0.0 && reduced > 0.0 {
+                                            for broken in local_damage_armor(&mut inventory, raw) {
+                                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                                while local_chat.len() > 50 { local_chat.remove(0); }
+                                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                            }
+                                        }
+                                        let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                                        local_health = (local_health - remaining).max(0.0);
+                                        let eye = player.eye_position();
+                                        play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                                        if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
+                                            player_dead = true;
+                                            respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                                            local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
+                                        } else if local_health > 0.0 && ev.poison_ticks > 0 {
+                                            potion::apply(&mut local_effects, "poison", 0, ev.poison_ticks);
+                                        }
+                                    }
+                                }
+                            } else if let Some(id) = ev.entity {
                                 let kind = local_mobs.entities.get(&id).map(|e| e.kind);
                                 if let Some(kind) = kind {
                                     let raw = ev.damage * potion::damage_multiplier(&local_effects) as f32;
@@ -8978,6 +9029,50 @@ fn run_local_loop(
                             local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
                         }
                     }
+                }
+            }
+            // 单机骷髅弓：普通难度下每 40 刻（沼泽骷髅/焦骸 70）起手，拉弓 20 刻后射出带不确定度的箭；
+            // 敌对箭矢只命中玩家（箭矢按命中时速度结算伤害），沼泽骷髅的箭命中后施加 100 刻中毒。
+            local_skeleton_ticks += dt * 20.0;
+            if local_skeleton_ticks >= 1.0 {
+                let mut steps = 0;
+                while local_skeleton_ticks >= 1.0 && steps < 4 {
+                    local_skeleton_ticks -= 1.0;
+                    steps += 1;
+                    let ids: Vec<i32> = local_mobs.entities.iter().filter(|(_, e)| local_skeleton_short(e.kind).is_some()).map(|(id, _)| *id).collect();
+                    for id in ids {
+                        let Some((pos, kind)) = local_mobs.entities.get(&id).map(|e| (e.pos, e.kind)) else { continue; };
+                        let Some(short) = local_skeleton_short(kind) else { continue; };
+                        let (dx, dy, dz) = (player.position[0] - pos[0], player.position[1] - pos[1], player.position[2] - pos[2]);
+                        let dist_sq = dx * dx + dy * dy + dz * dz;
+                        let eye = [pos[0], pos[1] + 1.74, pos[2]];
+                        let mut has_los = false;
+                        if !player_dead && dist_sq <= 400.0 && dist_sq > 1e-6 {
+                            let target = player.eye_position();
+                            let (vx, vy, vz) = (target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]);
+                            let len = (vx * vx + vy * vy + vz * vz).sqrt();
+                            if len > 1e-6 {
+                                has_los = raycast(&world, eye, [vx / len, vy / len, vz / len], len).is_none();
+                            }
+                        }
+                        let interval = local_skeleton_interval(short);
+                        let shoot = {
+                            let ai = local_skeleton_ai.entry(id).or_insert_with(LocalSkeletonAi::new);
+                            local_skeleton_ai_tick(ai, has_los, interval)
+                        };
+                        if shoot {
+                            let r1 = local_next_roll(&mut local_projectile_rng);
+                            let r2 = local_next_roll(&mut local_projectile_rng);
+                            let base = local_skeleton_arrow_base_damage(1.0, 2, r1, r2);
+                            let velocity = local_skeleton_arrow_velocity(eye, player.position, 6.0, &mut || local_next_roll(&mut local_projectile_rng));
+                            let poison = if short == "bogged" { 100 } else { 0 };
+                            let pitch = 1.0 / (local_next_roll(&mut local_projectile_rng) * 0.4 + 0.8);
+                            local_projectiles.push(local_skeleton_arrow(id, eye, velocity, base, poison));
+                            let listen = player.eye_position();
+                            play_local_sound(&mut sound_registry, "minecraft:entity.skeleton.shoot", pos, listen, 1.0, pitch);
+                        }
+                    }
+                    local_skeleton_ai.retain(|id, _| local_mobs.entities.contains_key(id));
                 }
             }
             if let Some(deadline) = respawn_at {
@@ -11001,6 +11096,8 @@ fn local_arrow_projectile(eye: [f64; 3], yaw: f32, pitch: f32, speed: f64, damag
         gravity: 0.05,
         potion: String::new(),
         damage,
+        shooter: None,
+        poison_ticks: 0,
     }
 }
 
@@ -11014,6 +11111,10 @@ struct LocalProjectile {
     gravity: f64,
     potion: String,
     damage: f32,
+    /// 射出该投掷物的生物 id（骷髅箭矢为 Some）；None 表示玩家投掷/发射器。
+    shooter: Option<i32>,
+    /// 命中后施加的中毒刻数（沼泽骷髅箭）。
+    poison_ticks: i32,
 }
 
 /// 固定刻模拟中的一次投掷物命中。
@@ -11024,6 +11125,8 @@ struct LocalProjectileHit {
     pos: [f64; 3],
     potion: String,
     damage: f32,
+    shooter: Option<i32>,
+    poison_ticks: i32,
 }
 
 /// 雪球/鸡蛋/末影珍珠初速 1.5，从眼睛下方 0.1 格投出（`ThrowableItemProjectile`）。
@@ -11036,6 +11139,8 @@ fn local_projectile_spawn(kind: u8, eye: [f64; 3], dir: [f64; 3]) -> LocalProjec
         gravity: 0.03,
         potion: String::new(),
         damage: 0.0,
+        shooter: None,
+        poison_ticks: 0,
     }
 }
 
@@ -11053,6 +11158,8 @@ fn local_potion_projectile_spawn(kind: u8, potion_id: &str, eye: [f64; 3], yaw: 
         gravity: 0.05,
         potion: potion_id.to_string(),
         damage: 0.0,
+        shooter: None,
+        poison_ticks: 0,
     }
 }
 
@@ -11063,6 +11170,36 @@ fn local_projectile_tick(
     solid: &dyn Fn(i32, i32, i32) -> bool,
     fluid: &dyn Fn(i32, i32, i32) -> u8,
     entities: &std::collections::HashMap<i32, xycl_game::Entity>,
+) -> Vec<LocalProjectileHit> {
+    local_projectile_tick_inner(projectiles, solid, fluid, entities, None)
+}
+
+/// 线段与 AABB 相交（slab 法），用于敌对箭矢检测玩家碰撞箱。
+fn local_segment_hits_box(a: [f64; 3], b: [f64; 3], min: [f64; 3], max: [f64; 3]) -> bool {
+    let mut tmin = 0.0f64;
+    let mut tmax = 1.0f64;
+    for i in 0..3 {
+        let d = b[i] - a[i];
+        if d.abs() < 1e-12 {
+            if a[i] < min[i] || a[i] > max[i] { return false; }
+        } else {
+            let t1 = (min[i] - a[i]) / d;
+            let t2 = (max[i] - a[i]) / d;
+            let (lo, hi) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
+            tmin = tmin.max(lo);
+            tmax = tmax.min(hi);
+            if tmin > tmax { return false; }
+        }
+    }
+    true
+}
+
+fn local_projectile_tick_inner(
+    projectiles: &mut Vec<LocalProjectile>,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
+    fluid: &dyn Fn(i32, i32, i32) -> u8,
+    entities: &std::collections::HashMap<i32, xycl_game::Entity>,
+    player_box: Option<([f64; 3], [f64; 3])>,
 ) -> Vec<LocalProjectileHit> {
     let mut hits = Vec::new();
     let mut i = 0;
@@ -11087,7 +11224,14 @@ fn local_projectile_tick(
                     hit = Some((None, p.pos));
                     break;
                 }
-                if let Some(id) = local_entity_target(entities, p.pos, step, step_len) {
+                if p.shooter.is_some() {
+                    if let Some((min, max)) = player_box {
+                        if local_segment_hits_box(p.pos, next, min, max) {
+                            hit = Some((Some(-1), p.pos));
+                            break;
+                        }
+                    }
+                } else if let Some(id) = local_entity_target(entities, p.pos, step, step_len) {
                     hit = Some((Some(id), p.pos));
                     break;
                 }
@@ -11095,7 +11239,13 @@ fn local_projectile_tick(
             }
         }
         if let Some((entity, pos)) = hit {
-            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone(), damage: p.damage });
+            let damage = if p.shooter.is_some() {
+                let speed = (p.velocity[0] * p.velocity[0] + p.velocity[1] * p.velocity[1] + p.velocity[2] * p.velocity[2]).sqrt() as f32;
+                local_arrow_hit_damage(speed, p.damage)
+            } else {
+                p.damage
+            };
+            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone(), damage, shooter: p.shooter, poison_ticks: p.poison_ticks });
             projectiles.swap_remove(i);
         } else if p.age >= 1200.0 {
             projectiles.swap_remove(i);
@@ -11104,6 +11254,115 @@ fn local_projectile_tick(
         }
     }
     hits
+}
+
+/// 单机统一 LCG 0.0..1.0 随机数（与鸡蛋/发射器一致）。
+fn local_next_roll(state: &mut u64) -> f32 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    ((*state >> 33) as f32) / (1u64 << 31) as f32
+}
+
+/// 26.4 `RandomSource.triangle(mean, deviation)` = mean + (nextFloat + nextFloat - 1) * deviation。
+fn local_triangle(mean: f32, deviation: f32, r1: f32, r2: f32) -> f32 {
+    mean + (r1 + r2 - 1.0) * deviation
+}
+
+/// 26.4 骷髅家族（持弓的远程亡灵）短名；`skeleton_horse` 等不算。
+fn local_skeleton_short(kind: i32) -> Option<&'static str> {
+    let name = xycl_game::builtin::entity_type_name(kind as u32)?;
+    match name.strip_prefix("minecraft:").unwrap_or(name) {
+        s @ ("skeleton" | "stray" | "wither_skeleton" | "bogged" | "parched") => Some(s),
+        _ => None,
+    }
+}
+
+/// 26.4 `AbstractSkeleton` 普通难度攻击间隔：骷髅 40，沼泽骷髅/焦骸 70（困难 20/50）。
+fn local_skeleton_interval(short: &str) -> i32 {
+    if matches!(short, "bogged" | "parched") { 70 } else { 40 }
+}
+
+/// 26.4 `AbstractArrow.setBaseDamageFromMob`：power*2 + triangle(难度 id*0.11, 0.57425)。
+fn local_skeleton_arrow_base_damage(power: f32, difficulty_id: i32, r1: f32, r2: f32) -> f32 {
+    power * 2.0 + local_triangle(difficulty_id as f32 * 0.11, 0.57425, r1, r2)
+}
+
+/// 26.4 `Projectile.getMovementToShoot`（骷髅：1.6 速度、瞄准玩家脚上方 1/3 格，并按重力*4 修正弹道）。
+/// `roll` 依次提供 6 个 [0,1) 随机数（三轴各一次 triangle(0, 0.0172275*uncertainty)）。
+fn local_skeleton_arrow_velocity(eye: [f64; 3], target: [f64; 3], uncertainty: f32, roll: &mut dyn FnMut() -> f32) -> [f64; 3] {
+    let arrow_y = eye[1] - 0.1;
+    let dx = target[0] - eye[0];
+    let dz = target[2] - eye[2];
+    let dy = target[1] + 0.3333333333333333 - arrow_y;
+    let horizontal = (dx * dx + dz * dz).sqrt();
+    let aim = [dx, dy + horizontal * 0.2, dz];
+    let len = (aim[0] * aim[0] + aim[1] * aim[1] + aim[2] * aim[2]).sqrt().max(1e-9);
+    let mut velocity = [0.0f64; 3];
+    for axis in 0..3 {
+        let noise = local_triangle(0.0, 0.0172275 * uncertainty, roll(), roll()) as f64;
+        velocity[axis] = (aim[axis] / len + noise) * 1.6;
+    }
+    velocity
+}
+
+/// 26.4 `AbstractArrow.onHitEntity`：`Mth.ceil(Math.clamp(|delta| * baseDamage, 0, MAX))`。
+fn local_arrow_hit_damage(speed: f32, base_damage: f32) -> f32 {
+    (speed * base_damage).clamp(0.0, i32::MAX as f32).ceil()
+}
+
+/// 单机骷髅弓 AI 状态（复刻 `RangedBowAttackGoal` 的 seeTime/attackTime/拉弓计数）。
+#[derive(Clone, Debug)]
+struct LocalSkeletonAi {
+    see_time: i32,
+    attack_time: i32,
+    drawing: bool,
+    draw_ticks: i32,
+}
+
+impl LocalSkeletonAi {
+    fn new() -> Self {
+        Self { see_time: 0, attack_time: 0, drawing: false, draw_ticks: 0 }
+    }
+}
+
+/// 推进骷髅弓 AI 一刻，返回是否射出一箭（拉弓满 20 刻且仍有视线）。
+fn local_skeleton_ai_tick(ai: &mut LocalSkeletonAi, has_los: bool, interval: i32) -> bool {
+    let had_los = ai.see_time > 0;
+    if has_los != had_los { ai.see_time = 0; }
+    ai.see_time = if has_los { ai.see_time.saturating_add(1) } else { ai.see_time.saturating_sub(1) };
+    if ai.drawing {
+        ai.draw_ticks += 1;
+        if !has_los && ai.see_time < -60 {
+            ai.drawing = false;
+            ai.draw_ticks = 0;
+        } else if has_los && ai.draw_ticks >= 20 {
+            ai.drawing = false;
+            ai.draw_ticks = 0;
+            ai.attack_time = interval;
+            return true;
+        }
+    } else {
+        ai.attack_time -= 1;
+        if ai.attack_time <= 0 && ai.see_time >= -60 {
+            ai.drawing = true;
+            ai.draw_ticks = 0;
+        }
+    }
+    false
+}
+
+/// 生成一支骷髅箭：从骷髅眼下方 0.1 格射出，`damage` 存基础伤害（命中时再用速度乘以它）。
+fn local_skeleton_arrow(shooter: i32, eye: [f64; 3], velocity: [f64; 3], base_damage: f32, poison_ticks: i32) -> LocalProjectile {
+    LocalProjectile {
+        kind: 5,
+        pos: [eye[0], eye[1] - 0.1, eye[2]],
+        velocity,
+        age: 0.0,
+        gravity: 0.05,
+        potion: String::new(),
+        damage: base_damage,
+        shooter: Some(shooter),
+        poison_ticks,
+    }
 }
 
 /// 26.4 `Snowball.getDamage`：命中烈焰人 3 点，其余实体 0 点。
@@ -11408,6 +11667,8 @@ fn local_dispense(
             gravity,
             potion,
             damage: 0.0,
+            shooter: None,
+            poison_ticks: 0,
         });
     } else {
         local_dispense_drop(drops, &stack, 1, drop_pos, f, rng);
@@ -15840,6 +16101,112 @@ mod tests {
         let moved = &list[0];
         assert!((moved.velocity[0] - 1.8).abs() < 1e-9);
         assert!((moved.velocity[1] + 0.03).abs() < 1e-9);
+    }
+
+    #[test]
+    fn local_skeleton_bow_formulas_follow_26_4() {
+        assert_eq!(local_skeleton_short(xycl_game::builtin::entity_type_id("minecraft:skeleton").unwrap() as i32), Some("skeleton"));
+        assert_eq!(local_skeleton_short(xycl_game::builtin::entity_type_id("minecraft:bogged").unwrap() as i32), Some("bogged"));
+        assert_eq!(local_skeleton_short(xycl_game::builtin::entity_type_id("minecraft:zombie").unwrap() as i32), None);
+        assert_eq!(local_skeleton_short(xycl_game::builtin::entity_type_id("minecraft:skeleton_horse").unwrap() as i32), None);
+        assert_eq!(local_skeleton_interval("skeleton"), 40);
+        assert_eq!(local_skeleton_interval("stray"), 40);
+        assert_eq!(local_skeleton_interval("wither_skeleton"), 40);
+        assert_eq!(local_skeleton_interval("bogged"), 70);
+        assert_eq!(local_skeleton_interval("parched"), 70);
+        // power 1.0、普通难度 id 2、两次掷骰都是 0.5 → 2.0 + 2*0.11 = 2.22。
+        assert!((local_skeleton_arrow_base_damage(1.0, 2, 0.5, 0.5) - 2.22).abs() < 1e-5);
+        assert!((local_skeleton_arrow_base_damage(1.0, 2, 0.0, 1.0) - 2.22).abs() < 1e-5);
+        assert!((local_skeleton_arrow_base_damage(1.0, 2, 0.0, 0.0) - (2.22 - 0.57425)).abs() < 1e-5);
+        assert_eq!(local_arrow_hit_damage(3.0, 2.0), 6.0);
+        assert_eq!(local_arrow_hit_damage(3.1, 2.2), 7.0);
+        // 无噪声时：归一化瞄准向量（含 0.2*水平距离的弹道修正）乘 1.6。
+        let mut flat = [0.5f32; 6].into_iter();
+        let v = local_skeleton_arrow_velocity([0.0, 64.0, 0.0], [10.0, 64.0, 0.0], 6.0, &mut || flat.next().unwrap());
+        // 箭从眼下方 0.1 格射出，所以竖直分量 = 0.3333 + 0.1 + 水平距离*0.2。
+        let aim = [10.0f64, 0.3333333333333333 + 0.1 + 2.0, 0.0];
+        let len = (aim[0] * aim[0] + aim[1] * aim[1]).sqrt();
+        let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        assert!((speed - 1.6).abs() < 1e-9);
+        assert!((v[0] - aim[0] / len * 1.6).abs() < 1e-9);
+        assert!((v[1] - aim[1] / len * 1.6).abs() < 1e-9);
+        assert!(v[2].abs() < 1e-12);
+        // 低掷骰（0.0+0.0-1）使每轴减去 0.0172275*6，再整体乘 1.6。
+        let mut low = [0.0f32; 6].into_iter();
+        let v = local_skeleton_arrow_velocity([0.0, 64.0, 0.0], [10.0, 64.0, 0.0], 6.0, &mut || low.next().unwrap());
+        let noise = local_triangle(0.0, 0.0172275 * 6.0, 0.0, 0.0) as f64;
+        assert!((v[0] - (aim[0] / len + noise) * 1.6).abs() < 1e-9);
+        assert!((v[2] - noise * 1.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn local_skeleton_ai_draws_for_twenty_ticks_and_cancels_without_sight() {
+        let mut ai = LocalSkeletonAi::new();
+        for _ in 0..100 {
+            assert!(!local_skeleton_ai_tick(&mut ai, false, 40));
+        }
+        assert!(!ai.drawing);
+        let mut shot_tick = None;
+        for tick in 1..=100 {
+            if local_skeleton_ai_tick(&mut ai, true, 40) {
+                shot_tick = Some(tick);
+                break;
+            }
+        }
+        // 起手刻（attack_time 递减到 0）之后拉弓 20 刻，第 21 刻射出并重置 40 刻间隔。
+        assert_eq!(shot_tick, Some(21));
+        assert_eq!(ai.attack_time, 40);
+        let mut next_shot = None;
+        for tick in 1..=100 {
+            if local_skeleton_ai_tick(&mut ai, true, 40) {
+                next_shot = Some(tick);
+                break;
+            }
+        }
+        assert_eq!(next_shot, Some(60));
+        // 失去视线：先清零再递减，seeTime < -60 时松开弓，不会射出。
+        let mut ai = LocalSkeletonAi::new();
+        for _ in 0..5 {
+            assert!(!local_skeleton_ai_tick(&mut ai, true, 40));
+        }
+        assert!(ai.drawing);
+        let mut cancelled = None;
+        for tick in 1..=200 {
+            assert!(!local_skeleton_ai_tick(&mut ai, false, 40));
+            if !ai.drawing {
+                cancelled = Some(tick);
+                break;
+            }
+        }
+        assert_eq!(cancelled, Some(61));
+    }
+
+    #[test]
+    fn local_hostile_arrows_hit_only_the_player_box() {
+        let no_solid = |_: i32, _: i32, _: i32| false;
+        let air = |_: i32, _: i32, _: i32| 0u8;
+        let entities = std::collections::HashMap::new();
+        let box_min = [-0.3, 64.0, -0.3];
+        let box_max = [0.3, 65.8, 0.3];
+        let arrow = |shooter: Option<i32>| LocalProjectile {
+            kind: 5, pos: [0.0, 64.5, -0.4], velocity: [0.0, 0.0, 0.8], age: 0.0, gravity: 0.05,
+            potion: String::new(), damage: 2.0, shooter, poison_ticks: if shooter.is_some() { 100 } else { 0 },
+        };
+        let mut hostile = vec![arrow(Some(7))];
+        let hits = local_projectile_tick_inner(&mut hostile, &no_solid, &air, &entities, Some((box_min, box_max)));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entity, Some(-1));
+        assert_eq!(hits[0].shooter, Some(7));
+        assert_eq!(hits[0].poison_ticks, 100);
+        assert_eq!(hits[0].damage, 2.0);
+        assert!(hostile.is_empty());
+        // 玩家自己的箭不检测玩家碰撞箱，也不对生物列表走敌对路径。
+        let mut own = vec![arrow(None)];
+        let hits = local_projectile_tick_inner(&mut own, &no_solid, &air, &entities, Some((box_min, box_max)));
+        assert!(hits.is_empty());
+        assert_eq!(own.len(), 1);
+        assert!(local_segment_hits_box([0.0, 64.0, -1.0], [0.0, 64.0, 1.0], box_min, box_max));
+        assert!(!local_segment_hits_box([1.0, 64.0, -1.0], [1.0, 64.0, 1.0], box_min, box_max));
     }
 
     #[test]
