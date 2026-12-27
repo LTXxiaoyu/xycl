@@ -153,6 +153,7 @@ fn is_connector(name: &str) -> bool {
                 | "minecraft:daylight_detector"
                 | "minecraft:note_block"
                 | "minecraft:tripwire_hook"
+                | "minecraft:bell"
         )
 }
 
@@ -946,6 +947,28 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             world.note_fired.push(p);
         } else if !powered && was {
             world.note_powered.remove(&p);
+        }
+    }
+    // Bells ring on the rising edge of adjacent power; their blockstate is
+    // updated immediately and the engine plays the sound/animation when it
+    // drains `bell_ring`.
+    for &p in &consumers {
+        let state = world.block_state(p[0], p[1], p[2]);
+        if table.block_name(state) != Some("minecraft:bell") {
+            continue;
+        }
+        let powered = signal(world, p);
+        let was = prop_true(table, state, "powered");
+        if powered != was {
+            if powered {
+                world.bell_ring.push((p, None));
+            }
+            let desired = if powered { "true" } else { "false" };
+            if let Some(next) = table.state_with(state, &[("powered", desired)]) {
+                if world.set_block_state(p[0], p[1], p[2], next) {
+                    changes.push((p[0], p[1], p[2], next));
+                }
+            }
         }
     }
     for p in consumers {

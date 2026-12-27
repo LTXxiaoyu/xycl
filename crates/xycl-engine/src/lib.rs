@@ -40,6 +40,7 @@ mod tripwire;
 mod bookshelf;
 mod signs;
 mod pot;
+mod bell;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -6693,6 +6694,7 @@ fn local_block_hardness(block: &str) -> f32 {
     if matches!(s, "obsidian" | "crying_obsidian" | "respawn_anchor") { return 50.0; }
     if signs::is_sign(block) { return 1.0; }
     if pot::is_pot_or_potted(block) { return 0.0; }
+    if bell::is_bell(block) { return 5.0; }
     if matches!(s, "wheat" | "carrots" | "potatoes" | "beetroots"
         | "pumpkin_stem" | "melon_stem" | "attached_pumpkin_stem" | "attached_melon_stem") { return 0.0; }
     if s == "ancient_debris" { return 30.0; }
@@ -7821,6 +7823,10 @@ fn run_local_loop(
     let mut local_sign_editor: Option<([i32; 3], bool)> = None;
     let mut open_chest_pos: Option<[i32; 3]> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
+    let mut local_bells: std::collections::HashMap<[i32; 3], bell::Bell> = edits.iter()
+        .filter(|e| table.block_name(e[3] as u32) == Some("minecraft:bell"))
+        .map(|e| ([e[0] as i32, e[1] as i32, e[2] as i32], bell::Bell::default()))
+        .collect();
     let mut local_plates: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32).map(plates::is_plate).unwrap_or(false)).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let mut local_plate_next: std::collections::HashMap<[i32; 3], u64> = std::collections::HashMap::new();
     let mut local_plate_scan: usize = 0;
@@ -9430,6 +9436,7 @@ fn run_local_loop(
         let is_bookshelf = hit_name.map(bookshelf::is_chiseled_bookshelf).unwrap_or(false);
         let is_sign = hit_name.map(signs::is_sign).unwrap_or(false);
         let is_pot = hit_name.map(pot::is_pot_or_potted).unwrap_or(false);
+        let is_bell = hit_name.map(bell::is_bell).unwrap_or(false);
         let is_note_block = hit_name == Some("minecraft:note_block");
         let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
@@ -9976,6 +9983,17 @@ fn run_local_loop(
                     }
                     used_on_block = true;
                 }
+                if !used_on_block && is_bell {
+                    // 26.4 BellBlock.useWithoutItem：只有从正确侧面敲击（侧面且高度不超过
+                    // 0.8124）才响铃并消耗交互；点错面返回 PASS，可继续放置方块。
+                    let state = world.block_state(hx, hy, hz);
+                    let (facing, attachment) = bell::facing_attachment(&table, state);
+                    if bell::is_proper_hit(&attachment, &facing, face, hit_point[1] - hy as f64) {
+                        world.bell_ring.push(([hx, hy, hz], Some(face as u8)));
+                        used_on_block = true;
+                        uses += 1;
+                    }
+                }
                 if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
                     if !is_sign {
                     if let Some(st) = inventory.held(local_held).cloned() {
@@ -10029,6 +10047,11 @@ fn run_local_loop(
                                 place_state = placed;
                             }
                         }
+                        if table.block_name(place_state) == Some("minecraft:bell") {
+                            // 26.4 BellBlock.getStateForPlacement：顶/底面用玩家朝向，墙面用点击面反方向；
+                            // 两侧都是实心墙时 double_wall，否则单墙；无墙面支撑时退到地面/天花板。
+                            place_state = bell::placement_state(&table, &world, &solid_states, [tx, ty, tz], off, yaw).unwrap_or(0);
+                        }
                         if signs::is_sign_item(&st.item) {
                             // 26.4 StandingAndWallBlockItem：点击顶面放站立告示牌（需下方支撑），
                             // 点击侧面放墙告示牌（需点击方块为支撑）；底面（吊挂方向）暂不支持。
@@ -10073,6 +10096,9 @@ fn run_local_loop(
                             }
                             if table.block_name(place_state) == Some("minecraft:chiseled_bookshelf") {
                                 local_shelves.remove(&[tx, ty, tz]);
+                            }
+                            if table.block_name(place_state) == Some("minecraft:bell") {
+                                local_bells.insert([tx, ty, tz], bell::Bell::default());
                             }
                             if table.block_name(place_state).map(signs::is_sign).unwrap_or(false) {
                                 // setPlacedBy：放置后立即打开正面编辑界面。
@@ -10536,6 +10562,9 @@ fn run_local_loop(
                                 local_notes.remove(&[hx, hy, hz]);
                                 world.note_powered.remove(&[hx, hy, hz]);
                             }
+                            if name == "minecraft:bell" {
+                                local_bells.remove(&[hx, hy, hz]);
+                            }
                             if !local_creative && crops::is_crop(name) {
                                 if local_gamerules.block_drops {
                                     let fortune = local_held_enchantment(&inventory, local_held, "minecraft:fortune");
@@ -10810,6 +10839,69 @@ fn run_local_loop(
             let tripwire_now = world.game_time;
             let _ = tripwire::tick(&mut world, &table, &plate_entities, tripwire_now);
             let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &container_seeds);
+            // 单机钟：先按 26.4 updateShape 规则更新墙面形态/移除失去支撑的钟，
+            // 再消费响铃事件并推进 50 刻摇晃与袭击者共鸣（BellBlockEntity）。
+            let bell_now = world.game_time;
+            let bell_positions: Vec<[i32; 3]> = local_bells.keys().copied().collect();
+            for pos in bell_positions {
+                let state = world.block_state(pos[0], pos[1], pos[2]);
+                if table.block_name(state) != Some("minecraft:bell") {
+                    local_bells.remove(&pos);
+                    continue;
+                }
+                let next = bell::updated_state(&table, &world, &solid_states, pos, state);
+                if next == Some(state) {
+                    continue;
+                }
+                let target = next.unwrap_or(0);
+                if world.set_block_state(pos[0], pos[1], pos[2], target) {
+                    if target == 0 {
+                        xycl_game::light::relight_region(&mut world, pos[0] >> 4, pos[2] >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                    }
+                    record_edit(&mut edits, pos[0], pos[1], pos[2], target);
+                    if target == 0 {
+                        local_bells.remove(&pos);
+                    }
+                    let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(pos[0], pos[1], pos[2])]);
+                }
+            }
+            let raiders: Vec<(i32, [f64; 3])> = local_mobs.entities.iter().filter_map(|(id, entity)| {
+                let kind = xycl_game::builtin::entity_type_name(entity.kind as u32)?;
+                if bell::is_raider(kind) { Some((*id, entity.pos)) } else { None }
+            }).collect();
+            let bell_listener = [eye[0], eye[1], eye[2]];
+            for (pos, dir) in std::mem::take(&mut world.bell_ring) {
+                let state = world.block_state(pos[0], pos[1], pos[2]);
+                if table.block_name(state) != Some("minecraft:bell") {
+                    continue;
+                }
+                let (facing, _) = bell::facing_attachment(&table, state);
+                let face = dir.unwrap_or_else(|| match facing.as_str() {
+                    "north" => 2,
+                    "south" => 3,
+                    "west" => 4,
+                    "east" => 5,
+                    "up" => 1,
+                    _ => 0,
+                });
+                if !local_bells.contains_key(&pos) {
+                    local_bells.insert(pos, bell::Bell::default());
+                }
+                if let Some(entry) = local_bells.get_mut(&pos) {
+                    bell::on_ring(entry, Some(face), bell_now, pos, &raiders);
+                }
+                play_local_sound(&mut sound_registry, "minecraft:block.bell.use", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], bell_listener, 2.0, 1.0);
+            }
+            let bell_positions: Vec<[i32; 3]> = local_bells.keys().copied().collect();
+            for pos in bell_positions {
+                let Some(entry) = local_bells.get_mut(&pos) else { continue; };
+                let out = bell::tick(entry, pos, &raiders);
+                if out.resonate {
+                    play_local_sound(&mut sound_registry, "minecraft:block.bell.resonate", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], bell_listener, 1.0, 1.0);
+                }
+                // out.glow: 本地生物没有 GLOWING 效果，仅保留 BellBlockEntity 的共鸣结束时机。
+                let _ = out.glow;
+            }
             for (pos, kind) in std::mem::take(&mut world.tripwire_sounds) {
                 let (event, volume, pitch) = match kind {
                     0 => ("minecraft:block.tripwire.click_on", 0.4, 0.6),
@@ -19113,5 +19205,42 @@ mod tests {
         // 爆炸伤害随距离衰减使用 power 3（最大 43，距离 6 为 0）。
         assert_eq!(local_tnt_damage(0.0, LOCAL_CREEPER_EXPLOSION_RADIUS), 43.0);
         assert_eq!(local_tnt_damage(6.0, LOCAL_CREEPER_EXPLOSION_RADIUS), 0.0);
+    }
+
+    #[test]
+    fn local_bell_rings_on_redstone_and_powered_state_follows() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        world.set_block_state(5, 69, 5, stone);
+        let bell = table.find_state("minecraft:bell", &[("facing", "south"), ("attachment", "floor"), ("powered", "false")]).unwrap();
+        world.set_block_state(5, 70, 5, bell);
+        let lever_off = table.find_state("minecraft:lever", &[("powered", "false")]).unwrap();
+        let lever_on = table.find_state("minecraft:lever", &[("powered", "true")]).unwrap();
+        world.set_block_state(6, 70, 5, lever_off);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        // 放置后刷新：没有电源，不响铃。
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(5, 70, 5)]);
+        assert!(world.bell_ring.is_empty());
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
+        // 拉杆上电：上升沿响铃一次并写入 powered=true。
+        world.set_block_state(6, 70, 5, lever_on);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
+        assert_eq!(world.bell_ring, vec![([5, 70, 5], None)]);
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("true"));
+        // 持续通电不会重复响铃。
+        world.bell_ring.clear();
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
+        assert!(world.bell_ring.is_empty());
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("true"));
+        // 断电：powered 回 false，没有响声。
+        world.set_block_state(6, 70, 5, lever_off);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
+        assert!(world.bell_ring.is_empty());
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
     }
 }

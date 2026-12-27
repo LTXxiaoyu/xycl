@@ -245,6 +245,9 @@ pub struct World {
     /// Tripwire hook sound events: (position, kind) with 0 click_on, 1
     /// click_off, 2 attach, 3 detach; drained by the engine.
     pub tripwire_sounds: Vec<([i32; 3], u8)>,
+    /// Bells that were rung: [position, clicked face (None for redstone)].
+    /// Drained by the engine, which runs the block-entity animation.
+    pub bell_ring: Vec<([i32; 3], Option<u8>)>,
 }
 
 impl Default for World {
@@ -280,6 +283,7 @@ impl Default for World {
             tripwire_rechecks: HashMap::new(),
             tripwire_changed: Vec::new(),
             tripwire_sounds: Vec::new(),
+            bell_ring: Vec::new(),
         }
     }
 }
