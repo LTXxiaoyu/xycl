@@ -6816,6 +6816,48 @@ fn local_absorb_damage(absorption: &mut f32, amount: f32) -> f32 {
     amount - absorbed
 }
 
+/// 26.4 `Player.checkTotemDeathProtection` 的单机版：致命伤害时依次检查主手（36+hotbar）与副手（45）。
+/// 消耗一个不死图腾，生命设为 1，清除全部效果并给予再生 II 900 刻、伤害吸收 II 100 刻、抗火 I 800 刻（45/5/40 秒）。
+fn local_try_totem(
+    inventory: &mut LocalInventory,
+    hotbar: i32,
+    health: &mut f32,
+    effects: &mut Vec<(String, i32, i32)>,
+    absorption: &mut f32,
+    absorption_max: &mut f32,
+    particles: &mut xycl_game::ParticleSystem,
+    sound_registry: &mut Option<sound::SoundRegistry>,
+    pos: [f64; 3],
+) -> bool {
+    let main_slot = if (0..9).contains(&hotbar) { 36 + hotbar as usize } else { 46 };
+    let mut found = None;
+    for slot in [main_slot, 45] {
+        let has = inventory.slots.get(slot).and_then(|s| s.as_ref())
+            .map(|s| s.item == "minecraft:totem_of_undying" && s.count > 0).unwrap_or(false);
+        if has && found.is_none() { found = Some(slot); }
+    }
+    let Some(slot) = found else { return false; };
+    if let Some(cell) = inventory.slots.get_mut(slot) {
+        let mut empty = false;
+        if let Some(stack) = cell.as_mut() {
+            stack.count -= 1;
+            if stack.count <= 0 { empty = true; }
+        }
+        if empty { *cell = None; }
+    }
+    *health = 1.0;
+    effects.clear();
+    potion::apply(effects, "regeneration", 1, 900);
+    potion::apply(effects, "absorption", 1, 100);
+    potion::apply(effects, "fire_resistance", 0, 800);
+    *absorption = 8.0;
+    *absorption_max = 8.0;
+    let center = [pos[0], pos[1] + 1.0, pos[2]];
+    particles.spawn_burst(center, [0.9, 0.85, 0.3], 24, 0.6, Some("particle/totem"));
+    play_local_sound(sound_registry, "minecraft:item.totem.use", center, center, 1.0, 1.0);
+    true
+}
+
 fn local_armor_reduce(armor: f32, toughness: f32, damage: f32) -> f32 {
     if armor <= 0.0 || toughness < 0.0 || damage <= 0.0 { return damage; }
     let scale = 2.0 + toughness / 4.0;
@@ -8345,7 +8387,7 @@ fn run_local_loop(
                         local_health = (local_health - remaining).max(0.0);
                         let eye = player.eye_position();
                         play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
-                        if local_health <= 0.0 {
+                        if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
                             player_dead = true;
                             respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                             local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
@@ -8429,7 +8471,7 @@ fn run_local_loop(
                                     let remaining = local_absorb_damage(&mut local_absorption, raw);
                                     local_health = (local_health - remaining).max(0.0);
                                     play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", teleport_eye, teleport_eye, 1.0, 1.0);
-                                    if local_health <= 0.0 {
+                                    if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
                                         player_dead = true;
                                         respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                                         local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
@@ -8444,7 +8486,7 @@ fn run_local_loop(
                             if scale > 0.0 && !player_dead {
                                 let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
                                 local_splash_apply_player(&ev.potion, scale, scale, &mut local_health, &mut local_absorption, &mut local_effects, protection, local_creative);
-                                if local_health <= 0.0 && !local_creative {
+                                if local_health <= 0.0 && !local_creative && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
                                     player_dead = true;
                                     respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                                     local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
@@ -8517,7 +8559,7 @@ fn run_local_loop(
                                 local_potion_clouds.swap_remove(ci);
                                 cloud_removed = true;
                             }
-                            if local_health <= 0.0 && !local_creative && !player_dead {
+                            if local_health <= 0.0 && !local_creative && !player_dead && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
                                 player_dead = true;
                                 respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                                 local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
@@ -8633,7 +8675,7 @@ fn run_local_loop(
                     local_health = (local_health - remaining).max(0.0);
                     let eye = player.eye_position();
                     play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 0.8);
-                    if local_health <= 0.0 {
+                    if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
                         player_dead = true;
                         respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                         local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
@@ -8654,7 +8696,7 @@ fn run_local_loop(
                 local_health = (local_health - remaining).max(0.0);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
-                if local_health <= 0.0 {
+                if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
                     player_dead = true;
                     respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                     local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
@@ -8731,7 +8773,7 @@ fn run_local_loop(
                 local_health = (local_health - remaining).max(0.0);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
-                if local_health <= 0.0 {
+                if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
                     player_dead = true;
                     respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                     local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
@@ -9726,7 +9768,7 @@ fn run_local_loop(
                     local_chat.push(format!("喝下了{}", potion::potion_title(&potion_id)));
                     while local_chat.len() > 50 { local_chat.remove(0); }
                     status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
-                    if local_health <= 0.0 && !player_dead {
+                    if local_health <= 0.0 && !player_dead && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
                         player_dead = true;
                         respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                         local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
@@ -12786,6 +12828,46 @@ mod tests {
         assert_eq!(broken, vec!["minecraft:diamond_helmet".to_string(), "minecraft:diamond_chestplate".to_string(), "minecraft:netherite_boots".to_string()]);
         assert!(inv.slots[5].is_none() && inv.slots[6].is_none() && inv.slots[8].is_none());
         assert_eq!(local_armor_totals(&inv), (0.0, 0.0));
+    }
+    #[test]
+    fn local_totem_rescues_lethal_damage_from_hand_and_offhand() {
+        use super::{local_try_totem, LocalInventory, LocalStack};
+        let mut particles = xycl_game::ParticleSystem::new();
+        let mut sounds: Option<sound::SoundRegistry> = None;
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(LocalStack { item: "minecraft:totem_of_undying".into(), count: 2, ..Default::default() });
+        let mut health = 0.0f32;
+        let mut effects = vec![("minecraft:speed".to_string(), 1, 100)];
+        let mut absorption = 3.0f32;
+        let mut absorption_max = 16.0f32;
+        assert!(local_try_totem(&mut inv, 0, &mut health, &mut effects, &mut absorption, &mut absorption_max, &mut particles, &mut sounds, [0.0, 64.0, 0.0]));
+        assert_eq!(health, 1.0);
+        assert_eq!(inv.slots[36].as_ref().unwrap().count, 1);
+        assert_eq!(effects, vec![
+            ("minecraft:absorption".to_string(), 1, 100),
+            ("minecraft:fire_resistance".to_string(), 0, 800),
+            ("minecraft:regeneration".to_string(), 1, 900),
+        ]);
+        assert_eq!(absorption, 8.0);
+        assert_eq!(absorption_max, 8.0);
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[45] = Some(LocalStack { item: "minecraft:totem_of_undying".into(), count: 1, ..Default::default() });
+        let mut health = 0.0f32;
+        let mut absorption = 0.0f32;
+        let mut absorption_max = 0.0f32;
+        assert!(local_try_totem(&mut inv, 3, &mut health, &mut effects, &mut absorption, &mut absorption_max, &mut particles, &mut sounds, [0.0, 64.0, 0.0]));
+        assert_eq!(health, 1.0);
+        assert!(inv.slots[45].is_none());
+        assert!(effects.iter().any(|(name, _, _)| name == "minecraft:regeneration"));
+        let mut inv = LocalInventory::new(&[]);
+        let mut health = 0.0f32;
+        let mut absorption = 0.0f32;
+        let mut absorption_max = 0.0f32;
+        let before = effects.clone();
+        assert!(!local_try_totem(&mut inv, 8, &mut health, &mut effects, &mut absorption, &mut absorption_max, &mut particles, &mut sounds, [0.0, 64.0, 0.0]));
+        assert_eq!(health, 0.0);
+        assert_eq!(effects, before);
+        assert_eq!(absorption, 0.0);
     }
     #[test]
     fn creative_mining_is_instant_but_keeps_bedrock_unbreakable() {
