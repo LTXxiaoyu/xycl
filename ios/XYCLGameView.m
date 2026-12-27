@@ -657,6 +657,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @property (nonatomic, assign) NSInteger containerCraft;
 @property (nonatomic, assign) BOOL containerLocalMenu;
 @property (nonatomic, assign) BOOL signPrompting;
+@property (nonatomic, copy) NSArray *signLines;
 @property (nonatomic, strong) UIView *bagButton;
 @property (nonatomic, strong) UIView *exitButton;
 @property (nonatomic, strong) UIView *tabButton;
@@ -885,6 +886,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if ([v isKindOfClass:[NSArray class]]) self.hud.tabPlayers = v;
     v = status[@"signEditor"];
     if ([v isKindOfClass:[NSDictionary class]]) {
+        NSArray *lines = ((NSDictionary *)v)[@"lines"];
+        self.signLines = [lines isKindOfClass:[NSArray class]] ? lines : @[];
         if (!self.signPrompting) {
             self.signPrompting = YES;
             [self promptSignEditor];
@@ -989,11 +992,16 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     UIViewController *controller = (UIViewController *)responder;
     if (!controller || controller.presentedViewController) { self.signPrompting = NO; return; }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"编辑告示牌" message:@"每行最多 15 个字" preferredStyle:UIAlertControllerStyleAlert];
+    NSArray *existing = self.signLines ?: @[];
+    self.signLines = @[];
     for (int i = 0; i < 4; i++) {
         [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
             field.autocapitalizationType = UITextAutocapitalizationTypeNone;
             field.autocorrectionType = UITextAutocorrectionTypeNo;
             field.placeholder = [NSString stringWithFormat:@"第 %d 行", i + 1];
+            if (i < (int)existing.count && [existing[i] isKindOfClass:[NSString class]]) {
+                field.text = existing[i];
+            }
         }];
     }
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
