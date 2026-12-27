@@ -53,6 +53,7 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, assign) float absorption;
 @property (nonatomic, assign) float useCharge;
 @property (nonatomic, assign) BOOL burning;
+@property (nonatomic, assign) BOOL blocking;
 @property (nonatomic, assign) NSInteger heldSlot;
 @property (nonatomic, copy) NSArray<NSString *> *chatLines;
 @property (nonatomic, assign) BOOL dead;
@@ -780,6 +781,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if ([v isKindOfClass:[NSNumber class]]) self.hud.useCharge = [v floatValue];
     v = status[@"burning"];
     if ([v isKindOfClass:[NSNumber class]]) self.hud.burning = [v boolValue];
+    v = status[@"blocking"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.blocking = [v boolValue];
     v = status[@"heldSlot"];
     if ([v isKindOfClass:[NSNumber class]]) self.hud.heldSlot = [v integerValue];
     v = status[@"chat"];
@@ -2570,6 +2573,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @synthesize absorption = _absorption;
 @synthesize useCharge = _useCharge;
 @synthesize burning = _burning;
+@synthesize blocking = _blocking;
 @synthesize heldSlot = _heldSlot;
 @synthesize chatLines = _chatLines;
 @synthesize dead = _dead;
@@ -2630,8 +2634,9 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         _expLevel = 0;
         _airSupply = 300.0f;
         _absorption = 0.0f;
-        _useCharge = 0.0f;
-        _burning = NO;
+    _useCharge = 0.0f;
+    _burning = NO;
+    _blocking = NO;
         _heldSlot = 0;
         _chatLines = @[];
         _dead = NO;
@@ -2703,6 +2708,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 - (void)setAbsorption:(float)absorption { if (_absorption == absorption) return; _absorption = absorption; [self setNeedsDisplay]; }
 - (void)setUseCharge:(float)useCharge { if (_useCharge == useCharge) return; _useCharge = useCharge; [self setNeedsDisplay]; }
 - (void)setBurning:(BOOL)burning { if (_burning == burning) return; _burning = burning; [self setNeedsDisplay]; }
+- (void)setBlocking:(BOOL)blocking { if (_blocking == blocking) return; _blocking = blocking; [self setNeedsDisplay]; }
 - (void)setHeldSlot:(NSInteger)heldSlot { _heldSlot = heldSlot; [self setNeedsDisplay]; }
 - (void)setChatLines:(NSArray<NSString *> *)chatLines { _chatLines = [chatLines copy] ?: @[]; [self setNeedsDisplay]; }
 - (void)setDead:(BOOL)dead { if (_dead != dead) { _dead = dead; [self setNeedsDisplay]; } }
@@ -3033,6 +3039,14 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
             NSForegroundColorAttributeName: [UIColor colorWithRed:1.0 green:0.55 blue:0.15 alpha:1.0]
         };
         [fireLabel drawInRect:CGRectMake(barX, hpY - icon - 4.0, 80.0, icon + 2.0) withAttributes:fireAttrs];
+    }
+    if (self.blocking) {
+        NSString *blockLabel = @"格挡";
+        NSDictionary *blockAttrs = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:MAX(10.0, icon)],
+            NSForegroundColorAttributeName: [UIColor colorWithRed:0.55 green:0.8 blue:1.0 alpha:1.0]
+        };
+        [blockLabel drawInRect:CGRectMake(barX + 90.0, hpY - icon - 4.0, 80.0, icon + 2.0) withAttributes:blockAttrs];
     }
 
     // 饥饿值

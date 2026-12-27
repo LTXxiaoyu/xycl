@@ -70,6 +70,8 @@ struct Status {
     /// Local remaining air ticks (300 = full) and whether the player is burning.
     air_supply: f32,
     burning: bool,
+    /// Whether a raised shield is currently blocking (single-player).
+    blocking: bool,
     /// Local absorption shield points from the absorption effect.
     absorption: f32,
     /// Use-key charge progress 0..1 while drawing a bow or charging a crossbow.
@@ -183,6 +185,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     thunder_level: 0.0,
     air_supply: 300.0,
     burning: false,
+    blocking: false,
     absorption: 0.0,
     use_charge: 0.0,
     hotbar: Vec::new(),
@@ -6858,6 +6861,84 @@ fn local_try_totem(
     true
 }
 
+/// 26.4 盾牌槽位：主手（36+hotbar）优先，其次副手（45），需为盾牌且数量 > 0。
+fn local_shield_slot(inventory: &LocalInventory, hotbar: i32) -> Option<usize> {
+    let main_slot = if (0..9).contains(&hotbar) { 36 + hotbar as usize } else { 46 };
+    for slot in [main_slot, 45] {
+        let has = inventory.slots.get(slot).and_then(|s| s.as_ref())
+            .map(|s| s.item == "minecraft:shield" && s.count > 0).unwrap_or(false);
+        if has { return Some(slot); }
+    }
+    None
+}
+
+/// `BlocksAttacks.blockDelayTicks()`：盾牌 0.25 秒（5 刻）举起后才能格挡。
+fn local_shield_raising(elapsed_secs: f64) -> bool {
+    elapsed_secs >= 0.25
+}
+
+/// `LivingEntity.applyItemBlocking`：来源需在玩家水平前方 90° 锥内（dot >= 0）。
+fn local_shield_faces(origin: [f64; 3], source: [f64; 3], yaw_degrees: f64) -> bool {
+    let dx = source[0] - origin[0];
+    let dz = source[2] - origin[2];
+    let len = (dx * dx + dz * dz).sqrt();
+    if len < 1e-9 { return false; }
+    let yaw = yaw_degrees.to_radians();
+    let dot = (dx / len) * (-yaw.sin()) + (dz / len) * yaw.cos();
+    dot >= 0.0
+}
+
+/// `BlocksAttacks.ItemDamageFunction.apply`：dealt < 3 不扣耐久，否则 floor(1 + dealt)。
+fn local_shield_item_damage(dealt: f32) -> i32 {
+    if !(dealt >= 3.0) { return 0; }
+    (1.0 + dealt).floor() as i32
+}
+
+/// 盾牌格挡后扣耐久；耐久归零移除盾牌并返回损坏物品名。
+fn local_shield_hurt(inventory: &mut LocalInventory, slot: usize, dealt: f32) -> Option<String> {
+    let loss = local_shield_item_damage(dealt);
+    if loss <= 0 { return None; }
+    let max = local_tool_max_damage("minecraft:shield").unwrap_or(336);
+    let mut broken = false;
+    if let Some(stack) = inventory.slots.get_mut(slot).and_then(|c| c.as_mut()) {
+        stack.damage = stack.damage.saturating_add(loss);
+        if stack.damage >= max { broken = true; }
+    }
+    if broken {
+        if let Some(cell) = inventory.slots.get_mut(slot) { *cell = None; }
+        Some("minecraft:shield".to_string())
+    } else { None }
+}
+
+/// 对一批近战攻击来源逐个判断盾牌格挡：返回 (未格挡次数, 盾牌是否被使用, 损坏物品)。
+fn local_shield_absorb_attacks(
+    inventory: &mut LocalInventory,
+    origin: [f64; 3],
+    yaw_degrees: f64,
+    raised_slot: Option<usize>,
+    sources: &[[f64; 3]],
+    dealt: f32,
+) -> (usize, bool, Option<String>) {
+    let mut unblocked = 0usize;
+    let mut used = false;
+    let mut broken = None;
+    let slot = raised_slot.filter(|&slot| inventory.slots.get(slot).and_then(|c| c.as_ref())
+        .map(|s| s.item == "minecraft:shield" && s.count > 0).unwrap_or(false));
+    for source in sources {
+        if let Some(slot) = slot {
+            if local_shield_faces(origin, *source, yaw_degrees) {
+                used = true;
+                if let Some(item) = local_shield_hurt(inventory, slot, dealt) {
+                    if broken.is_none() { broken = Some(item); }
+                }
+                continue;
+            }
+        }
+        unblocked += 1;
+    }
+    (unblocked, used, broken)
+}
+
 fn local_armor_reduce(armor: f32, toughness: f32, damage: f32) -> f32 {
     if armor <= 0.0 || toughness < 0.0 || damage <= 0.0 { return damage; }
     let scale = 2.0 + toughness / 4.0;
@@ -6971,6 +7052,7 @@ fn local_tool_max_damage(item: &str) -> Option<i32> {
         "bow" => Some(384),
         "crossbow" => Some(465),
         "fishing_rod" => Some(64),
+        "shield" => Some(336),
         "chainmail_boots" => Some(195),
         "chainmail_chestplate" => Some(240),
         "chainmail_helmet" => Some(165),
@@ -7779,6 +7861,8 @@ fn run_local_loop(
     let mut local_projectile_rng: u64 = 0x94D0_49BB_1331_11EB;
     let mut local_potion_clouds: Vec<LocalPotionCloud> = Vec::new();
     let mut local_charging: Option<(u8, Instant)> = None;
+    let mut local_shield_using: Option<(usize, Instant)> = None;
+    let mut local_shield_blocking = false;
     let mut local_fishing_ticks = 0.0f64;
     let mut local_fishing_rng: u64 = 0x2545_F491_4F6C_DD1D;
     let mut local_fishing: Option<fishing::FishingBobber> = None;
@@ -8758,8 +8842,30 @@ fn run_local_loop(
         {
             let attacks = local_mobs.tick_with_target(dt, &world, Some(player.position));
             if !player_dead && !local_creative && !attacks.is_empty() {
+                // 盾牌：对每个近战来源单独判断水平朝向与格挡，格挡成功的攻击不造成伤害、不消耗护甲。
+                let raised_slot = match local_shield_using {
+                    Some((slot, started)) if local_shield_raising(started.elapsed().as_secs_f64()) => Some(slot),
+                    _ => None,
+                };
+                let sources: Vec<[f64; 3]> = attacks.iter().map(|id| local_mobs.entities.get(id).map(|e| e.pos).unwrap_or(player.position)).collect();
+                let dealt = 3.0 * potion::damage_multiplier(&local_effects) as f32;
+                let (unblocked, shield_used, shield_broken) = local_shield_absorb_attacks(&mut inventory, player.position, yaw as f64, raised_slot, &sources, dealt);
+                if shield_used {
+                    let eye = player.eye_position();
+                    let pitch = 0.8 + ((world.game_time % 101) as f32) * 0.004;
+                    play_local_sound(&mut sound_registry, "minecraft:item.shield.block", eye, eye, 1.0, pitch);
+                }
+                if let Some(broken) = shield_broken {
+                    let eye = player.eye_position();
+                    play_local_sound(&mut sound_registry, "minecraft:item.shield.break", eye, eye, 0.8, 0.9);
+                    local_shield_using = None;
+                    local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                    while local_chat.len() > 50 { local_chat.remove(0); }
+                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                }
+                if unblocked > 0 {
                 let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
-                let raw = 3.0 * attacks.len() as f32 * potion::damage_multiplier(&local_effects) as f32 * protection;
+                let raw = dealt * unblocked as f32 * protection;
                 let (armor, toughness) = local_armor_totals(&inventory);
                 let reduced = local_armor_reduce(armor, toughness, raw);
                 if armor > 0.0 && reduced > 0.0 {
@@ -8777,6 +8883,7 @@ fn run_local_loop(
                     player_dead = true;
                     respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                     local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
+                }
                 }
             }
             if let Some(deadline) = respawn_at {
@@ -8851,6 +8958,29 @@ fn run_local_loop(
                 }
             }
         }
+        // 单机盾牌：主手弓/弩蓄力时不举盾，否则查找主手/副手盾牌；按下使用键开始举盾，松开/换槽/死亡取消。
+        let shield_slot_now = if charge_weapon.is_none() && !player_dead { local_shield_slot(&inventory, local_held) } else { None };
+        if let Some((slot, _)) = local_shield_using {
+            let still_there = inventory.slots.get(slot).and_then(|c| c.as_ref())
+                .map(|s| s.item == "minecraft:shield" && s.count > 0).unwrap_or(false);
+            if shield_slot_now != Some(slot) || !still_there || player_dead {
+                local_shield_using = None;
+            }
+        }
+        if use_down && !player_dead && charge_weapon.is_none() {
+            if let Some(slot) = shield_slot_now {
+                local_shield_using = Some((slot, Instant::now()));
+            }
+        }
+        if use_up || player_dead {
+            local_shield_using = None;
+        }
+        local_shield_blocking = match local_shield_using {
+            Some((slot, started)) => inventory.slots.get(slot).and_then(|c| c.as_ref())
+                .map(|s| s.item == "minecraft:shield" && s.count > 0).unwrap_or(false)
+                && local_shield_raising(started.elapsed().as_secs_f64()),
+            None => false,
+        };
         if use_up {
             if let Some((kind, started)) = local_charging.take() {
                 if !player_dead {
@@ -10464,6 +10594,7 @@ fn run_local_loop(
             s.effects = local_effects.clone();
             s.air_supply = (local_environment.air.max(0.0) as f32).min(300.0);
             s.burning = local_environment.fire_ticks > 0.0;
+            s.blocking = local_shield_blocking;
             s.absorption = local_absorption.max(0.0);
             s.held_map = local_held_map;
             s.map_revision = local_map_revision;
@@ -12018,7 +12149,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.boss_bars.clear();
         s.dead = false; s.death_message.clear();
         s.raining = false; s.rain_level = 0.0; s.thunder_level = 0.0;
-        s.air_supply = 300.0; s.burning = false; s.absorption = 0.0; s.use_charge = 0.0;
+        s.air_supply = 300.0; s.burning = false; s.blocking = false; s.absorption = 0.0; s.use_charge = 0.0;
         s.hotbar.clear();
         s.screen = None; s.cursor = None;
         s.sounds.clear();
@@ -12112,7 +12243,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (title, subtitle, action_bar) = STATUS.lock().map(|s| (s.title.clone(), s.subtitle.clone(), s.action_bar.clone())).unwrap_or_default();
     let boss_bars: Vec<serde_json::Value> = STATUS.lock().map(|s| s.boss_bars.iter().map(|(name, progress, color)| serde_json::json!({"name": name, "progress": progress, "color": color})).collect()).unwrap_or_default();
     let (raining, rain_level, thunder_level) = STATUS.lock().map(|s| (s.raining, s.rain_level, s.thunder_level)).unwrap_or((false, 0.0, 0.0));
-    let (air_supply, burning, absorption, use_charge) = STATUS.lock().map(|s| (s.air_supply, s.burning, s.absorption, s.use_charge)).unwrap_or((300.0, false, 0.0, 0.0));
+    let (air_supply, burning, blocking, absorption, use_charge) = STATUS.lock().map(|s| (s.air_supply, s.burning, s.blocking, s.absorption, s.use_charge)).unwrap_or((300.0, false, false, 0.0, 0.0));
     let (effects, cooldowns) = STATUS.lock().map(|s| (s.effects.clone(), s.cooldowns.clone())).unwrap_or_default();
     let effects_json: Vec<serde_json::Value> = effects.iter().map(|(name, amplifier, duration)| serde_json::json!({"name": name, "amplifier": amplifier, "duration": duration})).collect();
     let cooldowns_json: Vec<serde_json::Value> = cooldowns.iter().map(|(group, ticks)| serde_json::json!({"group": group, "ticks": ticks})).collect();
@@ -12162,6 +12293,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "weather": { "raining": raining, "rain": rain_level, "thunder": thunder_level },
         "airSupply": air_supply,
         "burning": burning,
+        "blocking": blocking,
         "absorption": absorption,
         "useCharge": use_charge,
         "tabHeader": tab_header,
@@ -12868,6 +13000,47 @@ mod tests {
         assert_eq!(health, 0.0);
         assert_eq!(effects, before);
         assert_eq!(absorption, 0.0);
+    }
+    #[test]
+    fn local_shield_blocks_front_attacks_uses_durability_and_breaks() {
+        use super::{local_shield_absorb_attacks, local_shield_faces, local_shield_item_damage, local_shield_raising, local_shield_slot, LocalInventory, LocalStack};
+        // 90° 水平锥（yaw 0 面向 +Z）：正前方与 90° 边界格挡，背后与斜后方不格挡，零距离不格挡。
+        assert!(local_shield_faces([0.0, 64.0, 0.0], [0.0, 64.0, 2.0], 0.0));
+        assert!(local_shield_faces([0.0, 64.0, 0.0], [2.0, 64.0, 0.0], 0.0));
+        assert!(local_shield_faces([0.0, 64.0, 0.0], [-2.0, 64.0, 0.0], 0.0));
+        assert!(!local_shield_faces([0.0, 64.0, 0.0], [0.0, 64.0, -2.0], 0.0));
+        assert!(!local_shield_faces([0.0, 64.0, 0.0], [2.0, 64.0, -2.0], 0.0));
+        assert!(!local_shield_faces([0.0, 64.0, 0.0], [2.0, 64.0, 0.0], 90.0));
+        assert!(local_shield_faces([0.0, 64.0, 0.0], [2.0, 64.0, 0.0], -90.0));
+        assert!(!local_shield_faces([0.0, 64.0, 0.0], [0.0, 64.0, 0.0], 0.0));
+        // 0.25 秒举盾延迟与耐久阈值 3（floor(1+dealt)）。
+        assert!(!local_shield_raising(0.249));
+        assert!(local_shield_raising(0.25));
+        assert_eq!(local_shield_item_damage(2.99), 0);
+        assert_eq!(local_shield_item_damage(3.0), 4);
+        assert_eq!(local_shield_item_damage(6.5), 7);
+        // 主手盾牌优先于副手；只有正前方攻击格挡并扣主手耐久。
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(LocalStack { item: "minecraft:shield".into(), count: 1, ..Default::default() });
+        inv.slots[45] = Some(LocalStack { item: "minecraft:shield".into(), count: 1, damage: 7, ..Default::default() });
+        assert_eq!(local_shield_slot(&inv, 0), Some(36));
+        let (unblocked, used, broken) = local_shield_absorb_attacks(&mut inv, [0.0, 64.0, 0.0], 0.0, Some(36), &[[0.0, 64.0, 2.0], [0.0, 64.0, -2.0]], 3.0);
+        assert_eq!((unblocked, used, broken), (1, true, None));
+        assert_eq!(inv.slots[36].as_ref().unwrap().damage, 4);
+        assert_eq!(inv.slots[45].as_ref().unwrap().damage, 7);
+        // 伤害 <3 不扣耐久；未举盾时攻击全部落下。
+        let (unblocked, used, _) = local_shield_absorb_attacks(&mut inv, [0.0, 64.0, 0.0], 0.0, Some(36), &[[0.0, 64.0, 2.0]], 2.5);
+        assert_eq!((unblocked, used), (0, true));
+        assert_eq!(inv.slots[36].as_ref().unwrap().damage, 4);
+        let (unblocked, used, _) = local_shield_absorb_attacks(&mut inv, [0.0, 64.0, 0.0], 0.0, None, &[[0.0, 64.0, 2.0]], 3.0);
+        assert_eq!((unblocked, used), (1, false));
+        // 耐久 336 耗尽后移除盾牌并报告损坏。
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[45] = Some(LocalStack { item: "minecraft:shield".into(), count: 1, damage: 332, ..Default::default() });
+        let (unblocked, used, broken) = local_shield_absorb_attacks(&mut inv, [0.0, 64.0, 0.0], 0.0, Some(45), &[[0.0, 64.0, 2.0]], 5.0);
+        assert_eq!((unblocked, used), (0, true));
+        assert_eq!(broken.as_deref(), Some("minecraft:shield"));
+        assert!(inv.slots[45].is_none());
     }
     #[test]
     fn creative_mining_is_instant_but_keeps_bedrock_unbreakable() {
