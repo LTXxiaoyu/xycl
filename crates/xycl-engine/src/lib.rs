@@ -7863,6 +7863,8 @@ fn run_local_loop(
     let mut local_charging: Option<(u8, Instant)> = None;
     let mut local_shield_using: Option<(usize, Instant)> = None;
     let mut local_shield_blocking = false;
+    let mut local_creeper_swell: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
+    let mut local_creeper_ticks = 0.0f64;
     let mut local_fishing_ticks = 0.0f64;
     let mut local_fishing_rng: u64 = 0x2545_F491_4F6C_DD1D;
     let mut local_fishing: Option<fishing::FishingBobber> = None;
@@ -8884,6 +8886,98 @@ fn run_local_loop(
                     respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                     local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
                 }
+                }
+            }
+            // 单机爬行者：30 刻引信（1.5 秒），目标进入 3 格开始膨胀；7 格外、失去视线或目标死亡时消退；
+            // 膨胀完成立即爆炸（半径 3），摧毁方块并伤害生物与玩家。
+            local_creeper_ticks += dt * 20.0;
+            let mut local_creeper_explosions: Vec<[f64; 3]> = Vec::new();
+            if local_creeper_ticks >= 1.0 {
+                let mut steps = 0;
+                while local_creeper_ticks >= 1.0 && steps < 4 {
+                    local_creeper_ticks -= 1.0;
+                    steps += 1;
+                    let ids: Vec<i32> = local_mobs.entities.iter().filter(|(_, e)| xycl_game::builtin::entity_type_name(e.kind as u32) == Some("minecraft:creeper")).map(|(id, _)| *id).collect();
+                    for id in ids {
+                        let Some(pos) = local_mobs.entities.get(&id).map(|e| e.pos) else { continue; };
+                        let swell = local_creeper_swell.get(&id).copied().unwrap_or(0);
+                        let (dx, dy, dz) = (player.position[0] - pos[0], player.position[1] - pos[1], player.position[2] - pos[2]);
+                        let dist_sq = dx * dx + dy * dy + dz * dz;
+                        let mut has_los = false;
+                        if !player_dead && dist_sq <= 49.0 && dist_sq > 1e-6 {
+                            let target = player.eye_position();
+                            let origin = [pos[0], pos[1] + 0.9, pos[2]];
+                            let (vx, vy, vz) = (target[0] - origin[0], target[1] - origin[1], target[2] - origin[2]);
+                            let len = (vx * vx + vy * vy + vz * vz).sqrt();
+                            if len > 1e-6 {
+                                has_los = raycast(&world, origin, [vx / len, vy / len, vz / len], len).is_none();
+                            }
+                        }
+                        let dir = local_creeper_swell_dir(dist_sq, has_los, swell);
+                        let swell_now = local_creeper_swell.entry(id).or_insert(0);
+                        let (primed, exploded) = local_creeper_step(swell_now, dir);
+                        if primed {
+                            let eye = player.eye_position();
+                            play_local_sound(&mut sound_registry, "minecraft:entity.creeper.primed", pos, eye, 1.0, 0.5);
+                        }
+                        if exploded {
+                            local_creeper_explosions.push(pos);
+                            local_creeper_swell.remove(&id);
+                            local_mobs.entities.remove(&id);
+                            local_mobs.health.remove(&id);
+                        }
+                    }
+                    local_creeper_swell.retain(|id, _| local_mobs.entities.contains_key(id));
+                }
+            }
+            for center in local_creeper_explosions {
+                let center = [center[0], center[1].clamp(-64.0, 319.0), center[2]];
+                let _ = local_tnt_explode_blocks(&mut world, &table, &solid_states, &mut edits, &mut local_tnts, center, LOCAL_CREEPER_EXPLOSION_RADIUS, &mut local_tnt_rng);
+                let eye = player.eye_position();
+                play_local_sound(&mut sound_registry, "minecraft:entity.generic.explode", center, eye, 1.0, 1.0);
+                local_particles.spawn_burst([center[0], center[1] + 0.5, center[2]], [0.95, 0.85, 0.6], 24, 2.0, Some("particle/poof"));
+                let mut hits: Vec<(i32, f32)> = Vec::new();
+                for (id, e) in local_mobs.entities.iter() {
+                    let d = ((e.pos[0] - center[0]).powi(2) + (e.pos[1] + 0.9 - center[1]).powi(2) + (e.pos[2] - center[2]).powi(2)).sqrt();
+                    let damage = local_tnt_damage(d, LOCAL_CREEPER_EXPLOSION_RADIUS);
+                    if damage > 0.0 { hits.push((*id, damage)); }
+                }
+                for (id, damage) in hits {
+                    if local_mobs.damage(id, damage) {
+                        if let Some(entity) = local_mobs.entities.remove(&id) {
+                            local_mobs.health.remove(&id);
+                            let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                            let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                            if !local_creative {
+                                local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                            }
+                        }
+                    }
+                }
+                if !player_dead && !local_creative {
+                    let d = ((player.position[0] - center[0]).powi(2) + (player.position[1] + 0.9 - center[1]).powi(2) + (player.position[2] - center[2]).powi(2)).sqrt();
+                    let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                    let raw = local_tnt_damage(d, LOCAL_CREEPER_EXPLOSION_RADIUS) * potion::damage_multiplier(&local_effects) as f32 * protection;
+                    if raw > 0.0 {
+                        let (armor, toughness) = local_armor_totals(&inventory);
+                        let reduced = local_armor_reduce(armor, toughness, raw);
+                        if armor > 0.0 && reduced > 0.0 {
+                            for broken in local_damage_armor(&mut inventory, raw) {
+                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                while local_chat.len() > 50 { local_chat.remove(0); }
+                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                            }
+                        }
+                        let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                        local_health = (local_health - remaining).max(0.0);
+                        let eye = player.eye_position();
+                        play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                        if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
+                            player_dead = true;
+                            respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                            local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
+                        }
+                    }
                 }
             }
             if let Some(deadline) = respawn_at {
@@ -10831,6 +10925,21 @@ fn local_save_snapshot(
 const LOCAL_TNT_FUSE: f64 = 80.0;
 const LOCAL_TNT_POWER: f32 = 4.0;
 const LOCAL_TNT_BLOCK_RADIUS: f64 = 6.0;
+/// 单机爬行者：引信 30 刻（1.5 秒）与爆炸半径 3（26.4 `maxSwell` / `explosionRadius`）。
+const LOCAL_CREEPER_MAX_SWELL: i32 = 30;
+const LOCAL_CREEPER_EXPLOSION_RADIUS: f32 = 3.0;
+
+/// 26.4 SwellGoal：目标在 3 格内开始膨胀；已膨胀后 7 格内且视线可达才继续，否则消退。
+fn local_creeper_swell_dir(dist_sq: f64, has_los: bool, swell: i32) -> i32 {
+    if has_los && (dist_sq < 9.0 || (swell > 0 && dist_sq <= 49.0)) { 1 } else { -1 }
+}
+
+/// 推进爬行者一游戏刻的引信；返回（本刻开始膨胀鸣响, 本刻达到 30 刻爆炸）。
+fn local_creeper_step(swell: &mut i32, dir: i32) -> (bool, bool) {
+    let primed = dir > 0 && *swell == 0;
+    *swell = (*swell + dir).clamp(0, LOCAL_CREEPER_MAX_SWELL);
+    (primed, *swell >= LOCAL_CREEPER_MAX_SWELL)
+}
 
 fn local_tnt_random(rng: &mut u64) -> u64 {
     *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -18215,4 +18324,33 @@ mod tests {
         assert!(!world.daylight_power.contains_key(&lamp));
     }
 
+    #[test]
+    fn local_creeper_fuse_swell_and_explosion_logic_follows_26_4() {
+        // 目标在 3 格内开始膨胀；已膨胀后 7 格内且视线可达才继续。
+        assert_eq!(local_creeper_swell_dir(8.99, true, 0), 1);
+        assert_eq!(local_creeper_swell_dir(8.99, false, 0), -1);
+        assert_eq!(local_creeper_swell_dir(9.0, true, 0), -1);
+        assert_eq!(local_creeper_swell_dir(10.0, true, 5), 1);
+        assert_eq!(local_creeper_swell_dir(49.0, true, 5), 1);
+        assert_eq!(local_creeper_swell_dir(49.01, true, 5), -1);
+        assert_eq!(local_creeper_swell_dir(10.0, false, 5), -1);
+        // 30 刻引信：从 0 开始每刻 +1，第 30 刻爆炸；中途消退可回到 0。
+        let mut swell = 0;
+        assert_eq!(local_creeper_step(&mut swell, 1), (true, false));
+        assert_eq!(swell, 1);
+        for _ in 0..28 { assert_eq!(local_creeper_step(&mut swell, 1), (false, false)); }
+        assert_eq!(swell, 29);
+        assert_eq!(local_creeper_step(&mut swell, 1), (false, true));
+        assert_eq!(swell, 30);
+        // 已在最大引信时继续膨胀不再鸣响；回退到 0 后不越过 0；再次进入 3 格会重新鸣响。
+        assert_eq!(local_creeper_step(&mut swell, 1), (false, true));
+        for _ in 0..30 { let _ = local_creeper_step(&mut swell, -1); }
+        assert_eq!(swell, 0);
+        let _ = local_creeper_step(&mut swell, -1);
+        assert_eq!(swell, 0);
+        assert_eq!(local_creeper_step(&mut swell, 1), (true, false));
+        // 爆炸伤害随距离衰减使用 power 3（最大 43，距离 6 为 0）。
+        assert_eq!(local_tnt_damage(0.0, LOCAL_CREEPER_EXPLOSION_RADIUS), 43.0);
+        assert_eq!(local_tnt_damage(6.0, LOCAL_CREEPER_EXPLOSION_RADIUS), 0.0);
+    }
 }

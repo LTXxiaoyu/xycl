@@ -213,11 +213,14 @@ impl LocalMobs {
                             m.velocity = [dx / dist * 1.9, 0.0, dz / dist * 1.9];
                         } else {
                             m.velocity = [0.0, 0.0, 0.0];
-                            let at = self.attack_timers.entry(*id).or_insert(0.0);
-                            *at -= dt as f32;
-                            if *at <= 0.0 {
-                                *at = 1.0;
-                                attacks.push(*id);
+                            // 爬行者不进行近战攻击（26.4 doHurtTarget 只返回 true），由引擎侧引信膨胀/爆炸处理。
+                            if crate::builtin::entity_type_name(m.kind as u32) != Some("minecraft:creeper") {
+                                let at = self.attack_timers.entry(*id).or_insert(0.0);
+                                *at -= dt as f32;
+                                if *at <= 0.0 {
+                                    *at = 1.0;
+                                    attacks.push(*id);
+                                }
                             }
                             m.yaw = (dx as f32).atan2(dz as f32).to_degrees();
                             m.goal_yaw = m.yaw;
@@ -358,5 +361,32 @@ mod tests {
         assert_eq!(mobs.origin, [pos[0] + 1.0, pos[1], pos[2]]);
         mobs.tick(0.05, &local.world);
         assert!(mobs.entities.contains_key(&a) && mobs.entities.contains_key(&b));
+    }
+
+    #[test]
+    fn creeper_closes_in_without_landing_melee_attacks() {
+        let ids = crate::local::TerrainIds {
+            stone: 1, dirt: 10, grass: 9, sand: 121, log: 140, leaves: 270, water: 89, snow: 8, gravel: 10,
+        };
+        let local = LocalWorld::new(ids, 2);
+        let spawn = local.spawn_point();
+        let creeper = crate::builtin::entity_type_id("minecraft:creeper").expect("creeper kind") as i32;
+        let mut mobs = LocalMobs::spawn_hostile(spawn, &[creeper], 1, 777);
+        let id = *mobs.entities.keys().next().unwrap();
+        let (tx, tz) = (spawn[0] + 3.0, spawn[2]);
+        let h = height_at(tx.floor() as i32, tz.floor() as i32) as f64 + 1.0;
+        {
+            let e = mobs.entities.get_mut(&id).unwrap();
+            e.pos = [tx, h, tz];
+            e.goal_pos = e.pos;
+        }
+        let mut attacked = 0usize;
+        for _ in 0..80 {
+            attacked += mobs.tick_with_target(0.05, &local.world, Some(spawn)).len();
+        }
+        let e = mobs.entities.get(&id).unwrap();
+        let dist = ((e.pos[0] - spawn[0]).powi(2) + (e.pos[2] - spawn[2]).powi(2)).sqrt();
+        assert!(dist < 2.0, "creeper should have closed in: dist={dist}");
+        assert_eq!(attacked, 0, "creeper must not land melee hits");
     }
 }
