@@ -834,6 +834,64 @@ fn local_refresh_daylight(
     }
     old != power
 }
+/// 26.4 时间线 `gameplay/monsters_burn`（布尔轨道、步进插值、or 修饰）在 24000 刻周期内的窗口：
+/// 白天 23460..24000 与 0..12542，夜晚 12542..23460 不燃烧。
+fn local_sun_burn_window(day_time: f64) -> bool {
+    let tick = if day_time.is_finite() { day_time.floor() as i64 } else { 0 }.rem_euclid(24_000);
+    tick < 12_542 || tick >= 23_460
+}
+
+/// `LevelReader.getLightLevelDependentMagicValue` 的曲线部分（主世界环境光为 0）。
+fn local_brightness_magic(raw: i32) -> f32 {
+    let v = raw.clamp(0, 15) as f32 / 15.0;
+    v / (4.0 - 3.0 * v)
+}
+
+/// `Mob.isSunBurnTick` 的随机门槛：`random.nextFloat() * 30.0 < (br - 0.4) * 2.0`（且 br > 0.5）。
+fn local_sun_burn_roll(br: f32, roll: f32) -> bool {
+    br > 0.5 && roll * 30.0 < (br - 0.4) * 2.0
+}
+
+/// `Entity.igniteForSeconds(8.0)`：只延长、不缩短剩余火焰刻。
+fn local_ignite_mob_fire(remaining: &mut i32, ticks: i32) {
+    if *remaining < ticks { *remaining = ticks; }
+}
+
+/// 26.4 `Entity.tick` 火焰：每 20 刻且不在岩浆中时造成 1 点火焰伤害，剩余刻每刻减 1。
+fn local_mob_fire_tick(remaining: &mut i32, in_lava: bool) -> bool {
+    if *remaining <= 0 { return false; }
+    let damage = *remaining % 20 == 0 && !in_lava;
+    *remaining -= 1;
+    damage
+}
+
+/// 26.4 `Mob.isSunBurnTick` 的单机近似：白天窗口 + 眼睛位置亮度 + 不浸水/淋雨/细雪 + 能见天空。
+fn local_mob_is_sun_burning(
+    world: &xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    pos: [f64; 3],
+    day_time: f64,
+    weather: &LocalWeatherSave,
+    roll: f32,
+) -> bool {
+    if !local_sun_burn_window(day_time) { return false; }
+    let x = pos[0].floor() as i32;
+    let z = pos[2].floor() as i32;
+    let feet_y = pos[1].floor() as i32;
+    let eye_y = (pos[1] + 1.0).floor() as i32;
+    let (eye_sky, eye_block) = world.light_at(x, eye_y, z);
+    let level = daylight::sky_light_level(day_time, weather.rain, weather.thunder);
+    let sky_darken = (15.0 - level) as i32;
+    let raw = (eye_sky as i32 - sky_darken).max(eye_block as i32).max(0);
+    let br = local_brightness_magic(raw);
+    if !local_sun_burn_roll(br, roll) { return false; }
+    let wet = |y: i32| matches!(table.block_name(world.block_state(x, y, z)), Some("minecraft:water") | Some("minecraft:powder_snow"));
+    if wet(feet_y) || wet(eye_y) { return false; }
+    // canSeeSky(眼睛所在方块)：本地以该处天空光满级近似。
+    if eye_sky < 15 { return false; }
+    if weather.rain > 0.2 && world.light_at(x, feet_y, z).0 >= 15 { return false; }
+    true
+}
 
 fn local_save_path(game_dir: &str) -> std::path::PathBuf {
     std::path::Path::new(game_dir).join("saves").join("xycl_local.json")
@@ -7867,6 +7925,8 @@ fn run_local_loop(
     let mut local_creeper_ticks = 0.0f64;
     let mut local_skeleton_ai: std::collections::HashMap<i32, LocalSkeletonAi> = std::collections::HashMap::new();
     let mut local_skeleton_ticks = 0.0f64;
+    let mut local_mob_burning: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
+    let mut local_burn_rng: u64 = 0xB0B5_A1F3_5EED_2641;
     let mut local_fishing_ticks = 0.0f64;
     let mut local_fishing_rng: u64 = 0x2545_F491_4F6C_DD1D;
     let mut local_fishing: Option<fishing::FishingBobber> = None;
@@ -10438,6 +10498,43 @@ fn run_local_loop(
         while local_redstone_tick_accum >= 1.0 {
             local_redstone_tick_accum -= 1.0;
             world.game_time = world.game_time.saturating_add(1);
+            // 单机亡灵白昼燃烧：26.4 `burn_in_daylight` 标签 + `Mob.isSunBurnTick`。
+            // 白天窗口内按眼睛位置亮度随机点燃 8 秒；水中、淋雨、细雪或看不见天空时不点燃。
+            // 火焰每 20 刻造成 1 点伤害（岩浆中不受伤），剩余火焰刻每刻减 1，不存档。
+            {
+                let burn_ids: Vec<i32> = local_mobs.entities.iter().filter(|(_, e)| xycl_game::mobs::burns_in_daylight(e.kind)).map(|(id, _)| *id).collect();
+                let burning_ids: Vec<i32> = local_mob_burning.keys().copied().collect();
+                for id in burning_ids {
+                    if !local_mobs.entities.contains_key(&id) { local_mob_burning.remove(&id); continue; }
+                    let Some(pos) = local_mobs.entities.get(&id).map(|e| e.pos) else { continue; };
+                    let feet = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+                    let in_lava = table.block_name(world.block_state(feet[0], feet[1], feet[2])) == Some("minecraft:lava");
+                    let (damage, expired) = match local_mob_burning.get_mut(&id) {
+                        Some(remaining) => { let d = local_mob_fire_tick(remaining, in_lava); (d, *remaining <= 0) }
+                        None => (false, false),
+                    };
+                    if expired { local_mob_burning.remove(&id); }
+                    if damage && local_mobs.damage(id, 1.0) {
+                        local_mob_burning.remove(&id);
+                        if let Some(entity) = local_mobs.entities.remove(&id) {
+                            local_mobs.health.remove(&id);
+                            let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                            let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                            if !local_creative {
+                                local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                            }
+                        }
+                    }
+                }
+                for id in burn_ids {
+                    let Some(pos) = local_mobs.entities.get(&id).map(|e| e.pos) else { continue; };
+                    let roll = local_next_roll(&mut local_burn_rng);
+                    if !local_mob_is_sun_burning(&world, &table, pos, day_time, &local_weather, roll) { continue; }
+                    let remaining = local_mob_burning.entry(id).or_insert(0);
+                    local_ignite_mob_fire(remaining, 160);
+                }
+                local_mob_burning.retain(|id, _| local_mobs.entities.contains_key(id));
+            }
             while local_jukebox_scan < edits.len() {
                 let edit = edits[local_jukebox_scan];
                 local_jukebox_scan += 1;
@@ -18689,6 +18786,93 @@ mod tests {
         // 非探测器位置不会写入信号表。
         assert!(!local_refresh_daylight(&mut world, &table, lamp, 6000.0, &clear));
         assert!(!world.daylight_power.contains_key(&lamp));
+    }
+
+    #[test]
+    #[test]
+    fn local_sun_burn_window_magic_and_fire_ticks_follow_26_4() {
+        assert!(local_sun_burn_window(0.0));
+        assert!(local_sun_burn_window(12_541.9));
+        assert!(!local_sun_burn_window(12_542.0));
+        assert!(!local_sun_burn_window(18_000.0));
+        assert!(!local_sun_burn_window(23_459.0));
+        assert!(local_sun_burn_window(23_460.0));
+        assert!(local_sun_burn_window(23_999.0));
+        assert!(local_sun_burn_window(24_000.0));
+        assert!(!local_sun_burn_window(42_000.0));
+        assert!(local_sun_burn_window(f64::NAN));
+        let id = |name: &str| xycl_game::builtin::entity_type_id(name).unwrap() as i32;
+        for name in ["skeleton", "stray", "wither_skeleton", "bogged", "zombie", "zombie_horse", "zombie_villager", "drowned", "zombie_nautilus", "frostbite", "phantom"] {
+            assert!(xycl_game::mobs::burns_in_daylight(id(&format!("minecraft:{name}"))), "{name}");
+        }
+        for name in ["parched", "husk", "creeper", "spider", "pig", "skeleton_horse"] {
+            assert!(!xycl_game::mobs::burns_in_daylight(id(&format!("minecraft:{name}"))), "{name}");
+        }
+        assert!((local_brightness_magic(15) - 1.0).abs() < 1e-6);
+        assert_eq!(local_brightness_magic(0), 0.0);
+        let v = 8.0f32 / 15.0;
+        assert!((local_brightness_magic(8) - v / (4.0 - 3.0 * v)).abs() < 1e-6);
+        assert_eq!(local_brightness_magic(99), local_brightness_magic(15));
+        assert!(local_sun_burn_roll(1.0, 0.0399));
+        assert!(!local_sun_burn_roll(1.0, 0.05));
+        assert!(!local_sun_burn_roll(0.5, 0.0));
+        assert!(!local_sun_burn_roll(0.4, 0.0));
+        let mut fire = 0;
+        local_ignite_mob_fire(&mut fire, 160);
+        assert_eq!(fire, 160);
+        local_ignite_mob_fire(&mut fire, 40);
+        assert_eq!(fire, 160);
+        let mut ticks = 0;
+        let mut hits = 0;
+        let mut remaining = fire;
+        while remaining > 0 {
+            ticks += 1;
+            if local_mob_fire_tick(&mut remaining, false) { hits += 1; }
+        }
+        assert_eq!((ticks, hits), (160, 8));
+        // 岩浆中不受伤但仍消耗火焰刻。
+        let mut lava = 20;
+        assert!(!local_mob_fire_tick(&mut lava, true));
+        assert_eq!(lava, 19);
+        let mut air = 20;
+        assert!(local_mob_fire_tick(&mut air, false));
+        assert_eq!(air, 19);
+        let mut zero = 0;
+        assert!(!local_mob_fire_tick(&mut zero, false));
+    }
+
+    #[test]
+    fn local_mob_sun_burn_checks_light_water_rain_and_sky() {
+        let (table, mut world, _solids) = beacon_test_world();
+        let clear = LocalWeatherSave::default();
+        let pos = [4.0, 70.0, 4.0];
+        // beacon_test_world 没有天空光段，light_at 回退 15：正午全亮燃烧，roll 0.04 不燃烧。
+        assert!(local_mob_is_sun_burning(&world, &table, pos, 6000.0, &clear, 0.0));
+        assert!(!local_mob_is_sun_burning(&world, &table, pos, 6000.0, &clear, 0.05));
+        assert!(!local_mob_is_sun_burning(&world, &table, pos, 18_000.0, &clear, 0.0));
+        assert!(!local_mob_is_sun_burning(&world, &table, pos, 12_542.0, &clear, 0.0));
+        // 午夜 0 刻已在燃烧窗口内且时间线天空亮度接近满值。
+        assert!(local_mob_is_sun_burning(&world, &table, pos, 0.0, &clear, 0.0));
+        let rain = LocalWeatherSave { kind: 1, rain: 1.0, ..LocalWeatherSave::default() };
+        assert!(!local_mob_is_sun_burning(&world, &table, pos, 6000.0, &rain, 0.0));
+        let thunder = LocalWeatherSave { kind: 2, rain: 1.0, thunder: 1.0, ..LocalWeatherSave::default() };
+        // 雷雨正午亮度 9.199… → skyDarken 5 → raw 10 → br 约 0.333，不燃烧。
+        assert!(!local_mob_is_sun_burning(&world, &table, pos, 6000.0, &thunder, 0.0));
+        let water = table.find_state("minecraft:water", &[("level", "0")]).unwrap();
+        assert!(world.set_block_state(4, 70, 4, water));
+        assert!(!local_mob_is_sun_burning(&world, &table, pos, 6000.0, &clear, 0.0));
+        let powder = table.find_state("minecraft:powder_snow", &[]).unwrap();
+        assert!(world.set_block_state(4, 70, 4, powder));
+        assert!(!local_mob_is_sun_burning(&world, &table, pos, 6000.0, &clear, 0.0));
+        world.set_block_state(4, 70, 4, 0);
+        assert!(local_mob_is_sun_burning(&world, &table, pos, 6000.0, &clear, 0.0));
+        // 遮光：眼睛所在区段天空光为 0，不燃烧；恢复后继续燃烧。
+        let section = ((71 + 64) >> 4) as usize;
+        if let Some(chunk) = world.chunks.get_mut(&(0, 0)) { chunk.sky_light[section] = Some(vec![0u8; 2048]); }
+        assert_eq!(world.light_at(4, 71, 4), (0, 0));
+        assert!(!local_mob_is_sun_burning(&world, &table, pos, 6000.0, &clear, 0.0));
+        if let Some(chunk) = world.chunks.get_mut(&(0, 0)) { chunk.sky_light[section] = None; }
+        assert!(local_mob_is_sun_burning(&world, &table, pos, 6000.0, &clear, 0.0));
     }
 
     #[test]

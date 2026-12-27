@@ -77,6 +77,26 @@ pub fn is_hostile_kind(kind: i32) -> bool {
     )
 }
 
+/// 26.4 `minecraft:burn_in_daylight` entity type tag: undead that catch fire in sunlight.
+/// Parched and husk are intentionally absent (26.4 tag lists 11 types including
+/// drowned, zombie_nautilus and frostbite).
+pub fn burns_in_daylight(kind: i32) -> bool {
+    matches!(
+        crate::builtin::entity_type_name(kind as u32),
+        Some("minecraft:skeleton")
+            | Some("minecraft:stray")
+            | Some("minecraft:wither_skeleton")
+            | Some("minecraft:bogged")
+            | Some("minecraft:zombie")
+            | Some("minecraft:zombie_horse")
+            | Some("minecraft:zombie_villager")
+            | Some("minecraft:drowned")
+            | Some("minecraft:zombie_nautilus")
+            | Some("minecraft:frostbite")
+            | Some("minecraft:phantom")
+    )
+}
+
 fn xorshift(state: &mut u64) -> u64 {
     let mut x = *state;
     x ^= x << 13;
