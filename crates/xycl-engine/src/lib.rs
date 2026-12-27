@@ -39,6 +39,7 @@ mod daylight;
 mod tripwire;
 mod bookshelf;
 mod signs;
+mod pot;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -6691,6 +6692,7 @@ fn local_block_hardness(block: &str) -> f32 {
     }
     if matches!(s, "obsidian" | "crying_obsidian" | "respawn_anchor") { return 50.0; }
     if signs::is_sign(block) { return 1.0; }
+    if pot::is_pot_or_potted(block) { return 0.0; }
     if matches!(s, "wheat" | "carrots" | "potatoes" | "beetroots"
         | "pumpkin_stem" | "melon_stem" | "attached_pumpkin_stem" | "attached_melon_stem") { return 0.0; }
     if s == "ancient_debris" { return 30.0; }
@@ -9427,6 +9429,7 @@ fn run_local_loop(
         let is_lectern = hit_name.map(lectern::is_lectern).unwrap_or(false);
         let is_bookshelf = hit_name.map(bookshelf::is_chiseled_bookshelf).unwrap_or(false);
         let is_sign = hit_name.map(signs::is_sign).unwrap_or(false);
+        let is_pot = hit_name.map(pot::is_pot_or_potted).unwrap_or(false);
         let is_note_block = hit_name == Some("minecraft:note_block");
         let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
@@ -9934,6 +9937,42 @@ fn run_local_loop(
                     }
                     if sign != signs::LocalSign::default() {
                         local_signs.insert(sign_pos, sign);
+                    }
+                    used_on_block = true;
+                }
+                if !used_on_block && is_pot {
+                    // 26.4 FlowerPotBlock.useItemOn / useWithoutItem：空盆放入可盆栽植物并消耗 1；
+                    // 有内容盆遇到可盆栽物品时 CONSUME 不改变；否则取出内容并恢复空盆。
+                    let current = hit_name.unwrap_or("");
+                    match pot::use_result(current, held_item.as_deref()) {
+                        pot::PotUse::Insert => {
+                            if let Some(next) = held_item.as_deref().and_then(|item| pot::potted_state(&table, item)) {
+                                if world.set_block_state(hx, hy, hz, next) {
+                                    record_edit(&mut edits, hx, hy, hz, next);
+                                    if !local_creative {
+                                        inventory.consume_held(local_held);
+                                    }
+                                    uses += 1;
+                                }
+                            }
+                        }
+                        pot::PotUse::Empty => {
+                            if let Some(content) = pot::content_item(current) {
+                                if let Some(empty) = pot::empty_state(&table) {
+                                    if world.set_block_state(hx, hy, hz, empty) {
+                                        record_edit(&mut edits, hx, hy, hz, empty);
+                                        let state = table.find_state(&content, &[]).unwrap_or(0);
+                                        let stack = LocalStack { item: content.clone(), state, count: 1, ..Default::default() };
+                                        let left = inventory.add_stack(&stack);
+                                        if left > 0 {
+                                            local_drops.spawn_with_components(&content, state, left, 0, LocalComponents::default(), [hx as f64 + 0.5, hy as f64 + 1.0, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
+                                        }
+                                        uses += 1;
+                                    }
+                                }
+                            }
+                        }
+                        pot::PotUse::Nothing => {}
                     }
                     used_on_block = true;
                 }
@@ -10543,6 +10582,15 @@ fn run_local_loop(
                                 if let Some(item) = signs::drop_item(name) {
                                     let drop_state = table.find_state(&item, &[]).unwrap_or(0);
                                     local_drops.spawn(&item, drop_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                }
+                            } else if !local_creative && pot::is_potted(name) && local_gamerules.block_drops && local_block_can_harvest(name, held_tool.as_deref()) {
+                                // 26.4 loot_table blocks/potted_*：掉落空花盆与对应的植物物品。
+                                let pot_item = "minecraft:flower_pot";
+                                let pot_state = table.find_state(pot_item, &[]).unwrap_or(0);
+                                local_drops.spawn(pot_item, pot_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                if let Some(content) = pot::content_item(name) {
+                                    let content_state = table.find_state(&content, &[]).unwrap_or(0);
+                                    local_drops.spawn(&content, content_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                 }
                             } else if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
                                 local_xp = local_xp.saturating_add(local_block_xp(name)).min(1_000_000_000);
