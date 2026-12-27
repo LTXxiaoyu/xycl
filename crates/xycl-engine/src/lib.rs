@@ -40,6 +40,7 @@ mod tripwire;
 mod bookshelf;
 mod signs;
 mod pot;
+mod plant;
 mod bell;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -6700,6 +6701,8 @@ fn local_block_hardness(block: &str) -> f32 {
     if s == "ancient_debris" { return 30.0; }
     if s == "ender_chest" { return 22.5; }
     if matches!(s, "redstone_torch" | "redstone_wall_torch" | "tripwire" | "tripwire_hook") { return 0.0; }
+    if matches!(s, "sugar_cane" | "bamboo_sapling" | "kelp" | "kelp_plant" | "cactus_flower") { return 0.0; }
+    if s == "cactus" { return 0.4; }
     if s == "cauldron" || s.ends_with("_cauldron") { return 2.0; }
     if matches!(s, "anvil" | "chipped_anvil" | "damaged_anvil") { return 5.0; }
     if s == "deepslate" || s == "reinforced_deepslate" { return 3.0; }
@@ -10075,6 +10078,17 @@ fn run_local_loop(
                                 0
                             };
                         }
+                        if st.item == "minecraft:bamboo" {
+                            place_state = plant::bamboo_placement(&table, &world, [tx, ty, tz]).unwrap_or(0);
+                        } else if st.item == "minecraft:sugar_cane" {
+                            if !plant::sugar_cane_can_survive(&world, &table, [tx, ty, tz]) {
+                                place_state = 0;
+                            }
+                        } else if st.item == "minecraft:cactus" {
+                            if !plant::cactus_can_survive(&world, &table, &solid_states, [tx, ty, tz]) {
+                                place_state = 0;
+                            }
+                        }
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
                             if table.block_name(place_state) == Some("minecraft:hopper") {
                                 local_hoppers.insert([tx, ty, tz]);
@@ -10978,7 +10992,7 @@ fn run_local_loop(
             } else {
                 None
             };
-            let nature_out = nature::tick_near_with_weather(&mut world, &table, [px, py, pz], &mut local_nature_rng, precipitation);
+                            let nature_out = nature::tick_near_with_weather(&mut world, &table, [px, py, pz], &mut local_nature_rng, precipitation, &solid_states);
             if !nature_out.changes.is_empty() {
                 merge_local_edits(&mut edits, &nature_out.changes);
                 let mut chunks: Vec<(i32, i32)> = Vec::new();
