@@ -42,6 +42,7 @@ mod signs;
 mod pot;
 mod plant;
 mod bell;
+mod sponge;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -4378,6 +4379,55 @@ fn local_fill(
     format!("已填充 {volume} 个 {name} 方块")
 }
 
+/// 单机海绵吸水：移除周围水域（含海带/海草），把干海绵变为湿海绵，写入存档编辑、
+/// 重算受影响区块光照、掉落水草物品并播放吸水音效。返回是否吸到了水。
+fn local_absorb_sponge(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solids: &[bool],
+    edits: &mut Vec<[i64; 4]>,
+    drops: &mut xycl_game::drops::LocalDrops,
+    sound_registry: &mut Option<sound::SoundRegistry>,
+    pos: [i32; 3],
+    listener: [f64; 3],
+) -> bool {
+    if table.block_name(world.block_state(pos[0], pos[1], pos[2])) != Some("minecraft:sponge") {
+        return false;
+    }
+    let Some(absorbed) = sponge::absorb(world, table, pos) else {
+        return false;
+    };
+    let wet = table.find_state("minecraft:wet_sponge", &[]).unwrap_or(0);
+    if wet != 0 {
+        world.set_block_state(pos[0], pos[1], pos[2], wet);
+        record_edit(edits, pos[0], pos[1], pos[2], wet);
+    }
+    let mut chunks: Vec<(i32, i32)> = vec![(pos[0].div_euclid(16), pos[2].div_euclid(16))];
+    for p in &absorbed.cleared {
+        record_edit(edits, p[0], p[1], p[2], 0);
+        let chunk = (p[0].div_euclid(16), p[2].div_euclid(16));
+        if !chunks.contains(&chunk) {
+            chunks.push(chunk);
+        }
+    }
+    for (cx, cz) in chunks {
+        xycl_game::light::relight_region(world, cx, cz, 1, &|s| local_light_props(s, table, solids));
+    }
+    for (p, item, count) in absorbed.drops {
+        let state = table.find_state(item, &[]).unwrap_or(0);
+        drops.spawn(item, state, count, [p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5], [0.0, 0.1, 0.0]);
+    }
+    play_local_sound(
+        sound_registry,
+        "minecraft:block.sponge.absorb",
+        [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
+        listener,
+        1.0,
+        1.0,
+    );
+    true
+}
+
 /// 重新计算种子附近的红石线/红石灯，写入存档编辑并重算受影响区块光照。返回改变的坐标。
 fn local_redstone_refresh(
     world: &mut xycl_game::world::World,
@@ -6703,6 +6753,7 @@ fn local_block_hardness(block: &str) -> f32 {
     if matches!(s, "redstone_torch" | "redstone_wall_torch" | "tripwire" | "tripwire_hook") { return 0.0; }
     if matches!(s, "sugar_cane" | "bamboo_sapling" | "kelp" | "kelp_plant" | "cactus_flower") { return 0.0; }
     if s == "cactus" { return 0.4; }
+    if matches!(s, "sponge" | "wet_sponge") { return 0.6; }
     if s == "cauldron" || s.ends_with("_cauldron") { return 2.0; }
     if matches!(s, "anvil" | "chipped_anvil" | "damaged_anvil") { return 5.0; }
     if s == "deepslate" || s == "reinforced_deepslate" { return 3.0; }
@@ -10124,6 +10175,12 @@ fn run_local_loop(
                                 inventory.consume_held(local_held);
                             }
                             record_edit(&mut edits, tx, ty, tz, place_state);
+                            if table.block_name(place_state).map(sponge::is_sponge).unwrap_or(false) {
+                                // SpongeBlock.onPlace：刚放下的干海绵立即吸水（相邻的水/水草）。
+                                let eye_pos = player.eye_position();
+                                let listener = [eye_pos[0], eye_pos[1], eye_pos[2]];
+                                let _ = local_absorb_sponge(&mut world, &table, &solid_states, &mut edits, &mut local_drops, &mut sound_registry, [tx, ty, tz], listener);
+                            }
                             if let Some((_, upper)) = doors::door_placement(&table, place_state) {
                                 if world.block_state(tx, ty + 1, tz) == 0 && world.set_block_state(tx, ty + 1, tz, upper) {
                                     record_edit(&mut edits, tx, ty + 1, tz, upper);
@@ -11126,6 +11183,23 @@ fn run_local_loop(
                     for (cx, cz) in chunks {
                         xycl_game::light::relight_region(&mut world, cx, cz, 1, &|state| local_light_props(state, &table, &solid_states));
                     }
+                }
+                // SpongeBlock.neighborChanged：水/方块变化后干海绵吸水。单机在每次流体
+                // 步进后检查所有干海绵（也覆盖 /setblock、/fill 放置的海绵与水流到旁边）。
+                let sponge_positions: Vec<[i32; 3]> = edits
+                    .iter()
+                    .filter(|e| table.block_name(e[3] as u32).map(sponge::is_sponge).unwrap_or(false))
+                    .map(|e| [e[0] as i32, e[1] as i32, e[2] as i32])
+                    .collect();
+                let sponge_listener = [eye[0], eye[1], eye[2]];
+                let mut sponge_seeds: Vec<(i32, i32, i32)> = Vec::new();
+                for pos in sponge_positions {
+                    if local_absorb_sponge(&mut world, &table, &solid_states, &mut edits, &mut local_drops, &mut sound_registry, pos, sponge_listener) {
+                        sponge_seeds.push((pos[0], pos[1], pos[2]));
+                    }
+                }
+                if !sponge_seeds.is_empty() {
+                    let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &sponge_seeds);
                 }
             }
         }
@@ -19256,5 +19330,37 @@ mod tests {
         let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
         assert!(world.bell_ring.is_empty());
         assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
+    }
+
+    #[test]
+    fn local_sponge_turns_wet_records_edits_and_drops_kelp() {
+        let (table, mut world, solids) = beacon_test_world();
+        let sponge = table.find_state("minecraft:sponge", &[]).unwrap();
+        let wet = table.find_state("minecraft:wet_sponge", &[]).unwrap();
+        let water = table.find_state("minecraft:water", &[("level", "0")]).unwrap();
+        let kelp = table.find_state("minecraft:kelp", &[("age", "0")]).unwrap();
+        let seagrass = table.find_state("minecraft:seagrass", &[]).unwrap();
+        world.set_block_state(8, 70, 8, sponge);
+        world.set_block_state(9, 70, 8, water);
+        world.set_block_state(10, 70, 8, water);
+        world.set_block_state(8, 71, 8, kelp);
+        world.set_block_state(8, 70, 9, seagrass);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut sound_registry: Option<sound::SoundRegistry> = None;
+        assert!(local_absorb_sponge(&mut world, &table, &solids, &mut edits, &mut drops, &mut sound_registry, [8, 70, 8], [8.0, 70.0, 8.0]));
+        assert_eq!(world.block_state(8, 70, 8), wet);
+        for pos in [(9, 70, 8), (10, 70, 8), (8, 71, 8), (8, 70, 9)] {
+            assert_eq!(world.block_state(pos.0, pos.1, pos.2), 0);
+            assert!(edits.contains(&[pos.0 as i64, pos.1 as i64, pos.2 as i64, 0]));
+        }
+        assert!(edits.contains(&[8, 70, 8, wet as i64]));
+        // Only kelp drops; seagrass needs shears.
+        assert_eq!(drops.entities.len(), 1);
+        let (item_id, count) = drops.entities.values().next().unwrap().item.unwrap();
+        assert_eq!(xycl_game::builtin::item_name(item_id), Some("minecraft:kelp"));
+        assert_eq!(count, 1);
+        // Wet sponge no longer absorbs.
+        assert!(!local_absorb_sponge(&mut world, &table, &solids, &mut edits, &mut drops, &mut sound_registry, [8, 70, 8], [8.0, 70.0, 8.0]));
     }
 }
