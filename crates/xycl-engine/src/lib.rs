@@ -48,6 +48,7 @@ mod conduit;
 mod berry;
 mod candle;
 mod beehive;
+mod cocoa;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -4514,6 +4515,34 @@ fn local_update_berries(
     }
 }
 
+/// 26.4 `CocoaBlock.updateShape`：facing 指向的方块不再是
+/// #supports_cocoa 时可可直接变为空气（不掉落）。
+fn local_update_cocoas(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    edits: &mut Vec<[i64; 4]>,
+    cocoas: &mut std::collections::HashSet<[i32; 3]>,
+    seeds: &mut Vec<(i32, i32, i32)>,
+) {
+    let positions: Vec<[i32; 3]> = cocoas.iter().copied().collect();
+    for pos in positions {
+        let state = world.block_state(pos[0], pos[1], pos[2]);
+        if !cocoa::is_cocoa(table.block_name(state).unwrap_or("")) {
+            cocoas.remove(&pos);
+            continue;
+        }
+        if !cocoa::can_survive(table, world, pos, state)
+            && world.set_block_state(pos[0], pos[1], pos[2], 0)
+        {
+            xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|state| local_light_props(state, table, solid_states));
+            record_edit(edits, pos[0], pos[1], pos[2], 0);
+            seeds.push((pos[0], pos[1], pos[2]));
+            cocoas.remove(&pos);
+        }
+    }
+}
+
 fn local_redstone_refresh(
     world: &mut xycl_game::world::World,
     table: &xycl_render::blockstate::BlockStateTable,
@@ -6845,6 +6874,7 @@ fn local_block_hardness(block: &str) -> f32 {
     if candle::is_candle(block) || candle::is_candle_cake(block) { return 0.1; }
     if conduit::is_conduit(block) { return 3.0; }
     if berry::is_bush(block) { return 0.0; }
+    if cocoa::is_cocoa(block) { return 0.2; }
     if s == "cauldron" || s.ends_with("_cauldron") { return 2.0; }
     if matches!(s, "anvil" | "chipped_anvil" | "damaged_anvil") { return 5.0; }
     if s == "deepslate" || s == "reinforced_deepslate" { return 3.0; }
@@ -7987,6 +8017,8 @@ fn run_local_loop(
     let mut local_cake_scan: usize = 0;
     let mut local_berries: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32).map(berry::is_bush).unwrap_or(false)).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let mut local_berry_scan: usize = 0;
+    let mut local_cocoas: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| cocoa::is_cocoa(table.block_name(e[3] as u32).unwrap_or(""))).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
+    let mut local_cocoa_scan: usize = 0;
     let mut local_candles: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| {
         let name = table.block_name(e[3] as u32).unwrap_or("");
         candle::is_candle(name) || candle::is_candle_cake(name)
@@ -9601,6 +9633,7 @@ fn run_local_loop(
         let is_beehive = hit_name.map(beehive::is_beehive).unwrap_or(false);
         let is_cake = hit_name.map(cake::is_cake).unwrap_or(false);
         let is_berry = hit_name.map(berry::is_bush).unwrap_or(false);
+        let is_cocoa = hit_name.map(cocoa::is_cocoa).unwrap_or(false);
         let is_candle = hit_name.map(candle::is_candle).unwrap_or(false);
         let is_candle_cake = hit_name.map(candle::is_candle_cake).unwrap_or(false);
         let is_note_block = hit_name == Some("minecraft:note_block");
@@ -9946,6 +9979,8 @@ fn run_local_loop(
                             crops::grass_bonemeal(&mut world, &table, &solid_states, [hx, hy, hz], &mut local_nature_rng)
                         } else if saplings::is_sapling(clicked_name) {
                             saplings::bone_meal(&mut world, &table, [hx, hy, hz], &mut local_nature_rng)
+                        } else if cocoa::is_cocoa(clicked_name) {
+                            cocoa::bone_meal(&mut world, &table, [hx, hy, hz])
                         } else {
                             None
                         };
@@ -10526,6 +10561,11 @@ fn run_local_loop(
                                 place_state = 0;
                             }
                         }
+                        if st.item == "minecraft:cocoa_beans" {
+                            // 26.4 CocoaBlock.getStateForPlacement：按最近视线方向依次尝试水平朝向，
+                            // 取第一个 facing 指向 #supports_cocoa 的朝向（age=0）。
+                            place_state = cocoa::placement_state(&table, &world, [tx, ty, tz], dir).unwrap_or(0);
+                        }
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
                             if table.block_name(place_state) == Some("minecraft:hopper") {
                                 local_hoppers.insert([tx, ty, tz]);
@@ -10559,6 +10599,9 @@ fn run_local_loop(
                             }
                             if berry::is_bush(table.block_name(place_state).unwrap_or("")) {
                                 local_berries.insert([tx, ty, tz]);
+                            }
+                            if cocoa::is_cocoa(table.block_name(place_state).unwrap_or("")) {
+                                local_cocoas.insert([tx, ty, tz]);
                             }
                             {
                                 let placed_name = table.block_name(place_state).unwrap_or("");
@@ -11139,6 +11182,12 @@ fn run_local_loop(
                                         local_drops.spawn(name, broken, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                     }
                                 }
+                            } else if cocoa::is_cocoa(name) {
+                                // 26.4 loot_table blocks/cocoa：age=2 掉 3 个，其余掉 1 个（无时运修饰）。
+                                if !local_creative && local_gamerules.block_drops && local_block_can_harvest(name, held_tool.as_deref()) {
+                                    let count = cocoa::break_count(cocoa::age(&table, broken).unwrap_or(0));
+                                    local_drops.spawn("minecraft:cocoa_beans", 0, count, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                }
                             } else if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
                                 local_xp = local_xp.saturating_add(local_block_xp(name)).min(1_000_000_000);
                                 let silk = local_held_enchantment(&inventory, local_held, "minecraft:silk_touch") > 0;
@@ -11296,6 +11345,13 @@ fn run_local_loop(
                     local_berries.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
                 }
             }
+            while local_cocoa_scan < edits.len() {
+                let edit = edits[local_cocoa_scan];
+                local_cocoa_scan += 1;
+                if cocoa::is_cocoa(table.block_name(edit[3] as u32).unwrap_or("")) {
+                    local_cocoas.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
+                }
+            }
             while local_candle_scan < edits.len() {
                 let edit = edits[local_candle_scan];
                 local_candle_scan += 1;
@@ -11344,6 +11400,7 @@ fn run_local_loop(
             }
             local_update_cakes(&mut world, &table, &solid_states, &mut edits, &mut local_cakes, &mut container_seeds);
             local_update_berries(&mut world, &table, &solid_states, &mut edits, &mut local_berries, &mut container_seeds);
+            local_update_cocoas(&mut world, &table, &solid_states, &mut edits, &mut local_cocoas, &mut container_seeds);
             local_update_candles(&mut world, &table, &solid_states, &mut edits, &mut local_candles, &mut container_seeds);
             while local_plate_scan < edits.len() {
                 let edit = edits[local_plate_scan];
@@ -20089,5 +20146,29 @@ mod tests {
         local_update_candles(&mut world, table, &solids, &mut edits, &mut candles, &mut seeds);
         assert_eq!(world.block_state(3, 73, 5), 0);
         assert!(!candles.contains(&[3, 73, 5]));
+    }
+
+    #[test]
+    fn local_cocoa_support_loss_removes_pod_and_records_edit() {
+        let (table, mut world, solids) = beacon_test_world();
+        let log = table.find_state("minecraft:jungle_log", &[]).unwrap();
+        let oak = table.find_state("minecraft:oak_log", &[]).unwrap();
+        let cocoa = table.find_state("minecraft:cocoa", &[("age", "1"), ("facing", "north")]).unwrap();
+        world.set_block_state(2, 71, 4, log);
+        world.set_block_state(2, 71, 5, cocoa);
+        let mut cocoas = std::collections::HashSet::new();
+        cocoas.insert([2, 71, 5]);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut seeds: Vec<(i32, i32, i32)> = Vec::new();
+        local_update_cocoas(&mut world, &table, &solids, &mut edits, &mut cocoas, &mut seeds);
+        assert_eq!(world.block_state(2, 71, 5), cocoa);
+        assert!(cocoas.contains(&[2, 71, 5]));
+        // Only jungle logs (tag #supports_cocoa) keep the pod alive.
+        world.set_block_state(2, 71, 4, oak);
+        local_update_cocoas(&mut world, &table, &solids, &mut edits, &mut cocoas, &mut seeds);
+        assert_eq!(world.block_state(2, 71, 5), 0);
+        assert!(seeds.contains(&(2, 71, 5)));
+        assert!(edits.contains(&[2, 71, 5, 0]));
+        assert!(!cocoas.contains(&[2, 71, 5]));
     }
 }
