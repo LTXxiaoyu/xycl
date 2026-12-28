@@ -47,6 +47,7 @@ mod cake;
 mod conduit;
 mod berry;
 mod candle;
+mod beehive;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -6830,6 +6831,8 @@ fn local_block_hardness(block: &str) -> f32 {
     if signs::is_sign(block) { return 1.0; }
     if pot::is_pot_or_potted(block) { return 0.0; }
     if bell::is_bell(block) { return 5.0; }
+    if s == "beehive" { return 0.6; }
+    if s == "bee_nest" { return 0.3; }
     if matches!(s, "wheat" | "carrots" | "potatoes" | "beetroots"
         | "pumpkin_stem" | "melon_stem" | "attached_pumpkin_stem" | "attached_melon_stem") { return 0.0; }
     if s == "ancient_debris" { return 30.0; }
@@ -9595,6 +9598,7 @@ fn run_local_loop(
         let is_sign = hit_name.map(signs::is_sign).unwrap_or(false);
         let is_pot = hit_name.map(pot::is_pot_or_potted).unwrap_or(false);
         let is_bell = hit_name.map(bell::is_bell).unwrap_or(false);
+        let is_beehive = hit_name.map(beehive::is_beehive).unwrap_or(false);
         let is_cake = hit_name.map(cake::is_cake).unwrap_or(false);
         let is_berry = hit_name.map(berry::is_bush).unwrap_or(false);
         let is_candle = hit_name.map(candle::is_candle).unwrap_or(false);
@@ -10157,6 +10161,73 @@ fn run_local_loop(
                         uses += 1;
                     }
                 }
+                if !used_on_block && is_beehive {
+                    // 26.4 BeehiveBlock.useItemOn：honey_level==5 时剪刀取 3 个蜂蜜脾并消耗 1 点耐久，
+                    // 玻璃瓶换 1 个蜂蜜瓶（空手时直接替换手持物）；随后蜂蜜等级归零。
+                    // 蜂蜜等级不足或手持其它物品返回 PASS，可继续放置方块。
+                    let state = world.block_state(hx, hy, hz);
+                    if let Some(level) = beehive::honey_level(&table, state) {
+                        if let Some(harvest) = beehive::harvest_kind(level, held_item.as_deref()) {
+                            let next = beehive::state_with_level(&table, state, 0).unwrap_or(0);
+                            if next != 0 && world.set_block_state(hx, hy, hz, next) {
+                                record_edit(&mut edits, hx, hy, hz, next);
+                                let listener = [eye[0], eye[1], eye[2]];
+                                let player_pos = [player.position[0], player.position[1], player.position[2]];
+                                match harvest {
+                                    beehive::Harvest::Shears => {
+                                        let item_state_honeycomb = table.find_state("minecraft:honeycomb", &[]).unwrap_or(0);
+                                        local_drops.spawn_with_components("minecraft:honeycomb", item_state_honeycomb, beehive::HONEYCOMB_PER_SHEAR, 0, LocalComponents::default(), [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 0.1, 0.0]);
+                                        play_local_sound(&mut sound_registry, "minecraft:block.beehive.shear", player_pos, listener, 1.0, 1.0);
+                                        if !local_creative {
+                                            if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                                while local_chat.len() > 50 { local_chat.remove(0); }
+                                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                            }
+                                        }
+                                    }
+                                    beehive::Harvest::Bottle => {
+                                        let honey_state = item_state("minecraft:honey_bottle");
+                                        let slot_index = 36usize + local_held as usize;
+                                        let mut hand_empty = false;
+                                        if slot_index < inventory.slots.len() {
+                                            if let Some(slot) = inventory.slots[slot_index].as_mut() {
+                                                slot.count -= 1;
+                                                if slot.count <= 0 { hand_empty = true; }
+                                            }
+                                            if hand_empty {
+                                                inventory.slots[slot_index] = Some(LocalStack {
+                                                    item: "minecraft:honey_bottle".to_string(),
+                                                    state: honey_state,
+                                                    count: 1,
+                                                    damage: 0,
+                                                    components: Default::default(),
+                                                });
+                                            }
+                                        }
+                                        if !hand_empty {
+                                            let bottle = LocalStack {
+                                                item: "minecraft:honey_bottle".to_string(),
+                                                state: honey_state,
+                                                count: 1,
+                                                damage: 0,
+                                                components: Default::default(),
+                                            };
+                                            let left = inventory.add_stack(&bottle);
+                                            if left > 0 {
+                                                local_drops.spawn_with_components("minecraft:honey_bottle", honey_state, left, 0, Default::default(), [player.position[0], player.position[1] + 1.0, player.position[2]], [0.0, 0.1, 0.0]);
+                                            }
+                                        }
+                                        play_local_sound(&mut sound_registry, "minecraft:item.bottle.fill", player_pos, listener, 1.0, 1.0);
+                                    }
+                                }
+                                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                                uses += 1;
+                                used_on_block = true;
+                            }
+                        }
+                    }
+                }
                 if !used_on_block && is_cake {
                     // 26.4 CakeBlock.useItemOn：空蛋糕（bites=0）手持蜡烛时放上蜡烛变成蜡烛蛋糕。
                     let state = world.block_state(hx, hy, hz);
@@ -10391,6 +10462,10 @@ fn run_local_loop(
                             // 26.4 BellBlock.getStateForPlacement：顶/底面用玩家朝向，墙面用点击面反方向；
                             // 两侧都是实心墙时 double_wall，否则单墙；无墙面支撑时退到地面/天花板。
                             place_state = bell::placement_state(&table, &world, &solid_states, [tx, ty, tz], off, yaw).unwrap_or(0);
+                        }
+                        if beehive::is_beehive(table.block_name(place_state).unwrap_or("")) {
+                            // 26.4 BeehiveBlock.getStateForPlacement：facing 为玩家水平朝向的反方向，honey_level=0。
+                            place_state = beehive::placement_state(&table, &st.item, yaw).unwrap_or(0);
                         }
                         if table.block_name(place_state) == Some("minecraft:conduit") {
                             // 26.4 ConduitBlock.getStateForPlacement：点在满水源上时 waterlogged=true。
@@ -11054,6 +11129,14 @@ fn run_local_loop(
                                             let drop_state = table.find_state(&item, &[]).unwrap_or(0);
                                             local_drops.spawn(&item, drop_state, count, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                         }
+                                    }
+                                }
+                            } else if beehive::is_beehive(name) {
+                                // 26.4 loot_table blocks/beehive 始终掉本体；blocks/bee_nest 仅精准采集掉本体。
+                                if !local_creative && local_gamerules.block_drops {
+                                    let silk = local_held_enchantment(&inventory, local_held, "minecraft:silk_touch") > 0;
+                                    if beehive::block_drops(name, silk) {
+                                        local_drops.spawn(name, broken, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                     }
                                 }
                             } else if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
@@ -19881,6 +19964,38 @@ mod tests {
         assert!(seeds.contains(&(2, 73, 5)));
         assert!(edits.contains(&[2, 73, 5, 0]));
         assert!(!cakes.contains(&[2, 73, 5]));
+    }
+
+    #[test]
+    fn local_beehive_analog_signal_follows_honey_level() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let nest = table.find_state("minecraft:bee_nest", &[("facing", "north"), ("honey_level", "5")]).unwrap();
+        let comparator = table.find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]).unwrap();
+        let wire = table.find_state("minecraft:redstone_wire", &[]).unwrap();
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        world.set_block_state(2, 70, 5, nest);
+        world.set_block_state(3, 70, 5, comparator);
+        world.set_block_state(4, 70, 5, wire);
+        world.set_block_state(5, 70, 5, lamp);
+        let updates = |world: &mut xycl_game::world::World, seed: (i32, i32, i32)| {
+            let _ = redstone::update(world, table, &[seed]);
+            for _ in 0..2 {
+                world.game_time += 1;
+                let _ = redstone::update(world, table, &[]);
+            }
+        };
+        updates(&mut world, (2, 70, 5));
+        assert_eq!(world.comparator_outputs.get(&[3, 70, 5]), Some(&5));
+        assert_eq!(parse_props(table.variant_key(world.block_state(4, 70, 5))).get("power").copied(), Some("5"));
+        assert_eq!(parse_props(table.variant_key(world.block_state(5, 70, 5))).get("lit").copied(), Some("true"));
+        // Harvesting resets the honey level; the comparator output follows.
+        let reset = beehive::state_with_level(&table, nest, 0).unwrap();
+        world.set_block_state(2, 70, 5, reset);
+        updates(&mut world, (2, 70, 5));
+        assert_eq!(world.comparator_outputs.get(&[3, 70, 5]).copied().unwrap_or(0), 0);
+        assert_eq!(parse_props(table.variant_key(world.block_state(4, 70, 5))).get("power").copied(), Some("0"));
+        assert_eq!(parse_props(table.variant_key(world.block_state(5, 70, 5))).get("lit").copied(), Some("false"));
     }
 
     #[test]

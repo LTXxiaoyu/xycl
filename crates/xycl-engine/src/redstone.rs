@@ -402,6 +402,9 @@ fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u3
         if crate::candle::is_candle_cake(table.block_name(src_state).unwrap_or("")) {
             return crate::candle::analog_signal(table, src_state);
         }
+        if crate::beehive::is_beehive(table.block_name(src_state).unwrap_or("")) {
+            return crate::beehive::analog_signal(table, src_state);
+        }
         if let Some(&signal) = world.container_signals.get(&src) {
             return signal.clamp(0, 15);
         }
