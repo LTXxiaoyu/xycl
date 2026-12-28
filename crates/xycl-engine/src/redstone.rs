@@ -396,6 +396,9 @@ fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u3
         if table.block_name(src_state).map(crate::cauldron::is_cauldron).unwrap_or(false) {
             return crate::cauldron::analog_signal(table, src_state);
         }
+        if crate::cake::is_cake(table.block_name(src_state).unwrap_or("")) {
+            return crate::cake::analog_signal(table, src_state);
+        }
         if let Some(&signal) = world.container_signals.get(&src) {
             return signal.clamp(0, 15);
         }

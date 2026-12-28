@@ -43,6 +43,7 @@ mod pot;
 mod plant;
 mod bell;
 mod sponge;
+mod cake;
 mod conduit;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -4430,6 +4431,32 @@ fn local_absorb_sponge(
 }
 
 /// 重新计算种子附近的红石线/红石灯，写入存档编辑并重算受影响区块光照。返回改变的坐标。
+/// 26.4 CakeBlock.updateShape(DOWN)：失去实心支撑时直接变为空气（不掉落）。
+fn local_update_cakes(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    edits: &mut Vec<[i64; 4]>,
+    cakes: &mut std::collections::HashSet<[i32; 3]>,
+    seeds: &mut Vec<(i32, i32, i32)>,
+) {
+    let positions: Vec<[i32; 3]> = cakes.iter().copied().collect();
+    for pos in positions {
+        let state = world.block_state(pos[0], pos[1], pos[2]);
+        if !cake::is_cake(table.block_name(state).unwrap_or("")) {
+            cakes.remove(&pos);
+            continue;
+        }
+        let below = world.block_state(pos[0], pos[1] - 1, pos[2]);
+        if !cake::support_ok(solid_states, below) && world.set_block_state(pos[0], pos[1], pos[2], 0) {
+            xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|state| local_light_props(state, table, solid_states));
+            record_edit(edits, pos[0], pos[1], pos[2], 0);
+            seeds.push((pos[0], pos[1], pos[2]));
+            cakes.remove(&pos);
+        }
+    }
+}
+
 fn local_redstone_refresh(
     world: &mut xycl_game::world::World,
     table: &xycl_render::blockstate::BlockStateTable,
@@ -6755,6 +6782,7 @@ fn local_block_hardness(block: &str) -> f32 {
     if matches!(s, "sugar_cane" | "bamboo_sapling" | "kelp" | "kelp_plant" | "cactus_flower") { return 0.0; }
     if s == "cactus" { return 0.4; }
     if matches!(s, "sponge" | "wet_sponge") { return 0.6; }
+    if s == "cake" { return 0.5; }
     if conduit::is_conduit(block) { return 3.0; }
     if s == "cauldron" || s.ends_with("_cauldron") { return 2.0; }
     if matches!(s, "anvil" | "chipped_anvil" | "damaged_anvil") { return 5.0; }
@@ -7894,6 +7922,8 @@ fn run_local_loop(
     let mut local_plate_scan: usize = 0;
     let mut local_daylights: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32) == Some("minecraft:daylight_detector")).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let mut local_daylight_scan: usize = 0;
+    let mut local_cakes: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| cake::is_cake(table.block_name(e[3] as u32).unwrap_or(""))).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
+    let mut local_cake_scan: usize = 0;
     let ores = OreIds {
         coal: table.find_state("minecraft:coal_ore", &[]).unwrap_or(0),
         iron: table.find_state("minecraft:iron_ore", &[]).unwrap_or(0),
@@ -9500,6 +9530,7 @@ fn run_local_loop(
         let is_sign = hit_name.map(signs::is_sign).unwrap_or(false);
         let is_pot = hit_name.map(pot::is_pot_or_potted).unwrap_or(false);
         let is_bell = hit_name.map(bell::is_bell).unwrap_or(false);
+        let is_cake = hit_name.map(cake::is_cake).unwrap_or(false);
         let is_note_block = hit_name == Some("minecraft:note_block");
         let is_openable = hit_name.map(doors::is_openable).unwrap_or(false);
                 let off = match face { 0 => (0, -1, 0), 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
@@ -10058,6 +10089,32 @@ fn run_local_loop(
                         uses += 1;
                     }
                 }
+                if !used_on_block && is_cake {
+                    // 26.4 CakeBlock.eat：空手/非蜡烛右键吃掉一片（2 饥饿），bites+1；
+                    // bites==6 时再吃移除方块。无法进食时 PASS，可继续放置方块。
+                    let state = world.block_state(hx, hy, hz);
+                    if let Some(current_bites) = cake::bites(&table, state) {
+                        if let Some(result) = cake::eat_result(current_bites, local_food, local_creative) {
+                            local_food = result.food;
+                            local_food_ticks = 0.0;
+                            let next_state = match result.bites {
+                                Some(next_bites) => cake::state_with_bites(&table, state, next_bites).unwrap_or(0),
+                                None => 0,
+                            };
+                            if world.set_block_state(hx, hy, hz, next_state) {
+                                if result.bites.is_none() {
+                                    local_cakes.remove(&[hx, hy, hz]);
+                                }
+                                record_edit(&mut edits, hx, hy, hz, next_state);
+                                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                                uses += 1;
+                            }
+                            used_on_block = true;
+                            let eye_pos = player.eye_position();
+                            play_local_sound(&mut sound_registry, "minecraft:entity.generic.eat", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], eye_pos, 0.5, 1.0);
+                        }
+                    }
+                }
                 if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && (world.block_state(tx, ty, tz) == 0 || (held_is_conduit && conduit::clicked_water_source(&world, &table, [tx, ty, tz]))) {
                     if !is_sign {
                     if let Some(st) = inventory.held(local_held).cloned() {
@@ -10120,6 +10177,12 @@ fn run_local_loop(
                             // 26.4 ConduitBlock.getStateForPlacement：点在满水源上时 waterlogged=true。
                             place_state = conduit::placement_state(&table, conduit::clicked_water_source(&world, &table, [tx, ty, tz])).unwrap_or(0);
                         }
+                        if cake::is_cake(table.block_name(place_state).unwrap_or("")) {
+                            // 26.4 CakeBlock.canSurvive：下方必须是实心方块。
+                            if !cake::support_ok(&solid_states, world.block_state(tx, ty - 1, tz)) {
+                                place_state = 0;
+                            }
+                        }
                         if signs::is_sign_item(&st.item) {
                             // 26.4 StandingAndWallBlockItem：点击顶面放站立告示牌（需下方支撑），
                             // 点击侧面放墙告示牌（需点击方块为支撑）；底面（吊挂方向）暂不支持。
@@ -10181,6 +10244,9 @@ fn run_local_loop(
                             }
                             if table.block_name(place_state) == Some("minecraft:conduit") {
                                 local_conduits.insert([tx, ty, tz], conduit::Conduit::default());
+                            }
+                            if cake::is_cake(table.block_name(place_state).unwrap_or("")) {
+                                local_cakes.insert([tx, ty, tz]);
                             }
                             if table.block_name(place_state).map(signs::is_sign).unwrap_or(false) {
                                 // setPlacedBy：放置后立即打开正面编辑界面。
@@ -10656,6 +10722,9 @@ fn run_local_loop(
                             if name == "minecraft:conduit" {
                                 local_conduits.remove(&[hx, hy, hz]);
                             }
+                            if name == "minecraft:cake" {
+                                local_cakes.remove(&[hx, hy, hz]);
+                            }
                             if !local_creative && crops::is_crop(name) {
                                 if local_gamerules.block_drops {
                                     let fortune = local_held_enchantment(&inventory, local_held, "minecraft:fortune");
@@ -10712,6 +10781,8 @@ fn run_local_loop(
                                     let content_state = table.find_state(&content, &[]).unwrap_or(0);
                                     local_drops.spawn(&content, content_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                 }
+                            } else if cake::is_cake(name) {
+                                // 26.4 loot_table blocks/cake 没有掉落池：破坏蛋糕不掉落物品。
                             } else if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
                                 local_xp = local_xp.saturating_add(local_block_xp(name)).min(1_000_000_000);
                                 let silk = local_held_enchantment(&inventory, local_held, "minecraft:silk_touch") > 0;
@@ -10855,6 +10926,13 @@ fn run_local_loop(
                     local_daylights.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
                 }
             }
+            while local_cake_scan < edits.len() {
+                let edit = edits[local_cake_scan];
+                local_cake_scan += 1;
+                if cake::is_cake(table.block_name(edit[3] as u32).unwrap_or("")) {
+                    local_cakes.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
+                }
+            }
             let mut container_seeds = local_sync_container_signals(&mut world, &table, &local_chests, &local_shelves);
             container_seeds.extend(local_sync_jukebox_signals(&mut world, &local_jukeboxes));
             let sign_positions: Vec<[i32; 3]> = local_signs.keys().copied().collect();
@@ -10893,6 +10971,7 @@ fn run_local_loop(
                     }
                 }
             }
+            local_update_cakes(&mut world, &table, &solid_states, &mut edits, &mut local_cakes, &mut container_seeds);
             while local_plate_scan < edits.len() {
                 let edit = edits[local_plate_scan];
                 local_plate_scan += 1;
@@ -19451,5 +19530,66 @@ mod tests {
         assert_eq!(count, 1);
         // Wet sponge no longer absorbs.
         assert!(!local_absorb_sponge(&mut world, &table, &solids, &mut edits, &mut drops, &mut sound_registry, [8, 70, 8], [8.0, 70.0, 8.0]));
+    }
+
+    #[test]
+    fn local_cake_bites_feed_comparator_and_losing_support_removes_the_block() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let mut cake_state = table.find_state("minecraft:cake", &[]).unwrap();
+        let comparator = table.find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]).unwrap();
+        let wire = table.find_state("minecraft:redstone_wire", &[]).unwrap();
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        world.set_block_state(2, 70, 5, stone);
+        world.set_block_state(2, 71, 5, cake_state);
+        world.set_block_state(3, 71, 5, comparator);
+        world.set_block_state(4, 71, 5, wire);
+        world.set_block_state(5, 71, 5, lamp);
+        let updates = |world: &mut xycl_game::world::World, seed: (i32, i32, i32)| {
+            let _ = redstone::update(world, table, &[seed]);
+            for _ in 0..2 {
+                world.game_time += 1;
+                let _ = redstone::update(world, table, &[]);
+            }
+        };
+        updates(&mut world, (2, 71, 5));
+        assert_eq!(world.comparator_outputs.get(&[3, 71, 5]), Some(&14));
+        assert_eq!(prop(&world, [4, 71, 5], "power").as_deref(), Some("14"));
+        assert_eq!(prop(&world, [5, 71, 5], "lit").as_deref(), Some("true"));
+        cake_state = cake::state_with_bites(&table, cake_state, 1).unwrap();
+        world.set_block_state(2, 71, 5, cake_state);
+        updates(&mut world, (2, 71, 5));
+        assert_eq!(world.comparator_outputs.get(&[3, 71, 5]), Some(&12));
+        assert_eq!(prop(&world, [4, 71, 5], "power").as_deref(), Some("12"));
+        cake_state = cake::state_with_bites(&table, cake_state, 6).unwrap();
+        world.set_block_state(2, 71, 5, cake_state);
+        updates(&mut world, (2, 71, 5));
+        assert_eq!(world.comparator_outputs.get(&[3, 71, 5]), Some(&2));
+        assert_eq!(prop(&world, [4, 71, 5], "power").as_deref(), Some("2"));
+        // Last slice removes the block; the comparator input drops to zero.
+        world.set_block_state(2, 71, 5, 0);
+        updates(&mut world, (2, 71, 5));
+        assert_eq!(world.comparator_outputs.get(&[3, 71, 5]).copied().unwrap_or(0), 0);
+        assert_eq!(prop(&world, [4, 71, 5], "power").as_deref(), Some("0"));
+        assert_eq!(prop(&world, [5, 71, 5], "lit").as_deref(), Some("false"));
+        // Support loss removes the block without drops.
+        world.set_block_state(2, 72, 5, stone);
+        let lifted = table.find_state("minecraft:cake", &[]).unwrap();
+        world.set_block_state(2, 73, 5, lifted);
+        world.set_block_state(2, 72, 5, 0);
+        let mut cakes = std::collections::HashSet::new();
+        cakes.insert([2, 73, 5]);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut seeds: Vec<(i32, i32, i32)> = Vec::new();
+        local_update_cakes(&mut world, table, &solids, &mut edits, &mut cakes, &mut seeds);
+        assert_eq!(world.block_state(2, 73, 5), 0);
+        assert!(seeds.contains(&(2, 73, 5)));
+        assert!(edits.contains(&[2, 73, 5, 0]));
+        assert!(!cakes.contains(&[2, 73, 5]));
     }
 }
