@@ -43,6 +43,7 @@ mod pot;
 mod plant;
 mod bell;
 mod sponge;
+mod conduit;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -6754,6 +6755,7 @@ fn local_block_hardness(block: &str) -> f32 {
     if matches!(s, "sugar_cane" | "bamboo_sapling" | "kelp" | "kelp_plant" | "cactus_flower") { return 0.0; }
     if s == "cactus" { return 0.4; }
     if matches!(s, "sponge" | "wet_sponge") { return 0.6; }
+    if conduit::is_conduit(block) { return 3.0; }
     if s == "cauldron" || s.ends_with("_cauldron") { return 2.0; }
     if matches!(s, "anvil" | "chipped_anvil" | "damaged_anvil") { return 5.0; }
     if s == "deepslate" || s == "reinforced_deepslate" { return 3.0; }
@@ -7881,6 +7883,12 @@ fn run_local_loop(
         .filter(|e| table.block_name(e[3] as u32) == Some("minecraft:bell"))
         .map(|e| ([e[0] as i32, e[1] as i32, e[2] as i32], bell::Bell::default()))
         .collect();
+    let mut local_conduits: std::collections::HashMap<[i32; 3], conduit::Conduit> = edits.iter()
+        .filter(|e| table.block_name(e[3] as u32) == Some("minecraft:conduit"))
+        .map(|e| ([e[0] as i32, e[1] as i32, e[2] as i32], conduit::Conduit::default()))
+        .collect();
+    let mut local_conduit_scan: usize = edits.len();
+    let mut local_conduit_rng: u64 = 0xC0D_1A7E_5EED_2641;
     let mut local_plates: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32).map(plates::is_plate).unwrap_or(false)).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let mut local_plate_next: std::collections::HashMap<[i32; 3], u64> = std::collections::HashMap::new();
     let mut local_plate_scan: usize = 0;
@@ -8978,7 +8986,8 @@ fn run_local_loop(
         if !player_dead {
             let fire_resistant = potion::amplifier(&local_effects, "fire_resistance").is_some();
             let respiration = local_held_enchantment(&inventory, local_held, "minecraft:respiration");
-            let water_breathing = potion::amplifier(&local_effects, "minecraft:water_breathing").is_some();
+            let water_breathing = potion::amplifier(&local_effects, "minecraft:water_breathing").is_some()
+                || potion::amplifier(&local_effects, "minecraft:conduit_power").is_some();
             let env_damage = local_environment.tick(dt, head_kind, feet_kind, fire_resistant, local_creative, respiration, water_breathing);
             if env_damage > 0.0 {
                 let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
@@ -9505,6 +9514,7 @@ fn run_local_loop(
                 // 锄/锹通过 26.4 的 block_transformer 规则改变点击方块，打火石与桶在相邻位置放火/放流体。
                 let mut used_on_block = false;
                 let held_item = inventory.held(local_held).map(|s| s.item.clone());
+                let held_is_conduit = held_item.as_deref() == Some("minecraft:conduit");
                 if held_item.as_deref() == Some("minecraft:map")
                     && local_use_empty_map(&mut inventory, local_held, &mut local_maps, &item_state, px, pz)
                 {
@@ -10048,7 +10058,7 @@ fn run_local_loop(
                         uses += 1;
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && world.block_state(tx, ty, tz) == 0 {
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && (world.block_state(tx, ty, tz) == 0 || (held_is_conduit && conduit::clicked_water_source(&world, &table, [tx, ty, tz]))) {
                     if !is_sign {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         let mut place_state = redstone::orient_placement(&table, redstone::default_placement(&table, st.state), yaw);
@@ -10105,6 +10115,10 @@ fn run_local_loop(
                             // 26.4 BellBlock.getStateForPlacement：顶/底面用玩家朝向，墙面用点击面反方向；
                             // 两侧都是实心墙时 double_wall，否则单墙；无墙面支撑时退到地面/天花板。
                             place_state = bell::placement_state(&table, &world, &solid_states, [tx, ty, tz], off, yaw).unwrap_or(0);
+                        }
+                        if table.block_name(place_state) == Some("minecraft:conduit") {
+                            // 26.4 ConduitBlock.getStateForPlacement：点在满水源上时 waterlogged=true。
+                            place_state = conduit::placement_state(&table, conduit::clicked_water_source(&world, &table, [tx, ty, tz])).unwrap_or(0);
                         }
                         if signs::is_sign_item(&st.item) {
                             // 26.4 StandingAndWallBlockItem：点击顶面放站立告示牌（需下方支撑），
@@ -10164,6 +10178,9 @@ fn run_local_loop(
                             }
                             if table.block_name(place_state) == Some("minecraft:bell") {
                                 local_bells.insert([tx, ty, tz], bell::Bell::default());
+                            }
+                            if table.block_name(place_state) == Some("minecraft:conduit") {
+                                local_conduits.insert([tx, ty, tz], conduit::Conduit::default());
                             }
                             if table.block_name(place_state).map(signs::is_sign).unwrap_or(false) {
                                 // setPlacedBy：放置后立即打开正面编辑界面。
@@ -10636,6 +10653,9 @@ fn run_local_loop(
                             if name == "minecraft:bell" {
                                 local_bells.remove(&[hx, hy, hz]);
                             }
+                            if name == "minecraft:conduit" {
+                                local_conduits.remove(&[hx, hy, hz]);
+                            }
                             if !local_creative && crops::is_crop(name) {
                                 if local_gamerules.block_drops {
                                     let fortune = local_held_enchantment(&inventory, local_held, "minecraft:fortune");
@@ -10972,6 +10992,75 @@ fn run_local_loop(
                 }
                 // out.glow: 本地生物没有 GLOWING 效果，仅保留 BellBlockEntity 的共鸣结束时机。
                 let _ = out.glow;
+            }
+            // 单机潮涌核心（ConduitBlockEntity）：每 40 刻校验 3x3x3 水与框架方块数，
+            // ≥16 激活并给范围内在水/雨中的玩家 260 刻潮涌能量；≥42 时每 40 刻攻击 8 格内一个敌对生物。
+            while local_conduit_scan < edits.len() {
+                let e = edits[local_conduit_scan];
+                local_conduit_scan += 1;
+                if table.block_name(e[3] as u32) == Some("minecraft:conduit") {
+                    local_conduits.entry([e[0] as i32, e[1] as i32, e[2] as i32]).or_insert_with(conduit::Conduit::default);
+                }
+            }
+            let conduit_now = world.game_time;
+            let conduit_raining = local_weather.kind >= 1 || local_weather.rain > 0.2;
+            let conduit_candidates: Vec<(i32, [f64; 3], bool)> = local_mobs.entities.iter().map(|(id, entity)| {
+                let hostile = xycl_game::mobs::is_hostile_kind(entity.kind);
+                let (_, height) = xycl_game::mobs::mob_size(entity.kind);
+                let wet = hostile && conduit::in_water_or_rain(&world, &table, conduit_raining, entity.pos, height);
+                (*id, entity.pos, wet)
+            }).collect();
+            let conduit_listener = [eye[0], eye[1], eye[2]];
+            let conduit_positions: Vec<[i32; 3]> = local_conduits.keys().copied().collect();
+            for pos in conduit_positions {
+                let state = world.block_state(pos[0], pos[1], pos[2]);
+                if table.block_name(state) != Some("minecraft:conduit") {
+                    local_conduits.remove(&pos);
+                    continue;
+                }
+                let Some(entry) = local_conduits.get_mut(&pos) else { continue; };
+                let out = conduit::tick(entry, &world, &table, pos, conduit_now, &conduit_candidates, &mut |n| {
+                    if n == 0 { 0 } else { ((local_next_roll(&mut local_conduit_rng) * n as f32) as usize).min(n - 1) }
+                });
+                let center = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+                if out.activate {
+                    play_local_sound(&mut sound_registry, "minecraft:block.conduit.activate", center, conduit_listener, 1.0, 1.0);
+                }
+                if out.deactivate {
+                    play_local_sound(&mut sound_registry, "minecraft:block.conduit.deactivate", center, conduit_listener, 1.0, 1.0);
+                }
+                if out.ambient {
+                    play_local_sound(&mut sound_registry, "minecraft:block.conduit.ambient", center, conduit_listener, 1.0, 1.0);
+                }
+                if out.ambient_short {
+                    play_local_sound(&mut sound_registry, "minecraft:block.conduit.ambient.short", center, conduit_listener, 1.0, 1.0);
+                }
+                if let Some(id) = out.attack_target {
+                    if let Some(target) = local_mobs.entities.get(&id).map(|e| e.pos) {
+                        play_local_sound(&mut sound_registry, "minecraft:block.conduit.attack.target", [target[0], target[1] + 0.5, target[2]], conduit_listener, 1.0, 1.0);
+                        if local_mobs.damage(id, 4.0) {
+                            if let Some(entity) = local_mobs.entities.remove(&id) {
+                                local_mobs.health.remove(&id);
+                                let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                                let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                if !local_creative {
+                                    local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                }
+                            }
+                        }
+                    }
+                }
+                if out.effect_range > 0 && !player_dead {
+                    let range = out.effect_range as f64;
+                    let dx = (player.position[0].floor() as i32 - pos[0]) as f64;
+                    let dy = (player.position[1].floor() as i32 - pos[1]) as f64;
+                    let dz = (player.position[2].floor() as i32 - pos[2]) as f64;
+                    if dx * dx + dy * dy + dz * dz <= range * range
+                        && conduit::in_water_or_rain(&world, &table, conduit_raining, player.position, xycl_game::player::PLAYER_HEIGHT)
+                    {
+                        potion::apply(&mut local_effects, "conduit_power", 0, conduit::EFFECT_DURATION);
+                    }
+                }
             }
             for (pos, kind) in std::mem::take(&mut world.tripwire_sounds) {
                 let (event, volume, pitch) = match kind {
