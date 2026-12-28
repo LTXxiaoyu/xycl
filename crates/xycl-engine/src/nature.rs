@@ -56,7 +56,7 @@ impl NatureRng {
 #[derive(Default, Debug)]
 pub struct NatureOutcome {
     pub changes: Vec<(i32, i32, i32, u32)>,
-    pub drops: Vec<(i32, i32, i32, String)>,
+    pub drops: Vec<(i32, i32, i32, String, i32)>,
 }
 
 fn is_log(name: &str) -> bool {
@@ -167,6 +167,9 @@ fn tick_block_inner(
             return;
         }
     }
+    if crate::berry::random_tick(world, table, pos, rng, out) {
+        return;
+    }
     if crate::cauldron::is_cauldron(name) {
         if let Some(precip) = precipitation {
             if let Some(next) = crate::cauldron::precipitation_tick(table, state, precip, rng) {
@@ -181,7 +184,7 @@ fn tick_block_inner(
         if !crate::crops::on_farmland(world, table, pos) {
             if world.set_block_state(x, y, z, 0) {
                 out.changes.push((x, y, z, 0));
-                out.drops.push((x, y, z, crate::crops::seed_for_crop(name).to_string()));
+                out.drops.push((x, y, z, crate::crops::seed_for_crop(name).to_string(), 1));
             }
         } else if let Some(next) = crate::crops::random_tick(world, table, pos, rng) {
             out.changes.push((x, y, z, next));
@@ -223,10 +226,10 @@ fn tick_block_inner(
             let roll = rng.next_u32() % 100;
             if roll < 5 {
                 if let Some(sapling) = leaf_sapling(name) {
-                    out.drops.push((x, y, z, sapling));
+                    out.drops.push((x, y, z, sapling, 1));
                 }
             } else if roll >= 98 {
-                out.drops.push((x, y, z, "minecraft:stick".to_string()));
+                out.drops.push((x, y, z, "minecraft:stick".to_string(), 1));
             }
         }
         return;
@@ -436,7 +439,7 @@ mod tests {
             assert!(world.set_block_state(x, y, z, leaves));
             let mut out = NatureOutcome::default();
             tick_block(&mut world, &table, [x, y, z], &mut rng, &mut out);
-            for (_, _, _, item) in &out.drops {
+            for (_, _, _, item, _) in &out.drops {
                 if item == "minecraft:oak_sapling" { saplings += 1; }
                 if item == "minecraft:stick" { sticks += 1; }
             }

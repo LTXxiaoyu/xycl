@@ -652,7 +652,7 @@ mod tests {
         let mut out = NatureOutcome::default();
         tick_block(&mut world, &table, [4, 64, 4], &mut rng, &mut out);
         assert_eq!(world.block_state(4, 64, 4), 0);
-        assert!(out.drops.iter().any(|(_, _, _, item)| item == "minecraft:wheat_seeds"));
+        assert!(out.drops.iter().any(|(_, _, _, item, _)| item == "minecraft:wheat_seeds"));
     }
 
     #[test]

@@ -113,7 +113,7 @@ pub fn bamboo_placement(table: &BlockStateTable, world: &World, pos: [i32; 3]) -
 fn destroy(world: &mut World, out: &mut NatureOutcome, pos: [i32; 3], item: &str) -> bool {
     if world.set_block_state(pos[0], pos[1], pos[2], 0) {
         out.changes.push((pos[0], pos[1], pos[2], 0));
-        out.drops.push((pos[0], pos[1], pos[2], item.to_string()));
+    out.drops.push((pos[0], pos[1], pos[2], item.to_string(), 1));
         true
     } else {
         false
@@ -410,7 +410,7 @@ mod tests {
         world.set_block_state(8, 70, 8, state(table, "minecraft:sugar_cane", &[("age", "0")]));
         let out = tick(&mut world, &table, &solids, [8, 70, 8], 17);
         assert_eq!(world.block_state(8, 70, 8), 0);
-        assert!(out.drops.contains(&(8, 70, 8, "minecraft:sugar_cane".to_string())));
+        assert!(out.drops.contains(&(8, 70, 8, "minecraft:sugar_cane".to_string(), 1)));
     }
 
     #[test]
@@ -596,6 +596,6 @@ mod tests {
         let mut out = NatureOutcome::default();
         crate::nature::tick_block_with_weather(&mut world, &table, [8, 70, 8], &mut rng, &mut out, None, Some(&solids));
         assert_eq!(world.block_state(8, 70, 8), 0);
-        assert!(out.drops.contains(&(8, 70, 8, "minecraft:cactus".to_string())));
+        assert!(out.drops.contains(&(8, 70, 8, "minecraft:cactus".to_string(), 1)));
     }
 }
