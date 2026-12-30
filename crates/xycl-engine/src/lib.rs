@@ -60,6 +60,7 @@ mod item_frame;
 mod bed;
 mod connections;
 mod skulls;
+mod banners;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -356,6 +357,9 @@ struct LocalSave {
     /// 单机物品展示框（位置、朝向、物品、旋转与发光变体）；旧存档缺省为空。
     #[serde(default)]
     item_frames: Vec<LocalFrameSave>,
+    /// 单机旗帜/墙旗（图案层与自定义名）；旧存档缺省为空。
+    #[serde(default)]
+    banners: Vec<banners::LocalBannerSave>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -5978,7 +5982,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let solid_states = models.collision_table();
     let fluid_states = models.fluid_table();
     if server.is_empty() {
-        return run_local_loop(&game_dir, &jar_path, request.world.as_deref(), &mut models, &atlas, &entity_atlas, &icon_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states, sound_registry);
+        return run_local_loop(&game_dir, &jar_path, request.world.as_deref(), &mut models, &atlas, &mut entity_atlas, &banner_atlas, &icon_atlas, &mut renderer, &gpu, &mut surface, &mut config, &depth_view, solid_states, sound_registry);
     }
     let join = join_callback(&request);
     log_line(&format!("connecting to {server}"));
@@ -7132,6 +7136,7 @@ fn local_block_hardness(block: &str) -> f32 {
     if matches!(s, "obsidian" | "crying_obsidian" | "respawn_anchor") { return 50.0; }
     if signs::is_sign(block) { return 1.0; }
     if skulls::is_skull(block) { return 1.0; }
+    if banners::is_banner(block) { return 1.0; }
     if pot::is_pot_or_potted(block) { return 0.0; }
     if decorated_pot::is_decorated_pot(block) { return 0.0; }
     if scaffold::is_scaffolding(block) { return 0.0; }
@@ -8170,7 +8175,8 @@ fn run_local_loop(
     world_name: Option<&str>,
     models: &mut BlockModels,
     atlas: &Atlas,
-    entity_atlas: &xycl_render::entity::EntityAtlas,
+    entity_atlas: &mut xycl_render::entity::EntityAtlas,
+    banner_atlas: &xycl_render::entity::BannerAtlas,
     icon_atlas: &xycl_render::icons::IconAtlas,
     renderer: &mut WorldRenderer,
     gpu: &Gpu,
@@ -8320,6 +8326,26 @@ fn run_local_loop(
                 .or_insert_with(|| decorated_pot::Pot::new(decorated_pot::default_decorations()));
         }
     }
+    let mut banner_edits: std::collections::HashMap<[i32; 3], bool> = std::collections::HashMap::new();
+    for e in &edits {
+        let pos = [e[0] as i32, e[1] as i32, e[2] as i32];
+        if table.block_name(e[3] as u32).map(banners::is_banner).unwrap_or(false) {
+            banner_edits.insert(pos, true);
+        } else {
+            banner_edits.remove(&pos);
+        }
+    }
+    let mut local_banners: std::collections::HashMap<[i32; 3], banners::LocalBanner> = std::collections::HashMap::new();
+    for b in &save.banners {
+        let pos = [b.x as i32, b.y as i32, b.z as i32];
+        if banner_edits.contains_key(&pos) {
+            local_banners.insert(pos, banners::local_banner_from_save(b));
+        }
+    }
+    for pos in banner_edits.keys() {
+        local_banners.entry(*pos).or_insert_with(banners::LocalBanner::default);
+    }
+    let mut local_banner_scan: usize = edits.len();
     let mut local_conduit_scan: usize = edits.len();
     let mut local_conduit_rng: u64 = 0xC0D_1A7E_5EED_2641;
     let mut local_plates: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32).map(plates::is_plate).unwrap_or(false)).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
@@ -8426,6 +8452,7 @@ fn run_local_loop(
         ensure_around_ores(&mut world, &ids, &ores, start_center, 2);
     }
     apply_save_edits(&mut world, &edits);
+    banners::sync_entities(&mut world, &table, &local_banners);
     register_saved_tripwire(&mut world, &table, &edits);
     for (pos, entry) in &local_notes {
         if entry.powered && table.block_name(world.block_state(pos[0], pos[1], pos[2])) == Some("minecraft:note_block") {
@@ -8544,7 +8571,8 @@ fn run_local_loop(
             };
             if streamed {
                 apply_save_edits(&mut world, &edits);
-    register_saved_tripwire(&mut world, &table, &edits);
+                banners::sync_entities(&mut world, &table, &local_banners);
+                register_saved_tripwire(&mut world, &table, &edits);
                 xycl_game::light::relight_region(&mut world, center.0, center.1, 2, &|state| local_light_props(state, &table, &solid_states));
                 chunks_total = world.chunks.len() as u64;
             }
@@ -9779,6 +9807,9 @@ fn run_local_loop(
             if !player_dead && !local_creative {
                 let hunger = potion::amplifier(&local_effects, "hunger");
                 local_food_tick(&mut local_food, &mut local_health, &mut local_food_ticks, &mut local_regen_ticks, &mut local_starve_ticks, hunger, local_gamerules.natural_health_regeneration, dt);
+            }
+            if xycl_render::entity::prepare_banners(&world, entity_atlas, banner_atlas, &table) {
+                renderer.set_entity_atlas(gpu, entity_atlas);
             }
             let entity_verts = xycl_render::entity::build_entity_mesh(
                 &local_mobs.entities,
@@ -11069,6 +11100,13 @@ fn run_local_loop(
                             // 点击侧面放墙颅（FACING 为点击面法线，无支撑合成检查）。
                             place_state = skulls::placement_state(&table, &st.item, off, yaw);
                         }
+                        if banners::is_banner_item(&st.item) {
+                            // 26.4 BannerBlock / WallBannerBlock：顶面站立（rotation = round((yaw+180)*16/360)），
+                            // 侧面墙旗（facing 为点击面法线）；下方/后方必须是实心支撑。
+                            let support = off != (0, -1, 0)
+                                && solid_states.get(world.block_state(hx, hy, hz) as usize).copied().unwrap_or(false);
+                            place_state = if support { banners::placement_state(&table, &st.item, off, yaw) } else { 0 };
+                        }
                         if st.item == "minecraft:bamboo" {
                             place_state = plant::bamboo_placement(&table, &world, [tx, ty, tz]).unwrap_or(0);
                         } else if st.item == "minecraft:sugar_cane" {
@@ -11201,6 +11239,11 @@ fn run_local_loop(
                                 // setPlacedBy：放置后立即打开正面编辑界面。
                                 local_signs.remove(&[tx, ty, tz]);
                                 local_sign_editor = Some(([tx, ty, tz], true));
+                            }
+                            if table.block_name(place_state).map(banners::is_banner).unwrap_or(false) {
+                                let banner = banners::LocalBanner::from_components(&st.components);
+                                world.set_block_entity(tx, ty, tz, 0, banner.nbt());
+                                local_banners.insert([tx, ty, tz], banner);
                             }
                             xycl_game::light::relight_region(&mut world, tx >> 4, tz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                             if !local_creative {
@@ -11633,6 +11676,11 @@ fn run_local_loop(
                     } else {
                         None
                     };
+                    let broken_banner = if table.block_name(broken).map(banners::is_banner).unwrap_or(false) {
+                        Some(local_banners.get(&[hx, hy, hz]).cloned().unwrap_or_default())
+                    } else {
+                        None
+                    };
                     if world.set_block_state(hx, hy, hz, 0) {
                         mining_timer = 0.0;
                         if table.block_name(broken) == Some("minecraft:daylight_detector") {
@@ -11644,6 +11692,9 @@ fn run_local_loop(
                             if local_sign_editor.map(|(pos, _)| pos) == Some([hx, hy, hz]) {
                                 local_sign_editor = None;
                             }
+                        }
+                        if table.block_name(broken).map(banners::is_banner).unwrap_or(false) {
+                            local_banners.remove(&[hx, hy, hz]);
                         }
                         xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                         record_edit(&mut edits, hx, hy, hz, 0);
@@ -11840,6 +11891,13 @@ fn run_local_loop(
                                 if let Some(item) = skulls::drop_item(name) {
                                     let drop_state = table.find_state(item, &[]).unwrap_or(0);
                                     local_drops.spawn(item, drop_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                }
+                            } else if !local_creative && banners::is_banner(name) && local_gamerules.block_drops && local_block_can_harvest(name, held_tool.as_deref()) {
+                                // 26.4 blocks/*_banner 与 *_wall_banner：掉落对应的站立旗帜物品并保留图案与自定义名。
+                                if let Some(item) = banners::drop_item(name) {
+                                    let drop_state = table.find_state(&item, &[]).unwrap_or(0);
+                                    let components = broken_banner.clone().unwrap_or_default().components();
+                                    local_drops.spawn_with_components(&item, drop_state, 1, 0, components, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                 }
                             } else if !local_creative && pot::is_potted(name) && local_gamerules.block_drops && local_block_can_harvest(name, held_tool.as_deref()) {
                                 // 26.4 loot_table blocks/potted_*：掉落空花盆与对应的植物物品。
@@ -12112,6 +12170,17 @@ fn run_local_loop(
             container_seeds.extend(local_sync_jukebox_signals(&mut world, &local_jukeboxes));
             let frame_listener = [eye[0], eye[1], eye[2]];
             container_seeds.extend(local_update_item_frames(&mut world, &table, &solid_states, &mut local_frames, &mut local_drops, &mut sound_registry, frame_listener));
+            while local_banner_scan < edits.len() {
+                let edit = edits[local_banner_scan];
+                local_banner_scan += 1;
+                let pos = [edit[0] as i32, edit[1] as i32, edit[2] as i32];
+                if table.block_name(edit[3] as u32).map(banners::is_banner).unwrap_or(false) {
+                    local_banners.entry(pos).or_insert_with(banners::LocalBanner::default);
+                } else {
+                    local_banners.remove(&pos);
+                }
+            }
+            banners::sync_entities(&mut world, &table, &local_banners);
             let sign_positions: Vec<[i32; 3]> = local_signs.keys().copied().collect();
             for pos in sign_positions {
                 let state = world.block_state(pos[0], pos[1], pos[2]);
@@ -12154,6 +12223,23 @@ fn run_local_loop(
                     if local_sign_editor.map(|(p, _)| p) == Some(pos) {
                         local_sign_editor = None;
                     }
+                }
+            }
+            let banner_positions: Vec<[i32; 3]> = local_banners.keys().copied().collect();
+            for pos in banner_positions {
+                let state = world.block_state(pos[0], pos[1], pos[2]);
+                let name = table.block_name(state).unwrap_or("");
+                if !banners::is_banner(name) {
+                    local_banners.remove(&pos);
+                    continue;
+                }
+                if banners::support_ok(&world, &table, &solid_states, pos, state) { continue; }
+                if world.set_block_state(pos[0], pos[1], pos[2], 0) {
+                    // 26.4 updateShape：失去支撑时旗帜直接破坏（不掉落物品）。
+                    xycl_game::light::relight_region(&mut world, pos[0] >> 4, pos[2] >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                    record_edit(&mut edits, pos[0], pos[1], pos[2], 0);
+                    container_seeds.push((pos[0], pos[1], pos[2]));
+                    local_banners.remove(&pos);
                 }
             }
             while local_bed_scan < edits.len() {
@@ -12795,7 +12881,9 @@ fn run_local_loop(
                         pot_save.sort_by_key(|s| (s.x, s.y, s.z));
                         let mut frame_save: Vec<LocalFrameSave> = local_frames.iter().map(|(&(pos, dir), frame)| local_frame_to_save(pos, dir, frame)).collect();
                         frame_save.sort_by_key(|f| (f.x, f.y, f.z, f.dir));
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save);
+                        let mut banner_save: Vec<banners::LocalBannerSave> = local_banners.iter().map(|(pos, b)| banners::local_banner_to_save(*pos, b)).collect();
+                        banner_save.sort_by_key(|b| (b.x, b.y, b.z));
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save);
                 last_autosave = Instant::now();
             }
         }
@@ -12943,10 +13031,12 @@ fn run_local_loop(
         pot_save.sort_by_key(|s| (s.x, s.y, s.z));
         let mut frame_save: Vec<LocalFrameSave> = local_frames.iter().map(|(&(pos, dir), frame)| local_frame_to_save(pos, dir, frame)).collect();
         frame_save.sort_by_key(|f| (f.x, f.y, f.z, f.dir));
+        let mut banner_save: Vec<banners::LocalBannerSave> = local_banners.iter().map(|(pos, b)| banners::local_banner_to_save(*pos, b)).collect();
+        banner_save.sort_by_key(|b| (b.x, b.y, b.z));
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save);
     }
     Ok(())
 }
@@ -14454,7 +14544,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -14487,6 +14577,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         signs: signs.to_vec(),
         pots: pots.to_vec(),
         item_frames: item_frames.to_vec(),
+        banners: banners.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -15653,7 +15744,12 @@ mod tests {
             x: 10, y: 70, z: 5, dir: 3, glow: true, rotation: 5,
             item: Some(LocalSaveStack { slot: 0, item: "minecraft:diamond".to_string(), state: 0, count: 1, ..Default::default() }),
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves);
+        let banner_saves = vec![banners::LocalBannerSave {
+            x: 11, y: 70, z: 5,
+            patterns: vec![("minecraft:stripe_top".to_string(), 14), ("minecraft:cross".to_string(), 1)],
+            name: Some("Flag".to_string()),
+        }];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -15668,6 +15764,7 @@ mod tests {
         assert_eq!(parsed.signs, sign_saves);
         assert_eq!(parsed.pots, pot_saves);
         assert_eq!(parsed.item_frames, frame_saves);
+        assert_eq!(parsed.banners, banner_saves);
         let legacy_save: LocalSave = serde_json::from_str("{}").unwrap();
         assert!(legacy_save.ender_chest.is_empty());
         assert!(legacy_save.item_frames.is_empty());
@@ -15677,6 +15774,7 @@ mod tests {
         assert!(legacy_save.shelves.is_empty());
         assert!(legacy_save.signs.is_empty());
         assert!(legacy_save.pots.is_empty());
+        assert!(legacy_save.banners.is_empty());
         assert_eq!(legacy_save.enchant_seed, 0);
         assert!(legacy_save.effects.is_empty());
         assert_eq!(legacy_save.absorption, 0.0);
@@ -21625,5 +21723,50 @@ mod tests {
         assert_eq!(prop(&world, [5, 71, 5], "lit").as_deref(), Some("false"));
         assert_eq!(local_block_hardness("minecraft:dragon_head"), 1.0);
         assert_eq!(local_block_hardness("minecraft:player_wall_head"), 1.0);
+    }
+
+    #[test]
+    fn local_banners_keep_patterns_drop_components_and_support() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let standing = banners::placement_state(&table, "minecraft:red_banner", (0, 1, 0), 0.0);
+        let wall = banners::placement_state(&table, "minecraft:red_banner", (0, 0, -1), 0.0);
+        world.set_block_state(3, 69, 3, stone);
+        world.set_block_state(3, 70, 3, standing);
+        world.set_block_state(4, 70, 4, stone);
+        world.set_block_state(4, 70, 3, wall);
+        assert_eq!(prop(&world, [3, 70, 3], "rotation").as_deref(), Some("8"));
+        assert_eq!(prop(&world, [4, 70, 3], "facing").as_deref(), Some("north"));
+        let banner = banners::LocalBanner {
+            patterns: vec![("minecraft:stripe_top".to_string(), 14), ("minecraft:cross".to_string(), 1)],
+            name: Some("Flag".to_string()),
+        };
+        let mut map = std::collections::HashMap::new();
+        map.insert([3, 70, 3], banner.clone());
+        map.insert([4, 70, 3], banners::LocalBanner::default());
+        banners::sync_entities(&mut world, &table, &map);
+        assert_eq!(world.block_entity_at(3, 70, 3).map(|be| be.nbt.clone()), Some(banner.nbt()));
+        assert_eq!(world.block_entity_at(4, 70, 3).map(|be| be.nbt.clone()), Some(banners::LocalBanner::default().nbt()));
+        // 26.4 loot: wall banners drop the standing item with patterns and custom name.
+        assert_eq!(banners::drop_item("minecraft:red_wall_banner").as_deref(), Some("minecraft:red_banner"));
+        let dropped = banner.components();
+        assert_eq!(dropped.banner_patterns, vec![("minecraft:stripe_top".to_string(), 14), ("minecraft:cross".to_string(), 1)]);
+        assert_eq!(dropped.name.as_deref(), Some("Flag"));
+        assert_eq!(local_block_hardness("minecraft:red_banner"), 1.0);
+        assert_eq!(local_block_hardness("minecraft:red_wall_banner"), 1.0);
+        // Standing banners need the block below; wall banners need the block behind their facing.
+        assert!(banners::support_ok(&world, &table, &solids, [3, 70, 3], standing));
+        assert!(banners::support_ok(&world, &table, &solids, [4, 70, 3], wall));
+        assert!(!banners::support_ok(&world, &table, &solids, [4, 70, 3], table.state_with(wall, &[("facing", "south")]).unwrap()));
+        world.set_block_state(3, 69, 3, 0);
+        assert!(!banners::support_ok(&world, &table, &solids, [3, 70, 3], standing));
+        // Support loss removes the banner without dropping an item (updateShape -> AIR).
+        world.set_block_state(4, 70, 4, 0);
+        assert!(!banners::support_ok(&world, &table, &solids, [4, 70, 3], wall));
     }
 }
