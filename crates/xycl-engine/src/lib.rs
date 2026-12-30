@@ -53,6 +53,7 @@ mod candle;
 mod beehive;
 mod cocoa;
 mod copper;
+mod lightning;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -8307,6 +8308,8 @@ fn run_local_loop(
     let anim_start = Instant::now();
     let mut last_autosave = Instant::now();
     let mut local_chat: Vec<String> = Vec::new();
+    let mut local_lightning_rng = lightning::LightningRng::new(0x4C49_4748_544E_4947 ^ save.weather.seed);
+    let mut local_bolts: Vec<lightning::Bolt> = Vec::new();
     while RUNNING.load(Ordering::SeqCst) {
         let frame_start = Instant::now();
         let dt = (frame_start.saturating_duration_since(last_frame)).as_secs_f64().clamp(0.0, 0.05);
@@ -10827,6 +10830,12 @@ fn run_local_loop(
                                 0
                             };
                         }
+                        if lightning::is_rod(&st.item) {
+                            // 26.4 LightningRodBlock.getStateForPlacement：FACING 为点击面，
+                            // WATERLOGGED 取决于放置位置是否为满水源，初始未激活。
+                            let water = conduit::clicked_water_source(&world, &table, [tx, ty, tz]);
+                            place_state = lightning::rod_state(&table, &st.item, lightning::face_name(face), water).unwrap_or(0);
+                        }
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
                             if table.block_name(place_state) == Some("minecraft:hopper") {
                                 local_hoppers.insert([tx, ty, tz]);
@@ -11800,6 +11809,113 @@ fn run_local_loop(
             }
             let tripwire_now = world.game_time;
             let _ = tripwire::tick(&mut world, &table, &plate_entities, tripwire_now);
+            // 单机闪电与避雷针：雷暴时每个已加载区块每刻 1/100000 概率落雷；
+            // 目标优先为 128 格内、位于世界表面最高方块上一格的最近避雷针，
+            // 否则为列顶附近暴露的活实体，最后为列顶。闪电不存档。
+            let mut lightning_seeds: Vec<(i32, i32, i32)> = Vec::new();
+            if lightning::is_thundering(local_weather.rain, local_weather.thunder) {
+                let chunks: Vec<(i32, i32)> = world.chunks.keys().copied().collect();
+                for (cx, cz) in chunks {
+                    let roll = local_lightning_rng.next_u32();
+                    if !lightning::strike_roll(roll) { continue; }
+                    let bx = cx * 16 + (local_lightning_rng.next_u32() % 16) as i32;
+                    let bz = cz * 16 + (local_lightning_rng.next_u32() % 16) as i32;
+                    let rods: Vec<[i32; 3]> = edits.iter().filter(|e| lightning::is_rod(table.block_name(e[3] as u32).unwrap_or(""))).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
+                    let mut targets: Vec<[i32; 3]> = local_mobs.entities.values().map(|e| [e.pos[0].floor() as i32, e.pos[1].floor() as i32, e.pos[2].floor() as i32]).collect();
+                    if !player_dead && local_health > 0.0 {
+                        targets.push([player.position[0].floor() as i32, player.position[1].floor() as i32, player.position[2].floor() as i32]);
+                    }
+                    let idx = (local_lightning_rng.next_u32() as usize) % targets.len().max(1);
+                    if let Some(target) = lightning::choose_target(&world, &table, bx, bz, &rods, &targets, idx) {
+                        local_bolts.push(lightning::Bolt::spawn(target[0] as f64 + 0.5, target[1] as f64, target[2] as f64 + 0.5, &mut local_lightning_rng));
+                    }
+                }
+            }
+            if !local_bolts.is_empty() {
+                let mut remaining_bolts = Vec::new();
+                for mut bolt in std::mem::take(&mut local_bolts) {
+                    let step = bolt.tick(&mut local_lightning_rng);
+                    if step.first {
+                        for pos in lightning::spawn_fire(&mut world, &table, &solid_states, &bolt, 4, &mut local_lightning_rng) {
+                            record_edit(&mut edits, pos[0], pos[1], pos[2], world.block_state(pos[0], pos[1], pos[2]));
+                            lightning_seeds.push((pos[0], pos[1], pos[2]));
+                        }
+                        let strike = bolt.strike_position();
+                        if let Some(powered) = lightning::power_rod(&mut world, &table, strike) {
+                            record_edit(&mut edits, strike[0], strike[1], strike[2], powered);
+                            lightning_seeds.push((strike[0], strike[1], strike[2]));
+                        }
+                        for (pos, state) in lightning::clear_copper(&mut world, &table, strike, &mut local_lightning_rng) {
+                            record_edit(&mut edits, pos[0], pos[1], pos[2], state);
+                            lightning_seeds.push((pos[0], pos[1], pos[2]));
+                        }
+                        let listener = player.eye_position();
+                        let thunder_pitch = 0.8 + (local_lightning_rng.next_u32() % 1000) as f32 / 5000.0;
+                        play_local_sound(&mut sound_registry, "minecraft:entity.lightning_bolt.thunder", [bolt.x, bolt.y, bolt.z], listener, 1.0, thunder_pitch);
+                        let impact_pitch = 0.5 + (local_lightning_rng.next_u32() % 1000) as f32 / 5000.0;
+                        play_local_sound(&mut sound_registry, "minecraft:entity.lightning_bolt.impact", [bolt.x, bolt.y, bolt.z], listener, 1.0, impact_pitch);
+                    }
+                    if step.refire {
+                        for pos in lightning::spawn_fire(&mut world, &table, &solid_states, &bolt, 0, &mut local_lightning_rng) {
+                            record_edit(&mut edits, pos[0], pos[1], pos[2], world.block_state(pos[0], pos[1], pos[2]));
+                            lightning_seeds.push((pos[0], pos[1], pos[2]));
+                        }
+                    }
+                    if step.damage {
+                        let hit_ids: Vec<i32> = local_mobs.entities.iter().filter(|(_, e)| bolt.hits(e.pos, 1.8)).map(|(id, _)| *id).collect();
+                        for id in hit_ids {
+                            let remaining = local_mob_burning.entry(id).or_insert(0);
+                            *remaining = lightning::ignite_remaining(*remaining);
+                            if local_mobs.damage(id, lightning::ATTACK_DAMAGE) {
+                                if let Some(entity) = local_mobs.entities.remove(&id) {
+                                    local_mobs.health.remove(&id);
+                                    local_mob_burning.remove(&id);
+                                    if !local_creative {
+                                        let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                                        let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                        local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                    }
+                                }
+                            }
+                        }
+                        if !player_dead && !local_creative && bolt.hits(player.position, 1.8) {
+                            local_environment.fire_ticks = lightning::ignite_remaining(local_environment.fire_ticks as i32) as f64;
+                            let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                            let raw = lightning::ATTACK_DAMAGE * potion::damage_multiplier(&local_effects) as f32 * protection;
+                            let (armor, toughness) = local_armor_totals(&inventory);
+                            let reduced = local_armor_reduce(armor, toughness, raw);
+                            if armor > 0.0 && reduced > 0.0 {
+                                for broken in local_damage_armor(&mut inventory, raw) {
+                                    local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                    while local_chat.len() > 50 { local_chat.remove(0); }
+                                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                }
+                            }
+                            let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                            local_health = (local_health - remaining).max(0.0);
+                            let eye = player.eye_position();
+                            play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                            if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
+                                player_dead = true;
+                                respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                                local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
+                            }
+                        }
+                    }
+                    if !step.done { remaining_bolts.push(bolt); }
+                }
+                local_bolts = remaining_bolts;
+                if !lightning_seeds.is_empty() {
+                    let mut chunks_done: Vec<(i32, i32)> = Vec::new();
+                    for &(x, _y, z) in &lightning_seeds {
+                        let c = (x.div_euclid(16), z.div_euclid(16));
+                        if chunks_done.contains(&c) { continue; }
+                        chunks_done.push(c);
+                        xycl_game::light::relight_region(&mut world, c.0, c.1, 0, &|s| local_light_props(s, &table, &solid_states));
+                    }
+                    container_seeds.extend(lightning_seeds);
+                }
+            }
             let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &container_seeds);
             // 单机钟：先按 26.4 updateShape 规则更新墙面形态/移除失去支撑的钟，
             // 再消费响铃事件并推进 50 刻摇晃与袭击者共鸣（BellBlockEntity）。
@@ -20450,6 +20566,45 @@ mod tests {
         let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
         assert!(world.bell_ring.is_empty());
         assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
+    }
+
+    #[test]
+    fn local_lightning_rods_power_for_eight_ticks_and_drive_redstone() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        world.set_block_state(5, 69, 5, stone);
+        let rod = lightning::rod_state(&table, "minecraft:lightning_rod", "up", false).unwrap();
+        world.set_block_state(5, 70, 5, rod);
+        let wire = table.find_state("minecraft:redstone_wire", &[]).unwrap();
+        world.set_block_state(6, 70, 5, wire);
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        world.set_block_state(7, 70, 5, lamp);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(5, 70, 5)]);
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [7, 70, 5], "lit").as_deref(), Some("false"));
+        // A strike powers the rod for 8 game ticks; the weak signal feeds the wire and lamp.
+        let powered = lightning::power_rod(&mut world, &table, [5, 70, 5]).expect("rod powered");
+        assert!(table.variant_key(powered).contains("powered=true"));
+        record_edit(&mut edits, 5, 70, 5, powered);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(5, 70, 5)]);
+        assert_eq!(prop(&world, [6, 70, 5], "power").as_deref(), Some("15"));
+        assert_eq!(prop(&world, [7, 70, 5], "lit").as_deref(), Some("true"));
+        for _ in 0..7 {
+            world.game_time += 1;
+            let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[]);
+            assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("true"));
+        }
+        world.game_time += 1;
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[]);
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [6, 70, 5], "power").as_deref(), Some("0"));
+        assert_eq!(prop(&world, [7, 70, 5], "lit").as_deref(), Some("false"));
     }
 
     #[test]

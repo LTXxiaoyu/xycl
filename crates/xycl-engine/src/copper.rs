@@ -11,7 +11,7 @@ use xycl_game::world::World;
 use xycl_render::blockstate::{parse_props, BlockStateTable};
 
 const STAGES: [&str; 4] = ["", "exposed_", "weathered_", "oxidized_"];
-const BASES: [&str; 15] = [
+pub(crate) const BASES: [&str; 15] = [
     "copper_block", "cut_copper", "chiseled_copper", "cut_copper_slab", "cut_copper_stairs",
     "copper_door", "copper_trapdoor", "copper_bars", "copper_grate", "copper_bulb",
     "copper_lantern", "copper_chest", "copper_golem_statue", "lightning_rod", "copper_chain",
@@ -114,6 +114,23 @@ pub fn wax_off(name: &str) -> Option<String> {
 pub fn previous_oxidation(name: &str) -> Option<String> {
     let (waxed, base, stage) = decompose(name)?;
     if !waxed && stage > 0 { Some(name_for(false, base, stage - 1)) } else { None }
+}
+
+/// First (unoxidized) state of a non-waxed copper block, keeping all shared
+/// properties. 26.4 `WeatheringCopper.getFirst` used by lightning strikes.
+pub fn first_oxidation_state(table: &BlockStateTable, state: u32) -> Option<u32> {
+    let name = table.block_name(state)?;
+    let (waxed, base, _) = decompose(name)?;
+    if waxed { return None; }
+    copy_properties(table, state, &name_for(false, base, 0))
+}
+
+/// One oxidation stage less for a non-waxed copper block, keeping properties.
+pub fn previous_oxidation_state(table: &BlockStateTable, state: u32) -> Option<u32> {
+    let name = table.block_name(state)?;
+    let (waxed, base, stage) = decompose(name)?;
+    if waxed || stage == 0 { return None; }
+    copy_properties(table, state, &name_for(false, base, stage - 1))
 }
 
 pub fn next_oxidation(name: &str) -> Option<String> {

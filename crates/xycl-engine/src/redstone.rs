@@ -155,6 +155,7 @@ fn is_connector(name: &str) -> bool {
                 | "minecraft:tripwire_hook"
                 | "minecraft:bell"
         )
+        || crate::lightning::is_rod(name)
 }
 
 /// Power emitted by a source block (0 for non-sources or unpowered sources).
@@ -167,6 +168,7 @@ pub fn source_power(table: &BlockStateTable, state: u32) -> i32 {
         }
         "minecraft:lever" => if prop_true(table, state, "powered") { 15 } else { 0 },
         "minecraft:tripwire_hook" => if prop_true(table, state, "powered") { 15 } else { 0 },
+        _ if crate::lightning::is_rod(name) => if prop_true(table, state, "powered") { 15 } else { 0 },
         _ if is_button_name(name) => if prop_true(table, state, "powered") { 15 } else { 0 },
         _ if crate::plates::is_plate(name) => crate::plates::state_signal(table, state),
         _ => 0,
@@ -609,6 +611,19 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             }
             if restart {
                 schedule(world, p, 160);
+            }
+            continue;
+        }
+        if crate::lightning::is_rod(name) {
+            // 26.4 LightningRodBlock.tick: eight game ticks after a strike,
+            // POWERED returns to false and neighbours update.
+            if prop_true(table, state, "powered") {
+                if let Some(next) = table.state_with(state, &[("powered", "false")]) {
+                    if next != state && world.set_block_state(p[0], p[1], p[2], next) {
+                        changes.push((p[0], p[1], p[2], next));
+                        fired.push(p);
+                    }
+                }
             }
             continue;
         }
