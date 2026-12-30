@@ -173,6 +173,9 @@ fn tick_block_inner(
     if crate::cocoa::random_tick(world, table, pos, rng, out) {
         return;
     }
+    if crate::copper::random_tick(world, table, pos, rng, out) {
+        return;
+    }
     if crate::cauldron::is_cauldron(name) {
         if let Some(precip) = precipitation {
             if let Some(next) = crate::cauldron::precipitation_tick(table, state, precip, rng) {

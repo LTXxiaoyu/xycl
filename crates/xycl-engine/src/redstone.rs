@@ -420,6 +420,9 @@ fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u3
         if table.block_name(src_state) == Some("minecraft:lectern") {
             return 0;
         }
+        if crate::copper::is_copper_bulb(table.block_name(src_state).unwrap_or("")) {
+            return if prop_true(table, src_state, "lit") { 15 } else { 0 };
+        }
     }
     emitted_now(world, table, src, [-f[0], -f[1], -f[2]])
 }
@@ -839,6 +842,7 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
     piston_positions.sort_unstable();
     piston_positions.dedup();
     let mut piston_changed: Vec<[i32; 3]> = Vec::new();
+    let mut copper_changed: Vec<[i32; 3]> = Vec::new();
     for p in piston_positions {
         let state = world.block_state(p[0], p[1], p[2]);
         let Some(name) = table.block_name(state) else { continue; };
@@ -980,6 +984,43 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             }
         }
     }
+    // Copper bulbs toggle their lit state whenever their powered state changes;
+    // the engine plays the recorded turn-on/turn-off sound when it drains
+    // `copper_bulb_sounds`.
+    for &p in &consumers {
+        let state = world.block_state(p[0], p[1], p[2]);
+        let Some(name) = table.block_name(state) else { continue; };
+        if !crate::copper::is_copper_bulb(name) {
+            continue;
+        }
+        let powered = signal(world, p);
+        let was = prop_true(table, state, "powered");
+        if powered == was {
+            continue;
+        }
+        let mut next = state;
+        let mut lit_flip = None;
+        if !was {
+            let lit = !prop_true(table, state, "lit");
+            let desired = if lit { "true" } else { "false" };
+            if let Some(s) = table.state_with(next, &[("lit", desired)]) {
+                next = s;
+                lit_flip = Some(lit);
+            } else {
+                continue;
+            }
+        }
+        let desired = if powered { "true" } else { "false" };
+        if let Some(s) = table.state_with(next, &[("powered", desired)]) {
+            if world.set_block_state(p[0], p[1], p[2], s) {
+                if let Some(lit) = lit_flip {
+                    world.copper_bulb_sounds.push((p, lit));
+                }
+                copper_changed.push(p);
+                changes.push((p[0], p[1], p[2], s));
+            }
+        }
+    }
     for p in consumers {
         let current = world.block_state(p[0], p[1], p[2]);
         if table.block_name(current) != Some("minecraft:redstone_lamp") {
@@ -1018,7 +1059,8 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             }
         }
     }
-    if depth < 2 && !piston_changed.is_empty() {
+    if depth < 2 && (!piston_changed.is_empty() || !copper_changed.is_empty()) {
+        piston_changed.extend(copper_changed);
         piston_changed.sort_unstable();
         piston_changed.dedup();
         let extra: Vec<(i32, i32, i32)> = piston_changed.iter().map(|p| (p[0], p[1], p[2])).collect();

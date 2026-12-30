@@ -248,6 +248,9 @@ pub struct World {
     /// Bells that were rung: [position, clicked face (None for redstone)].
     /// Drained by the engine, which runs the block-entity animation.
     pub bell_ring: Vec<([i32; 3], Option<u8>)>,
+    /// Copper bulbs that toggled: (position, lit after toggle). Drained by the
+    /// engine which plays the turn-on/turn-off sound.
+    pub copper_bulb_sounds: Vec<([i32; 3], bool)>,
 }
 
 impl Default for World {
@@ -284,6 +287,7 @@ impl Default for World {
             tripwire_changed: Vec::new(),
             tripwire_sounds: Vec::new(),
             bell_ring: Vec::new(),
+            copper_bulb_sounds: Vec::new(),
         }
     }
 }

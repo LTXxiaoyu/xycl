@@ -50,6 +50,7 @@ mod berry;
 mod candle;
 mod beehive;
 mod cocoa;
+mod copper;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -6928,6 +6929,11 @@ fn local_block_hardness(block: &str) -> f32 {
     if pot::is_pot_or_potted(block) { return 0.0; }
     if decorated_pot::is_decorated_pot(block) { return 0.0; }
     if bell::is_bell(block) { return 5.0; }
+    if copper::decompose(block).is_some() {
+        if s.contains("copper_chain") || s.contains("copper_bars") { return 5.0; }
+        if s.contains("copper_lantern") { return 3.5; }
+        return 3.0;
+    }
     if s == "beehive" { return 0.6; }
     if s == "bee_nest" { return 0.3; }
     if matches!(s, "wheat" | "carrots" | "potatoes" | "beetroots"
@@ -7495,6 +7501,17 @@ fn local_block_transformer_kind(item: &str) -> Option<&'static str> {
     if item.ends_with("_shovel") { Some("shovel") } else if item.ends_with("_hoe") { Some("hoe") } else { None }
 }
 
+/// 26.4 的斧也是 block transformer（去皮、刮氧化、去蜡），蜂蜜用于打蜡。
+fn local_copper_action(item: &str) -> Option<&'static str> {
+    if item == "minecraft:honeycomb" {
+        Some("honeycomb")
+    } else if item.ends_with("_axe") {
+        Some("axe")
+    } else {
+        None
+    }
+}
+
 /// `minecraft:air` 标签（干扰盒判断用）。
 fn local_air_tag(name: &str) -> bool {
     matches!(name, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
@@ -7927,6 +7944,9 @@ fn local_entity_target(
 fn local_light_props(state: u32, table: &xycl_render::blockstate::BlockStateTable, solids: &[bool]) -> (u8, u8) {
     if state == 0 { return (0, 0); }
     let Some(name) = table.block_name(state) else { return (0, 0) };
+    if let Some(props) = crate::copper::bulb_light_props(table, state) {
+        return props;
+    }
     let solid = *solids.get(state as usize).unwrap_or(&true);
     xycl_game::light::block_light_props(name, solid)
 }
@@ -9952,7 +9972,31 @@ fn run_local_loop(
                     }
                 }
                 if let Some(item) = held_item.as_deref() {
-                    if let Some(kind) = local_block_transformer_kind(item) {
+                    if let Some(kind) = local_copper_action(item) {
+                        let clicked_state = world.block_state(hx, hy, hz);
+                        let clicked = table.block_name(clicked_state).unwrap_or("");
+                        if !used_on_block && !(copper::requires_sneak(kind, clicked) && !input.sneak) {
+                            if let Some((state, sound)) = copper::transform_state(&table, kind, clicked, clicked_state) {
+                                if world.set_block_state(hx, hy, hz, state) {
+                                    xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                                    record_edit(&mut edits, hx, hy, hz, state);
+                                    let listener = [eye[0], eye[1], eye[2]];
+                                    play_local_sound(&mut sound_registry, sound, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                                    if !local_creative {
+                                        if kind == "honeycomb" {
+                                            inventory.consume_held(local_held);
+                                        } else if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                            while local_chat.len() > 50 { local_chat.remove(0); }
+                                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                        }
+                                    }
+                                    uses += 1;
+                                    used_on_block = true;
+                                }
+                            }
+                        }
+                    } else if let Some(kind) = local_block_transformer_kind(item) {
                         let clicked = table.block_name(world.block_state(hx, hy, hz)).unwrap_or("");
                         let above = table.block_name(world.block_state(hx, hy + 1, hz)).unwrap_or("");
                         if let Some((target, sound)) = local_transformed_block(kind, clicked, local_air_tag(above), face != 0) {
@@ -11646,11 +11690,16 @@ fn run_local_loop(
                 let Some(entry) = local_bells.get_mut(&pos) else { continue; };
                 let out = bell::tick(entry, pos, &raiders);
                 if out.resonate {
-                    play_local_sound(&mut sound_registry, "minecraft:block.bell.resonate", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], bell_listener, 1.0, 1.0);
-                }
-                // out.glow: 本地生物没有 GLOWING 效果，仅保留 BellBlockEntity 的共鸣结束时机。
-                let _ = out.glow;
+                play_local_sound(&mut sound_registry, "minecraft:block.bell.resonate", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], bell_listener, 1.0, 1.0);
             }
+            // out.glow: 本地生物没有 GLOWING 效果，仅保留 BellBlockEntity 的共鸣结束时机。
+            let _ = out.glow;
+            for (pos, lit) in std::mem::take(&mut world.copper_bulb_sounds) {
+                let event = if lit { "minecraft:block.copper_bulb.turn_on" } else { "minecraft:block.copper_bulb.turn_off" };
+                let listener = [eye[0], eye[1], eye[2]];
+                play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], listener, 1.0, 1.0);
+            }
+        }
             // 单机潮涌核心（ConduitBlockEntity）：每 40 刻校验 3x3x3 水与框架方块数，
             // ≥16 激活并给范围内在水/雨中的玩家 260 刻潮涌能量；≥42 时每 40 刻攻击 8 格内一个敌对生物。
             while local_conduit_scan < edits.len() {
@@ -20154,6 +20203,81 @@ mod tests {
         let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
         assert!(world.bell_ring.is_empty());
         assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
+    }
+
+    #[test]
+    fn local_copper_bulb_toggles_lit_with_power_and_comparator_reads_lit() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let power_at = |world: &xycl_game::world::World, p: [i32; 3]| -> i32 {
+            prop(world, p, "power").and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        let tick = |world: &mut xycl_game::world::World, n: usize| {
+            for _ in 0..n {
+                world.game_time += 1;
+                let _ = redstone::update(world, table, &[]);
+            }
+        };
+        let bulb = table.find_state("minecraft:copper_bulb", &[("lit", "false"), ("powered", "false")]).unwrap();
+        let lever_off = table.find_state("minecraft:lever", &[("powered", "false")]).unwrap();
+        let lever_on = table.find_state("minecraft:lever", &[("powered", "true")]).unwrap();
+        world.set_block_state(5, 70, 5, bulb);
+        world.set_block_state(6, 70, 5, lever_off);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(5, 70, 5)]);
+        assert_eq!(prop(&world, [5, 70, 5], "lit").as_deref(), Some("false"));
+        assert!(world.copper_bulb_sounds.is_empty());
+        // Rising power toggles lit and records the turn-on sound.
+        world.set_block_state(6, 70, 5, lever_on);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [5, 70, 5], "lit").as_deref(), Some("true"));
+        assert_eq!(world.copper_bulb_sounds, vec![([5, 70, 5], true)]);
+        world.copper_bulb_sounds.clear();
+        // Continuous power neither toggles nor plays a sound.
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
+        assert_eq!(prop(&world, [5, 70, 5], "lit").as_deref(), Some("true"));
+        assert!(world.copper_bulb_sounds.is_empty());
+        // Power off only clears powered; lit stays on.
+        world.set_block_state(6, 70, 5, lever_off);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [5, 70, 5], "lit").as_deref(), Some("true"));
+        assert!(world.copper_bulb_sounds.is_empty());
+        // Power on again toggles lit off and records turn-off.
+        world.set_block_state(6, 70, 5, lever_on);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [5, 70, 5], "lit").as_deref(), Some("false"));
+        assert_eq!(world.copper_bulb_sounds, vec![([5, 70, 5], false)]);
+        // Comparator reads 15 when lit, 0 when unlit: bulb (5,70,5), comparator
+        // (4,70,5) facing east (input from +X), wire (3,70,5), lamp (2,70,5).
+        world.set_block_state(4, 70, 5, table.find_state("minecraft:comparator", &[("facing", "east"), ("mode", "compare"), ("powered", "false")]).unwrap());
+        world.set_block_state(3, 70, 5, table.find_state("minecraft:redstone_wire", &[]).unwrap());
+        world.set_block_state(2, 70, 5, table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap());
+        world.set_block_state(6, 70, 5, 0);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(4, 70, 5), (5, 70, 5)]);
+        tick(&mut world, 2);
+        assert_eq!(world.comparator_outputs.get(&[4, 70, 5]).copied().unwrap_or(0), 0);
+        assert_eq!(power_at(&world, [3, 70, 5]), 0);
+        assert_eq!(prop(&world, [2, 70, 5], "lit").as_deref(), Some("false"));
+        // Flip the bulb lit without a lever (direct state) and refresh comparator.
+        let lit_bulb = table.find_state("minecraft:copper_bulb", &[("lit", "true"), ("powered", "true")]).unwrap();
+        world.set_block_state(5, 70, 5, lit_bulb);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(5, 70, 5), (4, 70, 5)]);
+        tick(&mut world, 2);
+        assert_eq!(world.comparator_outputs.get(&[4, 70, 5]), Some(&15));
+        assert_eq!(power_at(&world, [3, 70, 5]), 15);
+        assert_eq!(prop(&world, [2, 70, 5], "lit").as_deref(), Some("true"));
+        // Lit exposed bulb emits 12, unaffected emits 15, unlit emits 0.
+        let exposed_lit = table.find_state("minecraft:exposed_copper_bulb", &[("lit", "true"), ("powered", "false")]).unwrap();
+        assert_eq!(local_light_props(exposed_lit, &table, &solids), (15, 12));
+        assert_eq!(local_light_props(lit_bulb, &table, &solids), (15, 15));
+        assert_eq!(local_light_props(bulb, &table, &solids), (15, 0));
     }
 
     #[test]
