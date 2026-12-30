@@ -168,6 +168,7 @@ pub fn source_power(table: &BlockStateTable, state: u32) -> i32 {
         }
         "minecraft:lever" => if prop_true(table, state, "powered") { 15 } else { 0 },
         "minecraft:tripwire_hook" => if prop_true(table, state, "powered") { 15 } else { 0 },
+        "minecraft:target" => prop_i32(table, state, "power").clamp(0, 15),
         _ if crate::lightning::is_rod(name) => if prop_true(table, state, "powered") { 15 } else { 0 },
         _ if is_button_name(name) => if prop_true(table, state, "powered") { 15 } else { 0 },
         _ if crate::plates::is_plate(name) => crate::plates::state_signal(table, state),
@@ -187,6 +188,8 @@ pub fn default_placement(table: &BlockStateTable, state: u32) -> u32 {
         table.state_with(state, &[("lit", "true")]).unwrap_or(state)
     } else if name == "minecraft:redstone_lamp" {
         table.state_with(state, &[("lit", "false")]).unwrap_or(state)
+    } else if name == "minecraft:target" {
+        table.state_with(state, &[("power", "0")]).unwrap_or(state)
     } else {
         state
     }
@@ -619,6 +622,19 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             // POWERED returns to false and neighbours update.
             if prop_true(table, state, "powered") {
                 if let Some(next) = table.state_with(state, &[("powered", "false")]) {
+                    if next != state && world.set_block_state(p[0], p[1], p[2], next) {
+                        changes.push((p[0], p[1], p[2], next));
+                        fired.push(p);
+                    }
+                }
+            }
+            continue;
+        }
+        if name == "minecraft:target" {
+            // 26.4 TargetBlock.tick: a powered target clears POWER and lets the
+            // ordinary neighbour update propagate the change.
+            if prop_i32(table, state, "power") != 0 {
+                if let Some(next) = table.state_with(state, &[("power", "0")]) {
                     if next != state && world.set_block_state(p[0], p[1], p[2], next) {
                         changes.push((p[0], p[1], p[2], next));
                         fired.push(p);

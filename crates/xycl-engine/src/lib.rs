@@ -47,6 +47,7 @@ mod sponge;
 mod cake;
 mod conduit;
 mod wind_charge;
+mod target;
 mod amethyst;
 mod berry;
 mod candle;
@@ -8930,6 +8931,17 @@ fn run_local_loop(
                     local_projectile_tick_inner(&mut local_projectiles, &solid, &fluid, &local_mobs.entities, player_box)
                 };
                 for ev in events {
+                    if ev.entity.is_none() && ev.face_axis < 3 {
+                        if let Some(bp) = ev.block {
+                            let state = world.block_state(bp[0], bp[1], bp[2]);
+                            if table.block_name(state).map(target::is_target).unwrap_or(false) {
+                                if let Some(next) = target::hit_target(&mut world, &table, bp, state, ev.pos, ev.face_axis, ev.kind) {
+                                    record_edit(&mut edits, bp[0], bp[1], bp[2], next);
+                                    let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(bp[0], bp[1], bp[2])]);
+                                }
+                            }
+                        }
+                    }
                     match ev.kind {
                         0 => {
                             if let Some(id) = ev.entity {
@@ -12690,6 +12702,10 @@ struct LocalProjectileHit {
     damage: f32,
     shooter: Option<i32>,
     poison_ticks: i32,
+    /// The block cell hit by a block collision (None for entity hits).
+    block: Option<[i32; 3]>,
+    /// Axis of the hit block face: 0 = X, 1 = Y, 2 = Z, 3 = entity/none.
+    face_axis: u8,
 }
 
 /// 雪球/鸡蛋/末影珍珠初速 1.5，从眼睛下方 0.1 格投出（`ThrowableItemProjectile`）。
@@ -12782,7 +12798,7 @@ fn local_projectile_tick_inner(
         let steps = ((distance / 0.2).ceil() as i32).max(1);
         let step = [delta[0] / steps as f64, delta[1] / steps as f64, delta[2] / steps as f64];
         let step_len = distance / steps as f64;
-        let mut hit: Option<(Option<i32>, [f64; 3], [f64; 3])> = None;
+        let mut hit: Option<(Option<i32>, [f64; 3], [f64; 3], Option<[i32; 3]>)> = None;
         if distance > 1e-9 {
             for _ in 0..steps {
                 let next = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
@@ -12807,24 +12823,35 @@ fn local_projectile_tick_inner(
                             }
                         }
                     }
-                    hit = Some((None, p.pos, normal));
+                    // Exact point where the step crosses the entered cell's face
+                    // (used by target blocks and wind-charge bursts).
+                    let mut hit_pos = p.pos;
+                    for axis in 0..3 {
+                        if normal[axis] != 0.0 && step[axis].abs() > 1e-12 {
+                            let plane = if normal[axis] > 0.0 { (next_cell[axis] + 1) as f64 } else { next_cell[axis] as f64 };
+                            let t = ((plane - p.pos[axis]) / step[axis]).clamp(0.0, 1.0);
+                            hit_pos = [p.pos[0] + step[0] * t, p.pos[1] + step[1] * t, p.pos[2] + step[2] * t];
+                            break;
+                        }
+                    }
+                    hit = Some((None, hit_pos, normal, Some(next_cell)));
                     break;
                 }
                 if p.shooter.is_some() {
                     if let Some((min, max)) = player_box {
                         if local_segment_hits_box(p.pos, next, min, max) {
-                            hit = Some((Some(-1), p.pos, [0.0; 3]));
+                            hit = Some((Some(-1), p.pos, [0.0; 3], None));
                             break;
                         }
                     }
                 } else if let Some(id) = local_entity_target(entities, p.pos, step, step_len) {
-                    hit = Some((Some(id), p.pos, [0.0; 3]));
+                    hit = Some((Some(id), p.pos, [0.0; 3], None));
                     break;
                 }
                 p.pos = next;
             }
         }
-        if let Some((entity, pos, normal)) = hit {
+        if let Some((entity, pos, normal, block)) = hit {
             // 风弹撞方块时爆炸中心为命中点沿法线外移 0.25 格（AbstractHurtingProjectile.onHitBlock）。
             let pos = if p.kind == 6 && entity.is_none() {
                 [pos[0] + normal[0] * 0.25, pos[1] + normal[1] * 0.25, pos[2] + normal[2] * 0.25]
@@ -12837,7 +12864,8 @@ fn local_projectile_tick_inner(
             } else {
                 p.damage
             };
-            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone(), damage, shooter: p.shooter, poison_ticks: p.poison_ticks });
+            let face_axis = if entity.is_none() { target::face_axis(normal).unwrap_or(3) } else { 3 };
+            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone(), damage, shooter: p.shooter, poison_ticks: p.poison_ticks, block, face_axis });
             projectiles.swap_remove(i);
         } else if p.age >= 1200.0 {
             projectiles.swap_remove(i);
@@ -17867,7 +17895,7 @@ mod tests {
         assert_eq!(hit.kind, 5);
         assert!(hit.entity.is_none());
         assert_eq!(hit.damage, 2.0);
-        assert!(hit.pos[0] < 2.0 && list.is_empty());
+        assert!(hit.pos[0] <= 2.0 + 1e-9 && list.is_empty());
         let zombie = xycl_game::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
         let mut mobs = xycl_game::mobs::LocalMobs::spawn([4.5, 65.0, 6.5], &[], 0, 1);
         let id = mobs.spawn_at(zombie, [2.5, 65.0, 6.5]);
@@ -17918,7 +17946,7 @@ mod tests {
         let hit = last.expect("wall hit");
         assert_eq!(hit.kind, 2);
         assert!(hit.entity.is_none());
-        assert!(hit.pos[0] < 2.0 && hit.old_pos[0] < 2.0);
+        assert!(hit.pos[0] <= 2.0 + 1e-9 && hit.old_pos[0] < 2.0);
         assert!(projectiles.is_empty());
     }
 
@@ -17947,6 +17975,62 @@ mod tests {
         assert!(hit.entity.is_none());
         assert!(hit.pos[0] < 0.99 && hit.pos[0] > -0.1, "burst center pulled back by the normal: {:?}", hit.pos);
         assert!(projectiles.is_empty());
+    }
+
+    #[test]
+    fn local_target_block_powers_neighbours_and_resets_after_schedule() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, solid_states) = beacon_test_world();
+        let target_state = table.find_state("minecraft:target", &[("power", "0")]).unwrap();
+        let wire_state = table.find_state("minecraft:redstone_wire", &[("power", "0")]).unwrap();
+        let lamp_state = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        world.set_block_state(4, 70, 4, target_state);
+        world.set_block_state(5, 70, 4, wire_state);
+        world.set_block_state(6, 70, 4, lamp_state);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let _ = local_redstone_refresh(&mut world, table, &solid_states, &mut edits, &[(4, 70, 4)]);
+        let prop = |world: &xycl_game::world::World, pos: [i32; 3], key: &str| {
+            parse_props(table.variant_key(world.block_state(pos[0], pos[1], pos[2]))).get(key).map(|v| v.to_string())
+        };
+        assert_eq!(prop(&world, [6, 70, 4], "lit").as_deref(), Some("false"));
+
+        let entities = std::collections::HashMap::new();
+        let no_fluid = |_: i32, _: i32, _: i32| 0u8;
+        let mut projectiles = vec![local_projectile_spawn(0, [4.5, 72.0, 4.5], [0.0, -1.0, 0.0])];
+        let mut event = None;
+        for _ in 0..60 {
+            let solid = |x: i32, y: i32, z: i32| {
+                let s = world.block_state(x, y, z);
+                s != 0 && (solid_states.get(s as usize).copied().unwrap_or(false) || table.block_name(s) == Some("minecraft:target"))
+            };
+            let hits = local_projectile_tick(&mut projectiles, &solid, &no_fluid, &entities);
+            if let Some(hit) = hits.into_iter().next() {
+                event = Some(hit);
+                break;
+            }
+        }
+        let hit = event.expect("snowball hits target top");
+        assert_eq!(hit.kind, 0);
+        assert_eq!(hit.block, Some([4, 70, 4]));
+        assert_eq!(hit.face_axis, 1);
+        assert!((hit.pos[1] - 71.0).abs() < 1e-9 && (hit.pos[0] - 4.5).abs() < 1e-9, "hit pos {:?}", hit.pos);
+        let hit_state = world.block_state(4, 70, 4);
+        let next = target::hit_target(&mut world, table, [4, 70, 4], hit_state, hit.pos, hit.face_axis, hit.kind).unwrap();
+        record_edit(&mut edits, 4, 70, 4, next);
+        let _ = local_redstone_refresh(&mut world, table, &solid_states, &mut edits, &[(4, 70, 4)]);
+        assert_eq!(prop(&world, [4, 70, 4], "power").as_deref(), Some("15"));
+        assert_eq!(prop(&world, [5, 70, 4], "power").as_deref(), Some("15"));
+        assert_eq!(prop(&world, [6, 70, 4], "lit").as_deref(), Some("true"));
+        for tick in 1..=7u64 {
+            world.game_time = tick;
+            let _ = local_redstone_refresh(&mut world, table, &solid_states, &mut edits, &[(4, 70, 4)]);
+            assert_eq!(prop(&world, [4, 70, 4], "power").as_deref(), Some("15"));
+        }
+        world.game_time = 8;
+        let _ = local_redstone_refresh(&mut world, table, &solid_states, &mut edits, &[(4, 70, 4)]);
+        assert_eq!(prop(&world, [4, 70, 4], "power").as_deref(), Some("0"));
+        assert_eq!(prop(&world, [5, 70, 4], "power").as_deref(), Some("0"));
+        assert_eq!(prop(&world, [6, 70, 4], "lit").as_deref(), Some("false"));
     }
 
     #[test]
