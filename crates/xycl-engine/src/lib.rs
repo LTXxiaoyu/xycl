@@ -10671,6 +10671,11 @@ fn run_local_loop(
                                 place_state = 0;
                             }
                         }
+                        if signs::is_hanging_sign_item(&st.item) {
+                            // 26.4 StandingAndWallBlockItem：吊牌优先尝试悬挂（上方有支撑或
+                            // 相邻吊牌同轴），否则尝试墙面吊牌。
+                            place_state = signs::hanging_placement_state(&table, &st.item, [tx, ty, tz], &world, &solid_states, off, yaw, pitch, input.sneak).unwrap_or(0);
+                        }
                         if signs::is_sign_item(&st.item) {
                             // 26.4 StandingAndWallBlockItem：点击顶面放站立告示牌（需下方支撑），
                             // 点击侧面放墙告示牌（需点击方块为支撑）；底面（吊挂方向）暂不支持。
@@ -11566,7 +11571,15 @@ fn run_local_loop(
                     }
                     continue;
                 }
-                let support = if signs::is_wall_sign(name) {
+                let support = if signs::is_wall_hanging_sign(name) {
+                    // 26.4 WallHangingSignBlock 不覆写 canSurvive，默认恒为 true，
+                    // 失去侧面支撑也不会自动破坏。
+                    true
+                } else if signs::is_ceiling_hanging_sign(name) {
+                    let above = world.block_state(pos[0], pos[1] + 1, pos[2]);
+                    solid_states.get(above as usize).copied().unwrap_or(false)
+                        || signs::is_hanging_sign(table.block_name(above).unwrap_or(""))
+                } else if signs::is_wall_sign(name) {
                     let (dx, dz) = match signs::prop(&table, state, "facing").unwrap_or("") {
                         "north" => (0, -1),
                         "south" => (0, 1),
