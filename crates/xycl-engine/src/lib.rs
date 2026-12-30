@@ -57,6 +57,7 @@ mod copper;
 mod lightning;
 mod scaffold;
 mod item_frame;
+mod bed;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -7130,6 +7131,7 @@ fn local_block_hardness(block: &str) -> f32 {
     if pot::is_pot_or_potted(block) { return 0.0; }
     if decorated_pot::is_decorated_pot(block) { return 0.0; }
     if scaffold::is_scaffolding(block) { return 0.0; }
+    if bed::is_bed(block) { return 0.2; }
     if bell::is_bell(block) { return 5.0; }
     if copper::decompose(block).is_some() {
         if s.contains("copper_chain") || s.contains("copper_bars") { return 5.0; }
@@ -8068,10 +8070,12 @@ fn block_sound_kind(block: &str) -> &'static str {
         "copper"
     } else if n.contains("deepslate") || n.contains("blackstone") || n.contains("basalt") {
         "deepslate"
+    } else if n == "straw_bed" {
+        "straw_bed"
     } else if n.contains("log") || n.contains("planks") || n.contains("wood") || n.contains("fence") || n.contains("door")
         || n.contains("trapdoor") || n.contains("sign") || n.contains("chest") || n.contains("barrel")
         || n.contains("crafting_table") || n.contains("bookshelf")
-        || n.contains("pumpkin") || n.contains("melon")
+        || n.contains("pumpkin") || n.contains("melon") || n.ends_with("_bed")
     {
         "wood"
     } else if n.contains("iron") || n.contains("anvil") || n.contains("bell") || n.contains("rail")
@@ -8332,6 +8336,8 @@ fn run_local_loop(
         candle::is_candle(name) || candle::is_candle_cake(name)
     }).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let mut local_candle_scan: usize = 0;
+    let mut local_beds: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| bed::is_bed(table.block_name(e[3] as u32).unwrap_or(""))).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
+    let mut local_bed_scan: usize = 0;
     let ores = OreIds {
         coal: table.find_state("minecraft:coal_ore", &[]).unwrap_or(0),
         iron: table.find_state("minecraft:iron_ore", &[]).unwrap_or(0),
@@ -10021,7 +10027,7 @@ fn run_local_loop(
                 let is_beacon = hit_name == Some("minecraft:beacon");
                 let is_loom = hit_name == Some("minecraft:loom");
                 let is_cartography = hit_name == Some("minecraft:cartography_table");
-                let is_bed = hit_name.map(|name| name.ends_with("_bed")).unwrap_or(false);
+                let is_bed = hit_name.map(bed::is_bed).unwrap_or(false);
         let is_lever = hit_name == Some("minecraft:lever");
         let is_button = hit_name.map(redstone::is_button_name).unwrap_or(false);
         let is_diode = hit_name == Some("minecraft:repeater") || hit_name == Some("minecraft:comparator");
@@ -10056,6 +10062,7 @@ fn run_local_loop(
                     && (tz as f64) < pz + half && (tz as f64 + 1.0) > pz - half;
                 // 锄/锹通过 26.4 的 block_transformer 规则改变点击方块，打火石与桶在相邻位置放火/放流体。
                 let mut used_on_block = false;
+                let mut placed_block_this_click = false;
                 let held_item = inventory.held(local_held).map(|s| s.item.clone());
                 let held_is_conduit = held_item.as_deref() == Some("minecraft:conduit");
                 let held_is_decorated_pot = held_item.as_deref() == Some("minecraft:decorated_pot");
@@ -10910,7 +10917,7 @@ fn run_local_loop(
                         }
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && (world.block_state(tx, ty, tz) == 0 || ((held_is_conduit || held_is_decorated_pot) && conduit::clicked_water_source(&world, &table, [tx, ty, tz]))) {
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && (world.block_state(tx, ty, tz) == 0 || ((held_is_conduit || held_is_decorated_pot) && conduit::clicked_water_source(&world, &table, [tx, ty, tz]))) {
                 if !used_on_block && is_berry {
                     // 26.4 SweetBerryBushBlock.useWithoutItem：age>1 右键收获（age 3 得 2..=3 个，
                     // age 2 得 1..=2 个，无时运加成），方块重置为 age=1；age<=1 返回 PASS。
@@ -10938,6 +10945,7 @@ fn run_local_loop(
                     if !is_sign {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         let mut place_state = redstone::orient_placement(&table, redstone::default_placement(&table, st.state), yaw);
+                        let mut bed_partner: Option<([i32; 3], u32)> = None;
                         if st.item == "minecraft:redstone_torch" {
                             // 26.4 torch placement: a side click attaches a wall torch
                             // facing away from the clicked face; clicking a ceiling
@@ -11102,7 +11110,25 @@ fn run_local_loop(
                                 scaffold::placement_state(&world, &table, &solid_states, [tx, ty, tz], water).unwrap_or(0)
                             };
                         }
+                        if bed::is_bed(&st.item) {
+                            // 26.4 AbstractBedBlock.getStateForPlacement：foot 在点击格，
+                            // head 位于玩家水平朝向的一格，需可替换。
+                            if let Some(placed_bed) = bed::placement(&world, &table, &st.item, [tx, ty, tz], yaw) {
+                                place_state = placed_bed.foot;
+                                bed_partner = Some((placed_bed.head_pos, placed_bed.head));
+                            } else {
+                                place_state = 0;
+                            }
+                        }
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
+                            placed_block_this_click = true;
+                            if let Some((head_pos, head_state)) = bed_partner {
+                                // 26.4 AbstractBedBlock.setPlacedBy：放置 foot 后写入 head。
+                                if world.set_block_state(head_pos[0], head_pos[1], head_pos[2], head_state) {
+                                    xycl_game::light::relight_region(&mut world, head_pos[0] >> 4, head_pos[2] >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                                    record_edit(&mut edits, head_pos[0], head_pos[1], head_pos[2], head_state);
+                                }
+                            }
                             if table.block_name(place_state) == Some("minecraft:hopper") {
                                 local_hoppers.insert([tx, ty, tz]);
                             }
@@ -11307,11 +11333,34 @@ fn run_local_loop(
                 if is_cartography && !inventory.cartography_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() {
                     inventory.open_cartography(&recipes, &item_state);
                 }
-                if is_bed && !player_dead {
-                    let message = if local_sleep(&mut day_time) { "已睡到天亮" } else { "只能在夜晚睡觉" };
-                    local_chat.push(message.to_string());
-                    while local_chat.len() > 50 { local_chat.remove(0); }
-                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                if is_bed && !player_dead && !placed_block_this_click {
+                    // 26.4 AbstractBedBlock.useWithoutItem / onStopSleeping：
+                    // 完整床铺、未占用且处于夜晚才可入睡；草床睡醒后两半散开。
+                    let outcome = bed::sleep(&mut world, &table, [hx, hy, hz], &mut day_time);
+                    let mut cleared = Vec::new();
+                    for pos in &outcome.clear {
+                        if world.set_block_state(pos[0], pos[1], pos[2], 0) {
+                            xycl_game::light::relight_region(&mut world, pos[0] >> 4, pos[2] >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                            record_edit(&mut edits, pos[0], pos[1], pos[2], 0);
+                            cleared.push((pos[0], pos[1], pos[2]));
+                        }
+                    }
+                    if !cleared.is_empty() {
+                        let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &cleared);
+                    }
+                    if let Some(sound) = outcome.sound {
+                        let eye_pos = player.eye_position();
+                        let listener = [eye_pos[0], eye_pos[1], eye_pos[2]];
+                        play_local_sound(&mut sound_registry, sound, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                    }
+                    if let Some(message) = outcome.message {
+                        local_chat.push(message.to_string());
+                        while local_chat.len() > 50 { local_chat.remove(0); }
+                        status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                    }
+                    if outcome.slept {
+                        uses += 1;
+                    }
                 }
             } else if let Some(st) = inventory.held(local_held).cloned() {
                 // 对着空气按“放”键：投掷物投出，药水直接饮用，食物在饥饿值未满时吃一个。
@@ -11562,6 +11611,11 @@ fn run_local_loop(
                     if held_tool.as_deref() == Some("minecraft:shears") && table.block_name(broken) == Some("minecraft:tripwire") {
                         world.tripwire_disarmed.insert([hx, hy, hz]);
                     }
+                    let broken_bed_pair = if table.block_name(broken).map(bed::is_bed).unwrap_or(false) {
+                        bed::other_part(&world, &table, [hx, hy, hz])
+                    } else {
+                        None
+                    };
                     if world.set_block_state(hx, hy, hz, 0) {
                         mining_timer = 0.0;
                         if table.block_name(broken) == Some("minecraft:daylight_detector") {
@@ -11576,6 +11630,13 @@ fn run_local_loop(
                         }
                         xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
                         record_edit(&mut edits, hx, hy, hz, 0);
+                        if let Some((other_pos, _)) = broken_bed_pair {
+                            // 26.4 AbstractBedBlock.playerWillDestroy：破坏一半时另一半不产出掉落。
+                            if world.set_block_state(other_pos[0], other_pos[1], other_pos[2], 0) {
+                                xycl_game::light::relight_region(&mut world, other_pos[0] >> 4, other_pos[2] >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                                record_edit(&mut edits, other_pos[0], other_pos[1], other_pos[2], 0);
+                            }
+                        }
                         if let Some(broken_name) = table.block_name(broken) {
                             for (p, stem_state) in crops::attached_stems_pointing_at(&world, &table, [hx, hy, hz], broken_name) {
                                 if world.set_block_state(p[0], p[1], p[2], stem_state) {
@@ -11833,6 +11894,12 @@ fn run_local_loop(
                                 // 26.4 loot_table blocks/budding_amethyst 没有掉落池：破坏不掉落物品。
                             } else if name == "minecraft:decorated_pot" {
                                 // 本体/陶片已在上面按 26.4 碎裂规则掉落，跳过通用分支避免重复。
+                            } else if bed::is_bed(name) {
+                                // 26.4 loot_table blocks/*_bed：任意工具掉 1 个床物品（另一半已同步清除）。
+                                if !local_creative && local_gamerules.block_drops && local_block_can_harvest(name, held_tool.as_deref()) {
+                                    let drop_state = table.find_state(name, &[]).unwrap_or(broken);
+                                    local_drops.spawn(name, drop_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                }
                             } else if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
                                 local_xp = local_xp.saturating_add(local_block_xp(name)).min(1_000_000_000);
                                 let silk = local_held_enchantment(&inventory, local_held, "minecraft:silk_touch") > 0;
@@ -12064,6 +12131,21 @@ fn run_local_loop(
                     if local_sign_editor.map(|(p, _)| p) == Some(pos) {
                         local_sign_editor = None;
                     }
+                }
+            }
+            while local_bed_scan < edits.len() {
+                let edit = edits[local_bed_scan];
+                local_bed_scan += 1;
+                if bed::is_bed(table.block_name(edit[3] as u32).unwrap_or("")) {
+                    local_beds.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
+                }
+            }
+            let bed_positions: Vec<[i32; 3]> = local_beds.iter().copied().collect();
+            for pos in bed_positions {
+                if bed::clear_orphan(&mut world, &table, pos, &mut local_beds) {
+                    xycl_game::light::relight_region(&mut world, pos[0] >> 4, pos[2] >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                    record_edit(&mut edits, pos[0], pos[1], pos[2], 0);
+                    container_seeds.push((pos[0], pos[1], pos[2]));
                 }
             }
             local_update_cakes(&mut world, &table, &solid_states, &mut edits, &mut local_cakes, &mut container_seeds);
