@@ -643,6 +643,12 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             }
             continue;
         }
+        if name == "minecraft:scaffolding" {
+            // 26.4 ScaffoldingBlock.tick performs getDistance/isBottom work; the
+            // engine owns the block update and drop/fall behaviour.
+            world.scaffolding_due.push(p);
+            continue;
+        }
         if !is_diode_name(name) {
             continue;
         }
@@ -700,6 +706,25 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
     }
     seed_positions.sort_unstable();
     seed_positions.dedup();
+    {
+        // 26.4 ScaffoldingBlock.updateShape schedules a 1-tick tick whenever a
+        // neighbour changes, so refresh nearby scaffolding on any seed.
+        let mut scaffolding_candidates = Vec::new();
+        for &p in &seed_positions {
+            if table.block_name(world.block_state(p[0], p[1], p[2])) == Some("minecraft:scaffolding") {
+                scaffolding_candidates.push(p);
+            }
+            for d in DIRECTIONS {
+                let q = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+                if table.block_name(world.block_state(q[0], q[1], q[2])) == Some("minecraft:scaffolding") {
+                    scaffolding_candidates.push(q);
+                }
+            }
+        }
+        for q in scaffolding_candidates {
+            schedule(world, q, 1);
+        }
+    }
     if seed_positions.is_empty() {
         return changes;
     }

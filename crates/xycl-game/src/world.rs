@@ -251,6 +251,9 @@ pub struct World {
     /// Copper bulbs that toggled: (position, lit after toggle). Drained by the
     /// engine which plays the turn-on/turn-off sound.
     pub copper_bulb_sounds: Vec<([i32; 3], bool)>,
+    /// Scaffolding blocks whose scheduled tick came due. Drained by the engine,
+    /// which refreshes their distance and drops or falls unstable scaffolds.
+    pub scaffolding_due: Vec<[i32; 3]>,
 }
 
 impl Default for World {
@@ -288,6 +291,7 @@ impl Default for World {
             tripwire_sounds: Vec::new(),
             bell_ring: Vec::new(),
             copper_bulb_sounds: Vec::new(),
+            scaffolding_due: Vec::new(),
         }
     }
 }

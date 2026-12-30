@@ -55,6 +55,7 @@ mod beehive;
 mod cocoa;
 mod copper;
 mod lightning;
+mod scaffold;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -4643,6 +4644,78 @@ fn local_update_amethyst(
     }
 }
 
+fn local_process_scaffolding(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    edits: &mut Vec<[i64; 4]>,
+    drops: &mut xycl_game::drops::LocalDrops,
+    creative: bool,
+    block_drops: bool,
+) -> Vec<[i32; 3]> {
+    let mut due = std::mem::take(&mut world.scaffolding_due);
+    due.sort_unstable();
+    due.dedup();
+    let mut seeds: Vec<[i32; 3]> = Vec::new();
+    for pos in due {
+        let state = world.block_state(pos[0], pos[1], pos[2]);
+        if !scaffold::is_scaffolding(table.block_name(state).unwrap_or("")) {
+            continue;
+        }
+        match scaffold::tick(world, table, solid_states, pos, state) {
+            scaffold::ScaffoldTick::None => {}
+            scaffold::ScaffoldTick::Update(next) => {
+                if world.set_block_state(pos[0], pos[1], pos[2], next) {
+                    xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|s| local_light_props(s, table, solid_states));
+                    record_edit(edits, pos[0], pos[1], pos[2], next);
+                    seeds.push(pos);
+                }
+            }
+            scaffold::ScaffoldTick::Drop => {
+                if world.set_block_state(pos[0], pos[1], pos[2], 0) {
+                    xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|s| local_light_props(s, table, solid_states));
+                    record_edit(edits, pos[0], pos[1], pos[2], 0);
+                    if !creative && block_drops {
+                        drops.spawn("minecraft:scaffolding", 0, 1, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], [0.0, 1.2, 0.0]);
+                    }
+                    seeds.push(pos);
+                }
+            }
+            scaffold::ScaffoldTick::Fall(_) => {
+                if !world.set_block_state(pos[0], pos[1], pos[2], 0) {
+                    continue;
+                }
+                xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|s| local_light_props(s, table, solid_states));
+                record_edit(edits, pos[0], pos[1], pos[2], 0);
+                let mut y = pos[1] - 1;
+                while y > -64 && scaffold::is_replaceable(table, world.block_state(pos[0], y - 1, pos[2])) {
+                    if !scaffold::is_replaceable(table, world.block_state(pos[0], y, pos[2])) {
+                        break;
+                    }
+                    y -= 1;
+                }
+                let mut landed = false;
+                if y >= -64 && scaffold::is_replaceable(table, world.block_state(pos[0], y, pos[2])) {
+                    if let Some(placed) = scaffold::placement_state(world, table, solid_states, [pos[0], y, pos[2]], false) {
+                        if world.set_block_state(pos[0], y, pos[2], placed) {
+                            xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|s| local_light_props(s, table, solid_states));
+                            record_edit(edits, pos[0], y, pos[2], placed);
+                            seeds.push([pos[0], y, pos[2]]);
+                            landed = true;
+                        }
+                    }
+                }
+                if !landed && !creative && block_drops {
+                    let drop_y = y.max(-64).max(pos[1] - 1);
+                    drops.spawn("minecraft:scaffolding", 0, 1, [pos[0] as f64 + 0.5, drop_y as f64 + 0.5, pos[2] as f64 + 0.5], [0.0, 1.2, 0.0]);
+                }
+                seeds.push(pos);
+            }
+        }
+    }
+    seeds
+}
+
 fn local_redstone_refresh(
     world: &mut xycl_game::world::World,
     table: &xycl_render::blockstate::BlockStateTable,
@@ -6960,6 +7033,7 @@ fn local_block_hardness(block: &str) -> f32 {
     if signs::is_sign(block) { return 1.0; }
     if pot::is_pot_or_potted(block) { return 0.0; }
     if decorated_pot::is_decorated_pot(block) { return 0.0; }
+    if scaffold::is_scaffolding(block) { return 0.0; }
     if bell::is_bell(block) { return 5.0; }
     if copper::decompose(block).is_some() {
         if s.contains("copper_chain") || s.contains("copper_bars") { return 5.0; }
@@ -7908,6 +7982,8 @@ fn block_sound_kind(block: &str) -> &'static str {
         || n.contains("chain") || n.contains("ladder")
     {
         "metal"
+    } else if n.contains("scaffolding") {
+        "scaffolding"
     } else {
         "stone"
     }
@@ -9832,6 +9908,7 @@ fn run_local_loop(
         let is_sign = hit_name.map(signs::is_sign).unwrap_or(false);
         let is_pot = hit_name.map(pot::is_pot_or_potted).unwrap_or(false);
         let is_decorated_pot = hit_name.map(decorated_pot::is_decorated_pot).unwrap_or(false);
+        let is_scaffolding = hit_name.map(scaffold::is_scaffolding).unwrap_or(false);
         let is_bell = hit_name.map(bell::is_bell).unwrap_or(false);
         let is_beehive = hit_name.map(beehive::is_beehive).unwrap_or(false);
         let is_cake = hit_name.map(cake::is_cake).unwrap_or(false);
@@ -10665,6 +10742,32 @@ fn run_local_loop(
                         }
                     }
                 }
+                if !used_on_block && held_item.as_deref() == Some("minecraft:scaffolding") && is_scaffolding {
+                    // 26.4 ScaffoldingBlockItem.updatePlacementContext：手持脚手架点击脚手架时，
+                    // 沿潜行/点击面/玩家朝向扫描并延伸到第一个可替换位置。
+                    used_on_block = true;
+                    let click_half = xycl_game::player::PLAYER_WIDTH / 2.0;
+                    let click_inside = (hx as f64) < px + click_half && (hx as f64 + 1.0) > px - click_half
+                        && (hy as f64) < py + xycl_game::player::PLAYER_HEIGHT && (hy as f64 + 1.0) > py
+                        && (hz as f64) < pz + click_half && (hz as f64 + 1.0) > pz - click_half;
+                    if let Some(target) = scaffold::placement_target(&world, &table, [hx, hy, hz], face, input.sneak, click_inside, yaw) {
+                        let water = conduit::clicked_water_source(&world, &table, target);
+                        if let Some(place_state) = scaffold::placement_state(&world, &table, &solid_states, target, water) {
+                            if world.set_block_state(target[0], target[1], target[2], place_state) {
+                                xycl_game::light::relight_region(&mut world, target[0] >> 4, target[2] >> 4, 1, &|s| local_light_props(s, &table, &solid_states));
+                                if !local_creative {
+                                    inventory.consume_held(local_held);
+                                }
+                                record_edit(&mut edits, target[0], target[1], target[2], place_state);
+                                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(target[0], target[1], target[2])]);
+                                uses += 1;
+                                let event = "minecraft:block.scaffolding.place";
+                                let listener = [eye[0], eye[1], eye[2]];
+                                play_local_sound(&mut sound_registry, event, [target[0] as f64 + 0.5, target[1] as f64 + 0.5, target[2] as f64 + 0.5], listener, 1.0, 0.8 + 0.4 * ((uses % 5) as f32 / 4.0));
+                            }
+                        }
+                    }
+                }
                 if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && (world.block_state(tx, ty, tz) == 0 || ((held_is_conduit || held_is_decorated_pot) && conduit::clicked_water_source(&world, &table, [tx, ty, tz]))) {
                 if !used_on_block && is_berry {
                     // 26.4 SweetBerryBushBlock.useWithoutItem：age>1 右键收获（age 3 得 2..=3 个，
@@ -10847,6 +10950,15 @@ fn run_local_loop(
                             // WATERLOGGED 取决于放置位置是否为满水源，初始未激活。
                             let water = conduit::clicked_water_source(&world, &table, [tx, ty, tz]);
                             place_state = lightning::rod_state(&table, &st.item, lightning::face_name(face), water).unwrap_or(0);
+                        }
+                        if st.item == "minecraft:scaffolding" {
+                            // 26.4 ScaffoldingBlockItem.updatePlacementContext 取消无支撑（distance 7）放置。
+                            let water = conduit::clicked_water_source(&world, &table, [tx, ty, tz]);
+                            place_state = if scaffold::get_distance(&world, &table, &solid_states, [tx, ty, tz]) == 7 {
+                                0
+                            } else {
+                                scaffold::placement_state(&world, &table, &solid_states, [tx, ty, tz], water).unwrap_or(0)
+                            };
                         }
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
                             if table.block_name(place_state) == Some("minecraft:hopper") {
@@ -11929,6 +12041,11 @@ fn run_local_loop(
                 }
             }
             let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &container_seeds);
+            let scaffold_seeds = local_process_scaffolding(&mut world, &table, &solid_states, &mut edits, &mut local_drops, local_creative, local_gamerules.block_drops);
+            if !scaffold_seeds.is_empty() {
+                let scaffold_seed_tuples: Vec<(i32, i32, i32)> = scaffold_seeds.iter().map(|p| (p[0], p[1], p[2])).collect();
+                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &scaffold_seed_tuples);
+            }
             // 单机钟：先按 26.4 updateShape 规则更新墙面形态/移除失去支撑的钟，
             // 再消费响铃事件并推进 50 刻摇晃与袭击者共鸣（BellBlockEntity）。
             let bell_now = world.game_time;
@@ -20689,6 +20806,43 @@ mod tests {
         assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
         assert_eq!(prop(&world, [6, 70, 5], "power").as_deref(), Some("0"));
         assert_eq!(prop(&world, [7, 70, 5], "lit").as_deref(), Some("false"));
+    }
+    #[test]
+    fn local_scaffold_ticks_schedule_refresh_and_process_due() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        world.set_block_state(5, 69, 5, stone);
+        // A scaffold stored with a stale distance refreshes on its next scheduled tick.
+        let stale = table.find_state("minecraft:scaffolding", &[("distance", "5"), ("bottom", "true"), ("waterlogged", "false")]).unwrap();
+        world.set_block_state(5, 70, 5, stale);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(5, 70, 5)]);
+        assert!(world.scheduled_ticks.iter().any(|(_, p)| *p == [5, 70, 5]));
+        world.game_time += 1;
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[]);
+        assert!(world.scaffolding_due.contains(&[5, 70, 5]));
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let seeds = local_process_scaffolding(&mut world, &table, &solids, &mut edits, &mut drops, false, true);
+        assert!(seeds.contains(&[5, 70, 5]));
+        assert_eq!(prop(&world, [5, 70, 5], "distance").as_deref(), Some("0"));
+        assert_eq!(prop(&world, [5, 70, 5], "bottom").as_deref(), Some("false"));
+        // Removing the supporting block schedules the neighbour update; the next
+        // scheduled tick sees distance 7 with old distance 0 and drops the scaffold.
+        world.set_block_state(5, 69, 5, 0);
+        record_edit(&mut edits, 5, 69, 5, 0);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(5, 69, 5)]);
+        world.game_time += 1;
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[]);
+        assert!(world.scaffolding_due.contains(&[5, 70, 5]));
+        let seeds = local_process_scaffolding(&mut world, &table, &solids, &mut edits, &mut drops, false, true);
+        assert!(seeds.contains(&[5, 70, 5]));
+        assert_eq!(world.block_state(5, 70, 5), 0);
+        assert_eq!(drops.entities.len(), 1);
     }
 
     #[test]
