@@ -59,6 +59,7 @@ mod scaffold;
 mod item_frame;
 mod bed;
 mod connections;
+mod skulls;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -7130,6 +7131,7 @@ fn local_block_hardness(block: &str) -> f32 {
     }
     if matches!(s, "obsidian" | "crying_obsidian" | "respawn_anchor") { return 50.0; }
     if signs::is_sign(block) { return 1.0; }
+    if skulls::is_skull(block) { return 1.0; }
     if pot::is_pot_or_potted(block) { return 0.0; }
     if decorated_pot::is_decorated_pot(block) { return 0.0; }
     if scaffold::is_scaffolding(block) { return 0.0; }
@@ -11062,6 +11064,11 @@ fn run_local_loop(
                                 0
                             };
                         }
+                        if skulls::is_skull_item(&st.item) {
+                            // 26.4 SkullBlock / WallSkullBlock：顶面按玩家偏航放置站立头颅，
+                            // 点击侧面放墙颅（FACING 为点击面法线，无支撑合成检查）。
+                            place_state = skulls::placement_state(&table, &st.item, off, yaw);
+                        }
                         if st.item == "minecraft:bamboo" {
                             place_state = plant::bamboo_placement(&table, &world, [tx, ty, tz]).unwrap_or(0);
                         } else if st.item == "minecraft:sugar_cane" {
@@ -11827,6 +11834,12 @@ fn run_local_loop(
                                 if let Some(item) = signs::drop_item(name) {
                                     let drop_state = table.find_state(&item, &[]).unwrap_or(0);
                                     local_drops.spawn(&item, drop_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                }
+                            } else if !local_creative && skulls::is_skull(name) && local_gamerules.block_drops && local_block_can_harvest(name, held_tool.as_deref()) {
+                                // 26.4 loot_table blocks/*_skull、*_head 与墙颅：掉落对应的站立头颅物品。
+                                if let Some(item) = skulls::drop_item(name) {
+                                    let drop_state = table.find_state(item, &[]).unwrap_or(0);
+                                    local_drops.spawn(item, drop_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                 }
                             } else if !local_creative && pot::is_potted(name) && local_gamerules.block_drops && local_block_can_harvest(name, held_tool.as_deref()) {
                                 // 26.4 loot_table blocks/potted_*：掉落空花盆与对应的植物物品。
@@ -21562,5 +21575,55 @@ mod tests {
         assert!(seeds.contains(&(2, 71, 5)));
         assert!(edits.contains(&[2, 71, 5, 0]));
         assert!(!cocoas.contains(&[2, 71, 5]));
+    }
+
+    #[test]
+    fn local_skull_powered_follows_adjacent_signal_without_emitting() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            let state = world.block_state(p[0], p[1], p[2]);
+            parse_props(table.variant_key(state)).get(key).map(|v| v.to_string())
+        };
+        let lever_off = table.find_state("minecraft:lever", &[("powered", "false")]).unwrap();
+        let lever_on = table.find_state("minecraft:lever", &[("powered", "true")]).unwrap();
+        let head = skulls::placement_state(&table, "minecraft:dragon_head", (0, 1, 0), 0.0);
+        let wall = skulls::placement_state(&table, "minecraft:player_head", (0, 0, -1), 0.0);
+        world.set_block_state(5, 70, 5, head);
+        world.set_block_state(6, 70, 5, lever_off);
+        world.set_block_state(4, 70, 5, wall);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(5, 70, 5), (4, 70, 5)]);
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [4, 70, 5], "powered").as_deref(), Some("false"));
+        // The lever powers the adjacent standing head; a powered head is not a
+        // redstone source, so the wall head on its other side stays unpowered.
+        world.set_block_state(6, 70, 5, lever_on);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [4, 70, 5], "powered").as_deref(), Some("false"));
+        assert_eq!(prop(&world, [5, 70, 5], "rotation").as_deref(), Some("0"));
+        assert_eq!(prop(&world, [4, 70, 5], "facing").as_deref(), Some("north"));
+        world.set_block_state(6, 70, 5, lever_off);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(6, 70, 5)]);
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
+        // Power the wall head from its other side.
+        world.set_block_state(3, 70, 5, lever_on);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(3, 70, 5), (4, 70, 5)]);
+        assert_eq!(prop(&world, [4, 70, 5], "powered").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("false"));
+        world.set_block_state(3, 70, 5, lever_off);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(3, 70, 5)]);
+        assert_eq!(prop(&world, [4, 70, 5], "powered").as_deref(), Some("false"));
+        // Skulls are not redstone sources: a lamp next to a powered head stays off.
+        world.set_block_state(6, 70, 5, lever_on);
+        let lamp = table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap();
+        world.set_block_state(5, 71, 5, lamp);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(5, 70, 5), (6, 70, 5)]);
+        assert_eq!(prop(&world, [6, 70, 5], "powered").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [5, 70, 5], "powered").as_deref(), Some("true"));
+        assert_eq!(prop(&world, [5, 71, 5], "lit").as_deref(), Some("false"));
+        assert_eq!(local_block_hardness("minecraft:dragon_head"), 1.0);
+        assert_eq!(local_block_hardness("minecraft:player_wall_head"), 1.0);
     }
 }

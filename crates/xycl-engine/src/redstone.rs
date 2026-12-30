@@ -1081,7 +1081,7 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             }
         }
     }
-    for p in consumers {
+    for &p in &consumers {
         let current = world.block_state(p[0], p[1], p[2]);
         if table.block_name(current) != Some("minecraft:redstone_lamp") {
             continue;
@@ -1092,6 +1092,23 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             if let Some(state) = table.state_with(current, &[("lit", desired)]) {
                 if world.set_block_state(p[0], p[1], p[2], state) {
                     changes.push((p[0], p[1], p[2], state));
+                }
+            }
+        }
+    }
+    // 26.4 AbstractSkullBlock.neighborChanged: mirror adjacent power into
+    // POWERED (the dragon head / piglin head animation flag).
+    for &p in &consumers {
+        let state = world.block_state(p[0], p[1], p[2]);
+        let Some(name) = table.block_name(state) else { continue; };
+        if !crate::skulls::is_skull(name) {
+            continue;
+        }
+        let powered = signal(world, p);
+        if powered != prop_true(table, state, "powered") {
+            if let Some(next) = crate::skulls::state_with_powered(table, state, powered) {
+                if world.set_block_state(p[0], p[1], p[2], next) {
+                    changes.push((p[0], p[1], p[2], next));
                 }
             }
         }
