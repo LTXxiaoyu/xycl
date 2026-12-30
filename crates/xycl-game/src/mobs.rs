@@ -113,6 +113,8 @@ pub struct LocalMobs {
     pub health: HashMap<i32, f32>,
     timers: HashMap<i32, f32>,
     attack_timers: HashMap<i32, f32>,
+    /// Explosion/knockback impulse per mob id (26.4 wind charge push), decayed each tick.
+    knockback: HashMap<i32, [f64; 3]>,
     rng: u64,
     origin: [f64; 3],
 }
@@ -127,7 +129,7 @@ impl LocalMobs {
         let mut timers = HashMap::new();
         let mut spawned = 0usize;
         if kinds.is_empty() {
-            return Self { entities, health: HashMap::new(), timers, attack_timers: HashMap::new(), rng, origin };
+            return Self { entities, health: HashMap::new(), timers, attack_timers: HashMap::new(), knockback: HashMap::new(), rng, origin };
         }
         for _ in 0..count.saturating_mul(6) {
             if spawned >= count { break; }
@@ -147,7 +149,7 @@ impl LocalMobs {
             health.insert(id, mob_max_health(kind));
             spawned += 1;
         }
-        Self { entities, health, timers, attack_timers: HashMap::new(), rng, origin }
+        Self { entities, health, timers, attack_timers: HashMap::new(), knockback: HashMap::new(), rng, origin }
     }
 
     /// Spawn hostile mobs (zombies by default) that chase the player at night.
@@ -209,6 +211,15 @@ impl LocalMobs {
         *hp = (*hp + amount).min(max);
     }
 
+    /// Adds an impulse (blocks/tick) to a mob, e.g. from a wind charge burst.
+    pub fn push(&mut self, id: i32, impulse: [f64; 3]) {
+        if !impulse.iter().all(|v| v.is_finite()) || !self.entities.contains_key(&id) { return; }
+        let slot = self.knockback.entry(id).or_insert([0.0; 3]);
+        slot[0] += impulse[0];
+        slot[1] += impulse[1];
+        slot[2] += impulse[2];
+    }
+
     /// Advance steering and movement by `dt` seconds. Mobs turn around when the next step
     /// would enter water, climb/drop more than half a block, leave the 40-block area or hit blocks.
     pub fn tick(&mut self, dt: f64, world: &World) {
@@ -220,6 +231,7 @@ impl LocalMobs {
     pub fn tick_with_target(&mut self, dt: f64, world: &World, target: Option<[f64; 3]>) -> Vec<i32> {
         let mut attacks: Vec<i32> = Vec::new();
         for (id, m) in self.entities.iter_mut() {
+            let kb = self.knockback.remove(id).unwrap_or([0.0; 3]);
             let t = self.timers.entry(*id).or_insert(0.0);
             *t -= dt as f32;
             let mut chasing = false;
@@ -263,29 +275,53 @@ impl LocalMobs {
                 m.velocity = [a.cos() * 1.3, 0.0, a.sin() * 1.3];
             }
             let (vx, vz) = (m.velocity[0], m.velocity[2]);
-            if vx == 0.0 && vz == 0.0 { continue; }
-            let nx = m.pos[0] + vx * dt;
-            let nz = m.pos[2] + vz * dt;
-            let bx = nx.floor() as i32;
-            let bz = nz.floor() as i32;
-            let h = height_at(bx, bz);
-            let cur_h = m.pos[1] - 1.0;
-            let outside = (nx - self.origin[0]).abs() > 40.0 || (nz - self.origin[2]).abs() > 40.0;
-            let blocked = world.block_state(bx, h + 1, bz) != 0 || world.block_state(bx, h + 2, bz) != 0;
-            if h <= SEA_LEVEL || (h as f64 - cur_h).abs() > 0.6 || outside || blocked {
-                if chasing {
-                    // Slide around obstacles while still closing in.
-                    m.velocity = [vx * 0.5 - vz * 0.8, 0.0, vx * 0.8 + vz * 0.5];
+            if vx != 0.0 || vz != 0.0 {
+                let nx = m.pos[0] + vx * dt;
+                let nz = m.pos[2] + vz * dt;
+                let bx = nx.floor() as i32;
+                let bz = nz.floor() as i32;
+                let h = height_at(bx, bz);
+                let cur_h = m.pos[1] - 1.0;
+                let outside = (nx - self.origin[0]).abs() > 40.0 || (nz - self.origin[2]).abs() > 40.0;
+                let blocked = world.block_state(bx, h + 1, bz) != 0 || world.block_state(bx, h + 2, bz) != 0;
+                if h <= SEA_LEVEL || (h as f64 - cur_h).abs() > 0.6 || outside || blocked {
+                    if chasing {
+                        // Slide around obstacles while still closing in.
+                        m.velocity = [vx * 0.5 - vz * 0.8, 0.0, vx * 0.8 + vz * 0.5];
+                    } else {
+                        m.velocity = [-vx, 0.0, -vz];
+                    }
                 } else {
-                    m.velocity = [-vx, 0.0, -vz];
+                    m.pos = [nx, h as f64 + 1.0, nz];
+                    m.yaw = (vx as f32).atan2(vz as f32).to_degrees();
+                    m.head_yaw = m.yaw;
+                    m.goal_pos = m.pos;
+                    m.goal_yaw = m.yaw;
+                    m.goal_head_yaw = m.head_yaw;
                 }
-            } else {
-                m.pos = [nx, h as f64 + 1.0, nz];
-                m.yaw = (vx as f32).atan2(vz as f32).to_degrees();
-                m.head_yaw = m.yaw;
+            }
+            // 爆炸/风弹击退：独立于追踪速度，逐刻减半；撞到高差/障碍时只保留水平滑动。
+            if kb[0].abs() > 1e-4 || kb[1].abs() > 1e-4 || kb[2].abs() > 1e-4 {
+                let nx = (m.pos[0] + kb[0] * dt).clamp(self.origin[0] - 40.0, self.origin[0] + 40.0);
+                let nz = (m.pos[2] + kb[2] * dt).clamp(self.origin[2] - 40.0, self.origin[2] + 40.0);
+                let bx = nx.floor() as i32;
+                let bz = nz.floor() as i32;
+                let h = height_at(bx, bz);
+                let cur_h = m.pos[1] - 1.0;
+                let blocked = world.block_state(bx, h + 1, bz) != 0 || world.block_state(bx, h + 2, bz) != 0;
+                if h > SEA_LEVEL && (h as f64 - cur_h).abs() <= 0.6 && !blocked {
+                    m.pos[0] = nx;
+                    m.pos[2] = nz;
+                    m.pos[1] = (h as f64 + 1.0 + kb[1] * dt).max(h as f64 + 1.0);
+                } else {
+                    m.pos[0] = (m.pos[0] + kb[0] * dt).clamp(self.origin[0] - 40.0, self.origin[0] + 40.0);
+                    m.pos[2] = (m.pos[2] + kb[2] * dt).clamp(self.origin[2] - 40.0, self.origin[2] + 40.0);
+                }
                 m.goal_pos = m.pos;
-                m.goal_yaw = m.yaw;
-                m.goal_head_yaw = m.head_yaw;
+                let decayed = [kb[0] * 0.5, kb[1] * 0.5, kb[2] * 0.5];
+                if decayed.iter().any(|v| v.abs() > 0.01) {
+                    self.knockback.insert(*id, decayed);
+                }
             }
         }
         attacks
@@ -349,6 +385,28 @@ mod tests {
             let h = height_at(m.pos[0].floor() as i32, m.pos[2].floor() as i32);
             assert!((m.pos[1] - (h as f64 + 1.0)).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn push_impulse_moves_mob_and_decays() {
+        let ids = crate::local::TerrainIds {
+            stone: 1, dirt: 10, grass: 9, sand: 121, log: 140, leaves: 270, water: 89, snow: 8, gravel: 10,
+        };
+        let local = LocalWorld::new(ids, 2);
+        let spawn = local.spawn_point();
+        let zombie = crate::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
+        let mut mobs = LocalMobs::spawn(spawn, &[], 0, 1);
+        let id = mobs.spawn_at(zombie, spawn);
+        let before = mobs.entities[&id].pos;
+        mobs.push(id, [4.0, 0.0, 0.0]);
+        let far = [spawn[0] + 100.0, spawn[1], spawn[2]];
+        for _ in 0..12 {
+            let _ = mobs.tick_with_target(0.05, &local.world, Some(far));
+        }
+        let after = mobs.entities[&id].pos;
+        assert!(after[0] > before[0] + 0.1, "knockback should push the mob: {before:?} -> {after:?}");
+        assert!(after[0] < before[0] + 0.6);
+        assert!((after[2] - before[2]).abs() < 1e-6);
     }
 
     #[test]

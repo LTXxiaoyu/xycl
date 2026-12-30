@@ -46,6 +46,7 @@ mod bell;
 mod sponge;
 mod cake;
 mod conduit;
+mod wind_charge;
 mod berry;
 mod candle;
 mod beehive;
@@ -9060,6 +9061,63 @@ fn run_local_loop(
                                 }
                             }
                         }
+                        6 => {
+                            // 风弹：命中生物先造成 1.0 伤害，随后在原地/方块法线外 0.25 格爆裂。
+                            // 26.4 风弹爆炸不伤实体、不破坏方块：按 ServerExplosion 的击退公式
+                            // 推开 1.2 格内的生物/玩家，并触发 onExplosionHit 方块反应。
+                            if let Some(id) = ev.entity {
+                                let kind = local_mobs.entities.get(&id).map(|e| e.kind);
+                                if let Some(kind) = kind {
+                                    if local_mobs.damage(id, 1.0) {
+                                        local_mobs.entities.remove(&id);
+                                        local_mobs.health.remove(&id);
+                                        if !local_creative {
+                                            let kind_name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("minecraft:zombie");
+                                            let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                            local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                        }
+                                    }
+                                }
+                            }
+                            let center = ev.pos;
+                            let pushes: Vec<(i32, [f64; 3])> = local_mobs.entities.iter().filter_map(|(id, entity)| {
+                                wind_charge::knockback(center, entity.pos, entity.pos[1] + 1.62, 1.0, false).map(|kb| (*id, kb))
+                            }).collect();
+                            for (id, kb) in pushes {
+                                local_mobs.push(id, kb);
+                            }
+                            if !player_dead {
+                                let eye_y = player.eye_position()[1];
+                                if let Some(kb) = wind_charge::knockback(center, player.position, eye_y, 1.0, local_flying) {
+                                    player.velocity[0] += kb[0];
+                                    player.velocity[1] += kb[1];
+                                    player.velocity[2] += kb[2];
+                                }
+                            }
+                            let burst = wind_charge::trigger_blocks(&mut world, &table, center);
+                            let mut burst_seeds = Vec::new();
+                            for (p, state) in burst.changed {
+                                record_edit(&mut edits, p[0], p[1], p[2], state);
+                                burst_seeds.push((p[0], p[1], p[2]));
+                            }
+                            for (p, ticks, _wooden) in burst.buttons {
+                                let key = (p[0], p[1], p[2]);
+                                local_button_timers.retain(|(bp, _)| *bp != key);
+                                local_button_timers.push((key, ticks as f64));
+                            }
+                            if !burst_seeds.is_empty() {
+                                let ccx = (center[0].floor() as i32) >> 4;
+                                let ccz = (center[2].floor() as i32) >> 4;
+                                for dx in -1..=1 {
+                                    for dz in -1..=1 {
+                                        xycl_game::light::relight_region(&mut world, ccx + dx, ccz + dz, 0, &|s| local_light_props(s, &table, &solid_states));
+                                    }
+                                }
+                                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &burst_seeds);
+                            }
+                            let eye = player.eye_position();
+                            play_local_sound(&mut sound_registry, "minecraft:entity.wind_charge.wind_burst", center, eye, 1.0, 1.0);
+                        }
                         _ => {}
                     }
                 }
@@ -10942,19 +11000,33 @@ fn run_local_loop(
                     "minecraft:ender_pearl" => Some(2),
                     "minecraft:splash_potion" => Some(3),
                     "minecraft:lingering_potion" => Some(4),
+                    "minecraft:wind_charge" => Some(6),
                     _ => None,
                 };
                 if let (Some(kind), true) = (throw_kind, st.count > 0) {
                     if kind >= 3 {
-                        let potion_id = st.components.potion.clone().unwrap_or_else(|| "minecraft:water".to_string());
-                        local_projectiles.push(local_potion_projectile_spawn(kind, &potion_id, eye, yaw, pitch));
+                        if kind == 6 {
+                            let rolls = [
+                                local_next_roll(&mut local_projectile_rng), local_next_roll(&mut local_projectile_rng),
+                                local_next_roll(&mut local_projectile_rng), local_next_roll(&mut local_projectile_rng),
+                                local_next_roll(&mut local_projectile_rng), local_next_roll(&mut local_projectile_rng),
+                            ];
+                            local_projectiles.push(local_projectile_spawn(kind, eye, wind_charge::launch_velocity(yaw, pitch, &rolls)));
+                        } else {
+                            let potion_id = st.components.potion.clone().unwrap_or_else(|| "minecraft:water".to_string());
+                            local_projectiles.push(local_potion_projectile_spawn(kind, &potion_id, eye, yaw, pitch));
+                        }
                     } else {
                         local_projectiles.push(local_projectile_spawn(kind, eye, dir));
                     }
                     if !local_creative {
                         inventory.consume_held(local_held);
                     }
-                    if kind < 3 {
+                    if kind == 6 {
+                        let throw_eye = player.eye_position();
+                        let pitch_roll = local_next_roll(&mut local_projectile_rng);
+                        play_local_sound(&mut sound_registry, "minecraft:entity.wind_charge.throw", throw_eye, throw_eye, 0.5, 0.4 / (pitch_roll * 0.4 + 0.8));
+                    } else if kind < 3 {
                         let sound = match kind {
                             0 => "minecraft:entity.snowball.throw",
                             1 => "minecraft:entity.egg.throw",
@@ -12392,7 +12464,7 @@ fn local_arrow_projectile(eye: [f64; 3], yaw: f32, pitch: f32, speed: f64, damag
     }
 }
 
-/// 单机投掷物：雪球 0、鸡蛋 1、末影珍珠 2、喷溅药水 3、滞留药水 4、箭 5。只存在于当前会话，不写入存档。
+/// 单机投掷物：雪球 0、鸡蛋 1、末影珍珠 2、喷溅药水 3、滞留药水 4、箭 5、风弹 6。只存在于当前会话，不写入存档。
 #[derive(Clone, Debug)]
 struct LocalProjectile {
     kind: u8,
@@ -12498,38 +12570,67 @@ fn local_projectile_tick_inner(
         let p = &mut projectiles[i];
         let old_pos = p.pos;
         p.age += 1.0;
-        p.velocity[1] -= p.gravity;
-        let in_water = fluid(p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32) == 1;
-        let inertia = if in_water { if p.kind == 5 { 0.6 } else { 0.8 } } else { 0.99 };
-        p.velocity = [p.velocity[0] * inertia, p.velocity[1] * inertia, p.velocity[2] * inertia];
+        if p.kind != 6 {
+            // 风弹（WindCharge）无重力，applyInertia 的加速度为 0，速度保持恒定。
+            p.velocity[1] -= p.gravity;
+            let in_water = fluid(p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32) == 1;
+            let inertia = if in_water { if p.kind == 5 { 0.6 } else { 0.8 } } else { 0.99 };
+            p.velocity = [p.velocity[0] * inertia, p.velocity[1] * inertia, p.velocity[2] * inertia];
+        }
         let delta = p.velocity;
         let distance = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
         let steps = ((distance / 0.2).ceil() as i32).max(1);
         let step = [delta[0] / steps as f64, delta[1] / steps as f64, delta[2] / steps as f64];
         let step_len = distance / steps as f64;
-        let mut hit: Option<(Option<i32>, [f64; 3])> = None;
+        let mut hit: Option<(Option<i32>, [f64; 3], [f64; 3])> = None;
         if distance > 1e-9 {
             for _ in 0..steps {
                 let next = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
                 if solid(next[0].floor() as i32, next[1].floor() as i32, next[2].floor() as i32) {
-                    hit = Some((None, p.pos));
+                    let prev_cell = [p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32];
+                    let next_cell = [next[0].floor() as i32, next[1].floor() as i32, next[2].floor() as i32];
+                    let mut normal = [0.0f64; 3];
+                    let mut best = 0.0f64;
+                    for axis in 0..3 {
+                        if next_cell[axis] != prev_cell[axis] && step[axis].abs() > best {
+                            best = step[axis].abs();
+                            normal = [0.0; 3];
+                            normal[axis] = if step[axis] > 0.0 { -1.0 } else { 1.0 };
+                        }
+                    }
+                    if best == 0.0 {
+                        for axis in 0..3 {
+                            if step[axis].abs() > best {
+                                best = step[axis].abs();
+                                normal = [0.0; 3];
+                                normal[axis] = if step[axis] > 0.0 { -1.0 } else { 1.0 };
+                            }
+                        }
+                    }
+                    hit = Some((None, p.pos, normal));
                     break;
                 }
                 if p.shooter.is_some() {
                     if let Some((min, max)) = player_box {
                         if local_segment_hits_box(p.pos, next, min, max) {
-                            hit = Some((Some(-1), p.pos));
+                            hit = Some((Some(-1), p.pos, [0.0; 3]));
                             break;
                         }
                     }
                 } else if let Some(id) = local_entity_target(entities, p.pos, step, step_len) {
-                    hit = Some((Some(id), p.pos));
+                    hit = Some((Some(id), p.pos, [0.0; 3]));
                     break;
                 }
                 p.pos = next;
             }
         }
-        if let Some((entity, pos)) = hit {
+        if let Some((entity, pos, normal)) = hit {
+            // 风弹撞方块时爆炸中心为命中点沿法线外移 0.25 格（AbstractHurtingProjectile.onHitBlock）。
+            let pos = if p.kind == 6 && entity.is_none() {
+                [pos[0] + normal[0] * 0.25, pos[1] + normal[1] * 0.25, pos[2] + normal[2] * 0.25]
+            } else {
+                pos
+            };
             let damage = if p.shooter.is_some() {
                 let speed = (p.velocity[0] * p.velocity[0] + p.velocity[1] * p.velocity[1] + p.velocity[2] * p.velocity[2]).sqrt() as f32;
                 local_arrow_hit_damage(speed, p.damage)
@@ -17618,6 +17719,33 @@ mod tests {
         assert_eq!(hit.kind, 2);
         assert!(hit.entity.is_none());
         assert!(hit.pos[0] < 2.0 && hit.old_pos[0] < 2.0);
+        assert!(projectiles.is_empty());
+    }
+
+    #[test]
+    fn local_wind_charge_flies_straight_and_bursts_off_block_normals() {
+        let no_solid = |_: i32, _: i32, _: i32| false;
+        let no_fluid = |_: i32, _: i32, _: i32| 0u8;
+        let entities = std::collections::HashMap::new();
+        let mut projectiles = vec![local_projectile_spawn(6, [0.5, 65.0, 0.5], [1.0, 0.0, 0.0])];
+        for _ in 0..3 {
+            let hits = local_projectile_tick(&mut projectiles, &no_solid, &no_fluid, &entities);
+            assert!(hits.is_empty());
+            assert_eq!(projectiles[0].velocity, [1.5, 0.0, 0.0], "wind charges ignore gravity and drag");
+        }
+        assert!((projectiles[0].pos[0] - 5.0).abs() < 1e-9);
+        // 撞墙时爆炸中心沿命中法线外移 0.25 格，而不是停在方块中心。
+        let mut projectiles = vec![local_projectile_spawn(6, [0.5, 65.0, 0.5], [1.0, 0.0, 0.0])];
+        let wall = |x: i32, _: i32, _: i32| x >= 1;
+        let mut last = None;
+        for _ in 0..10 {
+            let mut hits = local_projectile_tick(&mut projectiles, &wall, &no_fluid, &entities);
+            if !hits.is_empty() { last = Some(hits.remove(0)); break; }
+        }
+        let hit = last.expect("wall hit");
+        assert_eq!(hit.kind, 6);
+        assert!(hit.entity.is_none());
+        assert!(hit.pos[0] < 0.99 && hit.pos[0] > -0.1, "burst center pulled back by the normal: {:?}", hit.pos);
         assert!(projectiles.is_empty());
     }
 
