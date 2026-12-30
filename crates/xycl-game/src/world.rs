@@ -254,6 +254,9 @@ pub struct World {
     /// Scaffolding blocks whose scheduled tick came due. Drained by the engine,
     /// which refreshes their distance and drops or falls unstable scaffolds.
     pub scaffolding_due: Vec<[i32; 3]>,
+    /// Item-frame comparator inputs keyed by (frame block position, direction
+    /// vector): value is (number of frames at that position, analog signal).
+    pub item_frame_signals: HashMap<([i32; 3], [i32; 3]), (u32, u8)>,
 }
 
 impl Default for World {
@@ -292,6 +295,7 @@ impl Default for World {
             bell_ring: Vec::new(),
             copper_bulb_sounds: Vec::new(),
             scaffolding_due: Vec::new(),
+            item_frame_signals: HashMap::new(),
         }
     }
 }

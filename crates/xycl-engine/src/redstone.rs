@@ -428,6 +428,10 @@ fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u3
         if crate::copper::is_copper_bulb(table.block_name(src_state).unwrap_or("")) {
             return if prop_true(table, src_state, "lit") { 15 } else { 0 };
         }
+        let next = [src[0] + f[0], src[1] + f[1], src[2] + f[2]];
+        if let Some(&(count, signal)) = world.item_frame_signals.get(&(next, f)) {
+            return if count == 1 { signal.clamp(0, 15) as i32 } else { 0 };
+        }
     }
     emitted_now(world, table, src, [-f[0], -f[1], -f[2]])
 }

@@ -56,6 +56,7 @@ mod cocoa;
 mod copper;
 mod lightning;
 mod scaffold;
+mod item_frame;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -349,6 +350,9 @@ struct LocalSave {
     /// 单机装饰陶罐（四面装饰与单格物品）；旧存档缺省为空。
     #[serde(default)]
     pots: Vec<LocalPotSave>,
+    /// 单机物品展示框（位置、朝向、物品、旋转与发光变体）；旧存档缺省为空。
+    #[serde(default)]
+    item_frames: Vec<LocalFrameSave>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -744,6 +748,55 @@ fn local_pot_to_save(pos: [i32; 3], pot: &decorated_pot::Pot) -> LocalPotSave {
             item: s.item.clone(),
             state: s.state as i64,
             count: s.count as i64,
+            damage: s.damage as i64,
+            components: s.components.clone(),
+        }),
+    }
+}
+
+/// 单机物品展示框（与装饰陶罐相同的单格物品存档结构）。
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+struct LocalFrameSave {
+    x: i64,
+    y: i64,
+    z: i64,
+    #[serde(default)]
+    dir: u8,
+    #[serde(default)]
+    glow: bool,
+    #[serde(default)]
+    rotation: u8,
+    #[serde(default)]
+    item: Option<LocalSaveStack>,
+}
+
+fn local_frame_from_save(save: &LocalFrameSave) -> item_frame::ItemFrame {
+    let item = save.item.as_ref().and_then(|s| {
+        if s.count <= 0 || s.item.is_empty() { return None; }
+        Some(LocalStack {
+            item: s.item.clone(),
+            state: s.state.max(0) as u32,
+            count: 1,
+            damage: s.damage as i32,
+            components: s.components.clone(),
+        })
+    });
+    item_frame::ItemFrame { glow: save.glow, item, rotation: save.rotation % 8 }
+}
+
+fn local_frame_to_save(pos: [i32; 3], dir: u8, frame: &item_frame::ItemFrame) -> LocalFrameSave {
+    LocalFrameSave {
+        x: pos[0] as i64,
+        y: pos[1] as i64,
+        z: pos[2] as i64,
+        dir,
+        glow: frame.glow,
+        rotation: frame.rotation % 8,
+        item: frame.item.as_ref().filter(|s| s.count > 0 && !s.item.is_empty()).map(|s| LocalSaveStack {
+            slot: 0,
+            item: s.item.clone(),
+            state: s.state as i64,
+            count: 1,
             damage: s.damage as i64,
             components: s.components.clone(),
         }),
@@ -4716,6 +4769,49 @@ fn local_process_scaffolding(
     seeds
 }
 
+fn local_update_item_frames(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solids: &[bool],
+    frames: &mut std::collections::HashMap<([i32; 3], u8), item_frame::ItemFrame>,
+    drops: &mut xycl_game::drops::LocalDrops,
+    sound_registry: &mut Option<sound::SoundRegistry>,
+    listener: [f64; 3],
+) -> Vec<(i32, i32, i32)> {
+    let keys: Vec<([i32; 3], u8)> = frames.keys().copied().collect();
+    for (pos, dir) in keys {
+        if item_frame::survives(world, table, solids, pos, dir) { continue; }
+        let Some(frame) = frames.remove(&(pos, dir)) else { continue; };
+        let drop = item_frame::drop_pos(pos, dir);
+        let event = item_frame::play_event(frame.glow, "break");
+        play_local_sound(sound_registry, &event, drop, listener, 1.0, 1.0);
+        drops.spawn_with_components(item_frame::frame_item(frame.glow), 0, 1, 0, Default::default(), drop, [0.0, 1.2, 0.0]);
+        if let Some(item) = frame.item {
+            if item.count > 0 {
+                drops.spawn_with_components(&item.item, item.state, 1, item.damage, item.components, drop, [0.0, 1.2, 0.0]);
+            }
+        }
+    }
+    let mut next: std::collections::HashMap<([i32; 3], [i32; 3]), (u32, u8)> = std::collections::HashMap::new();
+    for ((pos, dir), frame) in frames.iter() {
+        let entry = next.entry((*pos, item_frame::dir_vec(*dir))).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = item_frame::analog_output(frame);
+    }
+    if next == world.item_frame_signals { return Vec::new(); }
+    let mut changed: std::collections::HashSet<([i32; 3], [i32; 3])> = world.item_frame_signals.keys().copied().collect();
+    changed.extend(next.keys().copied());
+    world.item_frame_signals = next;
+    let mut seeds = Vec::new();
+    for (pos, dir) in changed {
+        let c = [pos[0] - 2 * dir[0], pos[1] - 2 * dir[1], pos[2] - 2 * dir[2]];
+        seeds.push((c[0], c[1], c[2]));
+    }
+    seeds.sort_unstable();
+    seeds.dedup();
+    seeds
+}
+
 fn local_redstone_refresh(
     world: &mut xycl_game::world::World,
     table: &xycl_render::blockstate::BlockStateTable,
@@ -8192,6 +8288,10 @@ fn run_local_loop(
     let mut local_signs: std::collections::HashMap<[i32; 3], signs::LocalSign> = save.signs.iter()
         .map(|s| ([s.x as i32, s.y as i32, s.z as i32], local_sign_from_save(s)))
         .collect();
+    let mut local_frames: std::collections::HashMap<([i32; 3], u8), item_frame::ItemFrame> = save.item_frames.iter()
+        .filter(|f| f.dir <= 5)
+        .map(|f| (([f.x as i32, f.y as i32, f.z as i32], f.dir), local_frame_from_save(f)))
+        .collect();
     let mut local_sign_editor: Option<([i32; 3], bool)> = None;
     let mut open_chest_pos: Option<[i32; 3]> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
@@ -9850,6 +9950,33 @@ fn run_local_loop(
             }
         }
         if place && charge_weapon.is_none() && !rod_held {
+            // 26.4 ItemFrame.interact：空框手持物品插入一个，之后任意点击旋转物品；
+            // 有物品的框每次点击 rotation+1（mod 8）。
+            let mut frame_used = false;
+            if let Some((key, _)) = item_frame::raycast(&local_frames, eye, dir, 5.0) {
+                if let Some(frame) = local_frames.get_mut(&key) {
+                    let held = inventory.held(local_held).cloned();
+                    let result = item_frame::interact(frame, held.as_ref());
+                    let glow = frame.glow;
+                    match result {
+                        item_frame::FrameInteract::Inserted => {
+                            if !local_creative { inventory.consume_held(local_held); }
+                            let event = item_frame::play_event(glow, "add_item");
+                            play_local_sound(&mut sound_registry, &event, eye, eye, 1.0, 1.0);
+                            uses += 1;
+                            frame_used = true;
+                        }
+                        item_frame::FrameInteract::Rotated => {
+                            let event = item_frame::play_event(glow, "rotate_item");
+                            play_local_sound(&mut sound_registry, &event, eye, eye, 1.0, 1.0);
+                            uses += 1;
+                            frame_used = true;
+                        }
+                        item_frame::FrameInteract::Pass => {}
+                    }
+                }
+            }
+            if !frame_used {
             // 右键护甲：对应护甲槽为空时穿上（生存模式从快捷栏移出）。
             if let Some(st) = inventory.held(local_held).cloned() {
                 if st.count > 0 {
@@ -10768,6 +10895,21 @@ fn run_local_loop(
                         }
                     }
                 }
+                if !used_on_block && held_item.as_deref().map(item_frame::is_frame_item).unwrap_or(false) {
+                    // 26.4 HangingEntityItem.useOn：在点击面的相邻格生成物品展示框实体，
+                    // 需要该位置在建筑高度内、展示框包围盒可共存且支撑合法。
+                    used_on_block = true;
+                    if let Some(dir_id) = item_frame::face_dir(face) {
+                        let glow = held_item.as_deref() == Some("minecraft:glow_item_frame");
+                        if item_frame::can_place(&world, &table, &solid_states, &local_frames, [tx, ty, tz], dir_id) {
+                            local_frames.insert(([tx, ty, tz], dir_id), item_frame::ItemFrame { glow, item: None, rotation: 0 });
+                            if !local_creative { inventory.consume_held(local_held); }
+                            let event = item_frame::play_event(glow, "place");
+                            play_local_sound(&mut sound_registry, &event, [tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], eye, 1.0, 1.0);
+                            uses += 1;
+                        }
+                    }
+                }
                 if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_bed && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && (world.block_state(tx, ty, tz) == 0 || ((held_is_conduit || held_is_decorated_pot) && conduit::clicked_water_source(&world, &table, [tx, ty, tz]))) {
                 if !used_on_block && is_berry {
                     // 26.4 SweetBerryBushBlock.useWithoutItem：age>1 右键收获（age 3 得 2..=3 个，
@@ -11283,8 +11425,38 @@ fn run_local_loop(
                     play_local_sound(&mut sound_registry, "minecraft:entity.player.burp", eye, eye, 1.0, 1.0);
                 }
             }
+            }
         }
+        let mut frame_attacked = false;
         if mine {
+            if let Some((key, _)) = item_frame::raycast(&local_frames, eye, dir, 5.0) {
+                if let Some(frame) = local_frames.get_mut(&key) {
+                    let glow = frame.glow;
+                    let drop = item_frame::drop_pos(key.0, key.1);
+                    match item_frame::attack(frame) {
+                        item_frame::FrameAttack::TakeItem(item) => {
+                            if let Some(item) = item.filter(|s| s.count > 0) {
+                                if !local_creative {
+                                    local_drops.spawn_with_components(&item.item, item.state, 1, item.damage, item.components, drop, [0.0, 1.2, 0.0]);
+                                }
+                            }
+                            let event = item_frame::play_event(glow, "remove_item");
+                            play_local_sound(&mut sound_registry, &event, drop, eye, 1.0, 1.0);
+                        }
+                        item_frame::FrameAttack::Break => {
+                            local_frames.remove(&key);
+                            if !local_creative {
+                                local_drops.spawn_with_components(item_frame::frame_item(glow), 0, 1, 0, Default::default(), drop, [0.0, 1.2, 0.0]);
+                            }
+                            let event = item_frame::play_event(glow, "break");
+                            play_local_sound(&mut sound_registry, &event, drop, eye, 1.0, 1.0);
+                        }
+                    }
+                    frame_attacked = true;
+                }
+            }
+        }
+        if mine && !frame_attacked {
             // Attack the nearest local mob in the crosshair before mining blocks.
             let attacked = if let Some(id) = local_entity_target(&local_mobs.entities, eye, dir, 4.0) {
                 let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
@@ -11848,6 +12020,8 @@ fn run_local_loop(
             }
             let mut container_seeds = local_sync_container_signals(&mut world, &table, &local_chests, &local_shelves, &local_pots);
             container_seeds.extend(local_sync_jukebox_signals(&mut world, &local_jukeboxes));
+            let frame_listener = [eye[0], eye[1], eye[2]];
+            container_seeds.extend(local_update_item_frames(&mut world, &table, &solid_states, &mut local_frames, &mut local_drops, &mut sound_registry, frame_listener));
             let sign_positions: Vec<[i32; 3]> = local_signs.keys().copied().collect();
             for pos in sign_positions {
                 let state = world.block_state(pos[0], pos[1], pos[2]);
@@ -12514,7 +12688,9 @@ fn run_local_loop(
                         sign_save.sort_by_key(|s| (s.x, s.y, s.z));
                         let mut pot_save: Vec<LocalPotSave> = local_pots.iter().map(|(pos, pot)| local_pot_to_save(*pos, pot)).collect();
                         pot_save.sort_by_key(|s| (s.x, s.y, s.z));
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save);
+                        let mut frame_save: Vec<LocalFrameSave> = local_frames.iter().map(|(&(pos, dir), frame)| local_frame_to_save(pos, dir, frame)).collect();
+                        frame_save.sort_by_key(|f| (f.x, f.y, f.z, f.dir));
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save);
                 last_autosave = Instant::now();
             }
         }
@@ -12660,10 +12836,12 @@ fn run_local_loop(
         sign_save.sort_by_key(|s| (s.x, s.y, s.z));
         let mut pot_save: Vec<LocalPotSave> = local_pots.iter().map(|(pos, pot)| local_pot_to_save(*pos, pot)).collect();
         pot_save.sort_by_key(|s| (s.x, s.y, s.z));
+        let mut frame_save: Vec<LocalFrameSave> = local_frames.iter().map(|(&(pos, dir), frame)| local_frame_to_save(pos, dir, frame)).collect();
+        frame_save.sort_by_key(|f| (f.x, f.y, f.z, f.dir));
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save);
     }
     Ok(())
 }
@@ -14171,7 +14349,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -14203,6 +14381,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         shelves: shelves.to_vec(),
         signs: signs.to_vec(),
         pots: pots.to_vec(),
+        item_frames: item_frames.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -15365,7 +15544,11 @@ mod tests {
             decorations: [Some("minecraft:brick".to_string()), Some("minecraft:heart_pottery_sherd".to_string()), None, Some("minecraft:brick".to_string())],
             item: Some(LocalSaveStack { slot: 0, item: "minecraft:diamond".to_string(), state: 0, count: 3, ..Default::default() }),
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves);
+        let frame_saves = vec![LocalFrameSave {
+            x: 10, y: 70, z: 5, dir: 3, glow: true, rotation: 5,
+            item: Some(LocalSaveStack { slot: 0, item: "minecraft:diamond".to_string(), state: 0, count: 1, ..Default::default() }),
+        }];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -15379,8 +15562,10 @@ mod tests {
         assert_eq!(parsed.shelves, shelf_saves);
         assert_eq!(parsed.signs, sign_saves);
         assert_eq!(parsed.pots, pot_saves);
+        assert_eq!(parsed.item_frames, frame_saves);
         let legacy_save: LocalSave = serde_json::from_str("{}").unwrap();
         assert!(legacy_save.ender_chest.is_empty());
+        assert!(legacy_save.item_frames.is_empty());
         assert!(legacy_save.jukeboxes.is_empty());
         assert!(legacy_save.lecterns.is_empty());
         assert!(legacy_save.notes.is_empty());
@@ -19889,6 +20074,81 @@ mod tests {
         let legacy: LocalPotSave = serde_json::from_str("{\"x\":1,\"y\":2,\"z\":3}").unwrap();
         assert_eq!(legacy.decorations, decorated_pot::default_decorations());
         assert!(legacy.item.is_none());
+    }
+
+    #[test]
+    fn local_item_frame_rotates_feeds_comparator_and_drops_when_unsupported() {
+        let (table, mut world, solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        world.set_block_state(1, 70, 4, stone);
+        world.set_block_state(
+            2,
+            70,
+            4,
+            table
+                .find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")])
+                .unwrap(),
+        );
+        world.set_block_state(3, 70, 4, table.find_state("minecraft:redstone_wire", &[]).unwrap());
+        world.set_block_state(
+            4,
+            70,
+            4,
+            table.find_state("minecraft:redstone_lamp", &[("lit", "false")]).unwrap(),
+        );
+        let mut frames: std::collections::HashMap<([i32; 3], u8), item_frame::ItemFrame> = std::collections::HashMap::new();
+        frames.insert(
+            ([0, 70, 4], 4),
+            item_frame::ItemFrame {
+                glow: false,
+                item: Some(LocalStack { item: "minecraft:diamond".into(), count: 1, ..Default::default() }),
+                rotation: 0,
+            },
+        );
+        let mut drops = xycl_game::drops::LocalDrops::default();
+        let mut sound_registry: Option<sound::SoundRegistry> = None;
+        let seeds = local_update_item_frames(&mut world, &table, &solids, &mut frames, &mut drops, &mut sound_registry, [0.0; 3]);
+        assert_eq!(seeds, vec![(2, 70, 4)]);
+        let _ = redstone::update(&mut world, &table, &seeds);
+        for _ in 0..2 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, &table, &[]);
+        }
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&1));
+        let wire = world.block_state(3, 70, 4);
+        assert_eq!(xycl_render::blockstate::parse_props(table.variant_key(wire)).get("power").copied(), Some("1"));
+
+        frames.get_mut(&([0, 70, 4], 4)).unwrap().rotation = 3;
+        let seeds = local_update_item_frames(&mut world, &table, &solids, &mut frames, &mut drops, &mut sound_registry, [0.0; 3]);
+        let _ = redstone::update(&mut world, &table, &seeds);
+        for _ in 0..2 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, &table, &[]);
+        }
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&4));
+        frames.get_mut(&([0, 70, 4], 4)).unwrap().item = None;
+        let seeds = local_update_item_frames(&mut world, &table, &solids, &mut frames, &mut drops, &mut sound_registry, [0.0; 3]);
+        let _ = redstone::update(&mut world, &table, &seeds);
+        for _ in 0..2 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, &table, &[]);
+        }
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]).copied().unwrap_or(0), 0);
+
+        frames.get_mut(&([0, 70, 4], 4)).unwrap().item =
+            Some(LocalStack { item: "minecraft:diamond".into(), count: 1, ..Default::default() });
+        let _ = local_update_item_frames(&mut world, &table, &solids, &mut frames, &mut drops, &mut sound_registry, [0.0; 3]);
+        world.set_block_state(1, 70, 4, 0);
+        let seeds = local_update_item_frames(&mut world, &table, &solids, &mut frames, &mut drops, &mut sound_registry, [0.0; 3]);
+        assert!(frames.is_empty());
+        assert_eq!(seeds, vec![(2, 70, 4)]);
+        assert_eq!(drops.entities.len(), 2);
+        let _ = redstone::update(&mut world, &table, &seeds);
+        for _ in 0..2 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, &table, &[]);
+        }
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]).copied().unwrap_or(0), 0);
     }
 
     #[test]
