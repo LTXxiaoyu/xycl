@@ -257,6 +257,9 @@ pub struct World {
     /// Item-frame comparator inputs keyed by (frame block position, direction
     /// vector): value is (number of frames at that position, analog signal).
     pub item_frame_signals: HashMap<([i32; 3], [i32; 3]), (u32, u8)>,
+    /// Per-state baked model flag: whether the block's geometry is a full cube.
+    /// Filled at runtime by clients from the model baker for face-solidity tests.
+    pub full_cube_states: Vec<bool>,
 }
 
 impl Default for World {
@@ -296,6 +299,7 @@ impl Default for World {
             copper_bulb_sounds: Vec::new(),
             scaffolding_due: Vec::new(),
             item_frame_signals: HashMap::new(),
+            full_cube_states: Vec::new(),
         }
     }
 }

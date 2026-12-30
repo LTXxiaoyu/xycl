@@ -58,6 +58,7 @@ mod lightning;
 mod scaffold;
 mod item_frame;
 mod bed;
+mod connections;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -4821,7 +4822,8 @@ fn local_redstone_refresh(
     seeds: &[(i32, i32, i32)],
 ) -> Vec<(i32, i32, i32)> {
     tripwire::neighbor_update(world, table, solid_states, seeds);
-    let changes = redstone::update(world, table, seeds);
+    let mut changes = connections::neighbor_update(world, table, solid_states, seeds);
+    changes.extend(redstone::update(world, table, seeds));
     if changes.is_empty() {
         return Vec::new();
     }
@@ -8355,6 +8357,9 @@ fn run_local_loop(
             (local.world, spawn)
         }
     };
+    world.full_cube_states = (0..table.len() as u32)
+        .map(|state| models.state_geometry(state).full_cube)
+        .collect();
     let mut local_spawn: Option<[f64; 3]> = save.spawn.filter(|p| p.iter().all(|v| v.is_finite()));
     if let Some(p) = local_spawn.as_mut() {
         p[0] = p[0].clamp(-2.999e7, 2.999e7);
@@ -11109,6 +11114,11 @@ fn run_local_loop(
                             } else {
                                 scaffold::placement_state(&world, &table, &solid_states, [tx, ty, tz], water).unwrap_or(0)
                             };
+                        }
+                        if connections::is_connectable(&st.item) {
+                            // 26.4 FenceBlock / IronBarsBlock / WallBlock / FenceGateBlock placement.
+                            let water = conduit::clicked_water_source(&world, &table, [tx, ty, tz]);
+                            place_state = connections::placement_state(&world, &table, &solid_states, &st.item, [tx, ty, tz], yaw, water).unwrap_or(0);
                         }
                         if bed::is_bed(&st.item) {
                             // 26.4 AbstractBedBlock.getStateForPlacement：foot 在点击格，
@@ -20156,6 +20166,56 @@ mod tests {
         let legacy: LocalPotSave = serde_json::from_str("{\"x\":1,\"y\":2,\"z\":3}").unwrap();
         assert_eq!(legacy.decorations, decorated_pot::default_decorations());
         assert!(legacy.item.is_none());
+    }
+
+    #[test]
+    fn local_refresh_updates_fence_pane_wall_and_gate_shapes() {
+        let (table, mut world, solids) = beacon_test_world();
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let prop = |state: u32, key: &str| -> String {
+            xycl_render::blockstate::parse_props(table.variant_key(state))
+                .get(key)
+                .map(|value| value.to_string())
+                .unwrap_or_default()
+        };
+        world.set_block_state(5, 70, 4, stone);
+        world.set_block_state(5, 70, 5, table.find_state("minecraft:oak_fence", &[]).unwrap());
+        let changed = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(5, 70, 4)]);
+        assert!(changed.contains(&(5, 70, 5)));
+        let fence = world.block_state(5, 70, 5);
+        assert_eq!(prop(fence, "north"), "true");
+        assert!(edits.iter().any(|edit| edit[0] == 5 && edit[1] == 70 && edit[2] == 5 && edit[3] as u32 == fence));
+        world.set_block_state(5, 70, 4, 0);
+        local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(5, 70, 4)]);
+        assert_eq!(prop(world.block_state(5, 70, 5), "north"), "false");
+        let wall_stale = table.find_state("minecraft:cobblestone_wall", &[
+            ("up", "false"), ("north", "none"), ("east", "none"), ("south", "none"),
+            ("west", "none"), ("waterlogged", "false"),
+        ]).unwrap();
+        world.set_block_state(8, 70, 8, wall_stale);
+        world.set_block_state(8, 70, 7, stone);
+        world.set_block_state(8, 70, 9, stone);
+        local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(8, 70, 8)]);
+        assert_eq!(prop(world.block_state(8, 70, 8), "north"), "low");
+        assert_eq!(prop(world.block_state(8, 70, 8), "up"), "false");
+        world.set_block_state(8, 71, 8, stone);
+        local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(8, 71, 8)]);
+        assert_eq!(prop(world.block_state(8, 70, 8), "north"), "tall");
+        assert_eq!(prop(world.block_state(8, 70, 8), "south"), "tall");
+        assert_eq!(prop(world.block_state(8, 70, 8), "up"), "false");
+        world.set_block_state(8, 70, 9, 0);
+        local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(8, 70, 9)]);
+        assert_eq!(prop(world.block_state(8, 70, 8), "north"), "tall");
+        assert_eq!(prop(world.block_state(8, 70, 8), "south"), "none");
+        assert_eq!(prop(world.block_state(8, 70, 8), "up"), "true");
+        let gate = table.find_state("minecraft:oak_fence_gate", &[
+            ("facing", "north"), ("open", "false"), ("powered", "false"), ("in_wall", "false"),
+        ]).unwrap();
+        world.set_block_state(11, 70, 8, gate);
+        world.set_block_state(10, 70, 8, table.find_state("minecraft:cobblestone_wall", &[]).unwrap());
+        local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(10, 70, 8)]);
+        assert_eq!(prop(world.block_state(11, 70, 8), "in_wall"), "true");
     }
 
     #[test]
