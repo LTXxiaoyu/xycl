@@ -36,6 +36,10 @@ pub struct LocalItemComponents {
     /// Pages of a written/writable book, used by single-player lecterns.
     #[serde(default)]
     pub book_pages: Vec<String>,
+    /// Decoration items of a decorated pot item, in vanilla order
+    /// back, left, right, front. `None` means the item default (all bricks).
+    #[serde(default)]
+    pub pot_decorations: Option<[Option<String>; 4]>,
 }
 
 /// Per-entity metadata that `Entity` itself does not carry (block state, age, pickup delay).

@@ -106,6 +106,17 @@ pub struct ImbueRecipe {
     pub count: i32,
 }
 
+/// 装饰陶罐配方（crafting_decorated_pot）：十字四格，上/左/右/下分别是 back/left/right/front。
+#[derive(Clone, Debug)]
+pub struct DecoratedPotRecipe {
+    pub back: Ingredient,
+    pub left: Ingredient,
+    pub right: Ingredient,
+    pub front: Ingredient,
+    pub result: String,
+    pub count: i32,
+}
+
 /// 酿造台配方：输入药水 + 原料 → 输出药水。
 #[derive(Clone, Debug)]
 pub struct BrewingRecipe {
@@ -144,6 +155,7 @@ pub struct Recipes {
     transmute: Vec<TransmuteRecipe>,
     dye: Vec<DyeRecipe>,
     imbue: Vec<ImbueRecipe>,
+    decorated_pot: Vec<DecoratedPotRecipe>,
     brewing: Vec<BrewingRecipe>,
     tags: HashMap<String, HashSet<String>>,
 }
@@ -158,6 +170,7 @@ impl Recipes {
     pub fn dye_count(&self) -> usize { self.dye.len() }
     pub fn imbue_count(&self) -> usize { self.imbue.len() }
     pub fn brewing_count(&self) -> usize { self.brewing.len() }
+    pub fn decorated_pot_count(&self) -> usize { self.decorated_pot.len() }
 
     /// Whether `item` is used as the reagent of at least one brewing recipe.
     pub fn is_brewing_reagent(&self, item: &str) -> bool {
@@ -290,7 +303,32 @@ impl Recipes {
                 }
             }
         }
+        for r in &self.decorated_pot {
+            if self.decorated_pot_decorations_for(r, grid, width, height).is_some() {
+                return Some((r.result.clone(), r.count));
+            }
+        }
         None
+    }
+
+    fn decorated_pot_decorations_for(&self, r: &DecoratedPotRecipe, grid: &[Option<String>], width: usize, height: usize) -> Option<[Option<String>; 4]> {
+        if width != 3 || height != 3 || grid.len() != 9 { return None; }
+        // 十字四格：行优先 0..8 的上中、中左、中右、下中 = back、left、right、front。
+        let indices = [1usize, 3, 5, 7];
+        if (0..9).any(|i| !indices.contains(&i) && grid[i].is_some()) { return None; }
+        let ingredients = [&r.back, &r.left, &r.right, &r.front];
+        let mut decorations: [Option<String>; 4] = [None, None, None, None];
+        for (k, ingredient) in ingredients.iter().enumerate() {
+            let item = grid[indices[k]].as_deref()?;
+            if !ingredient.matches(item, &self.tags) { return None; }
+            decorations[k] = Some(item.to_string());
+        }
+        Some(decorations)
+    }
+
+    /// 3x3 工作台网格匹配装饰陶罐配方时返回 back/left/right/front 四个装饰物品 id。
+    pub fn decorated_pot_decorations(&self, grid: &[Option<String>], width: usize, height: usize) -> Option<[Option<String>; 4]> {
+        self.decorated_pot.iter().find_map(|r| self.decorated_pot_decorations_for(r, grid, width, height))
     }
 
     fn match_shaped(&self, r: &ShapedRecipe, grid: &[Option<String>], width: usize, height: usize) -> bool {
@@ -353,6 +391,7 @@ impl Recipes {
         let mut transmute = Vec::new();
         let mut dye = Vec::new();
         let mut imbue = Vec::new();
+        let mut decorated_pot = Vec::new();
         let mut brewing = Vec::new();
         for (_, text) in recipes {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { continue };
@@ -404,11 +443,21 @@ impl Recipes {
                     let Some((result, count)) = parse_result(&v) else { continue };
                     imbue.push(ImbueRecipe { source, material, result, count });
                 }
+                "crafting_decorated_pot" => {
+                    let (Some(back), Some(left), Some(right), Some(front)) = (
+                        v.get("back").and_then(ingredient_from_value),
+                        v.get("left").and_then(ingredient_from_value),
+                        v.get("right").and_then(ingredient_from_value),
+                        v.get("front").and_then(ingredient_from_value),
+                    ) else { continue };
+                    let Some((result, count)) = parse_result(&v) else { continue };
+                    decorated_pot.push(DecoratedPotRecipe { back, left, right, front, result, count });
+                }
                 "brewing" => { if let Some(r) = parse_brewing(&v) { brewing.push(r); } }
                 _ => {}
             }
         }
-        Recipes { shaped, shapeless, smelting, stonecutting, smithing, transmute, dye, imbue, brewing, tags: item_tags }
+        Recipes { shaped, shapeless, smelting, stonecutting, smithing, transmute, dye, imbue, decorated_pot, brewing, tags: item_tags }
     }
 }
 
@@ -1034,6 +1083,35 @@ mod tests {
         let r = tiny();
         assert!(r.match_grid(&grid(2, &[None, None, None, None]), 2, 2).is_none());
         assert!(r.match_grid(&[], 0, 0).is_none());
+    }
+
+    #[test]
+    fn decorated_pot_recipes_carry_their_four_decorations() {
+        let path = Path::new("D:/启动器工作区/minecraft-26.4/client.jar");
+        if !path.is_file() { return; }
+        let r = load_from_jar(path).expect("load jar");
+        assert_eq!(r.decorated_pot_count(), 1, "decorated pot special recipe");
+        let heart = "minecraft:heart_pottery_sherd";
+        let angler = "minecraft:angler_pottery_sherd";
+        let g = grid(3, &[None, Some(heart), None, Some("minecraft:brick"), None, Some("minecraft:brick"), None, Some(angler), None]);
+        assert_eq!(r.match_grid(&g, 3, 3), Some(("minecraft:decorated_pot".to_string(), 1)));
+        assert_eq!(
+            r.decorated_pot_decorations(&g, 3, 3),
+            Some([
+                Some(heart.to_string()),
+                Some("minecraft:brick".to_string()),
+                Some("minecraft:brick".to_string()),
+                Some(angler.to_string()),
+            ])
+        );
+        // 四块红砖十字的有型配方产出默认全砖装饰的陶罐。
+        let bricks = grid(3, &[None, Some("minecraft:brick"), None, Some("minecraft:brick"), None, Some("minecraft:brick"), None, Some("minecraft:brick"), None]);
+        assert_eq!(r.match_grid(&bricks, 3, 3), Some(("minecraft:decorated_pot".to_string(), 1)));
+        let brick = Some("minecraft:brick".to_string());
+        assert_eq!(r.decorated_pot_decorations(&bricks, 3, 3), Some([brick.clone(), brick.clone(), brick.clone(), brick]));
+        // 不足四个装饰的网格不匹配特殊配方。
+        let missing = grid(3, &[None, Some(heart), None, None, None, None, None, Some(angler), None]);
+        assert!(r.decorated_pot_decorations(&missing, 3, 3).is_none());
     }
 
     #[test]
