@@ -47,6 +47,7 @@ mod sponge;
 mod cake;
 mod conduit;
 mod wind_charge;
+mod amethyst;
 mod berry;
 mod candle;
 mod beehive;
@@ -4612,6 +4613,34 @@ fn local_update_cocoas(
     }
 }
 
+/// 26.4 `AbstractCrystalClusterBlock.updateShape`：facing 反方向的支撑方块
+/// 不再是坚固面时晶簇/晶芽直接变为空气（不掉落）。isFaceSturdy 以碰撞实心表近似。
+fn local_update_amethyst(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    edits: &mut Vec<[i64; 4]>,
+    crystals: &mut std::collections::HashSet<[i32; 3]>,
+    seeds: &mut Vec<(i32, i32, i32)>,
+) {
+    let positions: Vec<[i32; 3]> = crystals.iter().copied().collect();
+    for pos in positions {
+        let state = world.block_state(pos[0], pos[1], pos[2]);
+        if !amethyst::is_crystal(table.block_name(state).unwrap_or("")) {
+            crystals.remove(&pos);
+            continue;
+        }
+        if !amethyst::can_survive(table, solid_states, world, pos, state)
+            && world.set_block_state(pos[0], pos[1], pos[2], 0)
+        {
+            xycl_game::light::relight_region(world, pos[0] >> 4, pos[2] >> 4, 1, &|state| local_light_props(state, table, solid_states));
+            record_edit(edits, pos[0], pos[1], pos[2], 0);
+            seeds.push((pos[0], pos[1], pos[2]));
+            crystals.remove(&pos);
+        }
+    }
+}
+
 fn local_redstone_refresh(
     world: &mut xycl_game::world::World,
     table: &xycl_render::blockstate::BlockStateTable,
@@ -6948,6 +6977,7 @@ fn local_block_hardness(block: &str) -> f32 {
     if s == "cake" { return 0.5; }
     if candle::is_candle(block) || candle::is_candle_cake(block) { return 0.1; }
     if conduit::is_conduit(block) { return 3.0; }
+    if amethyst::is_amethyst(block) || amethyst::is_crystal(block) { return 1.5; }
     if berry::is_bush(block) { return 0.0; }
     if cocoa::is_cocoa(block) { return 0.2; }
     if s == "cauldron" || s.ends_with("_cauldron") { return 2.0; }
@@ -8117,6 +8147,8 @@ fn run_local_loop(
     let mut local_berry_scan: usize = 0;
     let mut local_cocoas: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| cocoa::is_cocoa(table.block_name(e[3] as u32).unwrap_or(""))).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let mut local_cocoa_scan: usize = 0;
+    let mut local_amethysts: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| amethyst::is_crystal(table.block_name(e[3] as u32).unwrap_or(""))).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
+    let mut local_amethyst_scan: usize = 0;
     let mut local_candles: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| {
         let name = table.block_name(e[3] as u32).unwrap_or("");
         candle::is_candle(name) || candle::is_candle_cake(name)
@@ -10779,6 +10811,22 @@ fn run_local_loop(
                             // 取第一个 facing 指向 #supports_cocoa 的朝向（age=0）。
                             place_state = cocoa::placement_state(&table, &world, [tx, ty, tz], dir).unwrap_or(0);
                         }
+                        if amethyst::is_crystal(&st.item) {
+                            // 26.4 AbstractCrystalClusterBlock.getStateForPlacement：facing 为点击面，
+                            // waterlogged 取决于放置位置是否为满水源；facing 反方向需坚固支撑。
+                            let support = world.block_state(hx, hy, hz);
+                            let solid = solid_states.get(support as usize).copied().unwrap_or(false);
+                            place_state = if let Some(facing) = amethyst::facing_from_offset(off) {
+                                if solid {
+                                    let water = conduit::clicked_water_source(&world, &table, [tx, ty, tz]);
+                                    amethyst::placement_state(&table, &st.item, facing, water).unwrap_or(0)
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            };
+                        }
                         if place_state != 0 && world.set_block_state(tx, ty, tz, place_state) {
                             if table.block_name(place_state) == Some("minecraft:hopper") {
                                 local_hoppers.insert([tx, ty, tz]);
@@ -10821,6 +10869,9 @@ fn run_local_loop(
                             }
                             if cocoa::is_cocoa(table.block_name(place_state).unwrap_or("")) {
                                 local_cocoas.insert([tx, ty, tz]);
+                            }
+                            if amethyst::is_crystal(table.block_name(place_state).unwrap_or("")) {
+                                local_amethysts.insert([tx, ty, tz]);
                             }
                             {
                                 let placed_name = table.block_name(place_state).unwrap_or("");
@@ -11450,6 +11501,31 @@ fn run_local_loop(
                                     let count = cocoa::break_count(cocoa::age(&table, broken).unwrap_or(0));
                                     local_drops.spawn("minecraft:cocoa_beans", 0, count, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                 }
+                            } else if amethyst::is_crystal(name) {
+                                // 26.4 loot_table blocks/*_amethyst_bud（仅精准采集掉本体）、
+                                // blocks/amethyst_cluster（精准采集掉簇；否则 7 种镐 4 个碎片并吃
+                                // ore_drops 时运公式，其他工具 2 个碎片）。
+                                if !local_creative && local_gamerules.block_drops {
+                                    let silk = local_held_enchantment(&inventory, local_held, "minecraft:silk_touch") > 0;
+                                    if amethyst::is_cluster(name) {
+                                        if silk {
+                                            local_drops.spawn("minecraft:amethyst_cluster", broken, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                        } else {
+                                            let pick = held_tool.as_deref().map(amethyst::is_harvest_pickaxe).unwrap_or(false);
+                                            let count = if pick {
+                                                let fortune = local_held_enchantment(&inventory, local_held, "minecraft:fortune");
+                                                amethyst::cluster_shard_count(fortune, local_nature_rng.next_u32())
+                                            } else {
+                                                2
+                                            };
+                                            local_drops.spawn("minecraft:amethyst_shard", 0, count, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                        }
+                                    } else if silk {
+                                        local_drops.spawn(name, broken, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                    }
+                                }
+                            } else if name == "minecraft:budding_amethyst" {
+                                // 26.4 loot_table blocks/budding_amethyst 没有掉落池：破坏不掉落物品。
                             } else if name == "minecraft:decorated_pot" {
                                 // 本体/陶片已在上面按 26.4 碎裂规则掉落，跳过通用分支避免重复。
                             } else if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
@@ -11616,6 +11692,13 @@ fn run_local_loop(
                     local_cocoas.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
                 }
             }
+            while local_amethyst_scan < edits.len() {
+                let edit = edits[local_amethyst_scan];
+                local_amethyst_scan += 1;
+                if amethyst::is_crystal(table.block_name(edit[3] as u32).unwrap_or("")) {
+                    local_amethysts.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
+                }
+            }
             while local_candle_scan < edits.len() {
                 let edit = edits[local_candle_scan];
                 local_candle_scan += 1;
@@ -11679,6 +11762,7 @@ fn run_local_loop(
             local_update_cakes(&mut world, &table, &solid_states, &mut edits, &mut local_cakes, &mut container_seeds);
             local_update_berries(&mut world, &table, &solid_states, &mut edits, &mut local_berries, &mut container_seeds);
             local_update_cocoas(&mut world, &table, &solid_states, &mut edits, &mut local_cocoas, &mut container_seeds);
+            local_update_amethyst(&mut world, &table, &solid_states, &mut edits, &mut local_amethysts, &mut container_seeds);
             local_update_candles(&mut world, &table, &solid_states, &mut edits, &mut local_candles, &mut container_seeds);
             while local_plate_scan < edits.len() {
                 let edit = edits[local_plate_scan];
@@ -19488,6 +19572,28 @@ mod tests {
         let legacy: LocalPotSave = serde_json::from_str("{\"x\":1,\"y\":2,\"z\":3}").unwrap();
         assert_eq!(legacy.decorations, decorated_pot::default_decorations());
         assert!(legacy.item.is_none());
+    }
+
+    #[test]
+    fn local_amethyst_cluster_breaks_when_support_is_removed() {
+        let (table, mut world, solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let cluster = table.find_state("minecraft:amethyst_cluster", &[("facing", "up"), ("waterlogged", "false")]).unwrap();
+        world.set_block_state(4, 70, 4, stone);
+        world.set_block_state(4, 71, 4, cluster);
+        let mut crystals = std::collections::HashSet::new();
+        crystals.insert([4, 71, 4]);
+        let mut edits = vec![[4, 70, 4, stone as i64], [4, 71, 4, cluster as i64]];
+        let mut seeds: Vec<(i32, i32, i32)> = Vec::new();
+        local_update_amethyst(&mut world, &table, &solids, &mut edits, &mut crystals, &mut seeds);
+        assert_eq!(world.block_state(4, 71, 4), cluster);
+        assert!(seeds.is_empty());
+        world.set_block_state(4, 70, 4, 0);
+        local_update_amethyst(&mut world, &table, &solids, &mut edits, &mut crystals, &mut seeds);
+        assert_eq!(world.block_state(4, 71, 4), 0);
+        assert!(crystals.is_empty());
+        assert!(seeds.contains(&(4, 71, 4)));
+        assert!(edits.iter().any(|e| e[0] == 4 && e[1] == 71 && e[3] == 0));
     }
 
     #[test]
