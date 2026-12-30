@@ -61,6 +61,7 @@ mod bed;
 mod connections;
 mod skulls;
 mod banners;
+mod villagers;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -488,6 +489,9 @@ struct LocalMobSave {
     summoned: bool,
     #[serde(default)]
     health: f32,
+    /// 村民交易状态（职业、等级、经验、报价与补货计数）；仅村民使用。
+    #[serde(default)]
+    villager: Option<villagers::LocalVillager>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -1191,6 +1195,17 @@ struct LocalInventory {
     lectern: Option<LocalLectern>,
     /// 打开的讲台方块位置（关闭时写回 local_lecterns）。
     lectern_pos: Option<[i32; 3]>,
+    /// 打开的单机村民交易界面（对应实体 id、村民交易状态、两个支付槽与选中报价）。
+    merchant: Option<LocalMerchant>,
+}
+
+/// 单机村民交易界面状态。
+#[derive(Clone, PartialEq, Debug)]
+struct LocalMerchant {
+    entity: i32,
+    villager: villagers::LocalVillager,
+    payments: [Option<LocalStack>; 2],
+    selected: usize,
 }
 
 impl LocalStack {
@@ -1200,13 +1215,34 @@ impl LocalStack {
     }
 }
 
+/// 简单槽位点击：拿起/放下/同类合并（上限 64）/交换。
+fn local_swap_click(slot: &mut Option<LocalStack>, cursor: &mut Option<LocalStack>) {
+    match (slot.take(), cursor.take()) {
+        (None, None) => {}
+        (Some(s), None) => { *cursor = Some(s); }
+        (None, Some(c)) => { *slot = Some(c); }
+        (Some(mut s), Some(mut c)) => {
+            if LocalStack::same_kind(&s, &c) && s.count < 64 {
+                let moved = (64 - s.count).min(c.count);
+                s.count += moved;
+                c.count -= moved;
+                *slot = Some(s);
+                *cursor = if c.count > 0 { Some(c) } else { None };
+            } else {
+                *slot = Some(c);
+                *cursor = Some(s);
+            }
+        }
+    }
+}
+
 impl LocalInventory {
     fn new(hotbar: &[(String, u32)]) -> Self {
         let mut slots: Vec<Option<LocalStack>> = vec![None; 46];
         for (i, (item, state)) in hotbar.iter().enumerate().take(9) {
             slots[36 + i] = Some(LocalStack { item: item.clone(), state: *state, count: 64, ..Default::default()});
         }
-        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, chest_menu: 2, chest_title: "container.chest".to_string(), stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: 0, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None, brewing: None, brew_time: 0, brew_total: 0, brew_fuel: 0, brew_fuel_total: 0, brew_ingredient: None, beacon: None, beacon_pos: None, beacon_levels: 0, beacon_primary: None, beacon_secondary: None, loom: None, loom_patterns: Vec::new(), loom_selected: -1, cartography: None, lectern: None, lectern_pos: None }
+        Self { slots, cursor: None, table: None, furnace: None, furnace_kind: craft::CookingStation::Furnace, furnace_burn: 0, furnace_burn_total: 0, furnace_cook: 0, furnace_cook_total: 0, chest: None, chest_menu: 2, chest_title: "container.chest".to_string(), stonecutter: None, stonecutter_list: Vec::new(), stonecutter_selected: -1, stonecutter_input: None, smithing: None, crafter: None, crafter_disabled: [false; 9], anvil: None, anvil_name: String::new(), anvil_renamed: false, anvil_uses_right: 0, enchanting: None, enchanting_costs: [0; 3], enchanting_power: 0, enchanting_seed: enchant::DEFAULT_SEED, grindstone: None, brewing: None, brew_time: 0, brew_total: 0, brew_fuel: 0, brew_fuel_total: 0, brew_ingredient: None, beacon: None, beacon_pos: None, beacon_levels: 0, beacon_primary: None, beacon_secondary: None, loom: None, loom_patterns: Vec::new(), loom_selected: -1, cartography: None, lectern: None, lectern_pos: None, merchant: None }
     }
 
     fn is_slot(slot: i32) -> bool { (9..=44).contains(&slot) }
@@ -2272,6 +2308,93 @@ impl LocalInventory {
             return;
         }
         self.cartography = Some(vec![None; 3]);
+    }
+
+    fn merchant_open(&self) -> bool {
+        self.merchant.is_some()
+    }
+
+    /// 打开单机村民交易界面（其他界面未打开时）。
+    fn open_merchant(&mut self, entity: i32, villager: villagers::LocalVillager, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) -> bool {
+        if self.merchant.is_some() || self.table.is_some() || self.furnace.is_some() || self.stonecutter.is_some() || self.smithing.is_some() || self.crafter.is_some() || self.anvil.is_some() || self.enchanting.is_some() || self.grindstone.is_some() || self.brewing.is_some() || self.beacon.is_some() || self.loom.is_some() || self.cartography.is_some() || self.lectern.is_some() || self.chest.is_some() {
+            return false;
+        }
+        self.return_craft(recipes, state_of);
+        self.merchant = Some(LocalMerchant { entity, villager, payments: [None, None], selected: 0 });
+        true
+    }
+
+    /// 关闭交易界面：两个支付槽退回背包；放不下时保持界面打开。
+    fn return_merchant(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut merchant) = self.merchant.take() else { return; };
+        let mut failed = false;
+        for index in 0..2 {
+            if let Some(stack) = merchant.payments[index].take() {
+                let left = self.add_stack(&stack);
+                if left > 0 {
+                    merchant.payments[index] = Some(LocalStack { count: left, ..stack });
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            self.merchant = Some(merchant);
+            return;
+        }
+        self.recompute_craft(recipes, state_of);
+    }
+
+    /// 点击交易界面（槽 0/1 支付、2 结果、3..=38 玩家背包）。
+    fn click_merchant(&mut self, slot: i32, _mode: i32, trade_data: &villagers::TradeData, game_time: u64, state_of: &dyn Fn(&str) -> u32) {
+        let Some(mut merchant) = self.merchant.take() else { return; };
+        match slot {
+            0 | 1 => local_swap_click(&mut merchant.payments[slot as usize], &mut self.cursor),
+            2 => {
+                let pay0 = merchant.payments[0].as_ref().map(|s| (s.item.as_str(), s.count));
+                let pay1 = merchant.payments[1].as_ref().map(|s| (s.item.as_str(), s.count));
+                let Some(offer) = merchant.villager.offers.get(merchant.selected).cloned() else {
+                    self.merchant = Some(merchant);
+                    return;
+                };
+                let Some(used) = villagers::match_payments(&offer, &[pay0, pay1]) else {
+                    self.merchant = Some(merchant);
+                    return;
+                };
+                if let Some(cursor) = &self.cursor {
+                    if cursor.item != offer.give || cursor.count + offer.give_count > 64 {
+                        self.merchant = Some(merchant);
+                        return;
+                    }
+                }
+                for i in 0..2 {
+                    if used[i] > 0 {
+                        if let Some(stack) = merchant.payments[i].as_mut() {
+                            stack.count -= used[i];
+                            if stack.count <= 0 {
+                                merchant.payments[i] = None;
+                            }
+                        }
+                    }
+                }
+                if !merchant.villager.complete_trade(merchant.selected, trade_data, game_time) {
+                    self.merchant = Some(merchant);
+                    return;
+                }
+                if let Some(cursor) = &mut self.cursor {
+                    cursor.count += offer.give_count;
+                } else {
+                    self.cursor = Some(LocalStack { item: offer.give.clone(), state: state_of(&offer.give), count: offer.give_count, ..Default::default() });
+                }
+            }
+            3..=38 => {
+                let inv_slot = (slot + 6) as usize;
+                if LocalInventory::is_slot(inv_slot as i32) {
+                    local_swap_click(&mut self.slots[inv_slot], &mut self.cursor);
+                }
+            }
+            _ => {}
+        }
+        self.merchant = Some(merchant);
     }
 
     /// 打开织布机：先关闭其他本地站台并退回其中的物品。
@@ -4140,6 +4263,26 @@ fn local_screen_snapshot(inv: &LocalInventory) -> (Option<ContainerScreen>, Opti
         menu = 18;
         properties = vec![(0, lectern_screen.page as i16)];
         ("container.lectern", 1, 0)
+    } else if let Some(merchant) = &inv.merchant {
+        for i in 0..2 {
+            if let Some(st) = &merchant.payments[i] {
+                slots.push((i as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        let pay0 = merchant.payments[0].as_ref().map(|s| (s.item.as_str(), s.count));
+        let pay1 = merchant.payments[1].as_ref().map(|s| (s.item.as_str(), s.count));
+        if let Some(offer) = merchant.villager.offers.get(merchant.selected) {
+            if villagers::match_payments(offer, &[pay0, pay1]).is_some() {
+                slots.push((2, offer.give.clone(), offer.give.clone(), offer.give_count));
+            }
+        }
+        for (i, s) in inv.slots.iter().enumerate().skip(9).take(36) {
+            if let Some(st) = s {
+                slots.push(((i - 6) as i32, st.item.clone(), st.item.clone(), st.count));
+            }
+        }
+        menu = 20;
+        ("container.merchant", 39, 0)
     } else if let Some(table) = &inv.table {
         for (i, s) in table.iter().enumerate() {
             if let Some(st) = s {
@@ -4336,7 +4479,7 @@ fn parse_local_summon(text: &str, origin: [f64; 3]) -> Result<(i32, [f64; 3]), S
     let mut parts = text.split_whitespace();
     let Some(raw) = parts.next() else { return Err("用法: /summon <生物> [x y z]".to_string()); };
     let name = if raw.contains(':') { raw.to_string() } else { format!("minecraft:{raw}") };
-    let allowed = xycl_game::mobs::MOB_IDS.iter().chain(xycl_game::mobs::HOSTILE_IDS.iter()).any(|k| *k == name);
+    let allowed = xycl_game::mobs::MOB_IDS.iter().chain(xycl_game::mobs::HOSTILE_IDS.iter()).any(|k| *k == name) || name == "minecraft:villager";
     let some_kind = if allowed { xycl_game::builtin::entity_type_id(&name) } else { None };
     let Some(kind) = some_kind else { return Err(format!("未知生物: {raw}")); };
     let coords: Vec<&str> = parts.collect();
@@ -8158,6 +8301,28 @@ fn local_entity_target(
     best.map(|(_, id)| id)
 }
 
+/// 在村民附近（水平 16 格、垂直 4 格）寻找最近职业方块对应的职业。
+fn local_nearest_profession(world: &xycl_game::world::World, table: &xycl_render::blockstate::BlockStateTable, center: [f64; 3]) -> Option<&'static str> {
+    let (bx, by, bz) = (center[0].floor() as i32, center[1].floor() as i32, center[2].floor() as i32);
+    let mut best: Option<(i64, &'static str)> = None;
+    for dy in -4..=4 {
+        for dz in -16..=16 {
+            for dx in -16..=16 {
+                let state = world.block_state(bx + dx, by + dy, bz + dz);
+                if state == 0 { continue; }
+                let Some(name) = table.block_name(state) else { continue; };
+                if let Some(profession) = villagers::profession_for_block(name) {
+                    let distance = (dx as i64).pow(2) + (dy as i64).pow(2) + (dz as i64).pow(2);
+                    if best.map(|(d, _)| distance < d).unwrap_or(true) {
+                        best = Some((distance, profession));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, profession)| profession)
+}
+
 /// (light_block, emission) for a block state, used by the local light flood fill.
 fn local_light_props(state: u32, table: &xycl_render::blockstate::BlockStateTable, solids: &[bool]) -> (u8, u8) {
     if state == 0 { return (0, 0); }
@@ -8226,6 +8391,16 @@ fn run_local_loop(
         }
     };
     let item_state = |item: &str| table.find_state(item, &[]).unwrap_or(0);
+    let trade_data = match villagers::TradeData::load_from_jar(jar_path) {
+        Ok(d) => {
+            log_line(&format!("villager trade sets loaded={}", d.sets.len()));
+            d
+        }
+        Err(e) => {
+            log_line(&format!("villager trade data unavailable: {e}"));
+            villagers::TradeData::default()
+        }
+    };
     // 单机配方书：2x2 合成格或已打开的 3x3 工作台决定可摆放的配方列表。
     let mut local_recipe_filtering = false;
     let mut local_recipe_open = false;
@@ -8233,6 +8408,8 @@ fn run_local_loop(
     let mut local_book = recipes.book_recipes(local_book_grid);
     let mut local_recipe_revision = 0u64;
     let mut last_local_recipe_key: Option<(usize, bool, u64)> = None;
+    let mut local_trade_revision = 0u64;
+    let mut last_local_trade_key: Option<String> = None;
     let mut local_held = 0i32;
     let saves_root = std::path::Path::new(game_dir).join("saves");
     let java_save = match world_name {
@@ -8408,7 +8585,8 @@ fn run_local_loop(
     };
     // Hostile mobs summoned by command survive the daylight cull that clears night spawns.
     let mut summoned_hostiles: std::collections::HashSet<i32> = std::collections::HashSet::new();
-    local_mobs_restore(&mut local_mobs, &save.mobs, &mut summoned_hostiles);
+    let mut local_villagers: std::collections::HashMap<i32, villagers::LocalVillager> = std::collections::HashMap::new();
+    local_mobs_restore(&mut local_mobs, &save.mobs, &mut summoned_hostiles, &mut local_villagers);
     let hostile_kinds: Vec<i32> = xycl_game::mobs::HOSTILE_IDS
         .iter()
         .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
@@ -8597,6 +8775,13 @@ fn run_local_loop(
                                 Ok((kind, pos)) => {
                                     let id = local_mobs.spawn_at(kind, pos);
                                     if xycl_game::mobs::is_hostile_kind(kind) { summoned_hostiles.insert(id); }
+                                    if xycl_game::builtin::entity_type_name(kind as u32) == Some("minecraft:villager") {
+                                        let mut state = villagers::LocalVillager::default();
+                                        if let Some(profession) = local_nearest_profession(&world, &table, pos) {
+                                            state.assign_profession(profession, &trade_data, world.game_time.wrapping_add(id as u64).wrapping_add(1));
+                                        }
+                                        local_villagers.insert(id, state);
+                                    }
                                     let name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("生物");
                                     format!("已在 {:.2} {:.2} {:.2} 召唤 {}", pos[0], pos[1], pos[2], name.trim_start_matches("minecraft:"))
                                 }
@@ -8696,7 +8881,9 @@ fn run_local_loop(
         if let Ok(mut q) = CLICK_QUEUE.lock() {
             let clicks: Vec<(i32, i32, i32)> = q.drain(..).collect();
             for (slot, _button, mode) in clicks {
-                if inventory.chest_open() {
+                if inventory.merchant_open() {
+                    inventory.click_merchant(slot, mode, &trade_data, world.game_time, &item_state);
+                } else if inventory.chest_open() {
                     inventory.click_chest(slot, mode);
                 } else if inventory.crafter_open() {
                     inventory.click_crafter(slot, mode, &recipes, &item_state);
@@ -8729,6 +8916,20 @@ fn run_local_loop(
                 }
             }
         }
+        if let Ok(mut queue) = TRADE_QUEUE.lock() {
+            let selections: Vec<i32> = queue.drain(..).collect();
+            for index in selections {
+                if let Some(merchant) = inventory.merchant.as_mut() {
+                    if index >= 0 && (index as usize) < merchant.villager.offers.len() {
+                        merchant.selected = index as usize;
+                    }
+                }
+            }
+        }
+        if let Some(merchant) = &inventory.merchant {
+            local_villagers.insert(merchant.entity, merchant.villager.clone());
+        }
+        local_villagers.retain(|id, _| local_mobs.entities.contains_key(id));
         if let Ok(mut queue) = RECIPE_QUEUE.lock() {
             let actions: Vec<RecipeAction> = queue.drain(..).collect();
             for action in actions {
@@ -8749,7 +8950,9 @@ fn run_local_loop(
         }
         if CLOSE_SCREEN.swap(false, Ordering::SeqCst) {
             inventory.return_cursor();
-            if inventory.chest_open() {
+            if inventory.merchant_open() {
+                inventory.return_merchant(&recipes, &item_state);
+            } else if inventory.chest_open() {
                 if let Some(pos) = open_chest_pos.take() {
                     if let Some(contents) = inventory.take_chest() {
                         local_chests.insert(pos, contents);
@@ -8797,6 +9000,9 @@ fn run_local_loop(
             } else {
                 inventory.return_craft(&recipes, &item_state);
             }
+        }
+        if let Some(merchant) = &inventory.merchant {
+            local_villagers.insert(merchant.entity, merchant.villager.clone());
         }
         if let Ok(mut queue) = CONTAINER_QUEUE.lock() {
             let actions: Vec<ContainerAction> = queue.drain(..).collect();
@@ -8991,6 +9197,39 @@ fn run_local_loop(
                 if s.recipe_count != local_book.len() { s.recipe_count = local_book.len(); }
                 if s.recipe_revision != 0 { s.recipe_revision = 0; }
                 if s.recipe_list_revision != local_recipe_revision { s.recipe_list_revision = local_recipe_revision; }
+            });
+        }
+        {
+            if let Some(m) = inventory.merchant.as_mut() {
+                m.villager.maybe_restock(world.game_time);
+            }
+            let open_id = inventory.merchant.as_ref().map(|m| m.entity);
+            for (id, v) in local_villagers.iter_mut() {
+                if Some(*id) != open_id {
+                    v.maybe_restock(world.game_time);
+                }
+            }
+            if let Some(m) = &inventory.merchant {
+                local_villagers.insert(m.entity, m.villager.clone());
+                let key = format!("{}:{}:{}", m.entity, m.selected, serde_json::to_string(&m.villager).unwrap_or_default());
+                if last_local_trade_key.as_deref() != Some(key.as_str()) {
+                    last_local_trade_key = Some(key);
+                    local_trade_revision = local_trade_revision.wrapping_add(1);
+                    let json = villagers::trade_list_json(&m.villager, local_trade_revision, m.entity, &friendly_item_name);
+                    if let Ok(mut cache) = TRADE_CACHE.lock() { *cache = json; }
+                }
+            } else if last_local_trade_key.take().is_some() {
+                local_trade_revision = local_trade_revision.wrapping_add(1);
+                if let Ok(mut cache) = TRADE_CACHE.lock() { cache.clear(); }
+            }
+            let (trades_available, trade_container, trade_count) = inventory.merchant.as_ref()
+                .map(|m| (true, m.entity, m.villager.offers.len()))
+                .unwrap_or((false, -1, 0));
+            status_with(|s| {
+                if s.trades_available != trades_available { s.trades_available = trades_available; }
+                if s.trade_container != trade_container { s.trade_container = trade_container; }
+                if s.trade_count != trade_count { s.trade_count = trade_count; }
+                if s.trade_revision != local_trade_revision { s.trade_revision = local_trade_revision; }
             });
         }
         pending_dirty.extend(world.take_dirty());
@@ -9993,7 +10232,29 @@ fn run_local_loop(
                 uses += 1;
             }
         }
+        // 26.4 Villager.mobInteract：空手或任意物品右键村民打开交易界面（不消耗物品）。
+        let mut villager_used = false;
         if place && charge_weapon.is_none() && !rod_held {
+            if let Some(id) = local_entity_target(&local_mobs.entities, eye, dir, 4.0) {
+                let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
+                if xycl_game::builtin::entity_type_name(kind as u32) == Some("minecraft:villager") {
+                    let pos = local_mobs.entities.get(&id).map(|e| e.pos).unwrap_or(eye);
+                    let mut state = local_villagers.get(&id).cloned().unwrap_or_default();
+                    if state.profession.is_none() {
+                        if let Some(profession) = local_nearest_profession(&world, &table, pos) {
+                            state.assign_profession(profession, &trade_data, world.game_time.wrapping_add(id as u64).wrapping_add(1));
+                            local_villagers.insert(id, state.clone());
+                        }
+                    }
+                    if inventory.open_merchant(id, state, &recipes, &item_state) {
+                        uses += 1;
+                        villager_used = true;
+                        play_local_sound(&mut sound_registry, "minecraft:entity.villager.trade", eye, eye, 1.0, 1.0);
+                    }
+                }
+            }
+        }
+        if place && !villager_used && charge_weapon.is_none() && !rod_held {
             // 26.4 ItemFrame.interact：空框手持物品插入一个，之后任意点击旋转物品；
             // 有物品的框每次点击 rotation+1（mod 8）。
             let mut frame_used = false;
@@ -12883,7 +13144,7 @@ fn run_local_loop(
                         frame_save.sort_by_key(|f| (f.x, f.y, f.z, f.dir));
                         let mut banner_save: Vec<banners::LocalBannerSave> = local_banners.iter().map(|(pos, b)| banners::local_banner_to_save(*pos, b)).collect();
                         banner_save.sort_by_key(|b| (b.x, b.y, b.z));
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save);
                 last_autosave = Instant::now();
             }
         }
@@ -12975,6 +13236,7 @@ fn run_local_loop(
         inventory.return_beacon(&recipes, &item_state);
         inventory.return_loom(&recipes, &item_state);
         inventory.return_cartography(&recipes, &item_state);
+        inventory.return_merchant(&recipes, &item_state);
         if inventory.lectern_open() {
             if let Some((pos, entry)) = inventory.take_lectern() {
                 if entry.has_book() {
@@ -13036,7 +13298,7 @@ fn run_local_loop(
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save);
     }
     Ok(())
 }
@@ -14400,6 +14662,9 @@ fn local_take_open_container_stacks(inventory: &mut LocalInventory) -> Vec<Local
     if let Some(cartography) = inventory.cartography.take() {
         stacks.extend(cartography.into_iter().take(2).flatten());
     }
+    if let Some(merchant) = inventory.merchant.take() {
+        stacks.extend(merchant.payments.into_iter().flatten());
+    }
     stacks
 }
 
@@ -14512,7 +14777,7 @@ fn local_drops_from_save(saved: &[LocalDropSave]) -> xycl_game::drops::LocalDrop
 }
 
 /// 把单机生物实体转换为存档条目（按 id 排序，跳过非有限坐标/朝向）。
-fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Entity>, summoned: &std::collections::HashSet<i32>, health: &std::collections::HashMap<i32, f32>) -> Vec<LocalMobSave> {
+fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Entity>, summoned: &std::collections::HashSet<i32>, health: &std::collections::HashMap<i32, f32>, villagers: &std::collections::HashMap<i32, villagers::LocalVillager>) -> Vec<LocalMobSave> {
     let mut ids: Vec<i32> = entities.keys().copied().collect();
     ids.sort_unstable();
     ids.into_iter().filter_map(|id| {
@@ -14520,12 +14785,12 @@ fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Enti
         if !e.pos.iter().all(|v| v.is_finite()) || !e.yaw.is_finite() { return None; }
         let max = xycl_game::mobs::mob_max_health(e.kind);
         let hp = health.get(&id).copied().filter(|h| h.is_finite() && *h > 0.0).map(|h| h.min(max)).unwrap_or(max);
-        Some(LocalMobSave { kind: e.kind, pos: e.pos, yaw: e.yaw, summoned: summoned.contains(&id), health: hp })
+        Some(LocalMobSave { kind: e.kind, pos: e.pos, yaw: e.yaw, summoned: summoned.contains(&id), health: hp, villager: villagers.get(&id).cloned() })
     }).collect()
 }
 
 /// 从存档恢复单机生物实体；返回的 id 与存档 id 无关，/summon 召唤的敌对生物重新登记以免被白天清场。
-fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSave], summoned: &mut std::collections::HashSet<i32>) {
+fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSave], summoned: &mut std::collections::HashSet<i32>, villagers: &mut std::collections::HashMap<i32, villagers::LocalVillager>) {
     for s in saved {
         if !s.pos.iter().all(|v| v.is_finite()) || !s.yaw.is_finite() { continue; }
         if xycl_game::builtin::entity_type_name(s.kind as u32).is_none() { continue; }
@@ -14541,6 +14806,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
             mobs.health.insert(id, s.health.min(xycl_game::mobs::mob_max_health(s.kind)));
         }
         if s.summoned { summoned.insert(id); }
+        if let Some(state) = &s.villager { villagers.insert(id, state.clone()); }
     }
 }
 
@@ -15714,8 +15980,17 @@ mod tests {
         }];
         let weather = LocalWeatherSave { kind: 2, rain: 0.7, thunder: 0.25, ticks: 1234.0, seed: 99 };
         let mobs = vec![
-            LocalMobSave { kind: 1, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false, health: 10.0 },
-            LocalMobSave { kind: 2, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true, health: 20.0 },
+            LocalMobSave { kind: 1, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false, health: 10.0, ..Default::default() },
+            LocalMobSave { kind: 2, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true, health: 20.0, ..Default::default() },
+            LocalMobSave {
+                kind: xycl_game::builtin::entity_type_id("minecraft:villager").unwrap() as i32,
+                pos: [10.5, 66.0, -3.5], yaw: 0.0, summoned: false, health: 20.0,
+                villager: Some(villagers::LocalVillager {
+                    profession: Some("farmer".to_string()), level: 2, xp: 12,
+                    offers: vec![villagers::TradeOffer { want: "minecraft:potato".to_string(), want_count: 26, want2: None, want2_count: 0, give: "minecraft:emerald".to_string(), give_count: 1, max_uses: 16, uses: 3, xp: 2, price_multiplier: 0.05, demand: 2, special_price_diff: 0 }],
+                    last_restock: 1200, restocks_today: 1, rng: 7,
+                }),
+            },
         ];
         let effects = vec![("minecraft:speed".to_string(), 1, 200)];
         let saved_maps = vec![maps::LocalMap::fresh(3, 10, -20, 1)];
@@ -15775,6 +16050,8 @@ mod tests {
         assert!(legacy_save.signs.is_empty());
         assert!(legacy_save.pots.is_empty());
         assert!(legacy_save.banners.is_empty());
+        let legacy_mob: LocalMobSave = serde_json::from_str("{\"kind\":1,\"pos\":[0,0,0],\"yaw\":0}").unwrap();
+        assert!(legacy_mob.villager.is_none());
         assert_eq!(legacy_save.enchant_seed, 0);
         assert!(legacy_save.effects.is_empty());
         assert_eq!(legacy_save.absorption, 0.0);
@@ -15814,24 +16091,90 @@ mod tests {
     }
 
     #[test]
+    fn local_villager_trade_opens_menu_20_levels_up_and_returns_payments() {
+        let entries = vec![
+            ("villager_trade/farmer/1/potato_emerald.json".to_string(), r#"{"gives":{"id":"minecraft:emerald"},"max_uses":16,"reputation_discount":0.05,"wants":{"count":26,"id":"minecraft:potato"},"xp":10}"#.to_string()),
+            ("villager_trade/farmer/2/emerald_bread.json".to_string(), r#"{"gives":{"count":6,"id":"minecraft:bread"},"max_uses":16,"reputation_discount":0.05,"wants":{"count":1,"id":"minecraft:emerald"},"xp":1}"#.to_string()),
+            ("tags/villager_trade/farmer/level_1.json".to_string(), r#"{"values":["minecraft:farmer/1/potato_emerald"]}"#.to_string()),
+            ("tags/villager_trade/farmer/level_2.json".to_string(), r#"{"values":["minecraft:farmer/2/emerald_bread"]}"#.to_string()),
+            ("trade_set/farmer/level_1.json".to_string(), r##"{"amount":1,"trades":"#minecraft:farmer/level_1"}"##.to_string()),
+            ("trade_set/farmer/level_2.json".to_string(), r##"{"amount":1,"trades":"#minecraft:farmer/level_2"}"##.to_string()),
+        ];
+        let data = villagers::TradeData::from_json(&entries);
+        let recipes = craft::Recipes::default();
+        let table = xycl_render::blockstate::BlockStateTable::load();
+        let state_of = |item: &str| table.find_state(item, &[]).unwrap_or(0);
+        let mut rng = 7u64;
+        let offers = data.roll_offers("farmer", 1, &mut rng);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].want, "minecraft:potato");
+        let mut villager = villagers::LocalVillager { profession: Some("farmer".to_string()), level: 1, xp: 0, offers, last_restock: 0, restocks_today: 0, rng };
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[9] = Some(LocalStack { item: "minecraft:potato".to_string(), count: 30, state: 0, ..Default::default() });
+        assert!(inv.open_merchant(42, villager.clone(), &recipes, &state_of));
+        inv.click_merchant(3, 0, &data, 100, &state_of);
+        assert!(inv.cursor.as_ref().map(|s| s.item == "minecraft:potato" && s.count == 30).unwrap_or(false));
+        inv.click_merchant(0, 0, &data, 100, &state_of);
+        assert!(inv.cursor.is_none());
+        let screen = local_screen_snapshot(&inv).0.unwrap();
+        assert_eq!(screen.menu, 20);
+        assert_eq!(screen.count, 39);
+        assert_eq!(screen.title, "container.merchant");
+        assert!(screen.slots.iter().any(|s| s.0 == 2 && s.1 == "minecraft:emerald" && s.3 == 1));
+        inv.click_merchant(2, 0, &data, 100, &state_of);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:emerald", 1)));
+        let merchant = inv.merchant.as_ref().unwrap();
+        assert_eq!(merchant.villager.level, 2);
+        assert_eq!(merchant.villager.xp, 10);
+        assert_eq!(merchant.villager.offers.len(), 2);
+        assert_eq!(merchant.villager.offers[0].uses, 1);
+        assert_eq!(merchant.payments[0].as_ref().map(|s| s.count), Some(4));
+        let leveled = merchant.villager.clone();
+        inv.return_merchant(&recipes, &state_of);
+        assert!(!inv.merchant_open());
+        assert!(inv.slots.iter().flatten().any(|s| s.item == "minecraft:potato" && s.count == 4));
+        assert!(inv.open_merchant(42, leveled, &recipes, &state_of));
+        inv.merchant.as_mut().unwrap().selected = 1;
+        inv.click_merchant(0, 0, &data, 200, &state_of);
+        assert!(inv.cursor.is_none());
+        let screen = local_screen_snapshot(&inv).0.unwrap();
+        assert!(screen.slots.iter().any(|s| s.0 == 2 && s.1 == "minecraft:bread" && s.3 == 6));
+        inv.click_merchant(2, 0, &data, 200, &state_of);
+        assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:bread", 6)));
+        let merchant = inv.merchant.as_ref().unwrap();
+        assert_eq!(merchant.villager.xp, 11);
+        assert_eq!(merchant.villager.level, 2);
+        assert_eq!(merchant.villager.offers[1].uses, 1);
+        assert!(merchant.payments[0].is_none());
+        inv.return_merchant(&recipes, &state_of);
+        assert!(!inv.merchant_open());
+    }
+
+    #[test]
     fn local_mobs_snapshot_and_restore_keep_kind_position_yaw_and_summoned_hostiles() {
         let pig = xycl_game::builtin::entity_type_id("minecraft:pig").unwrap() as i32;
         let zombie = xycl_game::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
+        let villager_kind = xycl_game::builtin::entity_type_id("minecraft:villager").unwrap() as i32;
+        let farmer = villagers::LocalVillager { profession: Some("farmer".to_string()), level: 1, xp: 2, offers: vec![], last_restock: 0, restocks_today: 0, rng: 3 };
         let saved = vec![
-            LocalMobSave { kind: pig, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false, health: 10.0 },
-            LocalMobSave { kind: zombie, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true, health: 5.0 },
-            LocalMobSave { kind: pig, pos: [f64::NAN, 66.0, 0.0], yaw: 0.0, summoned: false, health: 0.0 },
-            LocalMobSave { kind: 999_999, pos: [0.0, 66.0, 0.0], yaw: 0.0, summoned: false, health: 0.0 },
+            LocalMobSave { kind: pig, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false, health: 10.0, ..Default::default() },
+            LocalMobSave { kind: zombie, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true, health: 5.0, ..Default::default() },
+            LocalMobSave { kind: villager_kind, pos: [2.5, 66.0, 4.5], yaw: 15.0, summoned: false, health: 20.0, villager: Some(farmer.clone()) },
+            LocalMobSave { kind: pig, pos: [f64::NAN, 66.0, 0.0], yaw: 0.0, summoned: false, health: 0.0, ..Default::default() },
+            LocalMobSave { kind: 999_999, pos: [0.0, 66.0, 0.0], yaw: 0.0, summoned: false, health: 0.0, ..Default::default() },
         ];
         let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
         let mut summoned = std::collections::HashSet::new();
-        local_mobs_restore(&mut mobs, &saved, &mut summoned);
-        assert_eq!(mobs.entities.len(), 2);
+        let mut villagers_map = std::collections::HashMap::new();
+        local_mobs_restore(&mut mobs, &saved, &mut summoned, &mut villagers_map);
+        assert_eq!(mobs.entities.len(), 3);
         assert_eq!(summoned.len(), 1);
+        let villager_id = *mobs.entities.iter().find(|(_, e)| e.kind == villager_kind).unwrap().0;
+        assert_eq!(villagers_map.get(&villager_id), Some(&farmer));
         assert!(mobs.health.values().any(|v| (*v - 10.0).abs() < 1e-6));
         assert!(mobs.health.values().any(|v| (*v - 5.0).abs() < 1e-6));
-        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned, &mobs.health);
-        assert_eq!(snapshot, saved[..2].to_vec());
+        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned, &mobs.health, &villagers_map);
+        assert_eq!(snapshot, saved[..3].to_vec());
         assert!(snapshot[1].summoned);
         assert!(!snapshot[0].summoned);
     }
