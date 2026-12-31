@@ -117,6 +117,34 @@ pub struct DecoratedPotRecipe {
     pub count: i32,
 }
 
+#[derive(Clone, Debug)]
+pub struct FireworkRocketRecipe {
+    pub shell: Ingredient,
+    pub fuel: Ingredient,
+    pub star: Ingredient,
+    pub result: String,
+    pub count: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct FireworkStarRecipe {
+    pub shapes: Vec<(i32, Ingredient)>,
+    pub trail: Ingredient,
+    pub twinkle: Ingredient,
+    pub fuel: Ingredient,
+    pub dye: Ingredient,
+    pub result: String,
+    pub count: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct FireworkStarFadeRecipe {
+    pub target: Ingredient,
+    pub dye: Ingredient,
+    pub result: String,
+    pub count: i32,
+}
+
 /// 酿造台配方：输入药水 + 原料 → 输出药水。
 #[derive(Clone, Debug)]
 pub struct BrewingRecipe {
@@ -156,6 +184,9 @@ pub struct Recipes {
     dye: Vec<DyeRecipe>,
     imbue: Vec<ImbueRecipe>,
     decorated_pot: Vec<DecoratedPotRecipe>,
+    firework_rocket: Vec<FireworkRocketRecipe>,
+    firework_star: Vec<FireworkStarRecipe>,
+    firework_star_fade: Vec<FireworkStarFadeRecipe>,
     brewing: Vec<BrewingRecipe>,
     tags: HashMap<String, HashSet<String>>,
 }
@@ -171,6 +202,12 @@ impl Recipes {
     pub fn imbue_count(&self) -> usize { self.imbue.len() }
     pub fn brewing_count(&self) -> usize { self.brewing.len() }
     pub fn decorated_pot_count(&self) -> usize { self.decorated_pot.len() }
+    pub fn firework_rocket_count(&self) -> usize { self.firework_rocket.len() }
+    pub fn firework_star_count(&self) -> usize { self.firework_star.len() }
+    pub fn firework_star_fade_count(&self) -> usize { self.firework_star_fade.len() }
+    pub fn firework_rocket_recipes(&self) -> &[FireworkRocketRecipe] { &self.firework_rocket }
+    pub fn firework_star_recipes(&self) -> &[FireworkStarRecipe] { &self.firework_star }
+    pub fn firework_star_fade_recipes(&self) -> &[FireworkStarFadeRecipe] { &self.firework_star_fade }
 
     /// Whether `item` is used as the reagent of at least one brewing recipe.
     pub fn is_brewing_reagent(&self, item: &str) -> bool {
@@ -308,6 +345,79 @@ impl Recipes {
                 return Some((r.result.clone(), r.count));
             }
         }
+        for r in &self.firework_rocket {
+            if items.len() < 2 { break; }
+            let mut has_shell = false;
+            let mut fuel = 0;
+            let mut ok = true;
+            for item in &items {
+                if r.shell.matches(item, &self.tags) {
+                    if has_shell { ok = false; break; }
+                    has_shell = true;
+                } else if r.fuel.matches(item, &self.tags) {
+                    fuel += 1;
+                    if fuel > 3 { ok = false; break; }
+                } else if !r.star.matches(item, &self.tags) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && has_shell && fuel >= 1 {
+                return Some((r.result.clone(), r.count));
+            }
+        }
+        if items.len() >= 2 {
+            for r in &self.firework_star {
+                let mut has_fuel = false;
+                let mut has_dye = false;
+                let mut has_shape = false;
+                let mut has_trail = false;
+                let mut has_twinkle = false;
+                let mut ok = true;
+                for item in &items {
+                    if r.twinkle.matches(item, &self.tags) {
+                        if has_twinkle { ok = false; break; }
+                        has_twinkle = true;
+                    } else if r.trail.matches(item, &self.tags) {
+                        if has_trail { ok = false; break; }
+                        has_trail = true;
+                    } else if r.fuel.matches(item, &self.tags) {
+                        if has_fuel { ok = false; break; }
+                        has_fuel = true;
+                    } else if r.dye.matches(item, &self.tags) && firework_dye_tint(item).is_some() {
+                        has_dye = true;
+                    } else if r.shapes.iter().any(|(_, ing)| ing.matches(item, &self.tags)) {
+                        if has_shape { ok = false; break; }
+                        has_shape = true;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && has_fuel && has_dye {
+                    return Some((r.result.clone(), r.count));
+                }
+            }
+            for r in &self.firework_star_fade {
+                let mut has_target = false;
+                let mut has_dye = false;
+                let mut ok = true;
+                for item in &items {
+                    if r.dye.matches(item, &self.tags) && firework_dye_tint(item).is_some() {
+                        has_dye = true;
+                    } else if r.target.matches(item, &self.tags) {
+                        if has_target { ok = false; break; }
+                        has_target = true;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && has_target && has_dye {
+                    return Some((r.result.clone(), r.count));
+                }
+            }
+        }
         None
     }
 
@@ -392,6 +502,9 @@ impl Recipes {
         let mut dye = Vec::new();
         let mut imbue = Vec::new();
         let mut decorated_pot = Vec::new();
+        let mut firework_rocket = Vec::new();
+        let mut firework_star = Vec::new();
+        let mut firework_star_fade = Vec::new();
         let mut brewing = Vec::new();
         for (_, text) in recipes {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { continue };
@@ -453,12 +566,71 @@ impl Recipes {
                     let Some((result, count)) = parse_result(&v) else { continue };
                     decorated_pot.push(DecoratedPotRecipe { back, left, right, front, result, count });
                 }
+                "crafting_special_firework_rocket" => {
+                    let (Some(shell), Some(fuel), Some(star)) = (
+                        v.get("shell").and_then(ingredient_from_value),
+                        v.get("fuel").and_then(ingredient_from_value),
+                        v.get("star").and_then(ingredient_from_value),
+                    ) else { continue };
+                    let Some((result, count)) = parse_result(&v) else { continue };
+                    firework_rocket.push(FireworkRocketRecipe { shell, fuel, star, result, count });
+                }
+                "crafting_special_firework_star" => {
+                    let (Some(trail), Some(twinkle), Some(fuel), Some(dye_ing)) = (
+                        v.get("trail").and_then(ingredient_from_value),
+                        v.get("twinkle").and_then(ingredient_from_value),
+                        v.get("fuel").and_then(ingredient_from_value),
+                        v.get("dye").and_then(ingredient_from_value),
+                    ) else { continue };
+                    let Some((result, count)) = parse_result(&v) else { continue };
+                    let Some(shape_map) = v.get("shapes").and_then(|s| s.as_object()) else { continue };
+                    let mut shapes = Vec::new();
+                    for (name, value) in shape_map {
+                        let Some(shape) = firework_shape_id(name) else { continue };
+                        let Some(ing) = ingredient_from_value(value) else { continue };
+                        shapes.push((shape, ing));
+                    }
+                    firework_star.push(FireworkStarRecipe { shapes, trail, twinkle, fuel, dye: dye_ing, result, count });
+                }
+                "crafting_special_firework_star_fade" => {
+                    let (Some(target), Some(dye_ing)) = (
+                        v.get("target").and_then(ingredient_from_value),
+                        v.get("dye").and_then(ingredient_from_value),
+                    ) else { continue };
+                    let Some((result, count)) = parse_result(&v) else { continue };
+                    firework_star_fade.push(FireworkStarFadeRecipe { target, dye: dye_ing, result, count });
+                }
                 "brewing" => { if let Some(r) = parse_brewing(&v) { brewing.push(r); } }
                 _ => {}
             }
         }
-        Recipes { shaped, shapeless, smelting, stonecutting, smithing, transmute, dye, imbue, decorated_pot, brewing, tags: item_tags }
+        Recipes { shaped, shapeless, smelting, stonecutting, smithing, transmute, dye, imbue, decorated_pot, firework_rocket, firework_star, firework_star_fade, brewing, tags: item_tags }
     }
+}
+
+pub fn firework_shape_id(name: &str) -> Option<i32> {
+    match name {
+        "small_ball" => Some(0),
+        "large_ball" => Some(1),
+        "star" => Some(2),
+        "creeper" => Some(3),
+        "burst" => Some(4),
+        _ => None,
+    }
+}
+
+pub fn firework_dye_tint(item: &str) -> Option<i32> {
+    const TINTS: [i32; 16] = [
+        0xF0F0F0, 15435844, 12801229, 6719955, 14602026, 4312372, 14188952, 0x434343,
+        0xABABAB, 2651799, 8073150, 2437522, 5320730, 3887386, 11743532, 0x1E1B1B,
+    ];
+    const NAMES: [&str; 16] = [
+        "white_dye", "orange_dye", "magenta_dye", "light_blue_dye", "yellow_dye", "lime_dye",
+        "pink_dye", "gray_dye", "light_gray_dye", "cyan_dye", "purple_dye", "blue_dye",
+        "brown_dye", "green_dye", "red_dye", "black_dye",
+    ];
+    let bare = item.strip_prefix("minecraft:").unwrap_or(item);
+    NAMES.iter().position(|n| *n == bare).map(|i| TINTS[i])
 }
 
 fn parse_brewing(v: &serde_json::Value) -> Option<BrewingRecipe> {
@@ -1267,5 +1439,42 @@ mod tests {
         assert!(r.match_grid(&grid(2, &[Some("minecraft:arrow"), Some("minecraft:lingering_potion"), None, None]), 2, 2).is_none());
         let missing_corner = grid(3, &[None, Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:lingering_potion"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow"), Some("minecraft:arrow")]);
         assert!(r.match_grid(&missing_corner, 3, 3).is_none());
+    }
+
+    #[test]
+    fn firework_special_recipes_parse_and_match() {
+        let recipes = vec![
+            ("rocket.json".to_string(), r##"{"type":"minecraft:crafting_special_firework_rocket","fuel":"minecraft:gunpowder","result":{"count":3,"id":"minecraft:firework_rocket"},"shell":"minecraft:paper","star":"minecraft:firework_star"}"##.to_string()),
+            ("star.json".to_string(), r##"{"type":"minecraft:crafting_special_firework_star","dye":"#minecraft:dyes","fuel":"minecraft:gunpowder","result":{"id":"minecraft:firework_star"},"shapes":{"burst":"minecraft:feather","creeper":"#minecraft:skulls","large_ball":"minecraft:fire_charge","star":"minecraft:gold_nugget"},"trail":"minecraft:diamond","twinkle":"minecraft:glowstone_dust"}"##.to_string()),
+            ("fade.json".to_string(), r##"{"type":"minecraft:crafting_special_firework_star_fade","dye":"#minecraft:dyes","result":{"id":"minecraft:firework_star"},"target":"minecraft:firework_star"}"##.to_string()),
+        ];
+        let tags = vec![
+            ("data/minecraft/tags/item/dyes.json".to_string(), r##"{"values":["minecraft:red_dye","minecraft:blue_dye"]}"##.to_string()),
+            ("data/minecraft/tags/item/skulls.json".to_string(), r##"{"values":["minecraft:creeper_head"]}"##.to_string()),
+        ];
+        let r = Recipes::from_json(&recipes, &tags);
+        assert_eq!((r.firework_rocket_count(), r.firework_star_count(), r.firework_star_fade_count()), (1, 1, 1));
+        assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:paper"), Some("minecraft:gunpowder"), None, None]), 2, 2), Some(("minecraft:firework_rocket".to_string(), 3)));
+        assert_eq!(r.match_grid(&grid(3, &[Some("minecraft:gunpowder"), Some("minecraft:paper"), Some("minecraft:gunpowder"), Some("minecraft:gunpowder"), Some("minecraft:firework_star"), None, None, None, None]), 3, 3), Some(("minecraft:firework_rocket".to_string(), 3)));
+        assert!(r.match_grid(&grid(3, &[Some("minecraft:gunpowder"), Some("minecraft:paper"), Some("minecraft:gunpowder"), Some("minecraft:gunpowder"), Some("minecraft:gunpowder"), None, None, None, None]), 3, 3).is_none());
+        assert!(r.match_grid(&grid(2, &[Some("minecraft:paper"), Some("minecraft:paper"), None, None]), 2, 2).is_none());
+        assert!(r.match_grid(&grid(2, &[Some("minecraft:paper"), Some("minecraft:gunpowder"), Some("minecraft:gunpowder"), Some("minecraft:gunpowder")]), 2, 2).is_some());
+        assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:gunpowder"), Some("minecraft:red_dye"), None, None]), 2, 2), Some(("minecraft:firework_star".to_string(), 1)));
+        assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:gunpowder"), Some("minecraft:creeper_head"), Some("minecraft:blue_dye"), None]), 2, 2), Some(("minecraft:firework_star".to_string(), 1)));
+        assert!(r.match_grid(&grid(2, &[Some("minecraft:gunpowder"), Some("minecraft:creeper_head"), Some("minecraft:blue_dye"), Some("minecraft:feather")]), 2, 2).is_none());
+        assert!(r.match_grid(&grid(2, &[Some("minecraft:gunpowder"), Some("minecraft:gunpowder"), Some("minecraft:red_dye"), None]), 2, 2).is_none());
+        assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:firework_star"), Some("minecraft:red_dye"), Some("minecraft:blue_dye"), None]), 2, 2), Some(("minecraft:firework_star".to_string(), 1)));
+        assert!(r.match_grid(&grid(2, &[Some("minecraft:firework_star"), Some("minecraft:firework_star"), Some("minecraft:red_dye"), None]), 2, 2).is_none());
+    }
+
+    #[test]
+    fn real_jar_firework_recipes_use_vanilla_tags() {
+        let path = Path::new("D:/启动器工作区/minecraft-26.4/client.jar");
+        if !path.is_file() { return; }
+        let r = load_from_jar(path).expect("load jar");
+        assert_eq!((r.firework_rocket_count(), r.firework_star_count(), r.firework_star_fade_count()), (1, 1, 1));
+        assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:paper"), Some("minecraft:gunpowder"), None, None]), 2, 2), Some(("minecraft:firework_rocket".to_string(), 3)));
+        assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:gunpowder"), Some("minecraft:creeper_head"), Some("minecraft:red_dye"), None]), 2, 2), Some(("minecraft:firework_star".to_string(), 1)));
+        assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:firework_star"), Some("minecraft:lime_dye"), None, None]), 2, 2), Some(("minecraft:firework_star".to_string(), 1)));
     }
 }

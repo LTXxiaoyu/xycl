@@ -1326,7 +1326,7 @@ impl LocalInventory {
     /// 按当前输入格重算合成结果（槽 0）。
     fn recompute_craft(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
         let slots: Vec<Option<LocalStack>> = (1..=4).map(|i| self.slots[i].clone()).collect();
-        if let Some((result, _)) = craft_special::special_result(&slots, 2, state_of, None) {
+        if let Some((result, _)) = craft_special::special_result_with_recipes(&slots, 2, state_of, None, recipes) {
             self.slots[0] = Some(result);
             return;
         }
@@ -1336,9 +1336,9 @@ impl LocalInventory {
         };
     }
 
-    fn consume_craft_inputs(&mut self) {
+    fn consume_craft_inputs(&mut self, recipes: &craft::Recipes) {
         let mut grid: Vec<Option<LocalStack>> = (1..=4).map(|i| self.slots[i].clone()).collect();
-        if craft_special::consume_grid(&mut grid, 2, None) {
+        if craft_special::consume_grid_with_recipes(&mut grid, 2, None, recipes) {
             for (i, cell) in grid.into_iter().enumerate() { self.slots[i + 1] = cell; }
             return;
         }
@@ -1401,13 +1401,13 @@ impl LocalInventory {
                             }
                         }
                     };
-                    if take { self.consume_craft_inputs(); }
+                    if take { self.consume_craft_inputs(recipes); }
                 }
                 1 => loop {
                     let Some(result) = self.slots[0].clone() else { break; };
                     if !self.can_fit_stack(&result) { break; }
                     self.add_stack(&result);
-                    self.consume_craft_inputs();
+                    self.consume_craft_inputs(recipes);
                     self.recompute_craft(recipes, state_of);
                 },
                 _ => {}
@@ -3032,14 +3032,14 @@ impl LocalInventory {
     }
 
     fn table_result(table: &[Option<LocalStack>], recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32, maps: Option<&[maps::LocalMap]>) -> Option<LocalStack> {
-        if let Some((result, _)) = craft_special::special_result(&table[1..10], 3, state_of, maps) {
+        if let Some((result, _)) = craft_special::special_result_with_recipes(&table[1..10], 3, state_of, maps, recipes) {
             return Some(result);
         }
         Self::grid_result(&Self::table_grid(table), recipes, state_of)
     }
 
-    fn consume_table_inputs(table: &mut [Option<LocalStack>], maps: Option<&[maps::LocalMap]>) {
-        if craft_special::consume_grid(&mut table[1..10], 3, maps) {
+    fn consume_table_inputs(table: &mut [Option<LocalStack>], recipes: &craft::Recipes, maps: Option<&[maps::LocalMap]>) {
+        if craft_special::consume_grid_with_recipes(&mut table[1..10], 3, maps, recipes) {
             return;
         }
         for cell in table.iter_mut().skip(1) {
@@ -3080,7 +3080,7 @@ impl LocalInventory {
                                 None => self.cursor = Some(result),
                                 Some(c) => c.count += result.count,
                             }
-                            Self::consume_table_inputs(&mut table, Some(maps.as_slice()));
+                            Self::consume_table_inputs(&mut table, recipes, Some(maps.as_slice()));
                         }
                     }
                 }
@@ -3090,7 +3090,7 @@ impl LocalInventory {
                     let mut result = result;
                     local_cartography_post_process(&mut result, maps);
                     self.add_stack(&result);
-                    Self::consume_table_inputs(&mut table, Some(maps.as_slice()));
+                    Self::consume_table_inputs(&mut table, recipes, Some(maps.as_slice()));
                     table[0] = Self::table_result(&table, recipes, state_of, Some(maps.as_slice()));
                 },
                 _ => {}
@@ -22288,5 +22288,64 @@ mod tests {
         assert_eq!(inv.cursor.as_ref().unwrap().item, "minecraft:stone");
         assert_eq!(inv.table.as_ref().unwrap()[5].as_ref().unwrap().count, 1);
     }
-}
 
+    #[test]
+    fn local_firework_crafting_flows_through_inventory_and_table() {
+        let recipes = craft::Recipes::from_json(&[
+            ("rocket.json".to_string(), r##"{"type":"minecraft:crafting_special_firework_rocket","fuel":"minecraft:gunpowder","result":{"count":3,"id":"minecraft:firework_rocket"},"shell":"minecraft:paper","star":"minecraft:firework_star"}"##.to_string()),
+            ("star.json".to_string(), r##"{"type":"minecraft:crafting_special_firework_star","dye":"#minecraft:dyes","fuel":"minecraft:gunpowder","result":{"id":"minecraft:firework_star"},"shapes":{"burst":"minecraft:feather","creeper":"#minecraft:skulls","large_ball":"minecraft:fire_charge","star":"minecraft:gold_nugget"},"trail":"minecraft:diamond","twinkle":"minecraft:glowstone_dust"}"##.to_string()),
+            ("fade.json".to_string(), r##"{"type":"minecraft:crafting_special_firework_star_fade","dye":"#minecraft:dyes","result":{"id":"minecraft:firework_star"},"target":"minecraft:firework_star"}"##.to_string()),
+        ], &[
+            ("data/minecraft/tags/item/dyes.json".to_string(), r##"{"values":["minecraft:red_dye","minecraft:blue_dye"]}"##.to_string()),
+            ("data/minecraft/tags/item/skulls.json".to_string(), r##"{"values":["minecraft:creeper_head"]}"##.to_string()),
+        ]);
+        let state_of = |_: &str| 30;
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[1] = Some(LocalStack { item: "minecraft:gunpowder".into(), state: 30, count: 1, ..Default::default() });
+        inv.slots[2] = Some(LocalStack { item: "minecraft:red_dye".into(), state: 30, count: 1, ..Default::default() });
+        inv.slots[3] = Some(LocalStack { item: "minecraft:diamond".into(), state: 30, count: 1, ..Default::default() });
+        inv.slots[4] = Some(LocalStack { item: "minecraft:glowstone_dust".into(), state: 30, count: 1, ..Default::default() });
+        inv.recompute_craft(&recipes, &state_of);
+        let star = inv.slots[0].clone().unwrap();
+        assert_eq!(star.item, "minecraft:firework_star");
+        let explosion = star.components.firework_explosion.clone().unwrap();
+        assert_eq!((explosion.shape, explosion.has_trail, explosion.has_twinkle), (0, true, true));
+        assert_eq!(explosion.colors, vec![11743532]);
+        inv.click_craft(0, 0, &recipes, &state_of);
+        let star = inv.cursor.take().unwrap();
+        assert_eq!(star.components.firework_explosion.as_ref().unwrap().colors, vec![11743532]);
+
+        inv.slots[1] = Some(LocalStack { item: "minecraft:paper".into(), state: 30, count: 1, ..Default::default() });
+        inv.slots[2] = Some(LocalStack { item: "minecraft:gunpowder".into(), state: 30, count: 1, ..Default::default() });
+        inv.slots[3] = Some(star.clone());
+        inv.slots[4] = Some(LocalStack { item: "minecraft:gunpowder".into(), state: 30, count: 1, ..Default::default() });
+        inv.recompute_craft(&recipes, &state_of);
+        let rocket = inv.slots[0].clone().unwrap();
+        assert_eq!((rocket.item.as_str(), rocket.count, rocket.state), ("minecraft:firework_rocket", 3, 30));
+        let fireworks = rocket.components.fireworks.clone().unwrap();
+        assert_eq!(fireworks.flight_duration, 2);
+        assert_eq!(fireworks.explosions, vec![explosion]);
+        inv.click_craft(0, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().unwrap().count, 3);
+        assert!(inv.slots[1..=4].iter().all(|c| c.is_none()));
+
+        let mut maps = Vec::new();
+        let mut inv = LocalInventory::new(&[]);
+        inv.open_table(&recipes, &state_of);
+        {
+            let table = inv.table.as_mut().unwrap();
+            table[1] = Some(LocalStack { item: "minecraft:paper".into(), state: 30, count: 1, ..Default::default() });
+            table[2] = Some(LocalStack { item: "minecraft:gunpowder".into(), state: 30, count: 1, ..Default::default() });
+            table[3] = Some(star.clone());
+            table[4] = Some(LocalStack { item: "minecraft:gunpowder".into(), state: 30, count: 1, ..Default::default() });
+        }
+        inv.recompute_table(&recipes, &state_of, Some(&maps));
+        let rocket = inv.table.as_ref().unwrap()[0].clone().unwrap();
+        assert_eq!((rocket.item.as_str(), rocket.count), ("minecraft:firework_rocket", 3));
+        assert_eq!(rocket.components.fireworks.unwrap().flight_duration, 2);
+        inv.click_table(0, 0, &recipes, &state_of, &mut maps);
+        assert_eq!(inv.cursor.as_ref().unwrap().count, 3);
+        let table = inv.table.as_ref().unwrap();
+        assert!(table[1..=4].iter().all(|c| c.is_none()));
+    }
+}

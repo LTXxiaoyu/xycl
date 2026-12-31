@@ -44,6 +44,32 @@ pub struct LocalItemComponents {
     pub base_color: Option<i32>,
     #[serde(default)]
     pub book_generation: i32,
+    #[serde(default)]
+    pub firework_explosion: Option<LocalFireworkExplosion>,
+    #[serde(default)]
+    pub fireworks: Option<LocalFireworks>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct LocalFireworkExplosion {
+    #[serde(default)]
+    pub shape: i32,
+    #[serde(default)]
+    pub colors: Vec<i32>,
+    #[serde(default)]
+    pub fade_colors: Vec<i32>,
+    #[serde(default)]
+    pub has_trail: bool,
+    #[serde(default)]
+    pub has_twinkle: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct LocalFireworks {
+    #[serde(default)]
+    pub flight_duration: i32,
+    #[serde(default)]
+    pub explosions: Vec<LocalFireworkExplosion>,
 }
 
 /// Per-entity metadata that `Entity` itself does not carry (block state, age, pickup delay).
