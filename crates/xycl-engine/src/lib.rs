@@ -7955,6 +7955,32 @@ fn local_mob_is_arthropod(short: &str) -> bool {
 
 /// 单机近战伤害：空手 1 点；锋利每级 +0.5（首级 +1，26.4 `minecraft:damage` 数据）；
 /// 亡灵杀手/节肢杀手对对应实体标签每级 +2.5（首级即 2.5）。
+fn local_mob_is_aquatic(short: &str) -> bool {
+    matches!(
+        short,
+        "turtle" | "axolotl" | "guardian" | "elder_guardian" | "cod" | "pufferfish" | "salmon"
+            | "tropical_fish" | "dolphin" | "squid" | "glow_squid" | "tadpole" | "nautilus" | "zombie_nautilus"
+    )
+}
+
+fn local_trident_enchantment(stack: &LocalStack, id: &str) -> i32 {
+    stack.components.enchantments.iter().filter(|(name, _)| name == id).map(|(_, level)| *level).max().unwrap_or(0)
+}
+
+fn local_trident_stack_attack(stack: &LocalStack, target: &str) -> f32 {
+    let sharpness = local_trident_enchantment(stack, "minecraft:sharpness");
+    let smite = local_trident_enchantment(stack, "minecraft:smite");
+    let bane = local_trident_enchantment(stack, "minecraft:bane_of_arthropods");
+    let impaling = local_trident_enchantment(stack, "minecraft:impaling");
+    let mut damage = 8.0 + (local_melee_damage(sharpness, smite, bane, target) - 1.0);
+    if local_mob_is_aquatic(target) { damage += 2.5 * impaling.max(0) as f32; }
+    damage
+}
+
+fn local_can_see_sky(world: &xycl_game::world::World, table: &xycl_render::blockstate::BlockStateTable, x: i32, y: i32, z: i32) -> bool {
+    lightning::top_y(world, table, x, z).map_or(false, |top| top <= y)
+}
+
 fn local_melee_damage(sharpness: i32, smite: i32, bane: i32, target: &str) -> f32 {
     let mut damage = 1.0 + if sharpness > 0 { 0.5 * sharpness as f32 + 0.5 } else { 0.0 };
     if smite > 0 && local_mob_is_undead(target) { damage += 2.5 * smite as f32; }
@@ -8172,6 +8198,7 @@ fn local_tool_max_damage(item: &str) -> Option<i32> {
         "bow" => Some(384),
         "crossbow" => Some(465),
         "fishing_rod" => Some(64),
+        "trident" => Some(250),
         "shield" => Some(336),
         "elytra" => Some(432),
         "chainmail_boots" => Some(195),
@@ -9186,6 +9213,8 @@ fn run_local_loop(
     let mut local_projectile_rng: u64 = 0x94D0_49BB_1331_11EB;
     let mut local_potion_clouds: Vec<LocalPotionCloud> = Vec::new();
     let mut local_charging: Option<(u8, Instant)> = None;
+    let mut local_trident_spin_ticks = 0.0f64;
+    let mut local_trident_spin_hits: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut local_shield_using: Option<(usize, Instant)> = None;
     let mut local_shield_blocking = false;
     let mut local_creeper_swell: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
@@ -10050,6 +10079,46 @@ fn run_local_loop(
                 }
             }
         }
+        if local_trident_spin_ticks > 0.0 && !player_dead {
+            local_trident_spin_ticks = (local_trident_spin_ticks - dt * 20.0).max(0.0);
+            let targets: Vec<i32> = local_mobs.entities.iter().filter_map(|(id, e)| {
+                if local_trident_spin_hits.contains(id) { return None; }
+                let dx = e.pos[0] - player.position[0];
+                let dz = e.pos[2] - player.position[2];
+                let dy = e.pos[1] - player.position[1];
+                if dx * dx + dz * dz < 9.0 && (-3.0..3.0).contains(&dy) { Some(*id) } else { None }
+            }).collect();
+            for id in targets {
+                local_trident_spin_hits.insert(id);
+                let kind = local_mobs.entities.get(&id).map(|e| e.kind);
+                let pos = local_mobs.entities.get(&id).map(|e| e.pos);
+                let (Some(kind), Some(pos)) = (kind, pos) else { continue; };
+                let kind_name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("minecraft:pig");
+                let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                if local_mobs.damage(id, 8.0) {
+                    if let Some(entity) = local_mobs.entities.remove(&id) {
+                        local_mobs.health.remove(&id);
+                        local_mob_burning.remove(&id);
+                        let (drop, event) = local_mob_death_info(short);
+                        if let Some(drop) = drop.filter(|_| local_gamerules.mob_drops) {
+                            if let Some(state) = table.find_state(drop, &[]) {
+                                local_drops.spawn(drop, state, 1, [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]], [0.0, 1.8, 0.0]);
+                            }
+                        }
+                        if !local_creative {
+                            local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, true);
+                        }
+                        let listener = player.eye_position();
+                        play_local_sound(&mut sound_registry, event, [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
+                    }
+                } else {
+                    let listener = player.eye_position();
+                    local_particles.spawn_burst([pos[0], pos[1] + 0.9, pos[2]], [1.0, 0.3, 0.3], 8, 1.2, Some("particle/damage"));
+                    local_mobs.push(id, [0.0, 0.4, 0.0]);
+                    let _ = listener;
+                }
+            }
+        }
         if !local_projectiles.is_empty() || !local_potion_clouds.is_empty() {
             local_projectile_ticks = (local_projectile_ticks + dt * 20.0).min(4.0);
             let mut simulated = 0;
@@ -10065,10 +10134,10 @@ fn run_local_loop(
                     let fluid = |x: i32, y: i32, z: i32| {
                         fluid_states.get(world_ref.block_state(x, y, z) as usize).copied().unwrap_or(0)
                     };
-                    let player_box = Some((
+                    let player_box = if player_dead { None } else { Some((
                         [player.position[0] - 0.3, player.position[1], player.position[2] - 0.3],
                         [player.position[0] + 0.3, player.position[1] + 1.8, player.position[2] + 0.3],
-                    ));
+                    )) };
                     local_projectile_tick_inner(&mut local_projectiles, &solid, &fluid, &local_mobs.entities, player_box)
                 };
                 for ev in events {
@@ -10304,7 +10373,115 @@ fn run_local_loop(
                             let eye = player.eye_position();
                             play_local_sound(&mut sound_registry, "minecraft:entity.wind_charge.wind_burst", center, eye, 1.0, 1.0);
                         }
+                        7 => {
+                            if let Some(id) = ev.entity {
+                                if let Some(kind) = local_mobs.entities.get(&id).map(|e| e.kind) {
+                                    let kind_name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("minecraft:pig");
+                                    let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                    let entity_pos = local_mobs.entities.get(&id).map(|e| e.pos).unwrap_or(ev.pos);
+                                    let killed = local_mobs.damage(id, ev.damage);
+                                    if killed {
+                                        if let Some(entity) = local_mobs.entities.remove(&id) {
+                                            local_mobs.health.remove(&id);
+                                            local_mob_burning.remove(&id);
+                                            let (drop, event) = local_mob_death_info(short);
+                                            if let Some(drop) = drop.filter(|_| local_gamerules.mob_drops) {
+                                                if let Some(state) = table.find_state(drop, &[]) {
+                                                    let looting = local_held_enchantment(&inventory, local_held, "minecraft:looting");
+                                                    let count = 1 + if looting > 0 {
+                                                        local_loot_roll = local_loot_roll.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                                        local_looting_bonus(looting, local_loot_roll >> 33)
+                                                    } else { 0 };
+                                                    local_drops.spawn(drop, state, count, [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]], [0.0, 1.8, 0.0]);
+                                                }
+                                            }
+                                            if !local_creative {
+                                                local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, true);
+                                            }
+                                            let listener = player.eye_position();
+                                            play_local_sound(&mut sound_registry, event, [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
+                                            local_particles.spawn_burst([entity.pos[0], entity.pos[1] + 0.9, entity.pos[2]], [0.86, 0.8, 0.72], 16, 1.6, Some("particle/poof"));
+                                        }
+                                    } else {
+                                        let listener = player.eye_position();
+                                        play_local_sound(&mut sound_registry, "minecraft:item.trident.hit", [entity_pos[0], entity_pos[1] + 0.8, entity_pos[2]], listener, 1.0, 1.0);
+                                        local_particles.spawn_burst([entity_pos[0], entity_pos[1] + 0.9, entity_pos[2]], [1.0, 0.3, 0.3], 8, 1.2, Some("particle/damage"));
+                                    }
+                                    if ev.channeling > 0 && lightning::is_thundering(local_weather.rain, local_weather.thunder) {
+                                        let bx = entity_pos[0].floor() as i32;
+                                        let by = entity_pos[1].floor() as i32;
+                                        let bz = entity_pos[2].floor() as i32;
+                                        if local_can_see_sky(&world, &table, bx, by, bz) {
+                                            local_bolts.push(lightning::Bolt::spawn(entity_pos[0], entity_pos[1], entity_pos[2], &mut local_lightning_rng));
+                                            let listener = player.eye_position();
+                                            play_local_sound(&mut sound_registry, "minecraft:item.trident.thunder", entity_pos, listener, 5.0, 1.0);
+                                        }
+                                    }
+                                }
+                            } else if let Some(bp) = ev.block {
+                                let listener = player.eye_position();
+                                play_local_sound(&mut sound_registry, "minecraft:item.trident.hit_ground", ev.pos, listener, 1.0, 1.0);
+                                if ev.channeling > 0 && lightning::is_thundering(local_weather.rain, local_weather.thunder) {
+                                    let state = world.block_state(bp[0], bp[1], bp[2]);
+                                    if table.block_name(state).map(lightning::is_rod).unwrap_or(false) && local_can_see_sky(&world, &table, bp[0], bp[1], bp[2]) {
+                                        local_bolts.push(lightning::Bolt::spawn(bp[0] as f64 + 0.5, bp[1] as f64, bp[2] as f64 + 0.5, &mut local_lightning_rng));
+                                        play_local_sound(&mut sound_registry, "minecraft:item.trident.thunder", ev.pos, listener, 5.0, 1.0);
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
+                    }
+                }
+                let return_eye = player.eye_position();
+                for p in local_projectiles.iter_mut() {
+                    let announce = p.trident.as_mut().map_or(false, |t| {
+                        if t.returning && !t.return_announced { t.return_announced = true; true } else { false }
+                    });
+                    if announce {
+                        play_local_sound(&mut sound_registry, "minecraft:item.trident.return", p.pos, return_eye, 10.0, 1.0);
+                    }
+                }
+                if player_dead {
+                    let mut j = 0;
+                    while j < local_projectiles.len() {
+                        let drop = local_projectiles[j].trident.as_ref().map_or(false, |t| t.returning || (t.loyalty > 0 && t.dealt));
+                        if drop {
+                            let removed = local_projectiles.swap_remove(j);
+                            if let Some(t) = removed.trident {
+                                local_drops.spawn_with_components(&t.stack.item.clone(), t.stack.state, t.stack.count, t.stack.damage, t.stack.components.clone(), removed.pos, [0.0, 0.1, 0.0]);
+                            }
+                        } else {
+                            j += 1;
+                        }
+                    }
+                } else {
+                    let mut picked = Vec::new();
+                    for (idx, p) in local_projectiles.iter_mut().enumerate() {
+                        let Some(t) = p.trident.as_ref() else { continue; };
+                        if !(t.in_ground || t.returning) { continue; }
+                        let dx = p.pos[0] - player.position[0];
+                        let dy = p.pos[1] - player.position[1];
+                        let dz = p.pos[2] - player.position[2];
+                        if dx * dx + dz * dz > 0.9 * 0.9 || dy < -0.3 || dy > 2.1 { continue; }
+                        if t.creative_only {
+                            if local_creative { picked.push(idx); }
+                        } else {
+                            let left = inventory.add_stack(&t.stack);
+                            if left <= 0 {
+                                picked.push(idx);
+                            } else if let Some(tm) = p.trident.as_mut() {
+                                tm.stack.count = left;
+                            }
+                        }
+                    }
+                    for idx in picked.into_iter().rev() {
+                        let removed = local_projectiles.remove(idx);
+                        if let Some(t) = removed.trident {
+                            if !t.creative_only {
+                                play_local_sound(&mut sound_registry, "minecraft:entity.item.pickup", player.position, player.eye_position(), 0.2, 1.0);
+                            }
+                        }
                     }
                 }
                 let mut ci = 0;
@@ -10821,6 +10998,7 @@ fn run_local_loop(
         let charge_weapon = match inventory.held(local_held).map(|s| s.item.as_str()) {
             Some("minecraft:bow") => Some(1u8),
             Some("minecraft:crossbow") => Some(2u8),
+            Some("minecraft:trident") => Some(3u8),
             _ => None,
         };
         let spear_item = inventory.held(local_held).map(|s| s.item.clone());
@@ -10851,7 +11029,8 @@ fn run_local_loop(
         if player_dead || charge_weapon.is_none() {
             local_charging = None;
         } else if let Some(kind) = charge_weapon {
-            if use_down && local_charging.is_none() {
+            let can_hold = if kind == 3 { inventory.held(local_held).map_or(false, |s| s.damage + 1 < 250) } else { true };
+            if use_down && local_charging.is_none() && can_hold {
                 local_charging = Some((kind, Instant::now()));
             }
             if let Some((started_kind, _)) = local_charging {
@@ -10886,7 +11065,91 @@ fn run_local_loop(
         if use_up {
             if let Some((kind, started)) = local_charging.take() {
                 if !player_dead {
-                    if let Some(st) = inventory.held(local_held).cloned() {
+                    if kind == 3 {
+                        let elapsed_ticks = (started.elapsed().as_secs_f64() * 20.0).floor() as i32;
+                        let held = inventory.held(local_held).cloned();
+                        if let Some(st) = held {
+                            if st.item == "minecraft:trident" && st.count > 0 && elapsed_ticks >= 10 {
+                                let riptide = local_trident_enchantment(&st, "minecraft:riptide").clamp(0, 3);
+                                let loyalty = local_trident_enchantment(&st, "minecraft:loyalty").clamp(0, 127);
+                                let max_damage = 250;
+                                let will_break = st.damage + 1 >= max_damage;
+                                let in_water_or_rain = player.in_water || local_weather.kind >= 1 || local_weather.rain > 0.2;
+                                if !will_break && (riptide == 0 || in_water_or_rain) {
+                                    let mut worn = st.clone();
+                                    if !local_creative {
+                                        worn.damage = (worn.damage + 1).min(max_damage - 1);
+                                        if let Some(s) = inventory.slots.get_mut(36 + local_held as usize).and_then(|cell| cell.as_mut()) {
+                                            s.damage = worn.damage;
+                                        }
+                                    }
+                                    if riptide == 0 {
+                                        let r1 = local_next_roll(&mut local_projectile_rng);
+                                        let r2 = local_next_roll(&mut local_projectile_rng);
+                                        let r3 = local_next_roll(&mut local_projectile_rng);
+                                        let r4 = local_next_roll(&mut local_projectile_rng);
+                                        let r5 = local_next_roll(&mut local_projectile_rng);
+                                        let r6 = local_next_roll(&mut local_projectile_rng);
+                                        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-9);
+                                        let shot = [
+                                            dir[0] / len + local_triangle(0.0, 0.0172275, r1, r2) as f64,
+                                            dir[1] / len + local_triangle(0.0, 0.0172275, r3, r4) as f64,
+                                            dir[2] / len + local_triangle(0.0, 0.0172275, r5, r6) as f64,
+                                        ];
+                                        let throw_eye = player.eye_position();
+                                        let mut velocity = [shot[0] * 2.5, shot[1] * 2.5, shot[2] * 2.5];
+                                        velocity[0] += player.velocity[0] / 20.0;
+                                        velocity[2] += player.velocity[2] / 20.0;
+                                        if !player.on_ground { velocity[1] += player.velocity[1] / 20.0; }
+                                        let mut thrown = worn.clone();
+                                        thrown.count = 1;
+                                        local_projectiles.push(LocalProjectile {
+                                            kind: 7,
+                                            pos: [throw_eye[0], throw_eye[1] - 0.1, throw_eye[2]],
+                                            velocity,
+                                            age: 0.0,
+                                            gravity: 0.05,
+                                            potion: String::new(),
+                                            damage: 0.0,
+                                            shooter: None,
+                                            poison_ticks: 0,
+                                            fire_ticks: 0,
+                                            knockback: 0.0,
+                                            pierce: 0,
+                                            pierce_hits: Vec::new(),
+                                            trident: Some(LocalTrident { stack: thrown, loyalty, dealt: false, in_ground: false, in_ground_time: 0, returning: false, return_announced: false, creative_only: local_creative }),
+                                        });
+                                        if !local_creative {
+                                            let mut remove_item = false;
+                                            if let Some(s) = inventory.slots.get_mut(36 + local_held as usize).and_then(|cell| cell.as_mut()) {
+                                                s.count -= 1;
+                                                remove_item = s.count <= 0;
+                                            }
+                                            if remove_item { inventory.slots[36 + local_held as usize] = None; }
+                                        }
+                                        play_local_sound(&mut sound_registry, "minecraft:item.trident.throw", throw_eye, throw_eye, 0.5, 1.0);
+                                        uses += 1;
+                                    } else {
+                                        let strength = 1.5 + 0.75 * (riptide - 1) as f64;
+                                        player.velocity[0] += dir[0] * strength;
+                                        player.velocity[1] += dir[1] * strength;
+                                        player.velocity[2] += dir[2] * strength;
+                                        if player.on_ground {
+                                            player.position[1] += 1.1999999284744263;
+                                            player.velocity[1] = 0.0;
+                                            player.on_ground = false;
+                                        }
+                                        local_trident_spin_ticks = 20.0;
+                                        local_trident_spin_hits.clear();
+                                        let sound = match riptide { 1 => "minecraft:item.trident.riptide_1", 2 => "minecraft:item.trident.riptide_2", _ => "minecraft:item.trident.riptide_3" };
+                                        let spin_eye = player.eye_position();
+                                        play_local_sound(&mut sound_registry, sound, spin_eye, spin_eye, 1.0, 1.0);
+                                        uses += 1;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(st) = inventory.held(local_held).cloned() {
                         if st.count > 0 {
                             let elapsed = started.elapsed().as_secs_f64();
                             let quick = local_held_enchantment(&inventory, local_held, "minecraft:quick_charge");
@@ -14574,6 +14837,7 @@ fn local_arrow_projectile(eye: [f64; 3], yaw: f32, pitch: f32, speed: f64, damag
         knockback: 0.0,
         pierce: 0,
         pierce_hits: Vec::new(),
+        trident: None,
     }
 }
 
@@ -14586,7 +14850,19 @@ fn local_apply_bow_enchantments(arrow: &mut LocalProjectile, weapon_kind: u8, fl
     }
 }
 
-/// 单机投掷物：雪球 0、鸡蛋 1、末影珍珠 2、喷溅药水 3、滞留药水 4、箭 5、风弹 6。只存在于当前会话，不写入存档。
+#[derive(Clone, Debug)]
+struct LocalTrident {
+    stack: LocalStack,
+    loyalty: i32,
+    dealt: bool,
+    in_ground: bool,
+    in_ground_time: i32,
+    returning: bool,
+    return_announced: bool,
+    creative_only: bool,
+}
+
+/// 单机投掷物：雪球 0、鸡蛋 1、末影珍珠 2、喷溅药水 3、滞留药水 4、箭 5、风弹 6、三叉戟 7。只存在于当前会话，不写入存档。
 #[derive(Clone, Debug)]
 struct LocalProjectile {
     kind: u8,
@@ -14604,6 +14880,7 @@ struct LocalProjectile {
     knockback: f32,
     pierce: i32,
     pierce_hits: Vec<i32>,
+    trident: Option<LocalTrident>,
 }
 
 /// 固定刻模拟中的一次投掷物命中。
@@ -14623,6 +14900,7 @@ struct LocalProjectileHit {
     velocity: [f64; 3],
     ignite_ticks: i32,
     knockback: f32,
+    channeling: i32,
 }
 
 /// 雪球/鸡蛋/末影珍珠初速 1.5，从眼睛下方 0.1 格投出（`ThrowableItemProjectile`）。
@@ -14641,6 +14919,7 @@ fn local_projectile_spawn(kind: u8, eye: [f64; 3], dir: [f64; 3]) -> LocalProjec
         knockback: 0.0,
         pierce: 0,
         pierce_hits: Vec::new(),
+        trident: None,
     }
 }
 
@@ -14664,6 +14943,7 @@ fn local_potion_projectile_spawn(kind: u8, potion_id: &str, eye: [f64; 3], yaw: 
         knockback: 0.0,
         pierce: 0,
         pierce_hits: Vec::new(),
+        trident: None,
     }
 }
 
@@ -14706,16 +14986,56 @@ fn local_projectile_tick_inner(
     player_box: Option<([f64; 3], [f64; 3])>,
 ) -> Vec<LocalProjectileHit> {
     let mut hits = Vec::new();
+    let player_eye = player_box.map(|(min, max)| [(min[0] + max[0]) * 0.5, min[1] + 1.62, (min[2] + max[2]) * 0.5]);
     let mut i = 0;
     while i < projectiles.len() {
         let p = &mut projectiles[i];
         let old_pos = p.pos;
         p.age += 1.0;
+        let mut returning = false;
+        if let Some(t) = p.trident.as_mut() {
+            if t.returning {
+                returning = true;
+            } else if t.in_ground {
+                t.in_ground_time += 1;
+                if t.in_ground_time > 4 { t.dealt = true; }
+                if t.loyalty > 0 && t.dealt && player_eye.is_some() {
+                    t.returning = true;
+                    returning = true;
+                }
+            }
+        }
+        if returning {
+            if let (Some(t), Some(eye)) = (p.trident.as_ref(), player_eye) {
+                let dx = eye[0] - p.pos[0];
+                let dy = eye[1] - p.pos[1];
+                let dz = eye[2] - p.pos[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-9);
+                let acc = 0.05 * t.loyalty as f64;
+                p.pos[1] += dy * 0.015 * t.loyalty as f64;
+                p.velocity = [
+                    p.velocity[0] * 0.95 + dx / len * acc,
+                    p.velocity[1] * 0.95 + dy / len * acc,
+                    p.velocity[2] * 0.95 + dz / len * acc,
+                ];
+            }
+            p.pos = [p.pos[0] + p.velocity[0], p.pos[1] + p.velocity[1], p.pos[2] + p.velocity[2]];
+            i += 1;
+            continue;
+        }
+        if p.trident.as_ref().map_or(false, |t| t.in_ground) {
+            let despawn = p.age >= 1200.0 && p.trident.as_ref().map_or(false, |t| t.loyalty <= 0 || t.creative_only);
+            if despawn {
+                projectiles.swap_remove(i);
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if p.kind != 6 {
-            // 风弹（WindCharge）无重力，applyInertia 的加速度为 0，速度保持恒定。
             p.velocity[1] -= p.gravity;
             let in_water = fluid(p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32) == 1;
-            let inertia = if in_water { if p.kind == 5 { 0.6 } else { 0.8 } } else { 0.99 };
+            let inertia = if in_water { if p.kind == 5 { 0.6 } else if p.kind == 7 { 0.99 } else { 0.8 } } else { 0.99 };
             p.velocity = [p.velocity[0] * inertia, p.velocity[1] * inertia, p.velocity[2] * inertia];
             if p.fire_ticks > 0 {
                 if in_water { p.fire_ticks = 0; } else { p.fire_ticks -= 1; }
@@ -14728,6 +15048,7 @@ fn local_projectile_tick_inner(
         let step_len = distance / steps as f64;
         let mut hit: Option<(Option<i32>, [f64; 3], [f64; 3], Option<[i32; 3]>)> = None;
         let mut discard = false;
+        let mut landed = false;
         if distance > 1e-9 {
             for _ in 0..steps {
                 let next = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
@@ -14752,8 +15073,6 @@ fn local_projectile_tick_inner(
                             }
                         }
                     }
-                    // Exact point where the step crosses the entered cell's face
-                    // (used by target blocks and wind-charge bursts).
                     let mut hit_pos = p.pos;
                     for axis in 0..3 {
                         if normal[axis] != 0.0 && step[axis].abs() > 1e-12 {
@@ -14763,7 +15082,34 @@ fn local_projectile_tick_inner(
                             break;
                         }
                     }
-                    hit = Some((None, hit_pos, normal, Some(next_cell)));
+                    if p.kind == 7 {
+                        if let Some(t) = p.trident.as_mut() {
+                            t.in_ground = true;
+                            t.in_ground_time = 0;
+                        }
+                        p.pos = hit_pos;
+                        p.velocity = [0.0; 3];
+                        let channeling = p.trident.as_ref().map(|t| local_trident_enchantment(&t.stack, "minecraft:channeling")).unwrap_or(0);
+                        hits.push(LocalProjectileHit {
+                            kind: 7,
+                            entity: None,
+                            old_pos,
+                            pos: hit_pos,
+                            potion: String::new(),
+                            damage: 0.0,
+                            shooter: None,
+                            poison_ticks: 0,
+                            block: Some(next_cell),
+                            face_axis: target::face_axis(normal).unwrap_or(3),
+                            velocity: [0.0; 3],
+                            ignite_ticks: 0,
+                            knockback: 0.0,
+                            channeling,
+                        });
+                        landed = true;
+                    } else {
+                        hit = Some((None, hit_pos, normal, Some(next_cell)));
+                    }
                     break;
                 }
                 if p.shooter.is_some() {
@@ -14771,6 +15117,34 @@ fn local_projectile_tick_inner(
                         if local_segment_hits_box(p.pos, next, min, max) {
                             hit = Some((Some(-1), p.pos, [0.0; 3], None));
                             break;
+                        }
+                    }
+                } else if p.kind == 7 {
+                    if !p.trident.as_ref().map_or(false, |t| t.dealt) {
+                        if let Some(id) = local_entity_target_skip(entities, p.pos, step, step_len, &p.pierce_hits) {
+                            let (damage, channeling) = {
+                                let t = p.trident.as_mut().unwrap();
+                                t.dealt = true;
+                                let short = entities.get(&id).and_then(|e| xycl_game::builtin::entity_type_name(e.kind as u32)).unwrap_or("minecraft:pig");
+                                let short = short.strip_prefix("minecraft:").unwrap_or(short);
+                                (local_trident_stack_attack(&t.stack, short), local_trident_enchantment(&t.stack, "minecraft:channeling"))
+                            };
+                            hits.push(LocalProjectileHit {
+                                kind: 7,
+                                entity: Some(id),
+                                old_pos: p.pos,
+                                pos: p.pos,
+                                potion: String::new(),
+                                damage,
+                                shooter: None,
+                                poison_ticks: 0,
+                                block: None,
+                                face_axis: 3,
+                                velocity: p.velocity,
+                                ignite_ticks: 0,
+                                knockback: 0.0,
+                                channeling,
+                            });
                         }
                     }
                 } else if let Some(id) = local_entity_target_skip(entities, p.pos, step, step_len, &p.pierce_hits) {
@@ -14792,6 +15166,7 @@ fn local_projectile_tick_inner(
                                 velocity: p.velocity,
                                 ignite_ticks: if p.fire_ticks > 0 { 100 } else { 0 },
                                 knockback: p.knockback,
+                                channeling: 0,
                             });
                             p.pierce_hits.push(id);
                         } else {
@@ -14810,8 +15185,11 @@ fn local_projectile_tick_inner(
             projectiles.swap_remove(i);
             continue;
         }
+        if landed {
+            i += 1;
+            continue;
+        }
         if let Some((entity, pos, normal, block)) = hit {
-            // 风弹撞方块时爆炸中心为命中点沿法线外移 0.25 格（AbstractHurtingProjectile.onHitBlock）。
             let pos = if p.kind == 6 && entity.is_none() {
                 [pos[0] + normal[0] * 0.25, pos[1] + normal[1] * 0.25, pos[2] + normal[2] * 0.25]
             } else {
@@ -14824,9 +15202,9 @@ fn local_projectile_tick_inner(
                 p.damage
             };
             let face_axis = if entity.is_none() { target::face_axis(normal).unwrap_or(3) } else { 3 };
-            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone(), damage, shooter: p.shooter, poison_ticks: p.poison_ticks, block, face_axis, velocity: p.velocity, ignite_ticks: if p.fire_ticks > 0 { 100 } else { 0 }, knockback: p.knockback });
+            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone(), damage, shooter: p.shooter, poison_ticks: p.poison_ticks, block, face_axis, velocity: p.velocity, ignite_ticks: if p.fire_ticks > 0 { 100 } else { 0 }, knockback: p.knockback, channeling: 0 });
             projectiles.swap_remove(i);
-        } else if p.age >= 1200.0 {
+        } else if p.age >= 1200.0 && !p.trident.as_ref().map_or(false, |t| t.loyalty > 0 && !t.creative_only) {
             projectiles.swap_remove(i);
         } else {
             i += 1;
@@ -14945,6 +15323,7 @@ fn local_skeleton_arrow(shooter: i32, eye: [f64; 3], velocity: [f64; 3], base_da
         knockback: 0.0,
         pierce: 0,
         pierce_hits: Vec::new(),
+        trident: None,
     }
 }
 
@@ -15256,6 +15635,7 @@ fn local_dispense(
             knockback: 0.0,
             pierce: 0,
             pierce_hits: Vec::new(),
+            trident: None,
         });
     } else {
         local_dispense_drop(drops, &stack, 1, drop_pos, f, rng);
@@ -19933,6 +20313,96 @@ mod tests {
     }
 
     #[test]
+    fn local_trident_charge_throwing_loyalty_channeling_and_impaling_follow_26_4() {
+        let stack = LocalStack {
+            item: "minecraft:trident".into(),
+            count: 1,
+            components: LocalComponents {
+                enchantments: vec![
+                    ("minecraft:impaling".into(), 3),
+                    ("minecraft:sharpness".into(), 2),
+                    ("minecraft:channeling".into(), 1),
+                    ("minecraft:loyalty".into(), 2),
+                    ("minecraft:riptide".into(), 1),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(local_mob_is_aquatic("guardian"));
+        assert!(local_mob_is_aquatic("glow_squid"));
+        assert!(!local_mob_is_aquatic("zombie"));
+        assert_eq!(local_trident_enchantment(&stack, "minecraft:impaling"), 3);
+        assert_eq!(local_trident_enchantment(&stack, "minecraft:riptide"), 1);
+        assert_eq!(local_trident_enchantment(&stack, "minecraft:loyalty"), 2);
+        assert_eq!(local_trident_enchantment(&stack, "minecraft:power"), 0);
+        assert!((local_trident_stack_attack(&stack, "guardian") - 17.0).abs() < 1e-4);
+        assert!((local_trident_stack_attack(&stack, "zombie") - 9.5).abs() < 1e-4);
+
+        let no_solid = |_: i32, _: i32, _: i32| false;
+        let air = |_: i32, _: i32, _: i32| 0u8;
+        let wall = |x: i32, _: i32, _: i32| x >= 1;
+        let player_box = Some(([0.0, 64.0, 0.0], [0.6, 65.8, 0.6]));
+        let make_trident = |loyalty: i32| LocalProjectile {
+            kind: 7,
+            pos: [0.9, 64.5, 0.3],
+            velocity: [0.6, 0.0, 0.0],
+            age: 0.0,
+            gravity: 0.05,
+            potion: String::new(),
+            damage: 0.0,
+            shooter: None,
+            poison_ticks: 0,
+            fire_ticks: 0,
+            knockback: 0.0,
+            pierce: 0,
+            pierce_hits: Vec::new(),
+            trident: Some(LocalTrident { stack: stack.clone(), loyalty, dealt: false, in_ground: false, in_ground_time: 0, returning: false, return_announced: false, creative_only: false }),
+        };
+        let entities = std::collections::HashMap::new();
+        let mut flying = vec![make_trident(2)];
+        let hits = local_projectile_tick_inner(&mut flying, &wall, &air, &entities, player_box);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].kind, 7);
+        assert!(hits[0].entity.is_none());
+        assert_eq!(hits[0].block, Some([1, 64, 0]));
+        assert_eq!(hits[0].channeling, 1);
+        assert_eq!(flying.len(), 1);
+        let t = flying[0].trident.as_ref().unwrap();
+        assert!(t.in_ground && !t.dealt);
+        let mut returned = false;
+        for _ in 0..6 {
+            let _ = local_projectile_tick_inner(&mut flying, &wall, &air, &entities, player_box);
+            if flying[0].trident.as_ref().unwrap().returning { returned = true; break; }
+        }
+        assert!(returned);
+        let before = flying[0].pos;
+        let _ = local_projectile_tick_inner(&mut flying, &wall, &air, &entities, player_box);
+        let after = flying[0].pos;
+        assert!(after[0] < before[0] || after[1] > before[1]);
+
+        let mut mobs = std::collections::HashMap::new();
+        if let Some(pig) = xycl_game::builtin::entity_type_id("minecraft:pig") {
+            mobs.insert(1, xycl_game::Entity { pos: [1.5, 64.2, 0.2], kind: pig as i32, ..Default::default() });
+        }
+        let mut free = make_trident(0);
+        free.pos = [0.5, 65.0, 0.2];
+        free.velocity = [1.0, 0.0, 0.0];
+        free.gravity = 0.0;
+        if let Some(t) = free.trident.as_mut() { t.in_ground = false; }
+        let mut projectiles = vec![free];
+        let hits = local_projectile_tick_inner(&mut projectiles, &no_solid, &air, &mobs, player_box);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entity, Some(1));
+        assert_eq!(hits[0].channeling, 1);
+        assert!((hits[0].damage - local_trident_stack_attack(&stack, "pig")).abs() < 1e-4);
+        assert_eq!(projectiles.len(), 1);
+        assert!(projectiles[0].trident.as_ref().unwrap().dealt);
+        let later = local_projectile_tick_inner(&mut projectiles, &no_solid, &air, &mobs, player_box);
+        assert!(later.iter().all(|h| h.entity.is_none()));
+    }
+
+    #[test]
     fn local_weapon_attack_speed_cooldown_critical_and_sweep_gates_follow_26_4() {
         assert_eq!(local_weapon_attack(None), (1.0, 4.0));
         assert_eq!(local_weapon_attack(Some("minecraft:wooden_sword")), (4.0, 1.6));
@@ -20322,7 +20792,7 @@ mod tests {
         let arrow = |shooter: Option<i32>| LocalProjectile {
             kind: 5, pos: [0.0, 64.5, -0.4], velocity: [0.0, 0.0, 0.8], age: 0.0, gravity: 0.05,
             potion: String::new(), damage: 2.0, shooter, poison_ticks: if shooter.is_some() { 100 } else { 0 },
-            fire_ticks: 0, knockback: 0.0, pierce: 0, pierce_hits: Vec::new(),
+            fire_ticks: 0, knockback: 0.0, pierce: 0, pierce_hits: Vec::new(), trident: None,
         };
         let mut hostile = vec![arrow(Some(7))];
         let hits = local_projectile_tick_inner(&mut hostile, &no_solid, &air, &entities, Some((box_min, box_max)));
