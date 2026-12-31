@@ -3441,6 +3441,19 @@ impl LocalInventory {
                 }
                 stack
             });
+        let result = result.or_else(|| {
+            let base = base.clone()?;
+            let existing = base.components.armor_trim.as_ref().map(|t| (t.material.as_str(), t.pattern.as_str()));
+            let (material, pattern) = recipes.smith_trim(names[0], names[1], names[2], existing)?;
+            Some(LocalStack {
+                count: 1,
+                components: xycl_game::drops::LocalItemComponents {
+                    armor_trim: Some(xycl_game::drops::LocalArmorTrim { material, pattern }),
+                    ..base.components
+                },
+                ..base
+            })
+        });
         screen[3] = result;
     }
 
@@ -17941,6 +17954,58 @@ mod tests {
         inv.return_smithing(&recipes, &state_of);
         assert!(inv.smithing.is_none());
         assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:netherite_ingot" && s.count == 1)));
+    }
+
+    #[test]
+    fn local_smithing_table_applies_armor_trims_and_rejects_same_trim() {
+        let recipes = craft::Recipes::from_json(&[
+            ("a".to_string(), r##"{"type":"minecraft:smithing_trim","template":"minecraft:sentry_armor_trim_smithing_template","base":"#minecraft:trimmable_armor","addition":"#minecraft:trim_materials","pattern":"minecraft:sentry"}"##.to_string()),
+            ("b".to_string(), r##"{"type":"minecraft:smithing_trim","template":"minecraft:bolt_armor_trim_smithing_template","base":"#minecraft:trimmable_armor","addition":"#minecraft:trim_materials","pattern":"minecraft:bolt"}"##.to_string()),
+        ], &[
+            ("data/minecraft/tags/item/trimmable_armor.json".to_string(), r##"{"values":["minecraft:diamond_chestplate","minecraft:diamond_leggings"]}"##.to_string()),
+            ("data/minecraft/tags/item/trim_materials.json".to_string(), r##"{"values":["minecraft:diamond","minecraft:redstone","minecraft:iron_ingot","minecraft:stick"]}"##.to_string()),
+        ]);
+        let state_of = |item: &str| match item {
+            "minecraft:sentry_armor_trim_smithing_template" => 20,
+            "minecraft:bolt_armor_trim_smithing_template" => 21,
+            "minecraft:diamond_chestplate" => 22,
+            "minecraft:diamond_leggings" => 23,
+            "minecraft:redstone" => 24,
+            "minecraft:iron_ingot" => 25,
+            "minecraft:stick" => 26,
+            _ => 0,
+        };
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[9] = Some(LocalStack { item: "minecraft:sentry_armor_trim_smithing_template".into(), state: 20, count: 2, ..Default::default() });
+        inv.slots[10] = Some(LocalStack { item: "minecraft:diamond_chestplate".into(), state: 22, count: 1, damage: 40, components: LocalComponents { name: Some("Trimmed".into()), enchantments: vec![("minecraft:protection".into(), 2)], ..Default::default() }, ..Default::default() });
+        inv.slots[11] = Some(LocalStack { item: "minecraft:redstone".into(), state: 24, count: 3, ..Default::default() });
+        inv.slots[12] = Some(LocalStack { item: "minecraft:diamond_chestplate".into(), state: 22, count: 1, ..Default::default() });
+        inv.open_smithing(&recipes, &state_of);
+        inv.click_smithing(4, 0, &recipes, &state_of);
+        inv.click_smithing(0, 0, &recipes, &state_of);
+        inv.click_smithing(5, 0, &recipes, &state_of);
+        inv.click_smithing(1, 0, &recipes, &state_of);
+        inv.click_smithing(6, 0, &recipes, &state_of);
+        inv.click_smithing(2, 0, &recipes, &state_of);
+        assert!(inv.cursor.is_none());
+        let trimmed = inv.smithing.as_ref().unwrap()[3].clone().unwrap();
+        assert_eq!(trimmed.item, "minecraft:diamond_chestplate");
+        assert_eq!(trimmed.state, 22);
+        assert_eq!(trimmed.count, 1);
+        assert_eq!(trimmed.damage, 40);
+        assert_eq!(trimmed.components.name.as_deref(), Some("Trimmed"));
+        assert_eq!(trimmed.components.enchantments, vec![("minecraft:protection".to_string(), 2)]);
+        assert_eq!(trimmed.components.armor_trim, Some(xycl_game::drops::LocalArmorTrim { material: "minecraft:redstone".into(), pattern: "minecraft:sentry".into() }));
+        inv.click_smithing(3, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().and_then(|s| s.components.armor_trim.as_ref()).map(|t| (t.material.as_str(), t.pattern.as_str())), Some(("minecraft:redstone", "minecraft:sentry")));
+        let counts: Vec<Option<i32>> = inv.smithing.as_ref().unwrap()[..3].iter().map(|s| s.as_ref().map(|s| s.count)).collect();
+        assert_eq!(counts, vec![Some(1), None, Some(2)]);
+        inv.click_smithing(1, 0, &recipes, &state_of);
+        assert!(inv.cursor.is_none());
+        assert!(inv.smithing.as_ref().unwrap()[3].is_none());
+        inv.return_smithing(&recipes, &state_of);
+        assert!(inv.smithing.is_none());
+        assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.components.armor_trim == Some(xycl_game::drops::LocalArmorTrim { material: "minecraft:redstone".into(), pattern: "minecraft:sentry".into() }))));
     }
 
     #[test]

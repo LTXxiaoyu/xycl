@@ -48,6 +48,16 @@ pub struct LocalItemComponents {
     pub firework_explosion: Option<LocalFireworkExplosion>,
     #[serde(default)]
     pub fireworks: Option<LocalFireworks>,
+    #[serde(default)]
+    pub armor_trim: Option<LocalArmorTrim>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct LocalArmorTrim {
+    #[serde(default)]
+    pub material: String,
+    #[serde(default)]
+    pub pattern: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]

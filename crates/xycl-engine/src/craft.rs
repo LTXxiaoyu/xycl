@@ -79,6 +79,14 @@ pub struct SmithingRecipe {
     pub count: i32,
 }
 
+#[derive(Clone, Debug)]
+pub struct SmithingTrimRecipe {
+    pub template: Ingredient,
+    pub base: Ingredient,
+    pub addition: Ingredient,
+    pub pattern: String,
+}
+
 /// 染色变换配方（crafting_transmute）：一个输入物品加一个材料变成另一个物品（如染色潜影盒/收纳袋）。
 #[derive(Clone, Debug)]
 pub struct TransmuteRecipe {
@@ -180,6 +188,7 @@ pub struct Recipes {
     smelting: Vec<SmeltingRecipe>,
     stonecutting: Vec<StonecuttingRecipe>,
     smithing: Vec<SmithingRecipe>,
+    smithing_trim: Vec<SmithingTrimRecipe>,
     transmute: Vec<TransmuteRecipe>,
     dye: Vec<DyeRecipe>,
     imbue: Vec<ImbueRecipe>,
@@ -197,6 +206,7 @@ impl Recipes {
     pub fn smelting_count(&self) -> usize { self.smelting.len() }
     pub fn stonecutting_count(&self) -> usize { self.stonecutting.len() }
     pub fn smithing_count(&self) -> usize { self.smithing.len() }
+    pub fn smithing_trim_count(&self) -> usize { self.smithing_trim.len() }
     pub fn transmute_count(&self) -> usize { self.transmute.len() }
     pub fn dye_count(&self) -> usize { self.dye.len() }
     pub fn imbue_count(&self) -> usize { self.imbue.len() }
@@ -290,6 +300,20 @@ impl Recipes {
                 && r.base.matches(base, &self.tags)
                 && r.addition.matches(addition, &self.tags)
         }).map(|r| (r.result.clone(), r.count))
+    }
+
+    pub fn smith_trim(&self, template: Option<&str>, base: Option<&str>, addition: Option<&str>, existing: Option<(&str, &str)>) -> Option<(String, String)> {
+        let (template, base, addition) = (template?, base?, addition?);
+        let material = trim_material_item(addition)?;
+        let r = self.smithing_trim.iter().find(|r| {
+            r.template.matches(template, &self.tags)
+                && r.base.matches(base, &self.tags)
+                && r.addition.matches(addition, &self.tags)
+        })?;
+        if existing == Some((material, r.pattern.as_str())) {
+            return None;
+        }
+        Some((material.to_string(), r.pattern.clone()))
     }
 
     /// 在工作台网格（行优先，`width * height` 个格）中匹配第一个配方，返回 (物品 id, 数量)。
@@ -498,6 +522,7 @@ impl Recipes {
         let mut smelting = Vec::new();
         let mut stonecutting = Vec::new();
         let mut smithing = Vec::new();
+        let mut smithing_trim = Vec::new();
         let mut transmute = Vec::new();
         let mut dye = Vec::new();
         let mut imbue = Vec::new();
@@ -529,6 +554,15 @@ impl Recipes {
                     ) else { continue };
                     let Some((result, count)) = parse_result(&v) else { continue };
                     smithing.push(SmithingRecipe { template, base, addition, result, count });
+                }
+                "smithing_trim" => {
+                    let (Some(template), Some(base), Some(addition)) = (
+                        v.get("template").and_then(ingredient_from_value),
+                        v.get("base").and_then(ingredient_from_value),
+                        v.get("addition").and_then(ingredient_from_value),
+                    ) else { continue };
+                    let Some(pattern) = v.get("pattern").and_then(|p| p.as_str()).map(|p| if p.contains(':') { p.to_string() } else { format!("minecraft:{p}") }) else { continue };
+                    smithing_trim.push(SmithingTrimRecipe { template, base, addition, pattern });
                 }
                 "crafting_transmute" => {
                     // 带 add_material_count_to_result 的配方（地图复制）会按材料数增加结果数量并依赖地图组件，本地无法表示，跳过。
@@ -604,7 +638,24 @@ impl Recipes {
                 _ => {}
             }
         }
-        Recipes { shaped, shapeless, smelting, stonecutting, smithing, transmute, dye, imbue, decorated_pot, firework_rocket, firework_star, firework_star_fade, brewing, tags: item_tags }
+        Recipes { shaped, shapeless, smelting, stonecutting, smithing, smithing_trim, transmute, dye, imbue, decorated_pot, firework_rocket, firework_star, firework_star_fade, brewing, tags: item_tags }
+    }
+}
+
+pub fn trim_material_item(item: &str) -> Option<&'static str> {
+    match item {
+        "minecraft:quartz" => Some("minecraft:quartz"),
+        "minecraft:iron_ingot" => Some("minecraft:iron"),
+        "minecraft:netherite_ingot" => Some("minecraft:netherite"),
+        "minecraft:redstone" => Some("minecraft:redstone"),
+        "minecraft:copper_ingot" => Some("minecraft:copper"),
+        "minecraft:gold_ingot" => Some("minecraft:gold"),
+        "minecraft:emerald" => Some("minecraft:emerald"),
+        "minecraft:diamond" => Some("minecraft:diamond"),
+        "minecraft:lapis_lazuli" => Some("minecraft:lapis"),
+        "minecraft:amethyst_shard" => Some("minecraft:amethyst"),
+        "minecraft:resin_brick" => Some("minecraft:resin"),
+        _ => None,
     }
 }
 
@@ -1476,5 +1527,41 @@ mod tests {
         assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:paper"), Some("minecraft:gunpowder"), None, None]), 2, 2), Some(("minecraft:firework_rocket".to_string(), 3)));
         assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:gunpowder"), Some("minecraft:creeper_head"), Some("minecraft:red_dye"), None]), 2, 2), Some(("minecraft:firework_star".to_string(), 1)));
         assert_eq!(r.match_grid(&grid(2, &[Some("minecraft:firework_star"), Some("minecraft:lime_dye"), None, None]), 2, 2), Some(("minecraft:firework_star".to_string(), 1)));
+    }
+
+    #[test]
+    fn smithing_trim_matches_template_armor_material_and_rejects_same_trim() {
+        let recipes = vec![("trim.json".to_string(), r##"{"type":"minecraft:smithing_trim","template":"minecraft:sentry_armor_trim_smithing_template","base":"#minecraft:trimmable_armor","addition":"#minecraft:trim_materials","pattern":"minecraft:sentry"}"##.to_string())];
+        let tags = vec![
+            ("data/minecraft/tags/item/trimmable_armor.json".to_string(), r##"{"values":["minecraft:iron_chestplate"]}"##.to_string()),
+            ("data/minecraft/tags/item/trim_materials.json".to_string(), r##"{"values":["minecraft:diamond","minecraft:redstone","minecraft:iron_ingot","minecraft:stick"]}"##.to_string()),
+        ];
+        let r = Recipes::from_json(&recipes, &tags);
+        assert_eq!(r.smithing_trim_count(), 1);
+        assert_eq!(r.smithing_count(), 0);
+        assert_eq!(r.smith_trim(Some("minecraft:sentry_armor_trim_smithing_template"), Some("minecraft:iron_chestplate"), Some("minecraft:diamond"), None), Some(("minecraft:diamond".to_string(), "minecraft:sentry".to_string())));
+        assert_eq!(r.smith_trim(Some("minecraft:sentry_armor_trim_smithing_template"), Some("minecraft:iron_chestplate"), Some("minecraft:redstone"), Some(("minecraft:iron", "minecraft:sentry"))), Some(("minecraft:redstone".to_string(), "minecraft:sentry".to_string())));
+        assert!(r.smith_trim(Some("minecraft:sentry_armor_trim_smithing_template"), Some("minecraft:iron_chestplate"), Some("minecraft:diamond"), Some(("minecraft:diamond", "minecraft:sentry"))).is_none());
+        assert!(r.smith_trim(Some("minecraft:bolt_armor_trim_smithing_template"), Some("minecraft:iron_chestplate"), Some("minecraft:diamond"), None).is_none());
+        assert!(r.smith_trim(Some("minecraft:sentry_armor_trim_smithing_template"), Some("minecraft:oak_planks"), Some("minecraft:diamond"), None).is_none());
+        assert!(r.smith_trim(Some("minecraft:sentry_armor_trim_smithing_template"), Some("minecraft:iron_chestplate"), Some("minecraft:stick"), None).is_none());
+        assert!(r.smith_trim(None, Some("minecraft:iron_chestplate"), Some("minecraft:diamond"), None).is_none());
+        assert_eq!(trim_material_item("minecraft:resin_brick"), Some("minecraft:resin"));
+        assert_eq!(trim_material_item("minecraft:lapis_lazuli"), Some("minecraft:lapis"));
+        assert_eq!(trim_material_item("minecraft:stick"), None);
+    }
+
+    #[test]
+    fn real_jar_smithing_trim_recipes_cover_all_patterns() {
+        let path = Path::new("D:/启动器工作区/minecraft-26.4/client.jar");
+        if !path.is_file() { return; }
+        let r = load_from_jar(path).expect("load jar");
+        assert_eq!(r.smithing_trim_count(), 18, "trim={}", r.smithing_trim_count());
+        assert_eq!(r.smith_trim(Some("minecraft:sentry_armor_trim_smithing_template"), Some("minecraft:diamond_chestplate"), Some("minecraft:redstone"), None), Some(("minecraft:redstone".to_string(), "minecraft:sentry".to_string())));
+        assert_eq!(r.smith_trim(Some("minecraft:bolt_armor_trim_smithing_template"), Some("minecraft:netherite_boots"), Some("minecraft:copper_ingot"), None), Some(("minecraft:copper".to_string(), "minecraft:bolt".to_string())));
+        assert!(r.smith_trim(Some("minecraft:bolt_armor_trim_smithing_template"), Some("minecraft:diamond_sword"), Some("minecraft:diamond"), None).is_none());
+        assert!(r.smith_trim(Some("minecraft:bolt_armor_trim_smithing_template"), Some("minecraft:diamond_boots"), Some("minecraft:stick"), None).is_none());
+        assert!(r.smith_trim(Some("minecraft:netherite_upgrade_smithing_template"), Some("minecraft:netherite_boots"), Some("minecraft:copper_ingot"), None).is_none());
+        assert_eq!(r.smith_trim(Some("minecraft:sentry_armor_trim_smithing_template"), Some("minecraft:diamond_chestplate"), Some("minecraft:redstone"), Some(("minecraft:redstone", "minecraft:sentry"))), None);
     }
 }
