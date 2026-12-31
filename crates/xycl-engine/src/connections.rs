@@ -100,7 +100,7 @@ fn fallback_non_full(s: &str) -> bool {
         )
 }
 
-fn sturdy(world: &World, solids: &[bool], table: &BlockStateTable, state: u32) -> bool {
+pub(crate) fn sturdy(world: &World, solids: &[bool], table: &BlockStateTable, state: u32) -> bool {
     let idx = state as usize;
     if !solids.get(idx).copied().unwrap_or(false) {
         return false;

@@ -7627,6 +7627,199 @@ fn local_frost_walker_apply(world: &mut xycl_game::world::World, table: &xycl_re
     changed
 }
 
+fn local_oozing_spawn_count(nearby: usize) -> usize {
+    let cap = 24usize.saturating_sub(nearby.min(24));
+    2usize.min(cap)
+}
+
+fn local_weaving_max(roll: f32) -> usize {
+    2 + ((roll.clamp(0.0, 0.999_999_9) * 2.0) as usize).min(1)
+}
+
+fn local_mob_effect_wind_radius(roll: f32) -> f64 {
+    3.0 + roll.clamp(0.0, 1.0) as f64 * 2.0
+}
+
+fn local_infested_spawn_count(chance: f32, roll: f32) -> Option<usize> {
+    if chance <= 0.1 {
+        Some(1 + ((roll.clamp(0.0, 0.999_999_9) * 2.0) as usize).min(1))
+    } else {
+        None
+    }
+}
+
+fn local_infested_velocity(look: [f64; 3], angle_deg: f32) -> [f64; 3] {
+    let a = (angle_deg as f64).to_radians();
+    let bx = look[0] * 0.3;
+    let by = look[1] * 0.45;
+    let bz = look[2] * 0.3;
+    [bx * a.cos() - bz * a.sin(), by, bx * a.sin() + bz * a.cos()]
+}
+
+fn local_slime_count_near(mobs: &xycl_game::mobs::LocalMobs, pos: [f64; 3]) -> usize {
+    let slime = match xycl_game::builtin::entity_type_id("minecraft:slime") {
+        Some(kind) => kind,
+        None => return 0,
+    };
+    let (minx, maxx) = (pos[0] - 2.3, pos[0] + 2.3);
+    let (miny, maxy) = (pos[1] - 2.0, pos[1] + 3.8);
+    let (minz, maxz) = (pos[2] - 2.3, pos[2] + 2.3);
+    mobs.entities.values().filter(|e| {
+        if e.kind as u32 != slime { return false; }
+        let (w, h) = xycl_game::mobs::mob_size(e.kind);
+        e.pos[0] + w * 0.5 >= minx && e.pos[0] - w * 0.5 <= maxx
+            && e.pos[1] + h >= miny && e.pos[1] <= maxy
+            && e.pos[2] + w * 0.5 >= minz && e.pos[2] - w * 0.5 <= maxz
+    }).count()
+}
+
+fn local_infested_hurt(
+    effects: &[(String, i32, i32)],
+    mobs: &mut xycl_game::mobs::LocalMobs,
+    rng: &mut u64,
+    pos: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+    listener: [f64; 3],
+    sounds: &mut Option<sound::SoundRegistry>,
+) {
+    if potion::amplifier(effects, "infested").is_none() {
+        return;
+    }
+    let chance = local_next_roll(rng);
+    let roll = local_next_roll(rng);
+    let Some(count) = local_infested_spawn_count(chance, roll) else {
+        return;
+    };
+    let kind = match xycl_game::builtin::entity_type_id("minecraft:silverfish") {
+        Some(kind) => kind as i32,
+        None => return,
+    };
+    let yr = (yaw as f64).to_radians();
+    let pr = (pitch as f64).to_radians();
+    let look = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+    let spawn_pos = [pos[0], pos[1] + 0.9, pos[2]];
+    for _ in 0..count {
+        let angle = local_next_roll(rng) * 180.0 - 90.0;
+        let velocity = local_infested_velocity(look, angle);
+        let id = mobs.spawn_at(kind, spawn_pos);
+        if let Some(entity) = mobs.entities.get_mut(&id) {
+            entity.velocity = velocity;
+        }
+    }
+    play_local_sound(sounds, "minecraft:entity.silverfish.hurt", spawn_pos, listener, 1.0, 1.0);
+}
+
+fn local_weaving_place(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    pos: [f64; 3],
+    rng: &mut u64,
+) -> Vec<[i32; 3]> {
+    let max = local_weaving_max(local_next_roll(rng));
+    let cobweb = match table.find_state("minecraft:cobweb", &[]) {
+        Some(state) => state,
+        None => return Vec::new(),
+    };
+    let base = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+    let mut seen = std::collections::HashSet::new();
+    let mut placed = Vec::new();
+    for _ in 0..15 {
+        if placed.len() >= max { break; }
+        let dx = (local_next_roll(rng) * 3.0) as i32 - 1;
+        let dy = (local_next_roll(rng) * 3.0) as i32 - 1;
+        let dz = (local_next_roll(rng) * 3.0) as i32 - 1;
+        let target = [base[0] + dx, base[1] + dy, base[2] + dz];
+        if !seen.insert(target) { continue; }
+        let current = world.block_state(target[0], target[1], target[2]);
+        if !scaffold::is_replaceable(table, current) { continue; }
+        let below = world.block_state(target[0], target[1] - 1, target[2]);
+        if !connections::sturdy(world, solid_states, table, below) { continue; }
+        if world.set_block_state(target[0], target[1], target[2], cobweb) {
+            placed.push(target);
+        }
+    }
+    placed
+}
+
+fn local_mob_effect_death(
+    effects: &[(String, i32, i32)],
+    mobs: &mut xycl_game::mobs::LocalMobs,
+    rng: &mut u64,
+    pos: [f64; 3],
+    listener: [f64; 3],
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    edits: &mut Vec<[i64; 4]>,
+    button_timers: &mut Vec<((i32, i32, i32), f64)>,
+    sounds: &mut Option<sound::SoundRegistry>,
+) -> Option<f64> {
+    if potion::amplifier(effects, "oozing").is_some() {
+        let nearby = local_slime_count_near(mobs, pos);
+        let count = local_oozing_spawn_count(nearby);
+        if let Some(kind) = xycl_game::builtin::entity_type_id("minecraft:slime") {
+            for _ in 0..count {
+                mobs.spawn_at(kind as i32, [pos[0], pos[1] + 0.5, pos[2]]);
+            }
+        }
+    }
+    if potion::amplifier(effects, "weaving").is_some() {
+        let placed = local_weaving_place(world, table, solid_states, pos, rng);
+        if !placed.is_empty() {
+            let seeds: Vec<(i32, i32, i32)> = placed.iter().map(|p| (p[0], p[1], p[2])).collect();
+            for &p in &placed {
+                let state = world.block_state(p[0], p[1], p[2]);
+                record_edit(edits, p[0], p[1], p[2], state);
+            }
+            let ccx = (pos[0].floor() as i32) >> 4;
+            let ccz = (pos[2].floor() as i32) >> 4;
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    xycl_game::light::relight_region(world, ccx + dx, ccz + dz, 0, &|s| local_light_props(s, table, solid_states));
+                }
+            }
+            let _ = local_redstone_refresh(world, table, solid_states, edits, &seeds);
+            play_local_sound(sounds, "minecraft:block.cobweb.place", [pos[0], pos[1], pos[2]], listener, 1.0, 1.0);
+        }
+    }
+    if potion::amplifier(effects, "wind_charged").is_some() {
+        let radius = local_mob_effect_wind_radius(local_next_roll(rng));
+        let center = [pos[0], pos[1] + 0.9, pos[2]];
+        let pushes: Vec<(i32, [f64; 3])> = mobs.entities.iter().filter_map(|(id, entity)| {
+            wind_charge::explosion_knockback(center, radius, entity.pos, entity.pos[1] + 1.62, 1.0, wind_charge::KNOCKBACK_MULTIPLIER, false).map(|kb| (*id, kb))
+        }).collect();
+        for (id, kb) in pushes {
+            mobs.push(id, kb);
+        }
+        let burst = wind_charge::trigger_blocks_radius(world, table, center, radius);
+        let mut seeds = Vec::new();
+        for (p, state) in burst.changed {
+            record_edit(edits, p[0], p[1], p[2], state);
+            seeds.push((p[0], p[1], p[2]));
+        }
+        for (p, ticks, _wooden) in burst.buttons {
+            let key = (p[0], p[1], p[2]);
+            button_timers.retain(|(bp, _)| *bp != key);
+            button_timers.push((key, ticks as f64));
+        }
+        if !seeds.is_empty() {
+            let ccx = (center[0].floor() as i32) >> 4;
+            let ccz = (center[2].floor() as i32) >> 4;
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    xycl_game::light::relight_region(world, ccx + dx, ccz + dz, 0, &|s| local_light_props(s, table, solid_states));
+                }
+            }
+            let _ = local_redstone_refresh(world, table, solid_states, edits, &seeds);
+        }
+        play_local_sound(sounds, "minecraft:entity.breeze.wind_burst", center, listener, 1.0, 1.0);
+        return Some(radius);
+    }
+    None
+}
+
 fn local_water_movement_multiplier(inventory: &LocalInventory, on_ground: bool) -> f64 {
     let level = local_armor_enchantment(inventory, 8, "minecraft:depth_strider").clamp(0, 3) as f64;
     let walker = level / 3.0 * if on_ground { 1.0 } else { 0.5 };
@@ -9199,6 +9392,8 @@ fn run_local_loop(
     let mut local_effects: Vec<(String, i32, i32)> = save.effects.clone();
     let mut local_absorption = if save.absorption.is_finite() { save.absorption.clamp(0.0, 2048.0) } else { 0.0 };
     let mut local_absorption_max = 0.0f32;
+    let mut local_mob_effect_rng: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    let mut local_prev_hurt_total = local_health + local_absorption;
     let mut local_food_rng: u64 = 0xA5A5_5A5A_1234_5678;
     let mut local_brew_ticks = 0.0f64;
     let mut local_beacon_ticks = 0.0f64;
@@ -9226,6 +9421,7 @@ fn run_local_loop(
     let mut local_starve_ticks = 0.0f64;
     let mut player_dead = false;
     let mut respawn_at: Option<Instant> = None;
+    let mut local_prev_dead = false;
     let mut local_drops = local_drops_from_save(&save.drops);
     let mut player = Player::new(spawn, 0.0, 0.0);
     if save.player[0] != 0.0 || save.player[1] != 0.0 || save.player[2] != 0.0 {
@@ -14661,6 +14857,24 @@ fn run_local_loop(
                 last_autosave = Instant::now();
             }
         }
+        if player_dead && !local_prev_dead {
+            let listener = player.eye_position();
+            if let Some(radius) = local_mob_effect_death(&local_effects, &mut local_mobs, &mut local_mob_effect_rng, player.position, listener, &mut world, &table, &solid_states, &mut edits, &mut local_button_timers, &mut sound_registry) {
+                let center = [player.position[0], player.position[1] + 0.9, player.position[2]];
+                if let Some(kb) = wind_charge::explosion_knockback(center, radius, player.position, listener[1], 1.0, wind_charge::KNOCKBACK_MULTIPLIER, local_flying) {
+                    player.velocity[0] += kb[0];
+                    player.velocity[1] += kb[1];
+                    player.velocity[2] += kb[2];
+                }
+            }
+        }
+        local_prev_dead = player_dead;
+        let frame_hurt_total = local_health + local_absorption;
+        if !local_creative && local_prev_hurt_total > frame_hurt_total + 0.0001 {
+            let listener = player.eye_position();
+            local_infested_hurt(&local_effects, &mut local_mobs, &mut local_mob_effect_rng, player.position, yaw, pitch, listener, &mut sound_registry);
+        }
+        local_prev_hurt_total = frame_hurt_total;
         let outline = raycast(&world, eye, dir, 5.0).map(|(x, y, z, _)| [x, y, z]);
         if outline != last_outline {
             last_outline = outline;
@@ -20518,6 +20732,100 @@ mod tests {
         assert!(projectiles[0].trident.as_ref().unwrap().dealt);
         let later = local_projectile_tick_inner(&mut projectiles, &no_solid, &air, &mobs, player_box);
         assert!(later.iter().all(|h| h.entity.is_none()));
+    }
+
+    #[test]
+    fn local_mob_effect_counts_radii_and_infested_velocity_follow_26_4() {
+        assert_eq!(local_oozing_spawn_count(0), 2);
+        assert_eq!(local_oozing_spawn_count(22), 2);
+        assert_eq!(local_oozing_spawn_count(23), 1);
+        assert_eq!(local_oozing_spawn_count(24), 0);
+        assert_eq!(local_oozing_spawn_count(30), 0);
+        assert_eq!(local_weaving_max(0.0), 2);
+        assert_eq!(local_weaving_max(0.4999), 2);
+        assert_eq!(local_weaving_max(0.5), 3);
+        assert_eq!(local_weaving_max(0.9999), 3);
+        assert!((local_mob_effect_wind_radius(0.0) - 3.0).abs() < 1e-9);
+        assert!((local_mob_effect_wind_radius(0.5) - 4.0).abs() < 1e-9);
+        assert!((local_mob_effect_wind_radius(1.0) - 5.0).abs() < 1e-9);
+        assert_eq!(local_infested_spawn_count(0.1, 0.0), Some(1));
+        assert_eq!(local_infested_spawn_count(0.1, 0.5), Some(2));
+        assert_eq!(local_infested_spawn_count(0.1001, 0.5), None);
+        let v0 = local_infested_velocity([0.0, 0.0, 1.0], 0.0);
+        assert!(v0[0].abs() < 1e-9 && v0[1].abs() < 1e-9 && (v0[2] - 0.3).abs() < 1e-9);
+        let v90 = local_infested_velocity([0.0, 0.0, 1.0], 90.0);
+        assert!((v90[0] + 0.3).abs() < 1e-9 && v90[1].abs() < 1e-9 && v90[2].abs() < 1e-9);
+        let vdown = local_infested_velocity([0.0, -1.0, 0.0], 0.0);
+        assert!(vdown[0].abs() < 1e-9 && (vdown[1] + 0.45).abs() < 1e-9 && vdown[2].abs() < 1e-9);
+    }
+
+    #[test]
+    fn local_mob_effect_death_spawns_cobwebs_slimes_and_gusts_follow_26_4() {
+        let (table, mut world, mut solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        solids[stone as usize] = true;
+        for x in -4..=4 {
+            for z in -4..=4 {
+                world.set_block_state(x, 69, z, stone);
+            }
+        }
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 70.0, 0.0], &[], 0, 1);
+        let mut rng = 42u64;
+        let mut edits = Vec::new();
+        let mut buttons = Vec::new();
+        let mut sounds: Option<sound::SoundRegistry> = None;
+        let effects = vec![("minecraft:weaving".to_string(), 0, 100), ("minecraft:oozing".to_string(), 0, 100)];
+        let gust = local_mob_effect_death(&effects, &mut mobs, &mut rng, [0.5, 70.0, 0.5], [0.5, 71.62, 0.5], &mut world, table, &solids, &mut edits, &mut buttons, &mut sounds);
+        assert!(gust.is_none());
+        let cobweb = table.find_state("minecraft:cobweb", &[]).unwrap();
+        let mut placed = 0;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if world.block_state(dx, 70 + dy, dz) == cobweb { placed += 1; }
+                }
+            }
+        }
+        assert!((2..=3).contains(&placed), "placed={placed}");
+        assert_eq!(edits.len(), placed);
+        let slime = xycl_game::builtin::entity_type_id("minecraft:slime").unwrap() as i32;
+        let slimes: Vec<_> = mobs.entities.values().filter(|e| e.kind == slime).collect();
+        assert_eq!(slimes.len(), 2);
+        assert!(slimes.iter().all(|e| (e.pos[1] - 70.5).abs() < 1e-9 && e.pos[0] == 0.5 && e.pos[2] == 0.5));
+        for _ in 0..22 {
+            mobs.spawn_at(slime, [0.5, 70.0, 0.5]);
+        }
+        let oozing = vec![("minecraft:oozing".to_string(), 0, 100)];
+        let gust = local_mob_effect_death(&oozing, &mut mobs, &mut rng, [0.5, 70.0, 0.5], [0.5, 71.62, 0.5], &mut world, table, &solids, &mut edits, &mut buttons, &mut sounds);
+        assert!(gust.is_none());
+        assert_eq!(mobs.entities.values().filter(|e| e.kind == slime).count(), 24);
+        let wind = vec![("minecraft:wind_charged".to_string(), 0, 100)];
+        let gust = local_mob_effect_death(&wind, &mut mobs, &mut rng, [0.5, 70.0, 0.5], [0.5, 71.62, 0.5], &mut world, table, &solids, &mut edits, &mut buttons, &mut sounds);
+        let radius = gust.expect("wind charged gust");
+        assert!((3.0..=5.0).contains(&radius));
+        let none = local_mob_effect_death(&[], &mut mobs, &mut rng, [0.5, 70.0, 0.5], [0.5, 71.62, 0.5], &mut world, table, &solids, &mut edits, &mut buttons, &mut sounds);
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn local_infested_hurt_spawns_silverfish_with_look_velocity() {
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 70.0, 0.0], &[], 0, 1);
+        let mut rng = 7u64;
+        let mut sounds: Option<sound::SoundRegistry> = None;
+        let silverfish = xycl_game::builtin::entity_type_id("minecraft:silverfish").unwrap() as i32;
+        let effects = vec![("minecraft:infested".to_string(), 0, 100)];
+        for _ in 0..200 {
+            local_infested_hurt(&effects, &mut mobs, &mut rng, [1.0, 70.0, 2.0], 0.0, 0.0, [1.0, 70.0, 2.0], &mut sounds);
+        }
+        let fish: Vec<_> = mobs.entities.values().filter(|e| e.kind == silverfish).collect();
+        assert!(fish.len() >= 10);
+        assert!(fish.iter().all(|e| (e.pos[1] - 70.9).abs() < 1e-9 && e.pos[0] == 1.0 && e.pos[2] == 2.0));
+        assert!(fish.iter().all(|e| (e.velocity[0] * e.velocity[0] + e.velocity[2] * e.velocity[2]).sqrt() <= 0.3001 && e.velocity[1].abs() <= 1e-9));
+        let before = fish.len();
+        for _ in 0..50 {
+            local_infested_hurt(&[], &mut mobs, &mut rng, [1.0, 70.0, 2.0], 0.0, 0.0, [1.0, 70.0, 2.0], &mut sounds);
+        }
+        assert_eq!(mobs.entities.values().filter(|e| e.kind == silverfish).count(), before);
     }
 
     #[test]
