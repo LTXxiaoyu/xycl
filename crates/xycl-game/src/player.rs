@@ -128,6 +128,20 @@ impl Player {
         speed_multiplier: f64,
         jump_multiplier: f64,
     ) {
+        self.tick_with_fluid_flight_and_effects_water(dt, input, solid, fluid, flying, speed_multiplier, jump_multiplier, 1.0);
+    }
+
+    pub fn tick_with_fluid_flight_and_effects_water(
+        &mut self,
+        dt: f64,
+        input: &PlayerInput,
+        solid: &dyn Fn(i32, i32, i32) -> bool,
+        fluid: &dyn Fn(i32, i32, i32) -> u8,
+        flying: bool,
+        speed_multiplier: f64,
+        jump_multiplier: f64,
+        water_multiplier: f64,
+    ) {
         let dt = dt.clamp(0.0, 0.1);
         let body_fluid = self.body_fluid(fluid);
         self.in_water = body_fluid != 0;
@@ -159,7 +173,7 @@ impl Player {
             let vertical = (input.jump as i32 - input.sneak as i32) as f64 * 7.5;
             self.velocity[1] += (vertical - self.velocity[1]) * 0.35;
         } else if self.in_water {
-            let swim_speed = speed * 0.55;
+            let swim_speed = speed * 0.55 * water_multiplier;
             self.velocity[0] += (dir_x * swim_speed - self.velocity[0]) * 0.22;
             self.velocity[2] += (dir_z * swim_speed - self.velocity[2]) * 0.22;
             let gravity = if body_fluid == 2 { 22.0 } else { 9.0 };

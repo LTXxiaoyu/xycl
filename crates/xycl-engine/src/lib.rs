@@ -7471,6 +7471,120 @@ fn local_held_enchantment(inventory: &LocalInventory, hotbar: i32, id: &str) -> 
         .unwrap_or(0)
 }
 
+fn local_armor_enchantment(inventory: &LocalInventory, slot: usize, id: &str) -> i32 {
+    inventory
+        .slots
+        .get(slot)
+        .and_then(|s| s.as_ref())
+        .and_then(|s| s.components.enchantments.iter().find(|(name, _)| name == id).map(|(_, level)| *level))
+        .unwrap_or(0)
+}
+
+fn local_water_movement_multiplier(inventory: &LocalInventory, on_ground: bool) -> f64 {
+    let level = local_armor_enchantment(inventory, 8, "minecraft:depth_strider").clamp(0, 3) as f64;
+    let walker = level / 3.0 * if on_ground { 1.0 } else { 0.5 };
+    1.0 + 4.0 * walker
+}
+
+fn local_sneak_speed_multiplier(inventory: &LocalInventory) -> f64 {
+    let level = local_armor_enchantment(inventory, 7, "minecraft:swift_sneak").clamp(0, 3) as f64;
+    (0.3 + 0.15 * level) / 0.3
+}
+
+fn local_soul_speed_multiplier(level: i32) -> f64 {
+    let level = level.clamp(1, 3) as f64;
+    (0.1 + 0.0405 + 0.0105 * (level - 1.0)) / 0.1
+}
+
+fn local_submerged_mining_seconds(seconds: f32, submerged: bool, aqua_affinity: i32) -> f32 {
+    if submerged && aqua_affinity <= 0 { seconds * 5.0 } else { seconds }
+}
+
+fn local_melee_knockback_power(inventory: &LocalInventory, hotbar: i32, sprinting: bool) -> f64 {
+    let level = local_held_enchantment(inventory, hotbar, "minecraft:knockback").clamp(0, 10) as f64;
+    0.5 * level + if sprinting { 0.5 } else { 0.0 }
+}
+
+fn local_sweeping_ratio(level: i32) -> f32 {
+    let level = level.clamp(0, 3) as f32;
+    level / (level + 1.0)
+}
+
+fn local_thorns_triggers(level: i32, roll: f32) -> bool {
+    level > 0 && roll < 0.15 * level.min(10) as f32
+}
+
+fn local_thorns_damage(roll: f32) -> f32 {
+    1.0 + roll.clamp(0.0, 1.0) * 4.0
+}
+
+fn local_damage_armor_piece(inventory: &mut LocalInventory, slot: usize, amount: i32, roll: u64) -> Option<String> {
+    let unbreaking = local_armor_enchantment(inventory, slot, "minecraft:unbreaking");
+    if unbreaking > 0 && local_unbreaking_keeps(unbreaking, roll) { return None; }
+    let max = inventory.slots.get(slot).and_then(|s| s.as_ref()).and_then(|s| local_tool_max_damage(&s.item))?;
+    let mut broken = None;
+    if let Some(s) = inventory.slots[slot].as_mut() {
+        s.damage = s.damage.saturating_add(amount);
+        if s.damage >= max { broken = Some(s.item.clone()); }
+    }
+    if broken.is_some() { inventory.slots[slot] = None; }
+    broken
+}
+
+fn local_mob_death_info(short: &str) -> (Option<&'static str>, &'static str) {
+    match short {
+        "cow" => (Some("minecraft:beef"), "minecraft:entity.cow.death"),
+        "sheep" => (Some("minecraft:white_wool"), "minecraft:entity.sheep.death"),
+        "chicken" => (Some("minecraft:chicken"), "minecraft:entity.chicken.death"),
+        "pig" => (Some("minecraft:porkchop"), "minecraft:entity.pig.death"),
+        "rabbit" => (Some("minecraft:rabbit"), "minecraft:entity.rabbit.death"),
+        "horse" => (Some("minecraft:leather"), "minecraft:entity.horse.death"),
+        "donkey" => (Some("minecraft:leather"), "minecraft:entity.donkey.death"),
+        "mule" => (Some("minecraft:leather"), "minecraft:entity.mule.death"),
+        "llama" | "trader_llama" => (Some("minecraft:leather"), "minecraft:entity.llama.death"),
+        "camel" => (Some("minecraft:leather"), "minecraft:entity.camel.death"),
+        "parrot" => (Some("minecraft:feather"), "minecraft:entity.parrot.death"),
+        "panda" => (Some("minecraft:bamboo"), "minecraft:entity.panda.death"),
+        "polar_bear" => (Some("minecraft:cod"), "minecraft:entity.polar_bear.death"),
+        "cat" | "ocelot" => (None, "minecraft:entity.cat.death"),
+        "wolf" => (None, "minecraft:entity.wolf.death"),
+        "fox" => (None, "minecraft:entity.fox.death"),
+        "goat" => (None, "minecraft:entity.goat.death"),
+        "zombie" => (Some("minecraft:rotten_flesh"), "minecraft:entity.zombie.death"),
+        "husk" => (Some("minecraft:rotten_flesh"), "minecraft:entity.husk.death"),
+        "drowned" => (Some("minecraft:rotten_flesh"), "minecraft:entity.drowned.death"),
+        "skeleton" => (Some("minecraft:bone"), "minecraft:entity.skeleton.death"),
+        "spider" => (Some("minecraft:string"), "minecraft:entity.spider.death"),
+        "creeper" => (Some("minecraft:gunpowder"), "minecraft:entity.creeper.death"),
+        _ => (Some("minecraft:porkchop"), "minecraft:entity.pig.death"),
+    }
+}
+
+fn local_sweep_targets(
+    entities: &std::collections::HashMap<i32, xycl_game::entities::Entity>,
+    primary_id: i32,
+    primary_pos: [f64; 3],
+    primary_size: (f64, f64),
+    origin: [f64; 3],
+) -> Vec<i32> {
+    let (pw, ph) = primary_size;
+    let min = [primary_pos[0] - pw / 2.0 - 1.0, primary_pos[1] - 0.25, primary_pos[2] - pw / 2.0 - 1.0];
+    let max = [primary_pos[0] + pw / 2.0 + 1.0, primary_pos[1] + ph + 0.25, primary_pos[2] + pw / 2.0 + 1.0];
+    let mut targets = Vec::new();
+    for (id, e) in entities.iter() {
+        if *id == primary_id { continue; }
+        let (w, h) = xycl_game::mobs::mob_size(e.kind);
+        let dx = e.pos[0] - origin[0];
+        let dz = e.pos[2] - origin[2];
+        if dx * dx + dz * dz >= 9.0 { continue; }
+        if e.pos[0] + w / 2.0 < min[0] || e.pos[0] - w / 2.0 > max[0] { continue; }
+        if e.pos[1] + h < min[1] || e.pos[1] > max[1] { continue; }
+        if e.pos[2] + w / 2.0 < min[2] || e.pos[2] - w / 2.0 > max[2] { continue; }
+        targets.push(*id);
+    }
+    targets
+}
+
 /// 单机保护附魔减伤：每级 4%（与原版 protection 的 4% EPF 一致），最多 20 级。
 fn local_protection_multiplier(level: i32) -> f32 {
     (1.0 - 0.04 * level.clamp(0, 20) as f32).max(0.0)
@@ -8673,6 +8787,7 @@ fn run_local_loop(
     let mut local_gamerules = save.gamerules.clone();
     let mut local_xp = save.xp.max(0);
     let mut local_loot_roll: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut local_soul_rng: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut local_effects: Vec<(String, i32, i32)> = save.effects.clone();
     let mut local_absorption = if save.absorption.is_finite() { save.absorption.clamp(0.0, 2048.0) } else { 0.0 };
     let mut local_absorption_max = 0.0f32;
@@ -9417,9 +9532,35 @@ fn run_local_loop(
                 }
                 glide_collision = player.tick_gliding(dt, &solid, &fluid);
             } else {
-                let speed_multiplier = potion::movement_multiplier(&local_effects);
+                let mut speed_multiplier = potion::movement_multiplier(&local_effects);
                 let jump_multiplier = potion::jump_multiplier(&local_effects);
-                player.tick_with_fluid_flight_and_effects(dt, &input, &solid, &fluid, local_flying, speed_multiplier, jump_multiplier);
+                if input.sneak && !local_flying {
+                    speed_multiplier *= local_sneak_speed_multiplier(&inventory);
+                }
+                let soul_level = local_armor_enchantment(&inventory, 8, "minecraft:soul_speed");
+                let soul_below = if soul_level > 0 {
+                    let bx = player.position[0].floor() as i32;
+                    let by = (player.position[1] - 0.5).floor() as i32;
+                    let bz = player.position[2].floor() as i32;
+                    matches!(table.block_name(world_ref.block_state(bx, by, bz)), Some("minecraft:soul_sand") | Some("minecraft:soul_soil"))
+                } else {
+                    false
+                };
+                if soul_below && !local_creative {
+                    speed_multiplier *= local_soul_speed_multiplier(soul_level);
+                    let chance = (0.04 * soul_level as f32 * (dt * 20.0) as f32).min(1.0);
+                    let roll = local_next_roll(&mut local_soul_rng);
+                    if roll < chance {
+                        let unbreaking_roll = local_soul_rng;
+                        if let Some(broken) = local_damage_armor_piece(&mut inventory, 8, 1, unbreaking_roll) {
+                            local_chat.push(format!("{} 已损坏", broken.strip_prefix("minecraft:").unwrap_or(&broken)));
+                            while local_chat.len() > 50 { local_chat.remove(0); }
+                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                        }
+                    }
+                }
+                let water_multiplier = local_water_movement_multiplier(&inventory, player.on_ground);
+                player.tick_with_fluid_flight_and_effects_water(dt, &input, &solid, &fluid, local_flying, speed_multiplier, jump_multiplier, water_multiplier);
             }
         }
         if local_gliding {
@@ -10070,6 +10211,47 @@ fn run_local_loop(
                     local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
                     while local_chat.len() > 50 { local_chat.remove(0); }
                     status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                }
+                {
+                    let shield_slot = raised_slot.filter(|&slot| inventory.slots.get(slot).and_then(|c| c.as_ref())
+                        .map(|s| s.item == "minecraft:shield" && s.count > 0).unwrap_or(false));
+                    for (index, source) in sources.iter().enumerate() {
+                        if let Some(slot) = shield_slot {
+                            if local_shield_faces(player.position, *source, yaw as f64) { continue; }
+                        }
+                        let Some(id) = attacks.get(index).copied() else { continue; };
+                        let mut total = 0.0f32;
+                        for slot in 5..=8 {
+                            let level = local_armor_enchantment(&inventory, slot, "minecraft:thorns");
+                            if level <= 0 { continue; }
+                            let roll = local_next_roll(&mut local_loot_roll);
+                            if !local_thorns_triggers(level, roll) { continue; }
+                            let damage_roll = local_next_roll(&mut local_loot_roll);
+                            total += local_thorns_damage(damage_roll);
+                            let item_roll = local_loot_roll;
+                            if let Some(broken) = local_damage_armor_piece(&mut inventory, slot, 2, item_roll) {
+                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                while local_chat.len() > 50 { local_chat.remove(0); }
+                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                            }
+                        }
+                        if total > 0.0 {
+                            let killed = local_mobs.damage(id, total);
+                            let attacker_pos = local_mobs.entities.get(&id).map(|e| [e.pos[0], e.pos[1] + 0.9, e.pos[2]]).unwrap_or(player.position);
+                            local_particles.spawn_burst(attacker_pos, [0.7, 0.2, 0.5], 8, 1.0, Some("particle/damage"));
+                            if killed {
+                                let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
+                                let kind_name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("minecraft:pig");
+                                let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                local_mobs.entities.remove(&id);
+                                local_mobs.health.remove(&id);
+                                local_mob_burning.remove(&id);
+                                if !local_creative {
+                                    local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                }
+                            }
+                        }
+                    }
                 }
                 if unblocked > 0 {
                 let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
@@ -12047,6 +12229,7 @@ fn run_local_loop(
         }
         if mine && !frame_attacked {
             // Attack the nearest local mob in the crosshair before mining blocks.
+            let mut melee_target: Option<(i32, [f64; 3], f32, &'static str)> = None;
             let attacked = if let Some(id) = local_entity_target(&local_mobs.entities, eye, dir, 4.0) {
                 let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
                 let kind_name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("minecraft:pig");
@@ -12057,6 +12240,9 @@ fn run_local_loop(
                     local_held_enchantment(&inventory, local_held, "minecraft:bane_of_arthropods"),
                     short,
                 );
+                if let Some(entity) = local_mobs.entities.get(&id) {
+                    melee_target = Some((id, entity.pos, damage, short));
+                }
                 if !local_mobs.damage(id, damage) {
                     if let Some(entity) = local_mobs.entities.get(&id) {
                         let listener = [eye[0], eye[1], eye[2]];
@@ -12066,32 +12252,7 @@ fn run_local_loop(
                     true
                 } else if let Some(entity) = local_mobs.entities.remove(&id) {
                     local_mobs.health.remove(&id);
-                    let (drop, event) = match short {
-                        "cow" => (Some("minecraft:beef"), "minecraft:entity.cow.death"),
-                        "sheep" => (Some("minecraft:white_wool"), "minecraft:entity.sheep.death"),
-                        "chicken" => (Some("minecraft:chicken"), "minecraft:entity.chicken.death"),
-                        "pig" => (Some("minecraft:porkchop"), "minecraft:entity.pig.death"),
-                        "rabbit" => (Some("minecraft:rabbit"), "minecraft:entity.rabbit.death"),
-                        "horse" => (Some("minecraft:leather"), "minecraft:entity.horse.death"),
-                        "donkey" => (Some("minecraft:leather"), "minecraft:entity.donkey.death"),
-                        "mule" => (Some("minecraft:leather"), "minecraft:entity.mule.death"),
-                        "llama" | "trader_llama" => (Some("minecraft:leather"), "minecraft:entity.llama.death"),
-                        "camel" => (Some("minecraft:leather"), "minecraft:entity.camel.death"),
-                        "parrot" => (Some("minecraft:feather"), "minecraft:entity.parrot.death"),
-                        "panda" => (Some("minecraft:bamboo"), "minecraft:entity.panda.death"),
-                        "polar_bear" => (Some("minecraft:cod"), "minecraft:entity.polar_bear.death"),
-                        "cat" | "ocelot" => (None, "minecraft:entity.cat.death"),
-                        "wolf" => (None, "minecraft:entity.wolf.death"),
-                        "fox" => (None, "minecraft:entity.fox.death"),
-                        "goat" => (None, "minecraft:entity.goat.death"),
-                        "zombie" => (Some("minecraft:rotten_flesh"), "minecraft:entity.zombie.death"),
-                        "husk" => (Some("minecraft:rotten_flesh"), "minecraft:entity.husk.death"),
-                        "drowned" => (Some("minecraft:rotten_flesh"), "minecraft:entity.drowned.death"),
-                        "skeleton" => (Some("minecraft:bone"), "minecraft:entity.skeleton.death"),
-                        "spider" => (Some("minecraft:string"), "minecraft:entity.spider.death"),
-                        "creeper" => (Some("minecraft:gunpowder"), "minecraft:entity.creeper.death"),
-                        _ => (Some("minecraft:porkchop"), "minecraft:entity.pig.death"),
-                    };
+                    let (drop, event) = local_mob_death_info(short);
                     if let Some(drop) = drop.filter(|_| local_gamerules.mob_drops) {
                         if let Some(state) = table.find_state(drop, &[]) {
                             let looting = local_held_enchantment(&inventory, local_held, "minecraft:looting");
@@ -12122,6 +12283,58 @@ fn run_local_loop(
             } else {
                 false
             };
+            if let Some((primary_id, primary_pos, primary_damage, _)) = melee_target {
+                let horiz = (dir[0] * dir[0] + dir[2] * dir[2]).sqrt();
+                let fire_level = local_held_enchantment(&inventory, local_held, "minecraft:fire_aspect");
+                if fire_level > 0 && local_mobs.entities.contains_key(&primary_id) {
+                    let remaining = local_mob_burning.entry(primary_id).or_insert(0);
+                    local_ignite_mob_fire(remaining, 80 * fire_level);
+                }
+                let power = local_melee_knockback_power(&inventory, local_held, input.sprint && input.forward);
+                if power > 0.0 && horiz > 1e-6 && local_mobs.entities.contains_key(&primary_id) {
+                    local_mobs.push(primary_id, [dir[0] / horiz * power, power.min(0.4), dir[2] / horiz * power]);
+                }
+                let sweep_level = local_held_enchantment(&inventory, local_held, "minecraft:sweeping_edge");
+                let sword = inventory.held(local_held).map(|s| s.item.starts_with("minecraft:") && s.item.ends_with("_sword")).unwrap_or(false);
+                if attacked && sweep_level > 0 && sword {
+                    let sweep_damage = 1.0 + local_sweeping_ratio(sweep_level) * primary_damage;
+                    let primary_size = local_mobs.entities.get(&primary_id).map(|e| xycl_game::mobs::mob_size(e.kind)).unwrap_or((0.6, 1.8));
+                    let sweep_ids = local_sweep_targets(&local_mobs.entities, primary_id, primary_pos, primary_size, player.position);
+                    for id in sweep_ids {
+                        let killed = local_mobs.damage(id, sweep_damage);
+                        if horiz > 1e-6 {
+                            local_mobs.push(id, [dir[0] / horiz * 0.4, 0.4, dir[2] / horiz * 0.4]);
+                        }
+                        if killed {
+                            if let Some(entity) = local_mobs.entities.remove(&id) {
+                                local_mobs.health.remove(&id);
+                                local_mob_burning.remove(&id);
+                                let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                                let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                let (drop, event) = local_mob_death_info(short);
+                                if let Some(drop) = drop.filter(|_| local_gamerules.mob_drops) {
+                                    if let Some(state) = table.find_state(drop, &[]) {
+                                        let looting = local_held_enchantment(&inventory, local_held, "minecraft:looting");
+                                        let count = 1 + if looting > 0 {
+                                            local_loot_roll = local_loot_roll.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                            local_looting_bonus(looting, local_loot_roll >> 33)
+                                        } else {
+                                            0
+                                        };
+                                        local_drops.spawn(drop, state, count, [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]], [0.0, 1.8, 0.0]);
+                                    }
+                                }
+                                if !local_creative {
+                                    local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                }
+                                let listener = [eye[0], eye[1], eye[2]];
+                                play_local_sound(&mut sound_registry, event, [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
+                                local_particles.spawn_burst([entity.pos[0], entity.pos[1] + 0.9, entity.pos[2]], [0.86, 0.8, 0.72], 16, 1.6, Some("particle/poof"));
+                            }
+                        }
+                    }
+                }
+            }
             if attacked {
                 mining_timer = 0.0;
                 mining_target = None;
@@ -12142,11 +12355,18 @@ fn run_local_loop(
                 }
                 let held_tool = inventory.held(local_held).map(|s| s.item.clone());
                 let efficiency = local_held_enchantment(&inventory, local_held, "minecraft:efficiency");
-                let seconds = if broken != 0 {
+                let mut seconds = if broken != 0 {
                     local_mining_seconds_mode(table.block_name(broken).unwrap_or(""), held_tool.as_deref(), local_creative, efficiency)
                 } else {
                     f32::INFINITY
                 };
+                if broken != 0 && !local_creative {
+                    let ex = eye[0].floor() as i32;
+                    let ey = eye[1].floor() as i32;
+                    let ez = eye[2].floor() as i32;
+                    let submerged = table.block_name(world.block_state(ex, ey, ez)) == Some("minecraft:water");
+                    seconds = local_submerged_mining_seconds(seconds, submerged, local_armor_enchantment(&inventory, 5, "minecraft:aqua_affinity"));
+                }
                 if broken != 0 && mining_timer >= seconds as f64 {
                     if held_tool.as_deref() == Some("minecraft:shears") && table.block_name(broken) == Some("minecraft:tripwire") {
                         world.tripwire_disarmed.insert([hx, hy, hz]);
@@ -18676,6 +18896,61 @@ mod tests {
         assert_eq!(mobs.health.get(&id), Some(&0.0));
         assert!(!mobs.damage(id, f32::NAN));
         assert!(!mobs.damage(999_999, 1.0));
+    }
+
+    #[test]
+    fn single_player_quiet_enchantments_follow_26_4_formulas() {
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[8] = Some(LocalStack { item: "minecraft:diamond_boots".into(), count: 1, components: LocalComponents { enchantments: vec![("minecraft:depth_strider".into(), 3)], ..Default::default() }, ..Default::default() });
+        assert!((local_water_movement_multiplier(&inv, false) - 3.0).abs() < 1e-9);
+        assert!((local_water_movement_multiplier(&inv, true) - 5.0).abs() < 1e-9);
+        inv.slots[8].as_mut().unwrap().components.enchantments = vec![("minecraft:depth_strider".into(), 1)];
+        assert!((local_water_movement_multiplier(&inv, true) - (1.0 + 4.0 / 3.0)).abs() < 1e-9);
+        inv.slots[7] = Some(LocalStack { item: "minecraft:diamond_leggings".into(), count: 1, components: LocalComponents { enchantments: vec![("minecraft:swift_sneak".into(), 2)], ..Default::default() }, ..Default::default() });
+        assert!((local_sneak_speed_multiplier(&inv) - 2.0).abs() < 1e-9);
+        inv.slots[7].as_mut().unwrap().components.enchantments.clear();
+        assert!((local_sneak_speed_multiplier(&inv) - 1.0).abs() < 1e-9);
+        assert!((local_soul_speed_multiplier(1) - 1.405).abs() < 1e-9);
+        assert!((local_soul_speed_multiplier(3) - 1.615).abs() < 1e-9);
+        inv.slots[36] = Some(LocalStack { item: "minecraft:diamond_sword".into(), count: 1, components: LocalComponents { enchantments: vec![("minecraft:knockback".into(), 2), ("minecraft:fire_aspect".into(), 2)], ..Default::default() }, ..Default::default() });
+        assert_eq!(local_melee_knockback_power(&inv, 0, false), 1.0);
+        assert_eq!(local_melee_knockback_power(&inv, 0, true), 1.5);
+        inv.slots[36] = Some(LocalStack { item: "minecraft:diamond_sword".into(), count: 1, ..Default::default() });
+        assert_eq!(local_melee_knockback_power(&inv, 0, true), 0.5);
+        assert_eq!(local_melee_knockback_power(&inv, 0, false), 0.0);
+        assert_eq!(local_sweeping_ratio(0), 0.0);
+        assert_eq!(local_sweeping_ratio(1), 0.5);
+        assert!((local_sweeping_ratio(2) - 2.0 / 3.0).abs() < 1e-6);
+        assert_eq!(local_sweeping_ratio(3), 0.75);
+        assert!(local_thorns_triggers(1, 0.149));
+        assert!(!local_thorns_triggers(1, 0.15));
+        assert!(local_thorns_triggers(3, 0.44));
+        assert!(!local_thorns_triggers(3, 0.46));
+        assert!(!local_thorns_triggers(0, 0.0));
+        assert_eq!(local_thorns_damage(0.0), 1.0);
+        assert_eq!(local_thorns_damage(1.0), 5.0);
+        assert_eq!(local_submerged_mining_seconds(4.0, true, 0), 20.0);
+        assert_eq!(local_submerged_mining_seconds(4.0, true, 1), 4.0);
+        assert_eq!(local_submerged_mining_seconds(4.0, false, 0), 4.0);
+        inv.slots[8] = Some(LocalStack { item: "minecraft:diamond_boots".into(), count: 1, damage: 0, components: LocalComponents { enchantments: vec![("minecraft:unbreaking".into(), 3)], ..Default::default() }, ..Default::default() });
+        assert_eq!(local_damage_armor_piece(&mut inv, 8, 1, 0), None);
+        assert_eq!(inv.slots[8].as_ref().unwrap().damage, 1);
+        assert_eq!(local_damage_armor_piece(&mut inv, 8, 1, 1), None);
+        assert_eq!(inv.slots[8].as_ref().unwrap().damage, 1);
+        inv.slots[8].as_mut().unwrap().damage = 428;
+        assert_eq!(local_damage_armor_piece(&mut inv, 8, 1, 0).as_deref(), Some("minecraft:diamond_boots"));
+        assert!(inv.slots[8].is_none());
+        assert_eq!(local_mob_death_info("cow"), (Some("minecraft:beef"), "minecraft:entity.cow.death"));
+        assert_eq!(local_mob_death_info("wolf"), (None, "minecraft:entity.wolf.death"));
+        let pig = xycl_game::builtin::entity_type_id("minecraft:pig").unwrap() as i32;
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.5, 64.0, 0.5], &[], 0, 7);
+        let primary = mobs.spawn_at(pig, [0.5, 65.0, 0.5]);
+        let near = mobs.spawn_at(pig, [1.3, 65.0, 0.5]);
+        let far = mobs.spawn_at(pig, [4.0, 65.0, 0.5]);
+        let high = mobs.spawn_at(pig, [0.5, 66.5, 0.5]);
+        let targets = local_sweep_targets(&mobs.entities, primary, [0.5, 65.0, 0.5], (0.9, 0.9), [0.5, 64.0, 0.5]);
+        assert_eq!(targets, vec![near]);
+        assert!(!targets.contains(&primary) && !targets.contains(&far) && !targets.contains(&high));
     }
 
     #[test]
