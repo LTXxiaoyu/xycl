@@ -260,6 +260,12 @@ pub struct World {
     /// Per-state baked model flag: whether the block's geometry is a full cube.
     /// Filled at runtime by clients from the model baker for face-solidity tests.
     pub full_cube_states: Vec<bool>,
+    /// Crafters whose scheduled four-tick trigger is due; drained by the engine.
+    pub crafter_fired: Vec<[i32; 3]>,
+    /// Crafters whose crafting state stays set until this game time.
+    pub crafter_crafting_until: HashMap<[i32; 3], u64>,
+    /// Disabled slot masks of crafters known to the simulation.
+    pub crafter_disabled: HashMap<[i32; 3], [bool; 9]>,
 }
 
 impl Default for World {
@@ -300,6 +306,9 @@ impl Default for World {
             scaffolding_due: Vec::new(),
             item_frame_signals: HashMap::new(),
             full_cube_states: Vec::new(),
+            crafter_fired: Vec::new(),
+            crafter_crafting_until: HashMap::new(),
+            crafter_disabled: HashMap::new(),
         }
     }
 }

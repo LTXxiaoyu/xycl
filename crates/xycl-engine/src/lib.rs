@@ -362,6 +362,8 @@ struct LocalSave {
     /// 单机旗帜/墙旗（图案层与自定义名）；旧存档缺省为空。
     #[serde(default)]
     banners: Vec<banners::LocalBannerSave>,
+    #[serde(default)]
+    crafters: Vec<LocalCrafterSave>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -501,6 +503,15 @@ struct LocalChestSave {
     y: i64,
     z: i64,
     slots: Vec<LocalSaveStack>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+struct LocalCrafterSave {
+    x: i64,
+    y: i64,
+    z: i64,
+    #[serde(default)]
+    disabled: [bool; 9],
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
@@ -8638,6 +8649,9 @@ fn run_local_loop(
         }
         local_chests.insert([chest.x as i32, chest.y as i32, chest.z as i32], slots);
     }
+    let mut local_crafter_disabled: std::collections::HashMap<[i32; 3], [bool; 9]> = save.crafters.iter()
+        .map(|c| ([c.x as i32, c.y as i32, c.z as i32], c.disabled))
+        .collect();
     let mut local_ender_chest: Vec<Option<LocalStack>> = vec![None; 27];
     for s in &save.ender_chest {
         if (0..27).contains(&s.slot) {
@@ -8675,6 +8689,7 @@ fn run_local_loop(
         .collect();
     let mut local_sign_editor: Option<([i32; 3], bool)> = None;
     let mut open_chest_pos: Option<[i32; 3]> = None;
+    let mut open_crafter_pos: Option<[i32; 3]> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let mut local_bells: std::collections::HashMap<[i32; 3], bell::Bell> = edits.iter()
         .filter(|e| table.block_name(e[3] as u32) == Some("minecraft:bell"))
@@ -8755,6 +8770,7 @@ fn run_local_loop(
     world.full_cube_states = (0..table.len() as u32)
         .map(|state| models.state_geometry(state).full_cube)
         .collect();
+    world.crafter_disabled = std::mem::take(&mut local_crafter_disabled);
     let mut local_spawn: Option<[f64; 3]> = save.spawn.filter(|p| p.iter().all(|v| v.is_finite()));
     if let Some(p) = local_spawn.as_mut() {
         p[0] = p[0].clamp(-2.999e7, 2.999e7);
@@ -9196,6 +9212,7 @@ fn run_local_loop(
                 inventory.return_craft(&recipes, &item_state);
             }
         }
+        local_finish_crafter_close(&mut world, &mut local_chests, &mut inventory, &mut open_crafter_pos);
         if let Some(merchant) = &inventory.merchant {
             local_villagers.insert(merchant.entity, merchant.villager.clone());
         }
@@ -11636,6 +11653,7 @@ fn run_local_loop(
                     if !is_sign {
                     if let Some(st) = inventory.held(local_held).cloned() {
                         let mut place_state = redstone::orient_placement(&table, redstone::default_placement(&table, st.state), yaw);
+                        let mut crafter_triggered = false;
                         let mut bed_partner: Option<([i32; 3], u32)> = None;
                         if st.item == "minecraft:redstone_torch" {
                             // 26.4 torch placement: a side click attaches a wall torch
@@ -11667,6 +11685,12 @@ fn run_local_loop(
                             // HopperBlock.getStateForPlacement：FACING 为点击面反方向，轴为 Y 时朝下；默认 ENABLED。
                             let facing = if off.1 != 0 { "down" } else if off.0 == 1 { "west" } else if off.0 == -1 { "east" } else if off.2 == 1 { "north" } else { "south" };
                             place_state = table.state_with(place_state, &[("facing", facing), ("enabled", "true")]).unwrap_or(place_state);
+                        }
+                        if table.block_name(place_state) == Some("minecraft:crafter") {
+                            let orientation = local_crafter_orientation(yaw, pitch);
+                            let triggered = redstone::neighbor_signal(&world, &table, [tx, ty, tz]);
+                            place_state = table.state_with(place_state, &[("orientation", orientation.as_str()), ("triggered", if triggered { "true" } else { "false" }), ("crafting", "false")]).unwrap_or(place_state);
+                            crafter_triggered = triggered && table.block_name(place_state) == Some("minecraft:crafter");
                         }
                         if table.block_name(place_state).map(campfire::is_campfire).unwrap_or(false) {
                             // 26.4 CampfireBlock.getStateForPlacement：FACING 为玩家水平朝向（引擎 yaw 0 朝南），默认点燃。
@@ -11840,6 +11864,9 @@ fn run_local_loop(
                             if table.block_name(place_state) == Some("minecraft:hopper") {
                                 local_hoppers.insert([tx, ty, tz]);
                             }
+                            if crafter_triggered {
+                                redstone::schedule(&mut world, [tx, ty, tz], 4);
+                            }
                             if table.block_name(place_state).map(plates::is_plate).unwrap_or(false) {
                                 local_plates.insert([tx, ty, tz]);
                             }
@@ -11936,6 +11963,10 @@ fn run_local_loop(
                 if inventory.grindstone_open() && !is_grindstone && !is_bed {
                     inventory.return_grindstone(&recipes, &item_state);
                 }
+                if inventory.crafter_open() && !is_crafter && !is_bed {
+                    inventory.return_crafter(&recipes, &item_state);
+                    local_finish_crafter_close(&mut world, &mut local_chests, &mut inventory, &mut open_crafter_pos);
+                }
                 if inventory.brewing_open() && !is_brewing && !is_bed {
                     inventory.return_brewing(&recipes, &item_state);
                 }
@@ -12022,6 +12053,15 @@ fn run_local_loop(
                 }
                 if is_crafter && !inventory.crafter_open() && !inventory.chest_open() && !inventory.brewing_open()  && !inventory.beacon_open() && !inventory.loom_open() {
                     inventory.open_crafter(&recipes, &item_state);
+                    if inventory.crafter_open() {
+                        let pos = [hx, hy, hz];
+                        let mut contents = local_take_container(&mut local_chests, pos, 9);
+                        contents.push(None);
+                        inventory.crafter = Some(contents);
+                        inventory.crafter_disabled = world.crafter_disabled.get(&pos).copied().unwrap_or([false; 9]);
+                        inventory.recompute_crafter(&recipes, &item_state);
+                        open_crafter_pos = Some(pos);
+                    }
                 }
                 if is_anvil && !inventory.anvil_open() && !inventory.chest_open() && !inventory.table_open() && !inventory.furnace_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.brewing_open()  && !inventory.beacon_open() && !inventory.loom_open() {
                     inventory.open_anvil(&recipes, &item_state);
@@ -12453,6 +12493,29 @@ fn run_local_loop(
                                     }
                                 }
                             }
+                            if name == "minecraft:crafter" {
+                                world.crafter_disabled.remove(&[hx, hy, hz]);
+                                world.crafter_crafting_until.remove(&[hx, hy, hz]);
+                                if open_crafter_pos == Some([hx, hy, hz]) {
+                                    local_chests.remove(&[hx, hy, hz]);
+                                    if let Some(crafter) = inventory.crafter.take() {
+                                        for stack in crafter.into_iter().take(9).flatten() {
+                                            if stack.count > 0 {
+                                                local_drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components.clone(), [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
+                                            }
+                                        }
+                                    }
+                                    inventory.crafter_disabled = [false; 9];
+                                    inventory.recompute_craft(&recipes, &item_state);
+                                    open_crafter_pos = None;
+                                } else if let Some(contents) = local_chests.remove(&[hx, hy, hz]) {
+                                    for stack in contents.into_iter().flatten() {
+                                        if stack.count > 0 {
+                                            local_drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components.clone(), [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
+                                        }
+                                    }
+                                }
+                            }
                             if campfire::is_campfire(name) {
                                 if let Some(entry) = local_campfires.remove(&[hx, hy, hz]) {
                                     for stack in entry.slots.into_iter().flatten() {
@@ -12864,6 +12927,14 @@ fn run_local_loop(
             for pos in pot_positions {
                 if !decorated_pot::is_decorated_pot(table.block_name(world.block_state(pos[0], pos[1], pos[2])).unwrap_or("")) {
                     local_pots.remove(&pos);
+                }
+            }
+            if let Some(pos) = open_crafter_pos {
+                if inventory.crafter_open() {
+                    if let Some(crafter) = inventory.crafter.as_ref() {
+                        local_put_container(&mut local_chests, pos, crafter[..9].to_vec());
+                    }
+                    world.crafter_disabled.insert(pos, inventory.crafter_disabled);
                 }
             }
             let mut container_seeds = local_sync_container_signals(&mut world, &table, &local_chests, &local_shelves, &local_pots);
@@ -13294,6 +13365,71 @@ fn run_local_loop(
                 let event = if success { "minecraft:block.dispenser.dispense" } else { "minecraft:block.dispenser.fail" };
                 play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], player.eye_position(), 1.0, 1.0);
             }
+            for pos in std::mem::take(&mut world.crafter_fired) {
+                let state = world.block_state(pos[0], pos[1], pos[2]);
+                if table.block_name(state) != Some("minecraft:crafter") { continue; }
+                let is_open = inventory.crafter_open() && open_crafter_pos == Some(pos);
+                let mut slots: Vec<Option<LocalStack>> = if is_open {
+                    inventory.crafter.clone().unwrap_or_else(|| vec![None; 10])
+                } else {
+                    local_take_container(&mut local_chests, pos, 9)
+                };
+                if is_open { while slots.len() < 10 { slots.push(None); } }
+                let disabled = if is_open {
+                    inventory.crafter_disabled
+                } else {
+                    world.crafter_disabled.get(&pos).copied().unwrap_or([false; 9])
+                };
+                let center = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+                let result = LocalInventory::crafter_result(&slots, &disabled, &recipes, &item_state);
+                if let Some(result) = result {
+                    LocalInventory::consume_crafter_inputs(&mut slots, &disabled);
+                    world.crafter_crafting_until.insert(pos, world.game_time.saturating_add(6));
+                    let new_state = table.state_with(state, &[("crafting", "true")]).unwrap_or(state);
+                    if new_state != state {
+                        world.set_block_state(pos[0], pos[1], pos[2], new_state);
+                        record_edit(&mut edits, pos[0], pos[1], pos[2], new_state);
+                    }
+                    let front = local_crafter_facing(&table, state);
+                    let target = [pos[0] + front[0], pos[1] + front[1], pos[2] + front[2]];
+                    let target_state = world.block_state(target[0], target[1], target[2]);
+                    let target_open = open_chest_pos == Some(target) || (open_crafter_pos == Some(target) && inventory.crafter_open());
+                    let mut remaining = result;
+                    if !target_open {
+                        if let Some(size) = local_container_size(&table, target_state) {
+                            let mut target_slots = local_take_container(&mut local_chests, target, size);
+                            let moved = if table.block_name(target_state) == Some("minecraft:crafter") {
+                                let tdisabled = world.crafter_disabled.get(&target).copied().unwrap_or([false; 9]);
+                                let one = LocalStack { count: 1, ..remaining.clone() };
+                                let mut moved = 0;
+                                while moved < remaining.count && local_crafter_move(&mut target_slots, &tdisabled, one.clone(), 1) == 1 {
+                                    moved += 1;
+                                }
+                                moved
+                            } else {
+                                local_container_move(&mut target_slots, remaining.clone(), remaining.count)
+                            };
+                            remaining.count -= moved;
+                            local_put_container(&mut local_chests, target, target_slots);
+                        }
+                    }
+                    if remaining.count > 0 {
+                        let drop_pos = [center[0] + front[0] as f64 * 0.7, center[1] + front[1] as f64 * 0.7, center[2] + front[2] as f64 * 0.7];
+                        local_drops.spawn_with_components(&remaining.item, remaining.state, remaining.count, remaining.damage, remaining.components.clone(), drop_pos, [front[0] as f64 * 0.25, 0.1, front[2] as f64 * 0.25]);
+                    }
+                    play_local_sound(&mut sound_registry, "minecraft:block.crafter.craft", center, player.eye_position(), 1.0, 1.0);
+                } else {
+                    play_local_sound(&mut sound_registry, "minecraft:block.crafter.fail", center, player.eye_position(), 1.0, 1.0);
+                }
+                if is_open {
+                    if let Some(crafter) = inventory.crafter.as_mut() {
+                        for i in 0..9 { crafter[i] = slots[i].clone(); }
+                    }
+                    inventory.recompute_crafter(&recipes, &item_state);
+                } else {
+                    local_put_container(&mut local_chests, pos, slots.into_iter().take(9).collect());
+                }
+            }
             for pos in std::mem::take(&mut world.composter_ready) {
                 play_local_sound(&mut sound_registry, "minecraft:block.composter.ready", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], player.eye_position(), 1.0, 1.0);
             }
@@ -13310,7 +13446,7 @@ fn run_local_loop(
                     *cooldown -= 1;
                     continue;
                 }
-                let moved = local_hopper_tick(&mut world, &table, &solid_states, pos, &mut local_chests, &mut local_drops, open_chest_pos, &mut local_nature_rng, &mut edits);
+                let moved = local_hopper_tick(&mut world, &table, &solid_states, pos, &mut local_chests, &mut local_drops, open_chest_pos.or(open_crafter_pos), &mut local_nature_rng, &mut edits);
                 if moved {
                     *cooldown = 8;
                 }
@@ -13583,7 +13719,8 @@ fn run_local_loop(
                         frame_save.sort_by_key(|f| (f.x, f.y, f.z, f.dir));
                         let mut banner_save: Vec<banners::LocalBannerSave> = local_banners.iter().map(|(pos, b)| banners::local_banner_to_save(*pos, b)).collect();
                         banner_save.sort_by_key(|b| (b.x, b.y, b.z));
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save);
+                        let crafter_save = local_crafters_save(&world, &table);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save);
                 last_autosave = Instant::now();
             }
         }
@@ -13690,6 +13827,18 @@ fn run_local_loop(
         inventory.return_stonecutter(&recipes, &item_state);
         inventory.return_smithing(&recipes, &item_state);
         inventory.return_crafter(&recipes, &item_state);
+        if let Some(pos) = open_crafter_pos.take() {
+            if inventory.crafter_open() {
+                if let Some(crafter) = inventory.crafter.as_ref() {
+                    local_put_container(&mut local_chests, pos, crafter[..9].to_vec());
+                }
+            } else {
+                local_chests.remove(&pos);
+                if inventory.crafter_disabled.iter().any(|&d| d) {
+                    world.crafter_disabled.insert(pos, inventory.crafter_disabled);
+                }
+            }
+        }
         inventory.return_cursor();
         if let Some(pos) = open_chest_pos.take() {
             if let Some(contents) = inventory.take_chest() {
@@ -13734,10 +13883,11 @@ fn run_local_loop(
         frame_save.sort_by_key(|f| (f.x, f.y, f.z, f.dir));
         let mut banner_save: Vec<banners::LocalBannerSave> = local_banners.iter().map(|(pos, b)| banners::local_banner_to_save(*pos, b)).collect();
         banner_save.sort_by_key(|b| (b.x, b.y, b.z));
+        let crafter_save = local_crafters_save(&world, &table);
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save);
     }
     Ok(())
 }
@@ -14558,9 +14708,107 @@ fn local_container_size(table: &xycl_render::blockstate::BlockStateTable, state:
         Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel") => Some(27),
         Some("minecraft:dispenser") | Some("minecraft:dropper") => Some(9),
         Some("minecraft:hopper") => Some(5),
+        Some("minecraft:crafter") => Some(9),
         Some(name) if name.ends_with("shulker_box") => Some(27),
         _ => None,
     }
+}
+
+fn local_crafter_facing(table: &xycl_render::blockstate::BlockStateTable, state: u32) -> [i32; 3] {
+    let props = xycl_render::blockstate::parse_props(table.variant_key(state));
+    let front = props.get("orientation").copied().unwrap_or("north_up").split('_').next().unwrap_or("north");
+    match front {
+        "down" => [0, -1, 0],
+        "up" => [0, 1, 0],
+        "north" => [0, 0, -1],
+        "south" => [0, 0, 1],
+        "west" => [-1, 0, 0],
+        "east" => [1, 0, 0],
+        _ => [0, 0, -1],
+    }
+}
+
+fn local_crafter_can_place(slots: &[Option<LocalStack>], disabled: &[bool; 9], slot: usize, stack: &LocalStack) -> bool {
+    if slot >= 9 || disabled[slot] { return false; }
+    let Some(current) = slots.get(slot).and_then(|s| s.as_ref()) else { return true; };
+    if current.count >= 64 || !LocalStack::same_kind(current, stack) { return false; }
+    !((slot + 1)..9).any(|i| !disabled[i] && match slots.get(i).and_then(|s| s.as_ref()) {
+        None => true,
+        Some(later) => later.count < current.count && LocalStack::same_kind(later, current),
+    })
+}
+
+fn local_crafter_move(slots: &mut [Option<LocalStack>], disabled: &[bool; 9], stack: LocalStack, limit: i32) -> i32 {
+    let want = stack.count.min(limit);
+    if want <= 0 || stack.item.is_empty() { return 0; }
+    let mut source = stack;
+    source.count = want;
+    let mut left = want;
+    for i in 0..9.min(slots.len()) {
+        if left <= 0 { break; }
+        if !local_crafter_can_place(slots, disabled, i, &source) { continue; }
+        let Some(current) = &slots[i] else { continue; };
+        let moved = (64 - current.count).min(left);
+        if let Some(s) = &mut slots[i] { s.count += moved; }
+        left -= moved;
+    }
+    for i in 0..9.min(slots.len()) {
+        if left <= 0 { break; }
+        if disabled[i] || slots[i].is_some() { continue; }
+        let mut placed = source.clone();
+        placed.count = left;
+        slots[i] = Some(placed);
+        left = 0;
+    }
+    want - left
+}
+
+fn local_crafter_orientation(yaw: f32, pitch: f32) -> String {
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let (sp, cp) = pitch.to_radians().sin_cos();
+    let dir = [-sy * cp, -sp, cy * cp];
+    let (ax, ay, az) = (dir[0].abs(), dir[1].abs(), dir[2].abs());
+    let front = if ay >= ax && ay >= az {
+        if dir[1] < 0.0 { "up" } else { "down" }
+    } else if ax >= az {
+        if dir[0] < 0.0 { "east" } else { "west" }
+    } else if dir[2] < 0.0 { "south" } else { "north" };
+    let fx = -sy;
+    let fz = cy;
+    let horizontal = if fx.abs() >= fz.abs() { if fx > 0.0 { "east" } else { "west" } } else if fz > 0.0 { "south" } else { "north" };
+    let top = match front {
+        "down" => match horizontal { "east" => "west", "west" => "east", "south" => "north", "north" => "south", _ => "north" },
+        "up" => horizontal,
+        _ => "up",
+    };
+    format!("{}_{}", front, top)
+}
+
+fn local_crafters_save(world: &xycl_game::world::World, table: &xycl_render::blockstate::BlockStateTable) -> Vec<LocalCrafterSave> {
+    let mut out: Vec<LocalCrafterSave> = world.crafter_disabled.iter()
+        .filter(|(pos, disabled)| disabled.iter().any(|&d| d)
+            && table.block_name(world.block_state(pos[0], pos[1], pos[2])) == Some("minecraft:crafter"))
+        .map(|(pos, disabled)| LocalCrafterSave { x: pos[0] as i64, y: pos[1] as i64, z: pos[2] as i64, disabled: *disabled })
+        .collect();
+    out.sort_by_key(|c| (c.x, c.y, c.z));
+    out
+}
+
+fn local_finish_crafter_close(
+    world: &mut xycl_game::world::World,
+    local_chests: &mut std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+    inventory: &mut LocalInventory,
+    open_crafter_pos: &mut Option<[i32; 3]>,
+) {
+    let Some(pos) = *open_crafter_pos else { return; };
+    if inventory.crafter_open() { return; }
+    if inventory.crafter_disabled.iter().any(|&d| d) {
+        world.crafter_disabled.insert(pos, inventory.crafter_disabled);
+    } else {
+        world.crafter_disabled.remove(&pos);
+    }
+    local_chests.remove(&pos);
+    *open_crafter_pos = None;
 }
 
 /// 潜影盒能否打开：上方被潜影盒压住时无法开启（26.4 的完整开盖碰撞盒检查在此简化）。
@@ -14599,10 +14847,21 @@ fn local_sync_container_signals(
     for (&pos, slots) in chests {
         let state = world.block_state(pos[0], pos[1], pos[2]);
         let Some(size) = local_container_size(table, state) else { continue; };
-        let signal = local_chest_analog_signal(slots, size);
+        let signal = if table.block_name(state) == Some("minecraft:crafter") {
+            let disabled = world.crafter_disabled.get(&pos).copied().unwrap_or([false; 9]);
+            (0..9).filter(|&i| disabled[i] || slots.get(i).and_then(|s| s.as_ref()).is_some_and(|s| s.count > 0 && !s.item.is_empty())).count() as i32
+        } else {
+            local_chest_analog_signal(slots, size)
+        };
         if signal > 0 {
             next.insert(pos, signal);
         }
+    }
+    for (&pos, disabled) in &world.crafter_disabled {
+        if next.contains_key(&pos) { continue; }
+        if table.block_name(world.block_state(pos[0], pos[1], pos[2])) != Some("minecraft:crafter") { continue; }
+        let signal = disabled.iter().filter(|&&d| d).count() as i32;
+        if signal > 0 { next.insert(pos, signal); }
     }
     // 雕纹书架：26.4 getAnalogOutputSignal 返回 last_interacted_slot + 1。
     for (&pos, shelf) in shelves {
@@ -14716,12 +14975,19 @@ fn local_hopper_tick(
     if open != Some(target) && open != Some(pos) {
         if let Some(size) = local_container_size(table, target_state) {
             let mut target_slots = local_take_container(chests, target, size);
+            let target_crafter = table.block_name(target_state) == Some("minecraft:crafter");
+            let target_disabled = world.crafter_disabled.get(&target).copied().unwrap_or([false; 9]);
             for slot in hopper_slots.iter_mut() {
                 let Some(stack) = slot.as_ref() else { continue; };
                 if stack.count <= 0 { continue; }
                 let mut one = stack.clone();
                 one.count = 1;
-                if local_container_move(&mut target_slots, one, 1) == 1 {
+                let moved = if target_crafter {
+                    local_crafter_move(&mut target_slots, &target_disabled, one, 1)
+                } else {
+                    local_container_move(&mut target_slots, one, 1)
+                };
+                if moved == 1 {
                     if let Some(s) = slot {
                         s.count -= 1;
                         if s.count <= 0 { *slot = None; }
@@ -15249,7 +15515,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave], crafters: &[LocalCrafterSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -15283,6 +15549,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         pots: pots.to_vec(),
         item_frames: item_frames.to_vec(),
         banners: banners.to_vec(),
+        crafters: crafters.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -16463,7 +16730,7 @@ mod tests {
             patterns: vec![("minecraft:stripe_top".to_string(), 14), ("minecraft:cross".to_string(), 1)],
             name: Some("Flag".to_string()),
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves, &[]);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -22862,5 +23129,129 @@ mod tests {
         local_rocket_boost(&mut velocity, 0.0, -45.0, 0.05);
         assert!(velocity[1] > 0.0);
         assert!(velocity[2] > 17.0);
+    }
+
+    #[test]
+    fn local_crafter_slots_orientation_signal_and_save_rules() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let stack = |item: &str, count: i32| Some(LocalStack { item: item.into(), state: 0, count, ..Default::default() });
+        let mut slots = vec![None; 9];
+        let mut disabled = [false; 9];
+        let stone = LocalStack { item: "minecraft:stone".into(), state: 0, count: 1, ..Default::default() };
+        assert!(local_crafter_can_place(&slots, &disabled, 4, &stone));
+        disabled[4] = true;
+        assert!(!local_crafter_can_place(&slots, &disabled, 4, &stone));
+        disabled[4] = false;
+        slots[0] = stack("minecraft:stone", 5);
+        slots[1] = stack("minecraft:stone", 3);
+        assert!(!local_crafter_can_place(&slots, &disabled, 0, &stone));
+        disabled[1] = true;
+        disabled[2..].fill(true);
+        assert!(local_crafter_can_place(&slots, &disabled, 0, &stone));
+        disabled[1] = false;
+        slots[1] = stack("minecraft:dirt", 3);
+        assert!(local_crafter_can_place(&slots, &disabled, 0, &stone));
+        slots[1] = None;
+        disabled[2..].fill(false);
+        assert!(!local_crafter_can_place(&slots, &disabled, 0, &stone));
+        let mut target = vec![None; 9];
+        target[0] = stack("minecraft:stone", 10);
+        disabled = [false; 9];
+        disabled[1..].fill(true);
+        let twenty = LocalStack { count: 20, ..stone.clone() };
+        assert_eq!(local_crafter_move(&mut target, &disabled, twenty, 20), 20);
+        assert_eq!(target[0].as_ref().unwrap().count, 30);
+        assert!(target[1].is_none());
+        let mut empty = vec![None; 9];
+        let mut one_disabled = [false; 9];
+        one_disabled[0] = true;
+        assert_eq!(local_crafter_move(&mut empty, &one_disabled, stone.clone(), 1), 1);
+        assert!(empty[0].is_none());
+        assert_eq!(empty[1].as_ref().unwrap().count, 1);
+        assert_eq!(local_crafter_orientation(0.0, 0.0), "north_up");
+        assert_eq!(local_crafter_orientation(0.0, 90.0), "up_south");
+        assert_eq!(local_crafter_orientation(0.0, -90.0), "down_north");
+        assert_eq!(local_crafter_orientation(90.0, 0.0), "east_up");
+        assert_eq!(local_crafter_orientation(180.0, 0.0), "south_up");
+        let state = table.find_state("minecraft:crafter", &[("orientation", "east_up"), ("crafting", "false"), ("triggered", "false")]).unwrap();
+        assert_eq!(local_crafter_facing(&table, state), [1, 0, 0]);
+        world.set_block_state(5, 70, 5, state);
+        world.crafter_disabled.insert([5, 70, 5], [true, false, false, false, false, false, false, false, false]);
+        let shelves = std::collections::HashMap::new();
+        let pots = std::collections::HashMap::new();
+        let chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let seeds = local_sync_container_signals(&mut world, &table, &chests, &shelves, &pots);
+        assert_eq!(seeds, vec![(5, 70, 5)]);
+        assert_eq!(world.container_signals.get(&[5, 70, 5]), Some(&1));
+        assert_eq!(local_crafters_save(&world, &table).len(), 1);
+        let mut stored = std::collections::HashMap::new();
+        let mut nine = vec![None; 9];
+        nine[0] = stack("minecraft:stone", 32);
+        stored.insert([5, 70, 5], nine);
+        let seeds = local_sync_container_signals(&mut world, &table, &stored, &shelves, &pots);
+        assert!(seeds.is_empty());
+        assert_eq!(world.container_signals.get(&[5, 70, 5]), Some(&1));
+        world.crafter_disabled.insert([5, 70, 5], [true, false, true, false, false, false, false, false, false]);
+        let seeds = local_sync_container_signals(&mut world, &table, &stored, &shelves, &pots);
+        assert_eq!(seeds, vec![(5, 70, 5)]);
+        assert_eq!(world.container_signals.get(&[5, 70, 5]), Some(&2));
+        world.crafter_disabled.insert([5, 70, 5], [false; 9]);
+        assert!(local_crafters_save(&world, &table).is_empty());
+        let props = parse_props(table.variant_key(world.block_state(5, 70, 5)));
+        assert_eq!(props.get("orientation").copied(), Some("east_up"));
+    }
+
+    #[test]
+    fn local_crafter_redstone_trigger_fires_after_four_ticks_and_crafts_recipe() {
+        use xycl_render::blockstate::parse_props;
+        let (table, mut world, _solids) = beacon_test_world();
+        let prop = |world: &xycl_game::world::World, p: [i32; 3], key: &str| -> Option<String> {
+            parse_props(table.variant_key(world.block_state(p[0], p[1], p[2]))).get(key).map(|v| v.to_string())
+        };
+        let pos = [1, 70, 4];
+        let crafter = table.find_state("minecraft:crafter", &[("orientation", "north_up"), ("crafting", "false"), ("triggered", "false")]).unwrap();
+        world.set_block_state(1, 70, 4, crafter);
+        world.set_block_state(2, 70, 4, table.find_state("minecraft:redstone_block", &[]).unwrap());
+        let _ = redstone::update(&mut world, table, &[(1, 70, 4)]);
+        assert_eq!(prop(&world, pos, "triggered").as_deref(), Some("true"));
+        for _ in 0..3 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+            assert!(world.crafter_fired.is_empty());
+        }
+        world.game_time += 1;
+        let _ = redstone::update(&mut world, table, &[]);
+        assert_eq!(world.crafter_fired, vec![pos]);
+        let recipes = craft::Recipes::from_json(&[
+            ("r1".to_string(), r##"{"type":"minecraft:crafting_shaped","key":{"#":"minecraft:oak_log"},"pattern":["#"],"result":{"count":4,"id":"minecraft:oak_planks"}}"##.to_string()),
+        ], &[]);
+        let state_of = |_item: &str| 0u32;
+        let mut slots = vec![None; 9];
+        slots[0] = Some(LocalStack { item: "minecraft:oak_log".into(), state: 0, count: 1, ..Default::default() });
+        slots[1] = Some(LocalStack { item: "minecraft:oak_log".into(), state: 0, count: 1, ..Default::default() });
+        let disabled = [false, true, true, true, true, true, true, true, true];
+        let result = LocalInventory::crafter_result(&slots, &disabled, &recipes, &state_of).unwrap();
+        assert_eq!((result.item.as_str(), result.count), ("minecraft:oak_planks", 4));
+        LocalInventory::consume_crafter_inputs(&mut slots, &disabled);
+        assert!(slots[0].is_none());
+        assert_eq!(slots[1].as_ref().unwrap().count, 1);
+        let mut chest = vec![None; 27];
+        assert_eq!(local_container_move(&mut chest, result, 64), 4);
+        assert_eq!(chest[0].as_ref().unwrap().item, "minecraft:oak_planks");
+        let next = table.state_with(world.block_state(1, 70, 4), &[("crafting", "true")]).unwrap();
+        world.set_block_state(1, 70, 4, next);
+        world.crafter_crafting_until.insert(pos, world.game_time + 6);
+        for _ in 0..5 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, table, &[]);
+            assert_eq!(prop(&world, pos, "crafting").as_deref(), Some("true"));
+        }
+        world.game_time += 1;
+        let _ = redstone::update(&mut world, table, &[]);
+        assert_eq!(prop(&world, pos, "crafting").as_deref(), Some("false"));
+        world.set_block_state(2, 70, 4, table.find_state("minecraft:air", &[]).unwrap_or(0));
+        let _ = redstone::update(&mut world, table, &[(1, 70, 4)]);
+        assert_eq!(prop(&world, pos, "triggered").as_deref(), Some("false"));
     }
 }

@@ -506,6 +506,18 @@ pub(crate) fn schedule(world: &mut World, pos: [i32; 3], delay: u64) {
     world.scheduled_ticks.push((due, pos));
 }
 
+pub(crate) fn neighbor_signal(world: &World, table: &BlockStateTable, pos: [i32; 3]) -> bool {
+    DIRECTIONS.iter().any(|d| {
+        let q = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
+        let s = world.block_state(q[0], q[1], q[2]);
+        if is_wire(s, table) {
+            prop_i32(table, s, "power") > 0
+        } else {
+            emitted_now(world, table, q, [-d[0], -d[1], -d[2]]) > 0
+        }
+    })
+}
+
 /// Processes due scheduled diode ticks around `seeds` and recomputes wires,
 /// diodes, lamps, doors, trapdoors and fence gates. Returns every changed state
 /// (`(x, y, z, state)`), including wire shape updates with unchanged power.
@@ -517,6 +529,19 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
     let mut changes: Vec<(i32, i32, i32, u32)> = Vec::new();
     let mut fired: Vec<[i32; 3]> = Vec::new();
     let now = world.game_time;
+    let expired_crafters: Vec<[i32; 3]> = world.crafter_crafting_until.iter().filter(|(_, &until)| until <= now).map(|(&p, _)| p).collect();
+    for p in expired_crafters {
+        world.crafter_crafting_until.remove(&p);
+        let state = world.block_state(p[0], p[1], p[2]);
+        if table.block_name(state) != Some("minecraft:crafter") || !prop_true(table, state, "crafting") {
+            continue;
+        }
+        if let Some(next) = table.state_with(state, &[("crafting", "false")]) {
+            if next != state && world.set_block_state(p[0], p[1], p[2], next) {
+                changes.push((p[0], p[1], p[2], next));
+            }
+        }
+    }
     // Tripwire hooks and wires change state out-of-band; replay their changed
     // positions as seeds so wires/consumers around them update.
     let mut tripwire_seeds = std::mem::take(&mut world.tripwire_changed);
@@ -555,6 +580,10 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
         }
         if is_dispenser_name(name) {
             world.dispenser_fired.push(p);
+            continue;
+        }
+        if name == "minecraft:crafter" {
+            world.crafter_fired.push(p);
             continue;
         }
         if crate::fire::is_fire(name) {
@@ -984,6 +1013,29 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             schedule(world, p, 4);
         } else if !powered && was {
             world.dispenser_powered.remove(&p);
+        }
+    }
+    for &p in &consumers {
+        let state = world.block_state(p[0], p[1], p[2]);
+        if table.block_name(state) != Some("minecraft:crafter") {
+            continue;
+        }
+        let powered = signal(world, p);
+        let triggered = prop_true(table, state, "triggered");
+        if powered && !triggered {
+            if let Some(next) = table.state_with(state, &[("triggered", "true")]) {
+                if world.set_block_state(p[0], p[1], p[2], next) {
+                    changes.push((p[0], p[1], p[2], next));
+                }
+            }
+            schedule(world, p, 4);
+        } else if !powered && triggered {
+            if let Some(next) = table.state_with(state, &[("triggered", "false"), ("crafting", "false")]) {
+                if world.set_block_state(p[0], p[1], p[2], next) {
+                    changes.push((p[0], p[1], p[2], next));
+                }
+            }
+            world.crafter_crafting_until.remove(&p);
         }
     }
     // Hoppers are disabled while any neighbour provides power (the block
