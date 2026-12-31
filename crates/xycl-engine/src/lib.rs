@@ -7927,6 +7927,22 @@ fn local_attack_sweep(full: bool, critical: bool, knockback_attack: bool, on_gro
     full && !critical && !knockback_attack && on_ground && sword && horizontal_speed * horizontal_speed < movement_speed * movement_speed * 6.25
 }
 
+fn local_mace_can_smash(item: Option<&str>, fall: f64, fall_flying: bool) -> bool {
+    let mace = item.and_then(|item| item.strip_prefix("minecraft:")).map_or(false, |name| name == "mace");
+    mace && fall > 1.5 && !fall_flying
+}
+
+fn local_mace_smash_bonus(fall: f64) -> f32 {
+    let fall = fall.max(0.0);
+    if fall <= 3.0 {
+        (4.0 * fall) as f32
+    } else if fall <= 8.0 {
+        (12.0 + 2.0 * (fall - 3.0)) as f32
+    } else {
+        (22.0 + (fall - 8.0)) as f32
+    }
+}
+
 /// 时运额外掉落：仅对原版矿石/荧光石类方块生效，使用坐标哈希决定 0..=level 的额外数量。
 fn local_fortune_extra(block: &str, level: i32, hx: i32, hy: i32, hz: i32) -> i32 {
     if level <= 0 { return 0; }
@@ -12390,6 +12406,9 @@ fn run_local_loop(
             let mut melee_critical = false;
             let mut melee_knockback_attack = false;
             let mut melee_cooldown_wait = false;
+            let fall_distance = fall_peak.map_or(0.0, |peak| (peak - player.position[1]).max(0.0));
+            let mace_smash = local_mace_can_smash(attack_item.as_deref(), fall_distance, local_gliding);
+            let mut melee_target_on_ground = false;
             let mut target_id = local_entity_target(&local_mobs.entities, eye, dir, 4.0);
             if target_id.is_some() && !mine_edge && !attack_full {
                 melee_cooldown_wait = true;
@@ -12411,13 +12430,15 @@ fn run_local_loop(
                     local_gliding,
                     input.sprint,
                 );
-                let damage = local_attack_damage(attack_item.as_deref(), sharpness, smite, bane, short, attack_scale, critical);
+                let mace_extra = if mace_smash { local_mace_smash_bonus(fall_distance) * if critical { 1.5 } else { 1.0 } } else { 0.0 };
+                let damage = local_attack_damage(attack_item.as_deref(), sharpness, smite, bane, short, attack_scale, critical) + mace_extra;
                 melee_scale = attack_scale;
                 melee_base = weapon_base * (0.2 + attack_scale * attack_scale * 0.8) * if critical { 1.5 } else { 1.0 };
                 melee_critical = critical;
                 melee_knockback_attack = input.sprint && attack_full;
                 if let Some(entity) = local_mobs.entities.get(&id) {
                     melee_target = Some((id, entity.pos, damage, short));
+                    melee_target_on_ground = entity.on_ground;
                 }
                 if !local_mobs.damage(id, damage) {
                     if let Some(entity) = local_mobs.entities.get(&id) {
@@ -12479,6 +12500,29 @@ fn run_local_loop(
                 let power = local_melee_knockback_power(&inventory, local_held, melee_knockback_attack);
                 if power > 0.0 && horiz > 1e-6 && local_mobs.entities.contains_key(&primary_id) {
                     local_mobs.push(primary_id, [dir[0] / horiz * power, power.min(0.4), dir[2] / horiz * power]);
+                }
+                if attacked && mace_smash {
+                    player.velocity[1] = 0.2;
+                    fall_peak = Some(player.position[1]);
+                    let sound = if melee_target_on_ground {
+                        if fall_distance > 5.0 { "minecraft:item.mace.smash_ground_heavy" } else { "minecraft:item.mace.smash_ground" }
+                    } else {
+                        "minecraft:item.mace.smash_air"
+                    };
+                    play_local_sound(&mut sound_registry, sound, player.position, eye, 1.0, 1.0);
+                    let heavy = if fall_distance > 5.0 { 2.0 } else { 1.0 };
+                    let nearby: Vec<(i32, [f64; 3])> = local_mobs.entities.iter().filter(|(other_id, _)| **other_id != primary_id).map(|(other_id, entity)| (*other_id, entity.pos)).collect();
+                    for (other_id, other_pos) in nearby {
+                        let dx = other_pos[0] - primary_pos[0];
+                        let dy = other_pos[1] - primary_pos[1];
+                        let dz = other_pos[2] - primary_pos[2];
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if dist > 3.5 { continue; }
+                        let push = (3.5 - dist) * 0.7 * heavy;
+                        if push > 0.0 && dist > 1e-6 {
+                            local_mobs.push(other_id, [dx / dist * push, 0.7, dz / dist * push]);
+                        }
+                    }
                 }
                 let sweep_level = local_held_enchantment(&inventory, local_held, "minecraft:sweeping_edge");
                 let sword = inventory.held(local_held).map(|s| s.item.starts_with("minecraft:") && s.item.ends_with("_sword")).unwrap_or(false);
@@ -19428,6 +19472,26 @@ mod tests {
         assert!(local_attack_sweep(true, false, false, true, 6.0, 4.317, true));
         assert!(!local_attack_sweep(true, false, false, true, 0.0, 4.317, false));
         assert!((local_sweeping_ratio(3) - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn local_mace_smash_bonus_and_criteria_follow_26_4() {
+        assert_eq!(local_mace_smash_bonus(0.0), 0.0);
+        assert_eq!(local_mace_smash_bonus(1.5), 6.0);
+        assert_eq!(local_mace_smash_bonus(3.0), 12.0);
+        assert_eq!(local_mace_smash_bonus(4.0), 14.0);
+        assert_eq!(local_mace_smash_bonus(8.0), 22.0);
+        assert_eq!(local_mace_smash_bonus(10.0), 24.0);
+        assert!(!local_mace_can_smash(Some("minecraft:mace"), 1.5, false));
+        assert!(local_mace_can_smash(Some("minecraft:mace"), 1.51, false));
+        assert!(!local_mace_can_smash(Some("minecraft:mace"), 3.0, true));
+        assert!(!local_mace_can_smash(Some("minecraft:iron_sword"), 3.0, false));
+        assert!(!local_mace_can_smash(None, 3.0, false));
+        let mace = Some("minecraft:mace");
+        let crit = local_attack_damage(mace, 0, 0, 0, "pig", 1.0, true) + local_mace_smash_bonus(3.0) * 1.5;
+        assert!((crit - 27.0).abs() < 1e-4);
+        let normal = local_attack_damage(mace, 0, 0, 0, "pig", 1.0, false) + local_mace_smash_bonus(3.0);
+        assert!((normal - 18.0).abs() < 1e-4);
     }
 
     #[test]
