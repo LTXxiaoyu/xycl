@@ -7862,6 +7862,71 @@ fn local_melee_damage(sharpness: i32, smite: i32, bane: i32, target: &str) -> f3
     damage
 }
 
+fn local_weapon_attack(item: Option<&str>) -> (f32, f32) {
+    let short = item.and_then(|item| item.strip_prefix("minecraft:")).unwrap_or("");
+    match short {
+        "wooden_sword" | "golden_sword" => (4.0, 1.6),
+        "stone_sword" | "copper_sword" => (5.0, 1.6),
+        "iron_sword" => (6.0, 1.6),
+        "diamond_sword" => (7.0, 1.6),
+        "netherite_sword" => (8.0, 1.6),
+        "wooden_shovel" | "golden_shovel" => (2.5, 1.0),
+        "stone_shovel" | "copper_shovel" => (3.5, 1.0),
+        "iron_shovel" => (4.5, 1.0),
+        "diamond_shovel" => (5.5, 1.0),
+        "netherite_shovel" => (6.5, 1.0),
+        "wooden_pickaxe" | "golden_pickaxe" => (2.0, 1.2),
+        "stone_pickaxe" | "copper_pickaxe" => (3.0, 1.2),
+        "iron_pickaxe" => (4.0, 1.2),
+        "diamond_pickaxe" => (5.0, 1.2),
+        "netherite_pickaxe" => (6.0, 1.2),
+        "wooden_hoe" | "golden_hoe" => (1.0, 1.0),
+        "stone_hoe" | "copper_hoe" => (1.0, 2.0),
+        "iron_hoe" => (1.0, 3.0),
+        "diamond_hoe" | "netherite_hoe" => (1.0, 4.0),
+        "wooden_axe" => (7.0, 0.8),
+        "stone_axe" | "copper_axe" => (9.0, 0.8),
+        "iron_axe" => (9.0, 0.9),
+        "golden_axe" => (7.0, 1.0),
+        "diamond_axe" => (9.0, 1.0),
+        "netherite_axe" => (10.0, 1.0),
+        "wooden_spear" => (1.0, 1.0 / 0.65),
+        "stone_spear" => (2.0, 1.0 / 0.75),
+        "copper_spear" => (2.0, 1.0 / 0.85),
+        "iron_spear" => (3.0, 1.0 / 0.95),
+        "golden_spear" => (1.0, 1.0 / 0.95),
+        "diamond_spear" => (4.0, 1.0 / 1.05),
+        "netherite_spear" => (5.0, 1.0 / 1.15),
+        "mace" => (6.0, 0.6),
+        "trident" => (9.0, 1.1),
+        _ => (1.0, 4.0),
+    }
+}
+
+fn local_attack_strength(ticks: f64, attacks_per_second: f32) -> f32 {
+    let delay = 20.0 / attacks_per_second.max(0.1) as f64;
+    ((ticks + 0.5) / delay).clamp(0.0, 1.0) as f32
+}
+
+fn local_attack_damage(item: Option<&str>, sharpness: i32, smite: i32, bane: i32, target: &str, scale: f32, critical: bool) -> f32 {
+    let (base, _) = local_weapon_attack(item);
+    let enchant = (local_melee_damage(sharpness, smite, bane, target) - 1.0).max(0.0);
+    let scale = scale.clamp(0.0, 1.0);
+    base * (0.2 + scale * scale * 0.8) * if critical { 1.5 } else { 1.0 } + scale * enchant
+}
+
+fn local_attack_full_strength(scale: f32) -> bool {
+    scale > 0.9
+}
+
+fn local_attack_critical(full: bool, falling: bool, on_ground: bool, in_water: bool, flying: bool, gliding: bool, sprinting: bool) -> bool {
+    full && falling && !on_ground && !in_water && !flying && !gliding && !sprinting
+}
+
+fn local_attack_sweep(full: bool, critical: bool, knockback_attack: bool, on_ground: bool, horizontal_speed: f64, movement_speed: f64, sword: bool) -> bool {
+    full && !critical && !knockback_attack && on_ground && sword && horizontal_speed * horizontal_speed < movement_speed * movement_speed * 6.25
+}
+
 /// 时运额外掉落：仅对原版矿石/荧光石类方块生效，使用坐标哈希决定 0..=level 的额外数量。
 fn local_fortune_extra(block: &str, level: i32, hx: i32, hy: i32, hz: i32) -> i32 {
     if level <= 0 { return 0; }
@@ -8857,6 +8922,9 @@ fn run_local_loop(
     let mut local_glide_ticks = 0.0f64;
     let mut last_glide_tap: Option<Instant> = None;
     let mut local_rocket: Option<LocalFireworkRocket> = None;
+    let mut local_attack_ticks = 0.0f64;
+    let mut local_prev_mine = false;
+    let mut local_attack_item: Option<String> = None;
     let mut local_command_revision: u64 = 0;
     let mut local_food_ticks = 0.0f64;
     let mut local_regen_ticks = 0.0f64;
@@ -12303,27 +12371,69 @@ fn run_local_loop(
                 }
             }
         }
-        if mine && !frame_attacked {
+        let attack_item = inventory.held(local_held).map(|s| s.item.clone());
+        if attack_item != local_attack_item {
+            local_attack_item = attack_item.clone();
+            local_attack_ticks = 0.0;
+        }
+        local_attack_ticks = (local_attack_ticks + dt * 20.0).min(10000.0);
+        let (weapon_base, attack_speed) = local_weapon_attack(attack_item.as_deref());
+        let attack_scale = local_attack_strength(local_attack_ticks, attack_speed);
+        let attack_full = local_attack_full_strength(attack_scale);
+        let mine_edge = mine && !local_prev_mine;
+        local_prev_mine = mine;
+        if mine && !frame_attacked && (mine_edge || attack_full) {
             // Attack the nearest local mob in the crosshair before mining blocks.
             let mut melee_target: Option<(i32, [f64; 3], f32, &'static str)> = None;
-            let attacked = if let Some(id) = local_entity_target(&local_mobs.entities, eye, dir, 4.0) {
+            let mut melee_scale = 0.0f32;
+            let mut melee_base = 0.0f32;
+            let mut melee_critical = false;
+            let mut melee_knockback_attack = false;
+            let mut melee_cooldown_wait = false;
+            let mut target_id = local_entity_target(&local_mobs.entities, eye, dir, 4.0);
+            if target_id.is_some() && !mine_edge && !attack_full {
+                melee_cooldown_wait = true;
+                target_id = None;
+            }
+            let attacked = if let Some(id) = target_id {
                 let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
                 let kind_name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("minecraft:pig");
                 let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
-                let damage = local_melee_damage(
-                    local_held_enchantment(&inventory, local_held, "minecraft:sharpness"),
-                    local_held_enchantment(&inventory, local_held, "minecraft:smite"),
-                    local_held_enchantment(&inventory, local_held, "minecraft:bane_of_arthropods"),
-                    short,
+                let sharpness = local_held_enchantment(&inventory, local_held, "minecraft:sharpness");
+                let smite = local_held_enchantment(&inventory, local_held, "minecraft:smite");
+                let bane = local_held_enchantment(&inventory, local_held, "minecraft:bane_of_arthropods");
+                let critical = local_attack_critical(
+                    attack_full,
+                    fall_peak.map_or(false, |peak| peak > player.position[1]),
+                    player.on_ground,
+                    player.in_water,
+                    local_flying,
+                    local_gliding,
+                    input.sprint,
                 );
+                let damage = local_attack_damage(attack_item.as_deref(), sharpness, smite, bane, short, attack_scale, critical);
+                melee_scale = attack_scale;
+                melee_base = weapon_base * (0.2 + attack_scale * attack_scale * 0.8) * if critical { 1.5 } else { 1.0 };
+                melee_critical = critical;
+                melee_knockback_attack = input.sprint && attack_full;
                 if let Some(entity) = local_mobs.entities.get(&id) {
                     melee_target = Some((id, entity.pos, damage, short));
                 }
                 if !local_mobs.damage(id, damage) {
                     if let Some(entity) = local_mobs.entities.get(&id) {
                         let listener = [eye[0], eye[1], eye[2]];
-                        play_local_sound(&mut sound_registry, "minecraft:entity.player.attack.strong", [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
+                        let sound = if critical {
+                            "minecraft:entity.player.attack.crit"
+                        } else if attack_full {
+                            "minecraft:entity.player.attack.strong"
+                        } else {
+                            "minecraft:entity.player.attack.weak"
+                        };
+                        play_local_sound(&mut sound_registry, sound, [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
                         local_particles.spawn_burst([entity.pos[0], entity.pos[1] + 0.9, entity.pos[2]], [1.0, 0.3, 0.3], 8, 1.2, Some("particle/damage"));
+                        if critical {
+                            local_particles.spawn_burst([entity.pos[0], entity.pos[1] + 1.0, entity.pos[2]], [0.9, 0.8, 0.3], 8, 1.0, Some("particle/critical_hit"));
+                        }
                     }
                     true
                 } else if let Some(entity) = local_mobs.entities.remove(&id) {
@@ -12359,21 +12469,25 @@ fn run_local_loop(
             } else {
                 false
             };
-            if let Some((primary_id, primary_pos, primary_damage, _)) = melee_target {
+            if let Some((primary_id, primary_pos, _primary_damage, _)) = melee_target {
                 let horiz = (dir[0] * dir[0] + dir[2] * dir[2]).sqrt();
                 let fire_level = local_held_enchantment(&inventory, local_held, "minecraft:fire_aspect");
                 if fire_level > 0 && local_mobs.entities.contains_key(&primary_id) {
                     let remaining = local_mob_burning.entry(primary_id).or_insert(0);
                     local_ignite_mob_fire(remaining, 80 * fire_level);
                 }
-                let power = local_melee_knockback_power(&inventory, local_held, input.sprint && input.forward);
+                let power = local_melee_knockback_power(&inventory, local_held, melee_knockback_attack);
                 if power > 0.0 && horiz > 1e-6 && local_mobs.entities.contains_key(&primary_id) {
                     local_mobs.push(primary_id, [dir[0] / horiz * power, power.min(0.4), dir[2] / horiz * power]);
                 }
                 let sweep_level = local_held_enchantment(&inventory, local_held, "minecraft:sweeping_edge");
                 let sword = inventory.held(local_held).map(|s| s.item.starts_with("minecraft:") && s.item.ends_with("_sword")).unwrap_or(false);
-                if attacked && sweep_level > 0 && sword {
-                    let sweep_damage = 1.0 + local_sweeping_ratio(sweep_level) * primary_damage;
+                let horizontal_speed = (player.velocity[0] * player.velocity[0] + player.velocity[2] * player.velocity[2]).sqrt();
+                let movement_speed = 4.317 * potion::movement_multiplier(&local_effects);
+                if attacked && sweep_level > 0 && local_attack_sweep(attack_full, melee_critical, melee_knockback_attack, player.on_ground, horizontal_speed, movement_speed, sword) {
+                    let sweep_damage = (1.0 + local_sweeping_ratio(sweep_level) * melee_base) * melee_scale;
+                    let listener = [eye[0], eye[1], eye[2]];
+                    play_local_sound(&mut sound_registry, "minecraft:entity.player.attack.sweep", [primary_pos[0], primary_pos[1] + 0.8, primary_pos[2]], listener, 1.0, 1.0);
                     let primary_size = local_mobs.entities.get(&primary_id).map(|e| xycl_game::mobs::mob_size(e.kind)).unwrap_or((0.6, 1.8));
                     let sweep_ids = local_sweep_targets(&local_mobs.entities, primary_id, primary_pos, primary_size, player.position);
                     for id in sweep_ids {
@@ -12412,6 +12526,7 @@ fn run_local_loop(
                 }
             }
             if attacked {
+                local_attack_ticks = 0.0;
                 mining_timer = 0.0;
                 mining_target = None;
                 if !local_creative {
@@ -12421,7 +12536,7 @@ fn run_local_loop(
                         status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                     }
                 }
-            } else {
+            } else if !melee_cooldown_wait {
             mining_timer += dt;
             if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {
                 let broken = world.block_state(hx, hy, hz);
@@ -19263,6 +19378,56 @@ mod tests {
         assert_eq!(mobs.health.get(&id), Some(&0.0));
         assert!(!mobs.damage(id, f32::NAN));
         assert!(!mobs.damage(999_999, 1.0));
+    }
+
+    #[test]
+    fn local_weapon_attack_speed_cooldown_critical_and_sweep_gates_follow_26_4() {
+        assert_eq!(local_weapon_attack(None), (1.0, 4.0));
+        assert_eq!(local_weapon_attack(Some("minecraft:wooden_sword")), (4.0, 1.6));
+        assert_eq!(local_weapon_attack(Some("minecraft:diamond_sword")), (7.0, 1.6));
+        assert_eq!(local_weapon_attack(Some("minecraft:netherite_sword")), (8.0, 1.6));
+        assert_eq!(local_weapon_attack(Some("minecraft:wooden_axe")), (7.0, 0.8));
+        assert_eq!(local_weapon_attack(Some("minecraft:iron_axe")), (9.0, 0.9));
+        assert_eq!(local_weapon_attack(Some("minecraft:diamond_axe")), (9.0, 1.0));
+        assert_eq!(local_weapon_attack(Some("minecraft:netherite_axe")), (10.0, 1.0));
+        assert_eq!(local_weapon_attack(Some("minecraft:golden_hoe")), (1.0, 1.0));
+        assert_eq!(local_weapon_attack(Some("minecraft:stone_hoe")), (1.0, 2.0));
+        assert_eq!(local_weapon_attack(Some("minecraft:iron_hoe")), (1.0, 3.0));
+        assert_eq!(local_weapon_attack(Some("minecraft:diamond_hoe")), (1.0, 4.0));
+        assert_eq!(local_weapon_attack(Some("minecraft:diamond_pickaxe")), (5.0, 1.2));
+        assert_eq!(local_weapon_attack(Some("minecraft:stone_shovel")), (3.5, 1.0));
+        assert_eq!(local_weapon_attack(Some("minecraft:mace")), (6.0, 0.6));
+        assert_eq!(local_weapon_attack(Some("minecraft:trident")), (9.0, 1.1));
+        assert!((local_weapon_attack(Some("minecraft:wooden_spear")).1 - 1.0 / 0.65).abs() < 1e-5);
+        assert!((local_weapon_attack(Some("minecraft:netherite_spear")).1 - 1.0 / 1.15).abs() < 1e-5);
+        assert!((local_attack_strength(0.0, 1.6) - 0.04).abs() < 1e-5);
+        assert!((local_attack_strength(11.0, 1.6) - 0.92).abs() < 1e-5);
+        assert!((local_attack_strength(100.0, 1.6) - 1.0).abs() < 1e-5);
+        assert!(local_attack_full_strength(0.92));
+        assert!(!local_attack_full_strength(0.9));
+        let sword = Some("minecraft:wooden_sword");
+        assert!((local_attack_damage(sword, 0, 0, 0, "pig", 1.0, false) - 4.0).abs() < 1e-5);
+        assert!((local_attack_damage(sword, 2, 0, 0, "pig", 1.0, false) - 5.5).abs() < 1e-5);
+        assert!((local_attack_damage(sword, 2, 0, 0, "pig", 0.5, false) - 2.35).abs() < 1e-5);
+        assert!((local_attack_damage(sword, 2, 0, 0, "pig", 1.0, true) - 7.5).abs() < 1e-5);
+        assert!((local_attack_damage(None, 0, 0, 0, "pig", 1.0, false) - 1.0).abs() < 1e-5);
+        assert!(local_attack_critical(true, true, false, false, false, false, false));
+        assert!(!local_attack_critical(false, true, false, false, false, false, false));
+        assert!(!local_attack_critical(true, false, false, false, false, false, false));
+        assert!(!local_attack_critical(true, true, true, false, false, false, false));
+        assert!(!local_attack_critical(true, true, false, true, false, false, false));
+        assert!(!local_attack_critical(true, true, false, false, true, false, false));
+        assert!(!local_attack_critical(true, true, false, false, false, true, false));
+        assert!(!local_attack_critical(true, true, false, false, false, false, true));
+        assert!(local_attack_sweep(true, false, false, true, 0.0, 4.317, true));
+        assert!(!local_attack_sweep(false, false, false, true, 0.0, 4.317, true));
+        assert!(!local_attack_sweep(true, true, false, true, 0.0, 4.317, true));
+        assert!(!local_attack_sweep(true, false, true, true, 0.0, 4.317, true));
+        assert!(!local_attack_sweep(true, false, false, false, 0.0, 4.317, true));
+        assert!(!local_attack_sweep(true, false, false, true, 12.0, 4.317, true));
+        assert!(local_attack_sweep(true, false, false, true, 6.0, 4.317, true));
+        assert!(!local_attack_sweep(true, false, false, true, 0.0, 4.317, false));
+        assert!((local_sweeping_ratio(3) - 0.75).abs() < 1e-6);
     }
 
     #[test]
