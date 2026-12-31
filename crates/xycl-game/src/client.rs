@@ -486,6 +486,9 @@ pub struct GameClient {
     cooldowns: Vec<(String, i32)>,
     death_message: Option<String>,
     abilities: Abilities,
+    fall_flying: bool,
+    firework_boost_ticks: f64,
+    last_elytra_tap: Option<Instant>,
     game_mode: i32,
     is_raining: bool,
     rain_level: f32,
@@ -1020,6 +1023,9 @@ impl GameClient {
         pending_resource_packs: Vec::new(),
             death_message: None,
             abilities: Abilities::default(),
+            fall_flying: false,
+            firework_boost_ticks: 0.0,
+            last_elytra_tap: None,
             game_mode: 0,
             is_raining: false,
             rain_level: 0.0,
@@ -1359,7 +1365,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         match inv_slot {
             0..=8 => Some(36 + inv_slot),
             9..=35 => Some(inv_slot),
-            36..=39 => Some(5 + (inv_slot - 36)),
+            36..=39 => Some(8 - (inv_slot - 36)),
             40 => Some(45),
             _ => None,
         }
@@ -1408,6 +1414,31 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         (0..9).filter_map(|s| self.inventory.get(&s).map(|st| (s, st.clone()))).collect()
     }
     pub fn held_item(&self) -> Option<&ItemStack> { self.inventory.get(&self.held_slot) }
+
+    pub fn is_fall_flying(&self) -> bool { self.fall_flying }
+
+    pub fn elytra_glidable(&self) -> bool {
+        self.inventory.get(&38).is_some_and(|st| {
+            st.item_id_name() == Some("minecraft:elytra")
+                && st.count > 0
+                && st.damage.unwrap_or(0) + 1 < st.max_damage.unwrap_or(432)
+        })
+    }
+
+    pub fn start_fall_flying(&mut self) -> Result<()> {
+        if self.fall_flying { return Ok(()); }
+        self.player_command(6, 0)?;
+        self.fall_flying = true;
+        Ok(())
+    }
+
+    fn predict_firework_boost(&mut self) {
+        if !self.fall_flying { return; }
+        let Some(st) = self.inventory.get(&self.held_slot) else { return; };
+        if st.item_id_name() != Some("minecraft:firework_rocket") || st.count <= 0 { return; }
+        let flight = st.fireworks.as_ref().map_or(0, |f| f.flight_duration.max(0));
+        self.firework_boost_ticks = (10 * (1 + flight) + 6) as f64;
+    }
 
     /// Ask the server to respawn the player (ClientCommand PERFORM_RESPAWN).
     pub fn respawn(&mut self) -> Result<()> {
@@ -2298,6 +2329,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         self.conn.send_packet(SB_PLAY_USE_ITEM_ON, &w.into_vec())?;
         self.conn.send_packet(SB_PLAY_PUNCH, &[])?;
         self.uses += 1;
+        self.predict_firework_boost();
         Ok(())
     }
 
@@ -2336,6 +2368,7 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
         }
         self.conn.send_packet(SB_PLAY_PUNCH, &[])?;
         self.uses += 1;
+        self.predict_firework_boost();
         Ok(hit)
     }
 
@@ -2402,6 +2435,23 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
             return Ok(());
         }
         let flying = self.abilities.can_fly && self.abilities.flying;
+        let jump_pressed = self.input.jump && !self.last_input.jump;
+        if !self.abilities.can_fly && !self.fall_flying && !self.player.on_ground && !self.player.in_water && self.elytra_glidable() {
+            if jump_pressed {
+                let now = Instant::now();
+                if self.last_elytra_tap.is_some_and(|t| now.duration_since(t) <= Duration::from_millis(300)) {
+                    self.player_command(6, 0)?;
+                    self.fall_flying = true;
+                    self.last_elytra_tap = None;
+                } else {
+                    self.last_elytra_tap = Some(now);
+                }
+            } else if self.last_elytra_tap.is_some_and(|t| t.elapsed() > Duration::from_millis(300)) {
+                self.last_elytra_tap = None;
+            }
+        } else {
+            self.last_elytra_tap = None;
+        }
         let world = &self.world;
         let table = &self.solid_states;
         let solid = |x: i32, y: i32, z: i32| -> bool {
@@ -2416,7 +2466,23 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
             let state = world.block_state(x, y, z);
             fluids.get(state as usize).copied().unwrap_or(0)
         };
-        self.player.tick_with_fluid_and_flight(TICK_INTERVAL.as_secs_f64(), &self.input, &solid, &liquid, flying);
+        let dt = TICK_INTERVAL.as_secs_f64();
+        if self.fall_flying {
+            if self.firework_boost_ticks > 0.0 {
+                let yaw = self.player.yaw.to_radians() as f64;
+                let pitch = self.player.pitch.to_radians() as f64;
+                let look = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+                for i in 0..3 { self.player.velocity[i] = (self.player.velocity[i] + look[i] * 34.0) * 0.5; }
+                self.firework_boost_ticks -= 1.0;
+            }
+            self.player.tick_gliding(dt, &solid, &liquid);
+        } else {
+            self.player.tick_with_fluid_and_flight(dt, &self.input, &solid, &liquid, flying);
+        }
+        if self.fall_flying && (self.player.on_ground || self.player.in_water || flying || !self.elytra_glidable() || self.respawn_pending) {
+            self.fall_flying = false;
+            self.firework_boost_ticks = 0.0;
+        }
         if self.input != self.last_input {
             let sprint_started = self.input.sprint && !self.last_input.sprint;
             let sprint_stopped = !self.input.sprint && self.last_input.sprint;
@@ -3337,6 +3403,8 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 self.death_message = Some(message);
                 self.health = 0.0;
                 self.mining = None;
+                self.fall_flying = false;
+                self.firework_boost_ticks = 0.0;
                 Ok(())
             }
             CB_PLAY_RESPAWN => {
@@ -3355,6 +3423,9 @@ pub fn boss_bars(&self) -> &[BossBar] { &self.boss_bars }
                 self.last_hit = None;
                 self.last_sent = None;
                 self.respawn_pending = true;
+                self.fall_flying = false;
+                self.firework_boost_ticks = 0.0;
+                self.last_elytra_tap = None;
                 Ok(())
             }
             CB_PLAY_GAME_EVENT => {
@@ -4182,6 +4253,11 @@ mod tests {
         assert_eq!(container_slot_to_inventory(44), Some(8));
         assert_eq!(container_slot_to_inventory(45), Some(40));
         assert_eq!(container_slot_to_inventory(46), None);
+        for slot in 0..=45 {
+            if let Some(inv) = container_slot_to_inventory(slot) {
+                assert_eq!(GameClient::inventory_to_container_slot(inv), Some(slot));
+            }
+        }
     }
 
     #[test]

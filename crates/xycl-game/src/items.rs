@@ -29,6 +29,8 @@ pub struct ItemStack {
     pub map_post_processing: Option<i32>,
     /// `provides_banner_patterns` component (type 68): banner patterns unlocked by a pattern item.
     pub banner_pattern_provider: Option<crate::recipe::ItemHolderSet>,
+    pub firework_explosion: Option<crate::drops::LocalFireworkExplosion>,
+    pub fireworks: Option<crate::drops::LocalFireworks>,
 }
 
 impl ItemStack {
@@ -236,13 +238,20 @@ fn read_i32_list(r: &mut Reader<'_>) -> Result<()> {
     Ok(())
 }
 
-fn read_firework_explosion(r: &mut Reader<'_>) -> Result<()> {
-    let _shape = r.read_varint()?;
-    read_i32_list(r)?;
-    read_i32_list(r)?;
-    let _trail = r.read_bool()?;
-    let _twinkle = r.read_bool()?;
-    Ok(())
+fn read_i32_vec(r: &mut Reader<'_>) -> Result<Vec<i32>> {
+    let count = read_count(r)?;
+    let mut values = Vec::with_capacity(count as usize);
+    for _ in 0..count { values.push(r.read_i32()?); }
+    Ok(values)
+}
+
+fn read_firework_explosion(r: &mut Reader<'_>) -> Result<crate::drops::LocalFireworkExplosion> {
+    let shape = r.read_varint()?;
+    let colors = read_i32_vec(r)?;
+    let fade_colors = read_i32_vec(r)?;
+    let has_trail = r.read_bool()?;
+    let has_twinkle = r.read_bool()?;
+    Ok(crate::drops::LocalFireworkExplosion { shape, colors, fade_colors, has_trail, has_twinkle })
 }
 
 fn read_property_map(r: &mut Reader<'_>) -> Result<()> {
@@ -630,10 +639,13 @@ fn read_component_value(r: &mut Reader<'_>, type_id: i32, stack: &mut ItemStack,
             let _tracked = r.read_bool()?;
         }
         // firework_explosion / fireworks
-        71 => read_firework_explosion(r)?,
+        71 => stack.firework_explosion = Some(read_firework_explosion(r)?),
         72 => {
-            let _flight = r.read_varint()?;
-            for _ in 0..read_count(r)? { read_firework_explosion(r)?; }
+            let flight_duration = r.read_varint()?;
+            let count = read_count(r)?;
+            let mut explosions = Vec::with_capacity(count as usize);
+            for _ in 0..count { explosions.push(read_firework_explosion(r)?); }
+            stack.fireworks = Some(crate::drops::LocalFireworks { flight_duration, explosions });
         }
         // profile: ResolvableProfile + PlayerSkin.Patch
         73 => {
@@ -786,6 +798,40 @@ mod tests {
         let mut r = Reader::new(&bytes);
         let s = read_item_stack(&mut r).unwrap();
         assert_eq!(s.banner_pattern_provider, Some(crate::recipe::ItemHolderSet::Ids(vec![])));
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn firework_components_are_stored_on_stack() {
+        let mut w = Writer::new();
+        w.varint(1); w.varint(1); w.varint(2); w.varint(0);
+        w.varint(71); w.varint(2);
+        w.varint(2); w.i32(0x112233); w.i32(0x445566);
+        w.varint(1); w.i32(0x778899);
+        w.bool(true); w.bool(false);
+        w.varint(72); w.varint(2);
+        w.varint(1);
+        w.varint(3); w.varint(1); w.i32(0xAABBCC); w.varint(0); w.bool(false); w.bool(true);
+        let bytes = w.into_vec();
+        let mut r = Reader::new(&bytes);
+        let s = read_item_stack(&mut r).unwrap();
+        assert_eq!(s.firework_explosion, Some(crate::drops::LocalFireworkExplosion {
+            shape: 2,
+            colors: vec![0x112233, 0x445566],
+            fade_colors: vec![0x778899],
+            has_trail: true,
+            has_twinkle: false,
+        }));
+        assert_eq!(s.fireworks, Some(crate::drops::LocalFireworks {
+            flight_duration: 2,
+            explosions: vec![crate::drops::LocalFireworkExplosion {
+                shape: 3,
+                colors: vec![0xAABBCC],
+                fade_colors: vec![],
+                has_trail: false,
+                has_twinkle: true,
+            }],
+        }));
         assert_eq!(r.remaining(), 0);
     }
 
