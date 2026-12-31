@@ -1322,8 +1322,35 @@ impl LocalInventory {
         (1..=4).map(|i| self.slots[i].as_ref().map(|s| s.item.clone())).collect()
     }
 
+    fn banner_duplicate(slots: &[Option<LocalStack>]) -> Option<(usize, usize, LocalStack)> {
+        let mut items = slots.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|st| (i, st)));
+        let (ia, a) = items.next()?;
+        let (ib, b) = items.next()?;
+        if items.next().is_some() || a.item != b.item || !banners::is_banner_item(&a.item) {
+            return None;
+        }
+        let pa = &a.components.banner_patterns;
+        let pb = &b.components.banner_patterns;
+        let (source, blank) = if pa.is_empty() && !pb.is_empty() && pb.len() <= banners::MAX_PATTERNS {
+            (ib, ia)
+        } else if pb.is_empty() && !pa.is_empty() && pa.len() <= banners::MAX_PATTERNS {
+            (ia, ib)
+        } else {
+            return None;
+        };
+        let mut result = slots[source].clone()?;
+        result.count = 1;
+        result.damage = 0;
+        Some((source, blank, result))
+    }
+
     /// 按当前输入格重算合成结果（槽 0）。
     fn recompute_craft(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let slots: Vec<Option<LocalStack>> = (1..=4).map(|i| self.slots[i].clone()).collect();
+        if let Some((_, _, result)) = Self::banner_duplicate(&slots) {
+            self.slots[0] = Some(result);
+            return;
+        }
         self.slots[0] = match recipes.match_grid(&self.craft_grid(), 2, 2) {
             Some((item, count)) => Some(LocalStack { state: state_of(&item), item, count, ..Default::default()}),
             None => None,
@@ -1331,6 +1358,15 @@ impl LocalInventory {
     }
 
     fn consume_craft_inputs(&mut self) {
+        let grid: Vec<Option<LocalStack>> = (1..=4).map(|i| self.slots[i].clone()).collect();
+        if let Some((_, blank, _)) = Self::banner_duplicate(&grid) {
+            let i = blank + 1;
+            if let Some(s) = self.slots[i].as_mut() {
+                s.count -= 1;
+                if s.count <= 0 { self.slots[i] = None; }
+            }
+            return;
+        }
         for i in 1..=4 {
             if let Some(s) = &mut self.slots[i] {
                 s.count -= 1;
@@ -3021,7 +3057,27 @@ impl LocalInventory {
     }
 
     fn table_result(table: &[Option<LocalStack>], recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) -> Option<LocalStack> {
+        if let Some((_, _, result)) = LocalInventory::banner_duplicate(&table[1..10]) {
+            return Some(result);
+        }
         Self::grid_result(&Self::table_grid(table), recipes, state_of)
+    }
+
+    fn consume_table_inputs(table: &mut [Option<LocalStack>]) {
+        if let Some((_, blank, _)) = LocalInventory::banner_duplicate(&table[1..10]) {
+            let i = blank + 1;
+            if let Some(s) = table[i].as_mut() {
+                s.count -= 1;
+                if s.count <= 0 { table[i] = None; }
+            }
+            return;
+        }
+        for cell in table.iter_mut().skip(1) {
+            if let Some(s) = cell {
+                s.count -= 1;
+                if s.count <= 0 { *cell = None; }
+            }
+        }
     }
 
     /// 按 3x3 输入格重算合成台结果（槽 0）。
@@ -3053,12 +3109,7 @@ impl LocalInventory {
                             }
                         };
                         if take {
-                            for cell in table.iter_mut().skip(1) {
-                                if let Some(s) = cell {
-                                    s.count -= 1;
-                                    if s.count <= 0 { *cell = None; }
-                                }
-                            }
+                            Self::consume_table_inputs(&mut table);
                         }
                     }
                 }
@@ -3066,12 +3117,7 @@ impl LocalInventory {
                     let Some(result) = table[0].clone() else { break; };
                     if !self.can_fit_stack(&result) { break; }
                     self.add_stack(&result);
-                    for cell in table.iter_mut().skip(1) {
-                        if let Some(s) = cell {
-                            s.count -= 1;
-                            if s.count <= 0 { *cell = None; }
-                        }
-                    }
+                    Self::consume_table_inputs(&mut table);
                     table[0] = Self::table_result(&table, recipes, state_of);
                 },
                 _ => {}
@@ -22111,5 +22157,69 @@ mod tests {
         // Support loss removes the banner without dropping an item (updateShape -> AIR).
         world.set_block_state(4, 70, 4, 0);
         assert!(!banners::support_ok(&world, &table, &solids, [4, 70, 3], wall));
+    }
+
+    #[test]
+    fn local_banner_duplicate_keeps_source_and_copies_components() {
+        let recipes = craft::Recipes::default();
+        let state_of = |_item: &str| 10u32;
+        let blank = LocalStack { item: "minecraft:white_banner".to_string(), state: 10, count: 1, ..Default::default() };
+        let patterned = LocalStack {
+            item: "minecraft:white_banner".to_string(),
+            state: 10,
+            count: 1,
+            components: xycl_game::drops::LocalItemComponents {
+                banner_patterns: vec![("minecraft:stripe_top".to_string(), 14)],
+                name: Some("Flag".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[1] = Some(blank.clone());
+        inv.slots[2] = Some(patterned.clone());
+        inv.recompute_craft(&recipes, &state_of);
+        let result = inv.slots[0].clone().unwrap();
+        assert_eq!(result.item, "minecraft:white_banner");
+        assert_eq!(result.count, 1);
+        assert_eq!(result.components.banner_patterns, patterned.components.banner_patterns);
+        assert_eq!(result.components.name.as_deref(), Some("Flag"));
+        inv.click_craft(0, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().unwrap().components.banner_patterns, patterned.components.banner_patterns);
+        assert!(inv.slots[1].is_none());
+        assert_eq!(inv.slots[2].as_ref().unwrap().count, 1);
+        assert!(inv.slots[0].is_none());
+        inv.cursor = None;
+        inv.slots[1] = Some(blank.clone());
+        inv.slots[2] = Some(blank.clone());
+        inv.recompute_craft(&recipes, &state_of);
+        assert!(inv.slots[0].is_none());
+        inv.slots[1] = Some(patterned.clone());
+        inv.slots[2] = Some(patterned.clone());
+        inv.recompute_craft(&recipes, &state_of);
+        assert!(inv.slots[0].is_none());
+        let mut other = blank.clone();
+        other.item = "minecraft:red_banner".to_string();
+        inv.slots[1] = Some(blank.clone());
+        inv.slots[2] = Some(other);
+        inv.recompute_craft(&recipes, &state_of);
+        assert!(inv.slots[0].is_none());
+        inv.slots[1] = None;
+        inv.slots[2] = None;
+        inv.open_table(&recipes, &state_of);
+        {
+            let table = inv.table.as_mut().unwrap();
+            table[1] = Some(blank.clone());
+            table[2] = Some(patterned.clone());
+        }
+        inv.recompute_table(&recipes, &state_of);
+        let result = inv.table.as_ref().unwrap()[0].clone().unwrap();
+        assert_eq!(result.components.banner_patterns, patterned.components.banner_patterns);
+        inv.click_table(0, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().unwrap().components.name.as_deref(), Some("Flag"));
+        let table = inv.table.as_ref().unwrap();
+        assert!(table[1].is_none());
+        assert_eq!(table[2].as_ref().unwrap().count, 1);
+        assert!(table[0].is_none());
     }
 }
