@@ -7943,6 +7943,69 @@ fn local_mace_smash_bonus(fall: f64) -> f32 {
     }
 }
 
+fn local_spear_stats(item: Option<&str>) -> Option<(f32, f32, f32, f32, f32, f32, f32, f32)> {
+    match item.and_then(|item| item.strip_prefix("minecraft:"))? {
+        "wooden_spear" => Some((0.7, 0.75, 5.0, 14.0, 10.0, 5.1, 15.0, 4.6)),
+        "stone_spear" => Some((0.82, 0.7, 4.5, 13.0, 9.0, 5.1, 13.75, 4.6)),
+        "copper_spear" => Some((0.82, 0.65, 4.0, 12.0, 8.25, 5.1, 12.5, 4.6)),
+        "iron_spear" => Some((0.95, 0.6, 2.5, 11.0, 6.75, 5.1, 11.25, 4.6)),
+        "golden_spear" => Some((0.7, 0.7, 3.5, 13.0, 8.5, 5.1, 13.75, 4.6)),
+        "diamond_spear" => Some((1.075, 0.5, 3.0, 10.0, 6.5, 5.1, 10.0, 4.6)),
+        "netherite_spear" => Some((1.2, 0.4, 2.5, 9.0, 5.5, 5.1, 8.75, 4.6)),
+        _ => None,
+    }
+}
+
+fn local_weapon_ticks(seconds: f32) -> i32 {
+    (seconds * 20.0f32) as i32
+}
+
+fn local_spear_speed_condition(ticks_after_delay: i32, attacker_speed: f64, max_ticks: i32, min_speed: f32) -> bool {
+    ticks_after_delay <= max_ticks && attacker_speed >= min_speed as f64
+}
+
+fn local_spear_relative_condition(ticks_after_delay: i32, relative_speed: f64, max_ticks: i32, min_speed: f32) -> bool {
+    ticks_after_delay <= max_ticks && relative_speed >= min_speed as f64
+}
+
+fn local_spear_damage(relative_speed: f64, multiplier: f32, sharpness: i32, smite: i32, bane: i32, target: &str) -> f32 {
+    1.0 + (relative_speed * multiplier as f64).floor() as f32 + (local_melee_damage(sharpness, smite, bane, target) - 1.0).max(0.0)
+}
+
+fn local_ray_aabb(origin: [f64; 3], dir: [f64; 3], min: [f64; 3], max: [f64; 3], max_t: f64) -> Option<f64> {
+    let mut tmin = 0.0f64;
+    let mut tmax = max_t;
+    for axis in 0..3 {
+        if dir[axis].abs() < 1e-12 {
+            if origin[axis] < min[axis] || origin[axis] > max[axis] { return None; }
+        } else {
+            let inv = 1.0 / dir[axis];
+            let mut t1 = (min[axis] - origin[axis]) * inv;
+            let mut t2 = (max[axis] - origin[axis]) * inv;
+            if t1 > t2 { std::mem::swap(&mut t1, &mut t2); }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax { return None; }
+        }
+    }
+    if tmax < 0.0 || tmin > max_t { None } else { Some(tmin.max(0.0)) }
+}
+
+fn local_spear_targets(entities: &std::collections::HashMap<i32, xycl_game::Entity>, start: [f64; 3], dir: [f64; 3], len: f64, margin: f64) -> Vec<(i32, f64)> {
+    let mut hits = Vec::new();
+    for (id, entity) in entities {
+        let (width, height) = xycl_game::mobs::mob_size(entity.kind);
+        let half = width / 2.0 + margin;
+        let min = [entity.pos[0] - half, entity.pos[1] - margin, entity.pos[2] - half];
+        let max = [entity.pos[0] + half, entity.pos[1] + height + margin, entity.pos[2] + half];
+        if let Some(t) = local_ray_aabb(start, dir, min, max, len) {
+            hits.push((*id, t));
+        }
+    }
+    hits.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    hits
+}
+
 /// 时运额外掉落：仅对原版矿石/荧光石类方块生效，使用坐标哈希决定 0..=level 的额外数量。
 fn local_fortune_extra(block: &str, level: i32, hx: i32, hy: i32, hz: i32) -> i32 {
     if level <= 0 { return 0; }
@@ -8941,6 +9004,9 @@ fn run_local_loop(
     let mut local_attack_ticks = 0.0f64;
     let mut local_prev_mine = false;
     let mut local_attack_item: Option<String> = None;
+    let mut local_spear_using = false;
+    let mut local_spear_ticks = 0.0f64;
+    let mut local_spear_hit_ticks: std::collections::HashMap<i32, i64> = std::collections::HashMap::new();
     let mut local_command_revision: u64 = 0;
     let mut local_food_ticks = 0.0f64;
     let mut local_regen_ticks = 0.0f64;
@@ -10623,6 +10689,31 @@ fn run_local_loop(
             Some("minecraft:crossbow") => Some(2u8),
             _ => None,
         };
+        let spear_item = inventory.held(local_held).map(|s| s.item.clone());
+        let spear_stats = local_spear_stats(spear_item.as_deref());
+        let spear_held = spear_stats.is_some();
+        if player_dead || !spear_held {
+            local_spear_using = false;
+            local_spear_ticks = 0.0;
+            local_spear_hit_ticks.clear();
+        }
+        if use_down && !player_dead && spear_held && !local_spear_using {
+            local_spear_using = true;
+            local_spear_ticks = 0.0;
+            local_spear_hit_ticks.clear();
+            let sound = if spear_item.as_deref() == Some("minecraft:wooden_spear") {
+                "minecraft:item.spear_wood.use"
+            } else {
+                "minecraft:item.spear.use"
+            };
+            play_local_sound(&mut sound_registry, sound, eye, eye, 1.0, 1.0);
+            uses += 1;
+        }
+        if use_up && local_spear_using {
+            local_spear_using = false;
+            local_spear_ticks = 0.0;
+            local_spear_hit_ticks.clear();
+        }
         if player_dead || charge_weapon.is_none() {
             local_charging = None;
         } else if let Some(kind) = charge_weapon {
@@ -10636,7 +10727,7 @@ fn run_local_loop(
             }
         }
         // 单机盾牌：主手弓/弩蓄力时不举盾，否则查找主手/副手盾牌；按下使用键开始举盾，松开/换槽/死亡取消。
-        let shield_slot_now = if charge_weapon.is_none() && !player_dead { local_shield_slot(&inventory, local_held) } else { None };
+        let shield_slot_now = if charge_weapon.is_none() && !player_dead && !spear_held { local_shield_slot(&inventory, local_held) } else { None };
         if let Some((slot, _)) = local_shield_using {
             let still_there = inventory.slots.get(slot).and_then(|c| c.as_ref())
                 .map(|s| s.item == "minecraft:shield" && s.count > 0).unwrap_or(false);
@@ -10644,7 +10735,7 @@ fn run_local_loop(
                 local_shield_using = None;
             }
         }
-        if use_down && !player_dead && charge_weapon.is_none() {
+        if use_down && !player_dead && charge_weapon.is_none() && !spear_held {
             if let Some(slot) = shield_slot_now {
                 local_shield_using = Some((slot, Instant::now()));
             }
@@ -10756,9 +10847,122 @@ fn run_local_loop(
                 uses += 1;
             }
         }
+        if local_spear_using {
+            if let Some((mult, delay_sec, dismount_sec, dismount_threshold, knockback_sec, knockback_threshold, damage_sec, damage_threshold)) = spear_stats {
+                local_spear_ticks += dt * 20.0;
+                let ticks_used = local_spear_ticks.floor() as i32;
+                let delay_ticks = local_weapon_ticks(delay_sec);
+                if ticks_used >= delay_ticks {
+                    let ticks_after_delay = ticks_used - delay_ticks;
+                    let max_range = if local_creative { 6.5 } else { 4.5 };
+                    let min_range = 2.0;
+                    let forward = player.velocity[0] * dir[0] + player.velocity[1] * dir[1] + player.velocity[2] * dir[2];
+                    let to_len = max_range + forward.max(0.0);
+                    let blocked_before_min = raycast_hit(&world, eye, dir, to_len)
+                        .map(|(_, _, _, _, hit)| {
+                            let dx = hit[0] - eye[0];
+                            let dy = hit[1] - eye[1];
+                            let dz = hit[2] - eye[2];
+                            (dx * dx + dy * dy + dz * dz).sqrt() < min_range
+                        })
+                        .unwrap_or(false);
+                    if !blocked_before_min && to_len > min_range {
+                        let start = [eye[0] + dir[0] * min_range, eye[1] + dir[1] * min_range, eye[2] + dir[2] * min_range];
+                        let now = world.game_time as i64;
+                        let targets = local_spear_targets(&local_mobs.entities, start, dir, to_len - min_range, 0.125);
+                        let sin_yaw = (yaw as f64).to_radians().sin();
+                        let cos_yaw = (yaw as f64).to_radians().cos();
+                        for (id, _) in targets {
+                            let Some((entity_pos, entity_kind, entity_velocity)) = local_mobs.entities.get(&id).map(|e| (e.pos, e.kind, e.velocity)) else { continue; };
+                            if let Some(&last) = local_spear_hit_ticks.get(&id) {
+                                if now - last < 10 { continue; }
+                            }
+                            local_spear_hit_ticks.insert(id, now);
+                            let target_speed = entity_velocity[0] * dir[0] + entity_velocity[1] * dir[1] + entity_velocity[2] * dir[2];
+                            let relative_speed = (forward - target_speed).max(0.0);
+                            let deals_dismount = local_spear_speed_condition(ticks_after_delay, forward, local_weapon_ticks(dismount_sec), dismount_threshold);
+                            let deals_knockback = local_spear_speed_condition(ticks_after_delay, forward, local_weapon_ticks(knockback_sec), knockback_threshold);
+                            let deals_damage = local_spear_relative_condition(ticks_after_delay, relative_speed, local_weapon_ticks(damage_sec), damage_threshold);
+                            if !deals_damage && !deals_knockback && !deals_dismount { continue; }
+                            let kind_name = xycl_game::builtin::entity_type_name(entity_kind as u32).unwrap_or("minecraft:pig");
+                            let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                            if deals_damage {
+                                let sharpness = local_held_enchantment(&inventory, local_held, "minecraft:sharpness");
+                                let smite = local_held_enchantment(&inventory, local_held, "minecraft:smite");
+                                let bane = local_held_enchantment(&inventory, local_held, "minecraft:bane_of_arthropods");
+                                let damage = local_spear_damage(relative_speed, mult, sharpness, smite, bane, short);
+                                let killed = local_mobs.damage(id, damage);
+                                if killed {
+                                    if let Some(entity) = local_mobs.entities.remove(&id) {
+                                        local_mobs.health.remove(&id);
+                                        local_mob_burning.remove(&id);
+                                        let (drop, event) = local_mob_death_info(short);
+                                        if let Some(drop) = drop.filter(|_| local_gamerules.mob_drops) {
+                                            if let Some(state) = table.find_state(drop, &[]) {
+                                                let looting = local_held_enchantment(&inventory, local_held, "minecraft:looting");
+                                                let count = 1 + if looting > 0 {
+                                                    local_loot_roll = local_loot_roll.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                                    local_looting_bonus(looting, local_loot_roll >> 33)
+                                                } else {
+                                                    0
+                                                };
+                                                local_drops.spawn(drop, state, count, [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]], [0.0, 1.8, 0.0]);
+                                            }
+                                        }
+                                        if !local_creative {
+                                            local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                        }
+                                        let listener = [eye[0], eye[1], eye[2]];
+                                        play_local_sound(&mut sound_registry, event, [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
+                                        local_particles.spawn_burst([entity.pos[0], entity.pos[1] + 0.9, entity.pos[2]], [0.86, 0.8, 0.72], 16, 1.6, Some("particle/poof"));
+                                    }
+                                } else if let Some(entity) = local_mobs.entities.get(&id) {
+                                    local_particles.spawn_burst([entity.pos[0], entity.pos[1] + 0.9, entity.pos[2]], [1.0, 0.3, 0.3], 8, 1.2, Some("particle/damage"));
+                                }
+                                if local_mobs.entities.contains_key(&id) {
+                                    let fire_level = local_held_enchantment(&inventory, local_held, "minecraft:fire_aspect");
+                                    if fire_level > 0 {
+                                        let remaining = local_mob_burning.entry(id).or_insert(0);
+                                        local_ignite_mob_fire(remaining, 80 * fire_level);
+                                    }
+                                }
+                                if !local_creative {
+                                    if let Some(broken_tool) = local_damage_held_tool(&mut inventory, local_held) {
+                                        local_chat.push(format!("{} 已损坏", broken_tool.strip_prefix("minecraft:").unwrap_or(&broken_tool)));
+                                        while local_chat.len() > 50 { local_chat.remove(0); }
+                                        status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                    }
+                                }
+                            }
+                            if deals_knockback && local_mobs.entities.contains_key(&id) {
+                                let kb_level = local_held_enchantment(&inventory, local_held, "minecraft:knockback");
+                                let power = 0.4 + 0.5 * kb_level as f32;
+                                local_mobs.push(id, [sin_yaw * power as f64, power.min(0.4) as f64, -cos_yaw * power as f64]);
+                                player.velocity[0] *= 0.6;
+                                player.velocity[2] *= 0.6;
+                                if kb_level > 0 {
+                                    player.velocity[0] *= 0.6;
+                                    player.velocity[2] *= 0.6;
+                                }
+                            }
+                            if deals_damage || deals_knockback {
+                                let listener = [eye[0], eye[1], eye[2]];
+                                let sound = if spear_item.as_deref() == Some("minecraft:wooden_spear") {
+                                    "minecraft:item.spear_wood.hit"
+                                } else {
+                                    "minecraft:item.spear.hit"
+                                };
+                                play_local_sound(&mut sound_registry, sound, [entity_pos[0], entity_pos[1] + 0.5, entity_pos[2]], listener, 1.0, 1.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 26.4 Villager.mobInteract：空手或任意物品右键村民打开交易界面（不消耗物品）。
         let mut villager_used = false;
-        if place && charge_weapon.is_none() && !rod_held {
+        if place && charge_weapon.is_none() && !rod_held && !spear_held {
             if let Some(id) = local_entity_target(&local_mobs.entities, eye, dir, 4.0) {
                 let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
                 if xycl_game::builtin::entity_type_name(kind as u32) == Some("minecraft:villager") {
@@ -10778,7 +10982,7 @@ fn run_local_loop(
                 }
             }
         }
-        if place && !villager_used && charge_weapon.is_none() && !rod_held {
+        if place && !villager_used && charge_weapon.is_none() && !rod_held && !spear_held {
             // 26.4 ItemFrame.interact：空框手持物品插入一个，之后任意点击旋转物品；
             // 有物品的框每次点击 rotation+1（mod 8）。
             let mut frame_used = false;
@@ -12394,11 +12598,13 @@ fn run_local_loop(
         }
         local_attack_ticks = (local_attack_ticks + dt * 20.0).min(10000.0);
         let (weapon_base, attack_speed) = local_weapon_attack(attack_item.as_deref());
+        let melee_spear = local_spear_stats(attack_item.as_deref()).is_some();
+        let spear_charge_ready = !melee_spear || local_attack_ticks + 0.5 >= 20.0 / attack_speed as f64;
         let attack_scale = local_attack_strength(local_attack_ticks, attack_speed);
         let attack_full = local_attack_full_strength(attack_scale);
         let mine_edge = mine && !local_prev_mine;
         local_prev_mine = mine;
-        if mine && !frame_attacked && (mine_edge || attack_full) {
+        if mine && !frame_attacked && (mine_edge || attack_full) && spear_charge_ready {
             // Attack the nearest local mob in the crosshair before mining blocks.
             let mut melee_target: Option<(i32, [f64; 3], f32, &'static str)> = None;
             let mut melee_scale = 0.0f32;
@@ -12409,7 +12615,8 @@ fn run_local_loop(
             let fall_distance = fall_peak.map_or(0.0, |peak| (peak - player.position[1]).max(0.0));
             let mace_smash = local_mace_can_smash(attack_item.as_deref(), fall_distance, local_gliding);
             let mut melee_target_on_ground = false;
-            let mut target_id = local_entity_target(&local_mobs.entities, eye, dir, 4.0);
+            let reach = if melee_spear { if local_creative { 6.5 } else { 4.5 } } else { 4.0 };
+            let mut target_id = local_entity_target(&local_mobs.entities, eye, dir, reach);
             if target_id.is_some() && !mine_edge && !attack_full {
                 melee_cooldown_wait = true;
                 target_id = None;
@@ -12421,7 +12628,7 @@ fn run_local_loop(
                 let sharpness = local_held_enchantment(&inventory, local_held, "minecraft:sharpness");
                 let smite = local_held_enchantment(&inventory, local_held, "minecraft:smite");
                 let bane = local_held_enchantment(&inventory, local_held, "minecraft:bane_of_arthropods");
-                let critical = local_attack_critical(
+                let critical = !melee_spear && local_attack_critical(
                     attack_full,
                     fall_peak.map_or(false, |peak| peak > player.position[1]),
                     player.on_ground,
@@ -12435,7 +12642,7 @@ fn run_local_loop(
                 melee_scale = attack_scale;
                 melee_base = weapon_base * (0.2 + attack_scale * attack_scale * 0.8) * if critical { 1.5 } else { 1.0 };
                 melee_critical = critical;
-                melee_knockback_attack = input.sprint && attack_full;
+                melee_knockback_attack = !melee_spear && input.sprint && attack_full;
                 if let Some(entity) = local_mobs.entities.get(&id) {
                     melee_target = Some((id, entity.pos, damage, short));
                     melee_target_on_ground = entity.on_ground;
@@ -12497,7 +12704,10 @@ fn run_local_loop(
                     let remaining = local_mob_burning.entry(primary_id).or_insert(0);
                     local_ignite_mob_fire(remaining, 80 * fire_level);
                 }
-                let power = local_melee_knockback_power(&inventory, local_held, melee_knockback_attack);
+                let mut power = local_melee_knockback_power(&inventory, local_held, melee_knockback_attack);
+                if melee_spear {
+                    power = local_melee_knockback_power(&inventory, local_held, false) + 0.4;
+                }
                 if power > 0.0 && horiz > 1e-6 && local_mobs.entities.contains_key(&primary_id) {
                     local_mobs.push(primary_id, [dir[0] / horiz * power, power.min(0.4), dir[2] / horiz * power]);
                 }
@@ -19492,6 +19702,44 @@ mod tests {
         assert!((crit - 27.0).abs() < 1e-4);
         let normal = local_attack_damage(mace, 0, 0, 0, "pig", 1.0, false) + local_mace_smash_bonus(3.0);
         assert!((normal - 18.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn local_spear_stats_conditions_damage_and_targets_follow_26_4() {
+        assert_eq!(local_spear_stats(Some("minecraft:wooden_spear")), Some((0.7, 0.75, 5.0, 14.0, 10.0, 5.1, 15.0, 4.6)));
+        assert_eq!(local_spear_stats(Some("minecraft:stone_spear")), Some((0.82, 0.7, 4.5, 13.0, 9.0, 5.1, 13.75, 4.6)));
+        assert_eq!(local_spear_stats(Some("minecraft:copper_spear")), Some((0.82, 0.65, 4.0, 12.0, 8.25, 5.1, 12.5, 4.6)));
+        assert_eq!(local_spear_stats(Some("minecraft:iron_spear")), Some((0.95, 0.6, 2.5, 11.0, 6.75, 5.1, 11.25, 4.6)));
+        assert_eq!(local_spear_stats(Some("minecraft:golden_spear")), Some((0.7, 0.7, 3.5, 13.0, 8.5, 5.1, 13.75, 4.6)));
+        assert_eq!(local_spear_stats(Some("minecraft:diamond_spear")), Some((1.075, 0.5, 3.0, 10.0, 6.5, 5.1, 10.0, 4.6)));
+        assert_eq!(local_spear_stats(Some("minecraft:netherite_spear")), Some((1.2, 0.4, 2.5, 9.0, 5.5, 5.1, 8.75, 4.6)));
+        assert_eq!(local_spear_stats(Some("minecraft:iron_sword")), None);
+        assert_eq!(local_spear_stats(None), None);
+        assert_eq!(local_weapon_ticks(0.4), 8);
+        assert_eq!(local_weapon_ticks(0.75), 15);
+        assert_eq!(local_weapon_ticks(0.95), 19);
+        assert!(local_spear_speed_condition(200, 5.1, 200, 5.1));
+        assert!(!local_spear_speed_condition(200, 5.09, 200, 5.1));
+        assert!(!local_spear_speed_condition(201, 5.1, 200, 5.1));
+        assert!(local_spear_relative_condition(300, 4.6, 300, 4.6));
+        assert!(!local_spear_relative_condition(300, 0.0, 300, 4.6));
+        assert!((local_spear_damage(10.0, 0.7, 0, 0, 0, "pig") - 7.0).abs() < 1e-5);
+        assert!((local_spear_damage(10.0, 0.7, 2, 0, 0, "pig") - 8.5).abs() < 1e-5);
+        assert!((local_spear_damage(0.5, 1.075, 0, 0, 0, "pig") - 1.0).abs() < 1e-5);
+        assert_eq!(local_ray_aabb([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, -1.0, -1.0], [3.0, 1.0, 1.0], 5.0), Some(2.0));
+        assert_eq!(local_ray_aabb([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [2.0, -1.0, -1.0], [3.0, 1.0, 1.0], 5.0), None);
+        assert_eq!(local_ray_aabb([2.5, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, -1.0, -1.0], [3.0, 1.0, 1.0], 5.0), Some(0.0));
+        assert_eq!(local_ray_aabb([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, -1.0, -1.0], [3.0, 1.0, 1.0], 1.5), None);
+        let pig = xycl_game::builtin::entity_type_id("minecraft:pig").unwrap() as i32;
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let near = mobs.spawn_at(pig, [3.0, 64.0, 0.0]);
+        let far = mobs.spawn_at(pig, [6.0, 64.0, 0.0]);
+        let mid = mobs.spawn_at(pig, [4.5, 64.0, 0.0]);
+        let hits = local_spear_targets(&mobs.entities, [0.0, 64.5, 0.0], [1.0, 0.0, 0.0], 5.0, 0.125);
+        assert_eq!(hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![near, mid]);
+        assert!((hits[0].1 - 2.425).abs() < 1e-6);
+        assert!(!hits.iter().any(|(id, _)| *id == far));
+        assert!(local_spear_targets(&mobs.entities, [0.0, 64.5, 0.0], [1.0, 0.0, 0.0], 1.0, 0.125).is_empty());
     }
 
     #[test]
