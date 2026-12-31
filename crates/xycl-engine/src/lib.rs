@@ -8040,10 +8040,65 @@ fn local_attack_strength(ticks: f64, attacks_per_second: f32) -> f32 {
 }
 
 fn local_attack_damage(item: Option<&str>, sharpness: i32, smite: i32, bane: i32, target: &str, scale: f32, critical: bool) -> f32 {
+    local_attack_damage_with_effects(item, sharpness, smite, bane, target, scale, critical, &[])
+}
+
+fn local_effect_attack_bonus(effects: &[(String, i32, i32)]) -> f32 {
+    let mut bonus = 0.0f32;
+    if let Some(amp) = potion::amplifier(effects, "strength") {
+        bonus += 3.0 * (amp.max(0) + 1) as f32;
+    }
+    if let Some(amp) = potion::amplifier(effects, "weakness") {
+        bonus -= 4.0 * (amp.max(0) + 1) as f32;
+    }
+    bonus
+}
+
+fn local_attack_damage_with_effects(
+    item: Option<&str>,
+    sharpness: i32,
+    smite: i32,
+    bane: i32,
+    target: &str,
+    scale: f32,
+    critical: bool,
+    effects: &[(String, i32, i32)],
+) -> f32 {
     let (base, _) = local_weapon_attack(item);
+    let base = (base + local_effect_attack_bonus(effects)).max(0.0);
     let enchant = (local_melee_damage(sharpness, smite, bane, target) - 1.0).max(0.0);
     let scale = scale.clamp(0.0, 1.0);
     base * (0.2 + scale * scale * 0.8) * if critical { 1.5 } else { 1.0 } + scale * enchant
+}
+
+fn local_attack_speed_with_effects(base: f32, effects: &[(String, i32, i32)]) -> f32 {
+    let mut factor = 1.0f32;
+    if let Some(amp) = potion::amplifier(effects, "haste") {
+        factor += 0.1 * (amp.max(0) + 1) as f32;
+    }
+    if let Some(amp) = potion::amplifier(effects, "mining_fatigue") {
+        factor -= 0.1 * (amp.max(0) + 1) as f32;
+    }
+    (base * factor).clamp(0.0, 1024.0)
+}
+
+fn local_effect_mining_multiplier(effects: &[(String, i32, i32)]) -> f32 {
+    let haste = potion::amplifier(effects, "haste");
+    let conduit = potion::amplifier(effects, "conduit_power");
+    let mut multiplier = 1.0f32;
+    if haste.is_some() || conduit.is_some() {
+        let amp = haste.unwrap_or(0).max(conduit.unwrap_or(0)).max(0);
+        multiplier *= 1.0 + 0.2 * (amp + 1) as f32;
+    }
+    if let Some(amp) = potion::amplifier(effects, "mining_fatigue") {
+        multiplier *= 0.3f32.powi(amp.max(0) + 1);
+    }
+    multiplier
+}
+
+fn local_effect_mining_seconds(seconds: f32, effects: &[(String, i32, i32)]) -> f32 {
+    if !seconds.is_finite() { return seconds; }
+    seconds / local_effect_mining_multiplier(effects)
 }
 
 fn local_attack_full_strength(scale: f32) -> bool {
@@ -13018,6 +13073,8 @@ fn run_local_loop(
         }
         local_attack_ticks = (local_attack_ticks + dt * 20.0).min(10000.0);
         let (weapon_base, attack_speed) = local_weapon_attack(attack_item.as_deref());
+        let attack_speed = local_attack_speed_with_effects(attack_speed, &local_effects);
+        let attack_bonus = local_effect_attack_bonus(&local_effects);
         let melee_spear = local_spear_stats(attack_item.as_deref()).is_some();
         let spear_charge_ready = !melee_spear || local_attack_ticks + 0.5 >= 20.0 / attack_speed as f64;
         let attack_scale = local_attack_strength(local_attack_ticks, attack_speed);
@@ -13060,9 +13117,9 @@ fn run_local_loop(
                     input.sprint,
                 );
                 let mace_extra = if mace_smash { local_mace_smash_bonus_with_density(fall_distance, density_level) * if critical { 1.5 } else { 1.0 } } else { 0.0 };
-                let damage = local_attack_damage(attack_item.as_deref(), sharpness, smite, bane, short, attack_scale, critical) + mace_extra;
+                let damage = local_attack_damage_with_effects(attack_item.as_deref(), sharpness, smite, bane, short, attack_scale, critical, &local_effects) + mace_extra;
                 melee_scale = attack_scale;
-                melee_base = weapon_base * (0.2 + attack_scale * attack_scale * 0.8) * if critical { 1.5 } else { 1.0 };
+                melee_base = (weapon_base + attack_bonus).max(0.0) * (0.2 + attack_scale * attack_scale * 0.8) * if critical { 1.5 } else { 1.0 };
                 melee_critical = critical;
                 melee_knockback_attack = !melee_spear && input.sprint && attack_full;
                 if let Some(entity) = local_mobs.entities.get(&id) {
@@ -13271,6 +13328,9 @@ fn run_local_loop(
                     let ez = eye[2].floor() as i32;
                     let submerged = table.block_name(world.block_state(ex, ey, ez)) == Some("minecraft:water");
                     seconds = local_submerged_mining_seconds(seconds, submerged, local_armor_enchantment(&inventory, 5, "minecraft:aqua_affinity"));
+                }
+                if broken != 0 {
+                    seconds = local_effect_mining_seconds(seconds, &local_effects);
                 }
                 if broken != 0 && mining_timer >= seconds as f64 {
                     if held_tool.as_deref() == Some("minecraft:shears") && table.block_name(broken) == Some("minecraft:tripwire") {
@@ -20508,6 +20568,48 @@ mod tests {
         assert!(local_attack_sweep(true, false, false, true, 6.0, 4.317, true));
         assert!(!local_attack_sweep(true, false, false, true, 0.0, 4.317, false));
         assert!((local_sweeping_ratio(3) - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn local_potion_strength_haste_and_mining_fatigue_follow_26_4() {
+        let mut fx: Vec<(String, i32, i32)> = Vec::new();
+        assert_eq!(local_effect_attack_bonus(&fx), 0.0);
+        potion::apply(&mut fx, "strength", 0, 100);
+        assert_eq!(local_effect_attack_bonus(&fx), 3.0);
+        let sword = Some("minecraft:diamond_sword");
+        assert!((local_attack_damage_with_effects(sword, 0, 0, 0, "pig", 1.0, false, &fx) - 10.0).abs() < 1e-5);
+        assert!((local_attack_damage_with_effects(sword, 0, 0, 0, "pig", 0.5, false, &fx) - 4.0).abs() < 1e-5);
+        assert!((local_attack_damage_with_effects(sword, 0, 0, 0, "pig", 1.0, true, &fx) - 15.0).abs() < 1e-5);
+        fx.clear();
+        potion::apply(&mut fx, "strength", 1, 100);
+        assert_eq!(local_effect_attack_bonus(&fx), 6.0);
+        fx.clear();
+        potion::apply(&mut fx, "weakness", 1, 100);
+        assert_eq!(local_effect_attack_bonus(&fx), -8.0);
+        assert_eq!(local_attack_damage_with_effects(Some("minecraft:wooden_sword"), 0, 0, 0, "pig", 1.0, false, &fx), 0.0);
+        assert!((local_attack_damage_with_effects(Some("minecraft:wooden_sword"), 2, 0, 0, "pig", 1.0, false, &fx) - 1.5).abs() < 1e-5);
+        assert!((local_attack_damage(sword, 0, 0, 0, "pig", 1.0, false) - 7.0).abs() < 1e-5);
+        fx.clear();
+        potion::apply(&mut fx, "haste", 2, 100);
+        assert!((local_attack_speed_with_effects(1.6, &fx) - 2.08).abs() < 1e-5);
+        assert!(local_attack_full_strength(local_attack_strength(10.0, local_attack_speed_with_effects(1.6, &fx))));
+        assert!(!local_attack_full_strength(local_attack_strength(10.0, 1.6)));
+        fx.clear();
+        potion::apply(&mut fx, "mining_fatigue", 0, 100);
+        assert!((local_attack_speed_with_effects(1.6, &fx) - 1.44).abs() < 1e-5);
+        assert!((local_effect_mining_multiplier(&fx) - 0.3).abs() < 1e-6);
+        potion::apply(&mut fx, "haste", 2, 100);
+        assert!((local_attack_speed_with_effects(1.6, &fx) - 1.92).abs() < 1e-5);
+        assert!((local_effect_mining_multiplier(&fx) - 0.48).abs() < 1e-6);
+        assert!((local_effect_mining_seconds(6.0, &fx) - 6.0 / 0.48).abs() < 1e-4);
+        assert!(local_effect_mining_seconds(f32::INFINITY, &fx).is_infinite());
+        fx.clear();
+        potion::apply(&mut fx, "conduit_power", 0, 100);
+        assert!((local_effect_mining_multiplier(&fx) - 1.2).abs() < 1e-6);
+        assert!((local_effect_mining_seconds(6.0, &fx) - 5.0).abs() < 1e-5);
+        fx.clear();
+        potion::apply(&mut fx, "conduit_power", 1, 100);
+        assert!((local_effect_mining_multiplier(&fx) - 1.4).abs() < 1e-6);
     }
 
     #[test]
