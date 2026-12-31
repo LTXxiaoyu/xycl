@@ -1032,6 +1032,38 @@ fn local_ignite_mob_fire(remaining: &mut i32, ticks: i32) {
     if *remaining < ticks { *remaining = ticks; }
 }
 
+fn local_apply_arrow_hit(
+    local_mobs: &mut xycl_game::mobs::LocalMobs,
+    burning: &mut std::collections::HashMap<i32, i32>,
+    id: i32,
+    ignite_ticks: i32,
+    knockback: f32,
+    velocity: [f64; 3],
+    raw: f32,
+) -> bool {
+    if ignite_ticks > 0 {
+        let remaining = burning.entry(id).or_insert(0);
+        local_ignite_mob_fire(remaining, ignite_ticks);
+    }
+    if raw > 0.0 && local_mobs.damage(id, raw) {
+        local_mobs.entities.remove(&id);
+        local_mobs.health.remove(&id);
+        burning.remove(&id);
+        return true;
+    }
+    if raw > 0.0 && knockback > 0.0 && local_mobs.entities.contains_key(&id) {
+        let horiz = (velocity[0] * velocity[0] + velocity[2] * velocity[2]).sqrt();
+        let power = knockback as f64 * 0.6;
+        let push = if horiz > 1e-9 {
+            [velocity[0] / horiz * power, 0.1, velocity[2] / horiz * power]
+        } else {
+            [0.0, 0.1, 0.0]
+        };
+        local_mobs.push(id, push);
+    }
+    false
+}
+
 /// 26.4 `Entity.tick` 火焰：每 20 刻且不在岩浆中时造成 1 点火焰伤害，剩余刻每刻减 1。
 fn local_mob_fire_tick(remaining: &mut i32, in_lava: bool) -> bool {
     if *remaining <= 0 { return false; }
@@ -8723,11 +8755,22 @@ fn local_entity_target(
     dir: [f64; 3],
     reach: f64,
 ) -> Option<i32> {
+    local_entity_target_skip(entities, eye, dir, reach, &[])
+}
+
+fn local_entity_target_skip(
+    entities: &std::collections::HashMap<i32, xycl_game::Entity>,
+    eye: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+    skip: &[i32],
+) -> Option<i32> {
     let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
     if len < 1e-9 { return None; }
     let d = [dir[0] / len, dir[1] / len, dir[2] / len];
     let mut best: Option<(f64, i32)> = None;
     for (id, entity) in entities {
+        if skip.contains(id) { continue; }
         let half = 0.35;
         let min = [entity.pos[0] - half, entity.pos[1], entity.pos[2] - half];
         let max = [entity.pos[0] + half, entity.pos[1] + 1.8, entity.pos[2] + half];
@@ -10194,9 +10237,7 @@ fn run_local_loop(
                                 let kind = local_mobs.entities.get(&id).map(|e| e.kind);
                                 if let Some(kind) = kind {
                                     let raw = ev.damage * potion::damage_multiplier(&local_effects) as f32;
-                                    if raw > 0.0 && local_mobs.damage(id, raw) {
-                                        local_mobs.entities.remove(&id);
-                                        local_mobs.health.remove(&id);
+                                    if local_apply_arrow_hit(&mut local_mobs, &mut local_mob_burning, id, ev.ignite_ticks, ev.knockback, ev.velocity, raw) {
                                         if !local_creative {
                                             let kind_name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("minecraft:zombie");
                                             let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
@@ -10852,6 +10893,9 @@ fn run_local_loop(
                             let power_level = local_held_enchantment(&inventory, local_held, "minecraft:power");
                             let infinity = local_held_enchantment(&inventory, local_held, "minecraft:infinity") > 0;
                             let multishot = local_held_enchantment(&inventory, local_held, "minecraft:multishot") > 0;
+                            let flame = local_held_enchantment(&inventory, local_held, "minecraft:flame");
+                            let punch = local_held_enchantment(&inventory, local_held, "minecraft:punch");
+                            let piercing = local_held_enchantment(&inventory, local_held, "minecraft:piercing");
                             let (power, speed, damage, ready) = match kind {
                                 1 => {
                                     let power = local_bow_power((elapsed * 20.0) as f32) as f64;
@@ -10868,7 +10912,9 @@ fn run_local_loop(
                                     let shots = if kind == 2 && multishot { 3 } else { 1 };
                                     for shot in 0..shots {
                                         let offset = if shots == 1 { 0.0 } else { (shot as f32 - 1.0) * 10.0 };
-                                        local_projectiles.push(local_arrow_projectile(player.eye_position(), yaw + offset, pitch, speed, damage));
+                                        let mut arrow = local_arrow_projectile(player.eye_position(), yaw + offset, pitch, speed, damage);
+                                        local_apply_bow_enchantments(&mut arrow, kind, flame, punch, piercing);
+                                        local_projectiles.push(arrow);
                                     }
                                     local_consume_arrow(&mut inventory, slot, local_creative, kind == 1 && infinity);
                                     if !local_creative {
@@ -14524,6 +14570,19 @@ fn local_arrow_projectile(eye: [f64; 3], yaw: f32, pitch: f32, speed: f64, damag
         damage,
         shooter: None,
         poison_ticks: 0,
+        fire_ticks: 0,
+        knockback: 0.0,
+        pierce: 0,
+        pierce_hits: Vec::new(),
+    }
+}
+
+fn local_apply_bow_enchantments(arrow: &mut LocalProjectile, weapon_kind: u8, flame: i32, punch: i32, piercing: i32) {
+    if weapon_kind == 1 {
+        if flame > 0 { arrow.fire_ticks = 100; }
+        arrow.knockback = punch.max(0) as f32;
+    } else if weapon_kind == 2 {
+        arrow.pierce = piercing.max(0);
     }
 }
 
@@ -14541,6 +14600,10 @@ struct LocalProjectile {
     shooter: Option<i32>,
     /// 命中后施加的中毒刻数（沼泽骷髅箭）。
     poison_ticks: i32,
+    fire_ticks: i32,
+    knockback: f32,
+    pierce: i32,
+    pierce_hits: Vec<i32>,
 }
 
 /// 固定刻模拟中的一次投掷物命中。
@@ -14557,6 +14620,9 @@ struct LocalProjectileHit {
     block: Option<[i32; 3]>,
     /// Axis of the hit block face: 0 = X, 1 = Y, 2 = Z, 3 = entity/none.
     face_axis: u8,
+    velocity: [f64; 3],
+    ignite_ticks: i32,
+    knockback: f32,
 }
 
 /// 雪球/鸡蛋/末影珍珠初速 1.5，从眼睛下方 0.1 格投出（`ThrowableItemProjectile`）。
@@ -14571,6 +14637,10 @@ fn local_projectile_spawn(kind: u8, eye: [f64; 3], dir: [f64; 3]) -> LocalProjec
         damage: 0.0,
         shooter: None,
         poison_ticks: 0,
+        fire_ticks: 0,
+        knockback: 0.0,
+        pierce: 0,
+        pierce_hits: Vec::new(),
     }
 }
 
@@ -14590,6 +14660,10 @@ fn local_potion_projectile_spawn(kind: u8, potion_id: &str, eye: [f64; 3], yaw: 
         damage: 0.0,
         shooter: None,
         poison_ticks: 0,
+        fire_ticks: 0,
+        knockback: 0.0,
+        pierce: 0,
+        pierce_hits: Vec::new(),
     }
 }
 
@@ -14643,6 +14717,9 @@ fn local_projectile_tick_inner(
             let in_water = fluid(p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32) == 1;
             let inertia = if in_water { if p.kind == 5 { 0.6 } else { 0.8 } } else { 0.99 };
             p.velocity = [p.velocity[0] * inertia, p.velocity[1] * inertia, p.velocity[2] * inertia];
+            if p.fire_ticks > 0 {
+                if in_water { p.fire_ticks = 0; } else { p.fire_ticks -= 1; }
+            }
         }
         let delta = p.velocity;
         let distance = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
@@ -14650,6 +14727,7 @@ fn local_projectile_tick_inner(
         let step = [delta[0] / steps as f64, delta[1] / steps as f64, delta[2] / steps as f64];
         let step_len = distance / steps as f64;
         let mut hit: Option<(Option<i32>, [f64; 3], [f64; 3], Option<[i32; 3]>)> = None;
+        let mut discard = false;
         if distance > 1e-9 {
             for _ in 0..steps {
                 let next = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
@@ -14695,12 +14773,42 @@ fn local_projectile_tick_inner(
                             break;
                         }
                     }
-                } else if let Some(id) = local_entity_target(entities, p.pos, step, step_len) {
-                    hit = Some((Some(id), p.pos, [0.0; 3], None));
-                    break;
+                } else if let Some(id) = local_entity_target_skip(entities, p.pos, step, step_len, &p.pierce_hits) {
+                    if p.pierce > 0 {
+                        if p.pierce_hits.len() < p.pierce as usize + 1 {
+                            let speed = (p.velocity[0] * p.velocity[0] + p.velocity[1] * p.velocity[1] + p.velocity[2] * p.velocity[2]).sqrt() as f32;
+                            let damage = if p.shooter.is_some() { local_arrow_hit_damage(speed, p.damage) } else { p.damage };
+                            hits.push(LocalProjectileHit {
+                                kind: p.kind,
+                                entity: Some(id),
+                                old_pos: p.pos,
+                                pos: p.pos,
+                                potion: p.potion.clone(),
+                                damage,
+                                shooter: p.shooter,
+                                poison_ticks: p.poison_ticks,
+                                block: None,
+                                face_axis: 3,
+                                velocity: p.velocity,
+                                ignite_ticks: if p.fire_ticks > 0 { 100 } else { 0 },
+                                knockback: p.knockback,
+                            });
+                            p.pierce_hits.push(id);
+                        } else {
+                            discard = true;
+                            break;
+                        }
+                    } else {
+                        hit = Some((Some(id), p.pos, [0.0; 3], None));
+                        break;
+                    }
                 }
                 p.pos = next;
             }
+        }
+        if discard {
+            projectiles.swap_remove(i);
+            continue;
         }
         if let Some((entity, pos, normal, block)) = hit {
             // 风弹撞方块时爆炸中心为命中点沿法线外移 0.25 格（AbstractHurtingProjectile.onHitBlock）。
@@ -14716,7 +14824,7 @@ fn local_projectile_tick_inner(
                 p.damage
             };
             let face_axis = if entity.is_none() { target::face_axis(normal).unwrap_or(3) } else { 3 };
-            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone(), damage, shooter: p.shooter, poison_ticks: p.poison_ticks, block, face_axis });
+            hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone(), damage, shooter: p.shooter, poison_ticks: p.poison_ticks, block, face_axis, velocity: p.velocity, ignite_ticks: if p.fire_ticks > 0 { 100 } else { 0 }, knockback: p.knockback });
             projectiles.swap_remove(i);
         } else if p.age >= 1200.0 {
             projectiles.swap_remove(i);
@@ -14833,6 +14941,10 @@ fn local_skeleton_arrow(shooter: i32, eye: [f64; 3], velocity: [f64; 3], base_da
         damage: base_damage,
         shooter: Some(shooter),
         poison_ticks,
+        fire_ticks: 0,
+        knockback: 0.0,
+        pierce: 0,
+        pierce_hits: Vec::new(),
     }
 }
 
@@ -15140,6 +15252,10 @@ fn local_dispense(
             damage: 0.0,
             shooter: None,
             poison_ticks: 0,
+            fire_ticks: 0,
+            knockback: 0.0,
+            pierce: 0,
+            pierce_hits: Vec::new(),
         });
     } else {
         local_dispense_drop(drops, &stack, 1, drop_pos, f, rng);
@@ -20206,6 +20322,7 @@ mod tests {
         let arrow = |shooter: Option<i32>| LocalProjectile {
             kind: 5, pos: [0.0, 64.5, -0.4], velocity: [0.0, 0.0, 0.8], age: 0.0, gravity: 0.05,
             potion: String::new(), damage: 2.0, shooter, poison_ticks: if shooter.is_some() { 100 } else { 0 },
+            fire_ticks: 0, knockback: 0.0, pierce: 0, pierce_hits: Vec::new(),
         };
         let mut hostile = vec![arrow(Some(7))];
         let hits = local_projectile_tick_inner(&mut hostile, &no_solid, &air, &entities, Some((box_min, box_max)));
@@ -20222,6 +20339,78 @@ mod tests {
         assert_eq!(own.len(), 1);
         assert!(local_segment_hits_box([0.0, 64.0, -1.0], [0.0, 64.0, 1.0], box_min, box_max));
         assert!(!local_segment_hits_box([1.0, 64.0, -1.0], [1.0, 64.0, 1.0], box_min, box_max));
+    }
+
+    #[test]
+    fn local_bow_enchantments_follow_26_4_flame_punch_and_piercing() {
+        let mut arrow = local_arrow_projectile([0.0, 65.0, 0.0], -90.0, 0.0, 3.0, 4.0);
+        local_apply_bow_enchantments(&mut arrow, 1, 1, 2, 4);
+        assert_eq!(arrow.fire_ticks, 100);
+        assert_eq!(arrow.knockback, 2.0);
+        assert_eq!(arrow.pierce, 0);
+        let mut crossbow = local_arrow_projectile([0.0, 65.0, 0.0], -90.0, 0.0, 3.0, 2.0);
+        local_apply_bow_enchantments(&mut crossbow, 2, 1, 2, 3);
+        assert_eq!(crossbow.fire_ticks, 0);
+        assert_eq!(crossbow.knockback, 0.0);
+        assert_eq!(crossbow.pierce, 3);
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 0.0, 0.0], &[], 0, 0);
+        let pig = xycl_game::builtin::entity_type_id("minecraft:pig").unwrap() as i32;
+        let id1 = mobs.spawn_at(pig, [2.0, 64.0, 0.0]);
+        let id2 = mobs.spawn_at(pig, [4.0, 64.0, 0.0]);
+        let id3 = mobs.spawn_at(pig, [6.0, 64.0, 0.0]);
+        assert_eq!(local_entity_target_skip(&mobs.entities, [0.0, 65.0, 0.0], [1.0, 0.0, 0.0], 10.0, &[]), Some(id1));
+        assert_eq!(local_entity_target_skip(&mobs.entities, [0.0, 65.0, 0.0], [1.0, 0.0, 0.0], 10.0, &[id1]), Some(id2));
+        let mut piercing = arrow.clone();
+        piercing.pierce = 1;
+        piercing.fire_ticks = 100;
+        piercing.knockback = 2.0;
+        let mut list = vec![piercing];
+        let no_solid = |_: i32, _: i32, _: i32| false;
+        let air = |_: i32, _: i32, _: i32| 0u8;
+        let mut hits = Vec::new();
+        for _ in 0..8 {
+            if list.is_empty() { break; }
+            hits.extend(local_projectile_tick(&mut list, &no_solid, &air, &mobs.entities));
+        }
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].entity, Some(id1));
+        assert_eq!(hits[1].entity, Some(id2));
+        assert!(hits.iter().all(|h| h.entity != Some(id3)));
+        assert!(hits.iter().all(|h| h.ignite_ticks == 100 && h.knockback == 2.0));
+        assert!(list.is_empty());
+        let mut plain = arrow;
+        plain.fire_ticks = 2;
+        plain.knockback = 0.0;
+        plain.velocity = [0.0, 0.0, 0.0];
+        let empty = std::collections::HashMap::new();
+        let mut dry = vec![plain];
+        let _ = local_projectile_tick(&mut dry, &no_solid, &air, &empty);
+        assert_eq!(dry[0].fire_ticks, 1);
+        let water = |_: i32, _: i32, _: i32| 1u8;
+        let _ = local_projectile_tick(&mut dry, &no_solid, &water, &empty);
+        assert_eq!(dry[0].fire_ticks, 0);
+    }
+
+    #[test]
+    fn local_arrow_hit_applies_ignite_and_punch_knockback() {
+        let ids = xycl_game::local::TerrainIds { stone: 1, dirt: 10, grass: 9, sand: 121, log: 140, leaves: 270, water: 89, snow: 8, gravel: 10 };
+        let local = xycl_game::local::LocalWorld::new(ids, 2);
+        let spawn = local.spawn_point();
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 0.0, 0.0], &[], 0, 0);
+        let pig = xycl_game::builtin::entity_type_id("minecraft:pig").unwrap() as i32;
+        let id = mobs.spawn_at(pig, spawn);
+        let before = mobs.entities[&id].pos;
+        let mut burning = std::collections::HashMap::new();
+        assert!(!local_apply_arrow_hit(&mut mobs, &mut burning, id, 100, 2.0, [3.0, 0.0, 0.0], 1.0));
+        assert_eq!(burning.get(&id), Some(&100));
+        assert!(mobs.health[&id] < 10.0);
+        mobs.tick_with_target(0.05, &local.world, None);
+        let after = mobs.entities[&id].pos;
+        assert!(after[0] > before[0] + 0.05);
+        assert!((after[2] - before[2]).abs() < 1e-9);
+        assert!(local_apply_arrow_hit(&mut mobs, &mut burning, id, 0, 0.0, [3.0, 0.0, 0.0], 20.0));
+        assert!(!mobs.entities.contains_key(&id));
+        assert!(burning.get(&id).is_none());
     }
 
     #[test]
