@@ -39,6 +39,10 @@ fn prop_state(table: &BlockStateTable, state: u32, key: &str) -> Option<String> 
 
 /// Whether the block's AABB is within `RADIUS` of `center`.
 pub fn within_burst(center: [f64; 3], block: [i32; 3]) -> bool {
+    within_burst_radius(center, block, RADIUS)
+}
+
+pub fn within_burst_radius(center: [f64; 3], block: [i32; 3], radius: f64) -> bool {
     let mut dist_sq = 0.0f64;
     for axis in 0..3 {
         let lo = block[axis] as f64;
@@ -46,7 +50,7 @@ pub fn within_burst(center: [f64; 3], block: [i32; 3]) -> bool {
         let d = if center[axis] < lo { lo - center[axis] } else if center[axis] > hi { center[axis] - hi } else { 0.0 };
         dist_sq += d * d;
     }
-    dist_sq <= RADIUS * RADIUS
+    dist_sq <= radius * radius
 }
 
 /// Outcome of the wind burst's block-trigger pass.
@@ -68,22 +72,26 @@ fn changed_state(world: &World, out: &mut WindExplosion, pos: [i32; 3]) {
 /// fence gates, lit candles/candle cakes and bells. Beehives and creaking
 /// hearts are not simulated (no bees/creaking in the local engine).
 pub fn trigger_blocks(world: &mut World, table: &BlockStateTable, center: [f64; 3]) -> WindExplosion {
+    trigger_blocks_radius(world, table, center, RADIUS)
+}
+
+pub fn trigger_blocks_radius(world: &mut World, table: &BlockStateTable, center: [f64; 3], radius: f64) -> WindExplosion {
     let mut out = WindExplosion::default();
     let min = [
-        (center[0] - RADIUS).floor() as i32,
-        (center[1] - RADIUS).floor() as i32,
-        (center[2] - RADIUS).floor() as i32,
+        (center[0] - radius).floor() as i32,
+        (center[1] - radius).floor() as i32,
+        (center[2] - radius).floor() as i32,
     ];
     let max = [
-        (center[0] + RADIUS).floor() as i32,
-        (center[1] + RADIUS).floor() as i32,
-        (center[2] + RADIUS).floor() as i32,
+        (center[0] + radius).floor() as i32,
+        (center[1] + radius).floor() as i32,
+        (center[2] + radius).floor() as i32,
     ];
     for x in min[0]..=max[0] {
         for y in min[1]..=max[1] {
             for z in min[2]..=max[2] {
                 let pos = [x, y, z];
-                if !within_burst(center, pos) { continue; }
+                if !within_burst_radius(center, pos, radius) { continue; }
                 let state = world.block_state(x, y, z);
                 let Some(name) = table.block_name(state) else { continue; };
                 if name.ends_with("_door") {
@@ -139,16 +147,28 @@ pub fn knockback(
     exposure: f64,
     flying: bool,
 ) -> Option<[f64; 3]> {
+    explosion_knockback(center, RADIUS, feet, eye_y, exposure, KNOCKBACK_MULTIPLIER, flying)
+}
+
+pub fn explosion_knockback(
+    center: [f64; 3],
+    radius: f64,
+    feet: [f64; 3],
+    eye_y: f64,
+    exposure: f64,
+    multiplier: f64,
+    flying: bool,
+) -> Option<[f64; 3]> {
     if flying { return None; }
     let dx = feet[0] - center[0];
     let dy = eye_y - center[1];
     let dz = feet[2] - center[2];
-    let horizontal_sq = (feet[0] - center[0]).powi(2) + (feet[1] - center[1]).powi(2) + (feet[2] - center[2]).powi(2);
-    let dist = horizontal_sq.sqrt() / RADIUS;
+    let dist_sq = (feet[0] - center[0]).powi(2) + (feet[1] - center[1]).powi(2) + (feet[2] - center[2]).powi(2);
+    let dist = dist_sq.sqrt() / (radius * 2.0);
     if dist > 1.0 { return None; }
     let len = (dx * dx + dy * dy + dz * dz).sqrt();
     if len < 1e-9 { return None; }
-    let power = (1.0 - dist) * exposure.clamp(0.0, 1.0) * KNOCKBACK_MULTIPLIER;
+    let power = (1.0 - dist) * exposure.clamp(0.0, 1.0) * multiplier;
     Some([dx / len * power, dy / len * power, dz / len * power])
 }
 
@@ -242,8 +262,11 @@ mod tests {
         let center = [5.0, 70.0, 5.0];
         let near = knockback(center, [5.3, 70.0, 5.0], 71.62, 1.0, false).unwrap();
         assert!(near[0] > 0.0 && near[1] > 0.0);
-        let far = knockback(center, [6.3, 70.0, 5.0], 71.62, 1.0, false);
-        assert!(far.is_none(), "1.3 blocks is outside the 1.2 radius");
+        let far = knockback(center, [6.3, 70.0, 5.0], 71.62, 1.0, false).unwrap();
+        let near_len = (near[0] * near[0] + near[1] * near[1] + near[2] * near[2]).sqrt();
+        let far_len = (far[0] * far[0] + far[1] * far[1] + far[2] * far[2]).sqrt();
+        assert!(far[0] > 0.0 && far_len < near_len, "2*radius reach scales with distance");
+        assert!(knockback(center, [7.6, 70.0, 5.0], 71.62, 1.0, false).is_none(), "2.6 blocks is outside the 2.4 reach");
         let edge = knockback(center, [6.0, 70.0, 5.0], 70.0, 1.0, false);
         assert!(edge.is_some());
         assert!(knockback(center, [5.3, 70.0, 5.0], 71.62, 1.0, true).is_none());

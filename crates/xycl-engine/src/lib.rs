@@ -7915,10 +7915,15 @@ fn local_shield_absorb_attacks(
 }
 
 fn local_armor_reduce(armor: f32, toughness: f32, damage: f32) -> f32 {
+    local_armor_reduce_breach(armor, toughness, damage, 0)
+}
+
+fn local_armor_reduce_breach(armor: f32, toughness: f32, damage: f32, breach: i32) -> f32 {
     if armor <= 0.0 || toughness < 0.0 || damage <= 0.0 { return damage; }
     let scale = 2.0 + toughness / 4.0;
     let real = (armor - damage / scale).clamp(armor * 0.2, 20.0);
-    damage * (1.0 - real / 25.0)
+    let fraction = (real / 25.0 - 0.15 * breach.max(0) as f32).clamp(0.0, 1.0);
+    damage * (1.0 - fraction)
 }
 
 /// 护甲受击掉耐久：每件损失 max(1, damage/4)，耐久归零移除并返回损坏物品名。
@@ -8066,6 +8071,19 @@ fn local_mace_smash_bonus(fall: f64) -> f32 {
         (12.0 + 2.0 * (fall - 3.0)) as f32
     } else {
         (22.0 + (fall - 8.0)) as f32
+    }
+}
+
+fn local_mace_smash_bonus_with_density(fall: f64, density: i32) -> f32 {
+    local_mace_smash_bonus(fall) + 0.5 * density.max(0) as f32 * fall.max(0.0) as f32
+}
+
+fn local_mace_wind_burst_multiplier(level: i32) -> f64 {
+    match level {
+        level if level <= 0 => 0.0,
+        1 => 1.2,
+        2 => 1.75,
+        _ => 2.2,
     }
 }
 
@@ -13016,6 +13034,8 @@ fn run_local_loop(
             let mut melee_cooldown_wait = false;
             let fall_distance = fall_peak.map_or(0.0, |peak| (peak - player.position[1]).max(0.0));
             let mace_smash = local_mace_can_smash(attack_item.as_deref(), fall_distance, local_gliding);
+            let density_level = local_held_enchantment(&inventory, local_held, "minecraft:density");
+            let wind_burst_level = local_held_enchantment(&inventory, local_held, "minecraft:wind_burst");
             let mut melee_target_on_ground = false;
             let reach = if melee_spear { if local_creative { 6.5 } else { 4.5 } } else { 4.0 };
             let mut target_id = local_entity_target(&local_mobs.entities, eye, dir, reach);
@@ -13039,7 +13059,7 @@ fn run_local_loop(
                     local_gliding,
                     input.sprint,
                 );
-                let mace_extra = if mace_smash { local_mace_smash_bonus(fall_distance) * if critical { 1.5 } else { 1.0 } } else { 0.0 };
+                let mace_extra = if mace_smash { local_mace_smash_bonus_with_density(fall_distance, density_level) * if critical { 1.5 } else { 1.0 } } else { 0.0 };
                 let damage = local_attack_damage(attack_item.as_deref(), sharpness, smite, bane, short, attack_scale, critical) + mace_extra;
                 melee_scale = attack_scale;
                 melee_base = weapon_base * (0.2 + attack_scale * attack_scale * 0.8) * if critical { 1.5 } else { 1.0 };
@@ -13114,7 +13134,7 @@ fn run_local_loop(
                     local_mobs.push(primary_id, [dir[0] / horiz * power, power.min(0.4), dir[2] / horiz * power]);
                 }
                 if attacked && mace_smash {
-                    player.velocity[1] = 0.2;
+                    player.velocity[1] = 0.01;
                     fall_peak = Some(player.position[1]);
                     let sound = if melee_target_on_ground {
                         if fall_distance > 5.0 { "minecraft:item.mace.smash_ground_heavy" } else { "minecraft:item.mace.smash_ground" }
@@ -13134,6 +13154,44 @@ fn run_local_loop(
                         if push > 0.0 && dist > 1e-6 {
                             local_mobs.push(other_id, [dx / dist * push, 0.7, dz / dist * push]);
                         }
+                    }
+                    if wind_burst_level > 0 && !local_flying && fall_distance >= 1.5 {
+                        let center = player.position;
+                        let radius = 3.5;
+                        let multiplier = local_mace_wind_burst_multiplier(wind_burst_level);
+                        let pushes: Vec<(i32, [f64; 3])> = local_mobs.entities.iter().filter_map(|(id, entity)| {
+                            wind_charge::explosion_knockback(center, radius, entity.pos, entity.pos[1] + 1.62, 1.0, multiplier, false).map(|kb| (*id, kb))
+                        }).collect();
+                        for (id, kb) in pushes {
+                            local_mobs.push(id, kb);
+                        }
+                        if let Some(kb) = wind_charge::explosion_knockback(center, radius, player.position, eye[1], 1.0, multiplier, local_flying) {
+                            player.velocity[0] += kb[0];
+                            player.velocity[1] += kb[1];
+                            player.velocity[2] += kb[2];
+                        }
+                        let burst = wind_charge::trigger_blocks_radius(&mut world, &table, center, radius);
+                        let mut burst_seeds = Vec::new();
+                        for (p, state) in burst.changed {
+                            record_edit(&mut edits, p[0], p[1], p[2], state);
+                            burst_seeds.push((p[0], p[1], p[2]));
+                        }
+                        for (p, ticks, _wooden) in burst.buttons {
+                            let key = (p[0], p[1], p[2]);
+                            local_button_timers.retain(|(bp, _)| *bp != key);
+                            local_button_timers.push((key, ticks as f64));
+                        }
+                        if !burst_seeds.is_empty() {
+                            let ccx = (center[0].floor() as i32) >> 4;
+                            let ccz = (center[2].floor() as i32) >> 4;
+                            for dx in -1..=1 {
+                                for dz in -1..=1 {
+                                    xycl_game::light::relight_region(&mut world, ccx + dx, ccz + dz, 0, &|s| local_light_props(s, &table, &solid_states));
+                                }
+                            }
+                            let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &burst_seeds);
+                        }
+                        play_local_sound(&mut sound_registry, "minecraft:entity.wind_charge.wind_burst", center, eye, 1.0, 1.0);
                     }
                 }
                 let sweep_level = local_held_enchantment(&inventory, local_held, "minecraft:sweeping_edge");
@@ -20470,6 +20528,43 @@ mod tests {
         assert!((crit - 27.0).abs() < 1e-4);
         let normal = local_attack_damage(mace, 0, 0, 0, "pig", 1.0, false) + local_mace_smash_bonus(3.0);
         assert!((normal - 18.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn local_mace_density_breach_and_wind_burst_follow_26_4() {
+        assert_eq!(local_mace_smash_bonus_with_density(4.0, 0), 14.0);
+        assert_eq!(local_mace_smash_bonus_with_density(4.0, 3), 20.0);
+        assert!((local_mace_smash_bonus_with_density(1.5, 5) - 9.75).abs() < 1e-5);
+        let mace = Some("minecraft:mace");
+        let crit = local_attack_damage(mace, 0, 0, 0, "pig", 1.0, true) + local_mace_smash_bonus_with_density(4.0, 3) * 1.5;
+        assert!((crit - 39.0).abs() < 1e-4);
+        assert_eq!(local_mace_wind_burst_multiplier(0), 0.0);
+        assert_eq!(local_mace_wind_burst_multiplier(1), 1.2);
+        assert_eq!(local_mace_wind_burst_multiplier(2), 1.75);
+        assert_eq!(local_mace_wind_burst_multiplier(3), 2.2);
+        assert_eq!(local_mace_wind_burst_multiplier(9), 2.2);
+        let base = local_armor_reduce(15.0, 4.0, 10.0);
+        let fraction = (15.0 - 10.0 / 3.0) / 25.0;
+        assert!((base - 10.0 * (1.0 - fraction)).abs() < 1e-4);
+        let breached = local_armor_reduce_breach(15.0, 4.0, 10.0, 2);
+        assert!((breached - 10.0 * (1.0 - (fraction - 0.3))).abs() < 1e-4);
+        assert!((local_armor_reduce_breach(4.0, 0.0, 20.0, 4) - 20.0).abs() < 1e-5);
+        let center = [5.0, 70.0, 5.0];
+        let up = wind_charge::explosion_knockback(center, 3.5, center, 71.62, 1.0, 1.75, false).unwrap();
+        assert!(up[0].abs() < 1e-9 && (up[1] - 1.75).abs() < 1e-5 && up[2].abs() < 1e-9);
+        let side = wind_charge::explosion_knockback(center, 3.5, [8.0, 70.0, 5.0], 71.62, 1.0, 1.75, false).unwrap();
+        let len = (3.0f64 * 3.0 + 1.62 * 1.62).sqrt();
+        let power = (1.0 - 3.0 / 7.0) * 1.75;
+        assert!((side[0] - 3.0 / len * power).abs() < 1e-5 && (side[1] - 1.62 / len * power).abs() < 1e-5);
+        assert!(wind_charge::explosion_knockback(center, 3.5, [12.01, 70.0, 5.0], 71.62, 1.0, 1.75, false).is_none());
+        assert!(wind_charge::explosion_knockback(center, 3.5, center, 71.62, 1.0, 1.75, true).is_none());
+        let (table, mut world, _) = beacon_test_world();
+        let lever = table.find_state("minecraft:lever", &[("face", "floor"), ("facing", "north"), ("powered", "false")]).unwrap();
+        world.set_block_state(7, 70, 5, lever);
+        assert!(wind_charge::within_burst_radius(center, [7, 70, 5], 3.5));
+        assert!(!wind_charge::within_burst(center, [7, 70, 5]));
+        let out = wind_charge::trigger_blocks_radius(&mut world, &table, center, 3.5);
+        assert!(out.changed.iter().any(|(p, _)| *p == [7, 70, 5]));
     }
 
     #[test]
