@@ -1347,13 +1347,17 @@ impl LocalInventory {
         };
     }
 
-    fn consume_craft_inputs(&mut self, recipes: &craft::Recipes) {
+    fn consume_craft_inputs(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
         let mut grid: Vec<Option<LocalStack>> = (1..=4).map(|i| self.slots[i].clone()).collect();
-        if craft_special::consume_grid_with_recipes(&mut grid, 2, None, recipes) {
+        if craft_special::consume_grid_with_remainder(&mut grid, 2, None, recipes, state_of) {
             for (i, cell) in grid.into_iter().enumerate() { self.slots[i + 1] = cell; }
             return;
         }
         for i in 1..=4 {
+            if let Some(remainder) = craft_special::remaining_for_slot(&self.slots[i], None, 0, state_of) {
+                self.slots[i] = Some(remainder);
+                continue;
+            }
             if let Some(s) = &mut self.slots[i] {
                 s.count -= 1;
                 if s.count <= 0 { self.slots[i] = None; }
@@ -1412,13 +1416,13 @@ impl LocalInventory {
                             }
                         }
                     };
-                    if take { self.consume_craft_inputs(recipes); }
+                    if take { self.consume_craft_inputs(recipes, state_of); }
                 }
                 1 => loop {
                     let Some(result) = self.slots[0].clone() else { break; };
                     if !self.can_fit_stack(&result) { break; }
                     self.add_stack(&result);
-                    self.consume_craft_inputs(recipes);
+                    self.consume_craft_inputs(recipes, state_of);
                     self.recompute_craft(recipes, state_of);
                 },
                 _ => {}
@@ -3049,11 +3053,15 @@ impl LocalInventory {
         Self::grid_result(&Self::table_grid(table), recipes, state_of)
     }
 
-    fn consume_table_inputs(table: &mut [Option<LocalStack>], recipes: &craft::Recipes, maps: Option<&[maps::LocalMap]>) {
-        if craft_special::consume_grid_with_recipes(&mut table[1..10], 3, maps, recipes) {
+    fn consume_table_inputs(table: &mut [Option<LocalStack>], recipes: &craft::Recipes, maps: Option<&[maps::LocalMap]>, state_of: &dyn Fn(&str) -> u32) {
+        if craft_special::consume_grid_with_remainder(&mut table[1..10], 3, maps, recipes, state_of) {
             return;
         }
         for cell in table.iter_mut().skip(1) {
+            if let Some(remainder) = craft_special::remaining_for_slot(cell, None, 0, state_of) {
+                *cell = Some(remainder);
+                continue;
+            }
             if let Some(s) = cell {
                 s.count -= 1;
                 if s.count <= 0 { *cell = None; }
@@ -3091,7 +3099,7 @@ impl LocalInventory {
                                 None => self.cursor = Some(result),
                                 Some(c) => c.count += result.count,
                             }
-                            Self::consume_table_inputs(&mut table, recipes, Some(maps.as_slice()));
+                            Self::consume_table_inputs(&mut table, recipes, Some(maps.as_slice()), state_of);
                         }
                     }
                 }
@@ -3101,7 +3109,7 @@ impl LocalInventory {
                     let mut result = result;
                     local_cartography_post_process(&mut result, maps);
                     self.add_stack(&result);
-                    Self::consume_table_inputs(&mut table, recipes, Some(maps.as_slice()));
+                    Self::consume_table_inputs(&mut table, recipes, Some(maps.as_slice()), state_of);
                     table[0] = Self::table_result(&table, recipes, state_of, Some(maps.as_slice()));
                 },
                 _ => {}
@@ -3147,11 +3155,26 @@ impl LocalInventory {
 
     fn crafter_open(&self) -> bool { self.crafter.is_some() }
 
+    fn crafter_plan(crafter: &[Option<LocalStack>], disabled: &[bool; 9], recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) -> Option<(LocalStack, craft_special::Consumption)> {
+        let slots: Vec<Option<LocalStack>> = (0..9).map(|i| if disabled[i] { None } else { crafter[i].clone() }).collect();
+        if let Some(result) = craft_special::special_result_with_recipes(&slots, 3, state_of, None, recipes) {
+            return Some(result);
+        }
+        let grid: Vec<Option<String>> = slots.iter().map(|s| s.as_ref().map(|st| st.item.clone())).collect();
+        Self::grid_result(&grid, recipes, state_of).map(|result| (result, craft_special::Consumption::All))
+    }
+
     fn crafter_result(crafter: &[Option<LocalStack>], disabled: &[bool; 9], recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) -> Option<LocalStack> {
-        let grid: Vec<Option<String>> = (0..9)
-            .map(|i| if disabled[i] { None } else { crafter[i].as_ref().map(|s| s.item.clone()) })
-            .collect();
-        Self::grid_result(&grid, recipes, state_of)
+        Self::crafter_plan(crafter, disabled, recipes, state_of).map(|(result, _)| result)
+    }
+
+    fn consume_crafter_result(crafter: &mut [Option<LocalStack>], disabled: &[bool; 9], recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+        let Some((_, consumption)) = Self::crafter_plan(crafter, disabled, recipes, state_of) else { return; };
+        let mut slots: Vec<Option<LocalStack>> = (0..9).map(|i| if disabled[i] { None } else { crafter[i].clone() }).collect();
+        craft_special::consume_special_with_remainder(&mut slots, consumption, state_of);
+        for i in 0..9 {
+            if !disabled[i] { crafter[i] = slots[i].clone(); }
+        }
     }
 
     fn recompute_crafter(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
@@ -3213,14 +3236,14 @@ impl LocalInventory {
                                 LocalStack::same_kind(c, &result) && c.count + result.count <= 64 && { c.count += result.count; true }
                             }
                         };
-                        if take { Self::consume_crafter_inputs(&mut crafter, &self.crafter_disabled); }
+                        if take { Self::consume_crafter_result(&mut crafter, &self.crafter_disabled, recipes, state_of); }
                     }
                 }
                 1 => loop {
                     let Some(result) = crafter[9].clone() else { break; };
                     if !self.can_fit_stack(&result) { break; }
                     self.add_stack(&result);
-                    Self::consume_crafter_inputs(&mut crafter, &self.crafter_disabled);
+                    Self::consume_crafter_result(&mut crafter, &self.crafter_disabled, recipes, state_of);
                     crafter[9] = Self::crafter_result(&crafter, &self.crafter_disabled, recipes, state_of);
                 },
                 _ => {}
@@ -13381,8 +13404,18 @@ fn run_local_loop(
                     world.crafter_disabled.get(&pos).copied().unwrap_or([false; 9])
                 };
                 let center = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
-                let result = LocalInventory::crafter_result(&slots, &disabled, &recipes, &item_state);
-                if let Some(result) = result {
+                if let Some((result, consumption)) = LocalInventory::crafter_plan(&slots, &disabled, &recipes, &item_state) {
+                    let keep = match consumption {
+                        craft_special::Consumption::All => None,
+                        craft_special::Consumption::Keep(index) => Some(index),
+                    };
+                    let mut outputs = vec![result];
+                    for i in 0..9 {
+                        if disabled[i] { continue; }
+                        if let Some(extra) = craft_special::remaining_for_slot(&slots[i], keep, i, &item_state) {
+                            outputs.push(extra);
+                        }
+                    }
                     LocalInventory::consume_crafter_inputs(&mut slots, &disabled);
                     world.crafter_crafting_until.insert(pos, world.game_time.saturating_add(6));
                     let new_state = table.state_with(state, &[("crafting", "true")]).unwrap_or(state);
@@ -13394,28 +13427,30 @@ fn run_local_loop(
                     let target = [pos[0] + front[0], pos[1] + front[1], pos[2] + front[2]];
                     let target_state = world.block_state(target[0], target[1], target[2]);
                     let target_open = open_chest_pos == Some(target) || (open_crafter_pos == Some(target) && inventory.crafter_open());
-                    let mut remaining = result;
-                    if !target_open {
-                        if let Some(size) = local_container_size(&table, target_state) {
-                            let mut target_slots = local_take_container(&mut local_chests, target, size);
-                            let moved = if table.block_name(target_state) == Some("minecraft:crafter") {
-                                let tdisabled = world.crafter_disabled.get(&target).copied().unwrap_or([false; 9]);
-                                let one = LocalStack { count: 1, ..remaining.clone() };
-                                let mut moved = 0;
-                                while moved < remaining.count && local_crafter_move(&mut target_slots, &tdisabled, one.clone(), 1) == 1 {
-                                    moved += 1;
-                                }
-                                moved
-                            } else {
-                                local_container_move(&mut target_slots, remaining.clone(), remaining.count)
-                            };
-                            remaining.count -= moved;
-                            local_put_container(&mut local_chests, target, target_slots);
+                    for output in outputs {
+                        let mut remaining = output;
+                        if !target_open {
+                            if let Some(size) = local_container_size(&table, target_state) {
+                                let mut target_slots = local_take_container(&mut local_chests, target, size);
+                                let moved = if table.block_name(target_state) == Some("minecraft:crafter") {
+                                    let tdisabled = world.crafter_disabled.get(&target).copied().unwrap_or([false; 9]);
+                                    let one = LocalStack { count: 1, ..remaining.clone() };
+                                    let mut moved = 0;
+                                    while moved < remaining.count && local_crafter_move(&mut target_slots, &tdisabled, one.clone(), 1) == 1 {
+                                        moved += 1;
+                                    }
+                                    moved
+                                } else {
+                                    local_container_move(&mut target_slots, remaining.clone(), remaining.count)
+                                };
+                                remaining.count -= moved;
+                                local_put_container(&mut local_chests, target, target_slots);
+                            }
                         }
-                    }
-                    if remaining.count > 0 {
-                        let drop_pos = [center[0] + front[0] as f64 * 0.7, center[1] + front[1] as f64 * 0.7, center[2] + front[2] as f64 * 0.7];
-                        local_drops.spawn_with_components(&remaining.item, remaining.state, remaining.count, remaining.damage, remaining.components.clone(), drop_pos, [front[0] as f64 * 0.25, 0.1, front[2] as f64 * 0.25]);
+                        if remaining.count > 0 {
+                            let drop_pos = [center[0] + front[0] as f64 * 0.7, center[1] + front[1] as f64 * 0.7, center[2] + front[2] as f64 * 0.7];
+                            local_drops.spawn_with_components(&remaining.item, remaining.state, remaining.count, remaining.damage, remaining.components.clone(), drop_pos, [front[0] as f64 * 0.25, 0.1, front[2] as f64 * 0.25]);
+                        }
                     }
                     play_local_sound(&mut sound_registry, "minecraft:block.crafter.craft", center, player.eye_position(), 1.0, 1.0);
                 } else {
@@ -23253,5 +23288,101 @@ mod tests {
         world.set_block_state(2, 70, 4, table.find_state("minecraft:air", &[]).unwrap_or(0));
         let _ = redstone::update(&mut world, table, &[(1, 70, 4)]);
         assert_eq!(prop(&world, pos, "triggered").as_deref(), Some("false"));
+    }
+
+    #[test]
+    fn local_crafting_remainders_and_crafter_special_recipes() {
+        use xycl_game::drops::{LocalFireworkExplosion, LocalItemComponents};
+        let recipes = craft::Recipes::from_json(&[
+            ("cake.json".to_string(), r##"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:milk_bucket"],"result":{"id":"minecraft:cake"}}"##.to_string()),
+            ("rocket.json".to_string(), r##"{"type":"minecraft:crafting_special_firework_rocket","fuel":"minecraft:gunpowder","result":{"count":3,"id":"minecraft:firework_rocket"},"shell":"minecraft:paper","star":"minecraft:firework_star"}"##.to_string()),
+            ("star.json".to_string(), r##"{"type":"minecraft:crafting_special_firework_star","dye":"#minecraft:dyes","fuel":"minecraft:gunpowder","result":{"id":"minecraft:firework_star"},"shapes":{"burst":"minecraft:feather","creeper":"#minecraft:skulls","large_ball":"minecraft:fire_charge","star":"minecraft:gold_nugget"},"trail":"minecraft:diamond","twinkle":"minecraft:glowstone_dust"}"##.to_string()),
+            ("fade.json".to_string(), r##"{"type":"minecraft:crafting_special_firework_star_fade","dye":"#minecraft:dyes","result":{"id":"minecraft:firework_star"},"target":"minecraft:firework_star"}"##.to_string()),
+        ], &[
+            ("data/minecraft/tags/item/dyes.json".to_string(), r##"{"values":["minecraft:red_dye"]}"##.to_string()),
+            ("data/minecraft/tags/item/skulls.json".to_string(), r##"{"values":["minecraft:creeper_head"]}"##.to_string()),
+        ]);
+        let state_of = |item: &str| match item { "minecraft:bucket" => 71, "minecraft:glass_bottle" => 72, _ => 30 };
+        let mut maps = Vec::new();
+        let mut inv = LocalInventory::new(&[]);
+        inv.open_table(&recipes, &state_of);
+        inv.table.as_mut().unwrap()[1] = Some(LocalStack { item: "minecraft:milk_bucket".into(), state: 30, count: 2, ..Default::default() });
+        inv.recompute_table(&recipes, &state_of, Some(&maps));
+        assert_eq!(inv.table.as_ref().unwrap()[0].as_ref().unwrap().item, "minecraft:cake");
+        inv.click_table(0, 0, &recipes, &state_of, &mut maps);
+        assert_eq!(inv.cursor.as_ref().unwrap().item, "minecraft:cake");
+        let table = inv.table.as_ref().unwrap();
+        assert_eq!(table[1].as_ref().unwrap().item, "minecraft:bucket");
+        assert_eq!(table[1].as_ref().unwrap().state, 71);
+        assert_eq!(table[1].as_ref().unwrap().count, 1);
+        assert!(table[1..=9].iter().skip(1).all(|c| c.is_none()));
+
+        let mut inv = LocalInventory::new(&[]);
+        inv.open_table(&recipes, &state_of);
+        {
+            let table = inv.table.as_mut().unwrap();
+            table[1] = Some(LocalStack { item: "minecraft:written_book".into(), state: 30, count: 1, components: LocalItemComponents { book_pages: vec!["one".into()], book_generation: 0, ..Default::default() }, ..Default::default() });
+            table[2] = Some(LocalStack { item: "minecraft:writable_book".into(), state: 30, count: 3, ..Default::default() });
+        }
+        inv.recompute_table(&recipes, &state_of, Some(&maps));
+        assert_eq!(inv.table.as_ref().unwrap()[0].as_ref().unwrap().count, 1);
+        inv.click_table(0, 0, &recipes, &state_of, &mut maps);
+        let cursor = inv.cursor.clone().unwrap();
+        assert_eq!((cursor.item.as_str(), cursor.count, cursor.components.book_generation), ("minecraft:written_book", 1, 1));
+        let table = inv.table.as_ref().unwrap();
+        assert_eq!(table[1].as_ref().unwrap().count, 1);
+        assert_eq!(table[2].as_ref().unwrap().count, 2);
+
+        let mut slots = vec![None; 9];
+        let mut disabled = [true; 9];
+        disabled[0] = false;
+        disabled[1] = false;
+        slots[0] = Some(LocalStack { item: "minecraft:paper".into(), state: 30, count: 1, ..Default::default() });
+        slots[1] = Some(LocalStack { item: "minecraft:gunpowder".into(), state: 30, count: 2, ..Default::default() });
+        let (result, consumption) = LocalInventory::crafter_plan(&slots, &disabled, &recipes, &state_of).unwrap();
+        assert_eq!(consumption, craft_special::Consumption::All);
+        assert_eq!((result.item.as_str(), result.count), ("minecraft:firework_rocket", 3));
+        assert_eq!(result.components.fireworks.as_ref().unwrap().flight_duration, 1);
+        LocalInventory::consume_crafter_result(&mut slots, &disabled, &recipes, &state_of);
+        assert!(slots[0].is_none());
+        assert_eq!(slots[1].as_ref().unwrap().count, 1);
+        slots[0] = Some(LocalStack { item: "minecraft:paper".into(), state: 30, count: 1, ..Default::default() });
+        slots[1] = Some(LocalStack { item: "minecraft:gunpowder".into(), state: 30, count: 1, ..Default::default() });
+        let mut star = LocalStack { item: "minecraft:firework_star".into(), state: 30, count: 1, ..Default::default() };
+        star.components.firework_explosion = Some(LocalFireworkExplosion { shape: 2, colors: vec![11743532], fade_colors: vec![], has_trail: false, has_twinkle: false });
+        disabled[2] = false;
+        slots[2] = Some(star);
+        let (result, _) = LocalInventory::crafter_plan(&slots, &disabled, &recipes, &state_of).unwrap();
+        assert_eq!(result.components.fireworks.as_ref().unwrap().explosions.len(), 1);
+        LocalInventory::consume_crafter_result(&mut slots, &disabled, &recipes, &state_of);
+        assert!(slots.iter().all(|c| c.is_none()));
+
+        let mut banner = LocalStack { item: "minecraft:red_banner".into(), state: 30, count: 1, ..Default::default() };
+        banner.components.banner_patterns = vec![("minecraft:stripe_top".into(), 14)];
+        let mut slots = vec![None; 9];
+        let mut disabled = [true; 9];
+        disabled[0] = false;
+        disabled[1] = false;
+        slots[0] = Some(LocalStack { item: "minecraft:red_banner".into(), state: 30, count: 1, ..Default::default() });
+        slots[1] = Some(banner);
+        let (result, consumption) = LocalInventory::crafter_plan(&slots, &disabled, &recipes, &state_of).unwrap();
+        assert_eq!(result.item, "minecraft:red_banner");
+        assert_eq!(result.components.banner_patterns, vec![("minecraft:stripe_top".to_string(), 14)]);
+        assert!(matches!(consumption, craft_special::Consumption::Keep(1)));
+        LocalInventory::consume_crafter_result(&mut slots, &disabled, &recipes, &state_of);
+        assert_eq!(slots[1].as_ref().unwrap().components.banner_patterns, vec![("minecraft:stripe_top".to_string(), 14)]);
+        assert!(slots[0].is_none());
+
+        let mut slots = vec![None; 9];
+        let mut disabled = [true; 9];
+        disabled[0] = false;
+        disabled[1] = false;
+        slots[0] = Some(LocalStack { item: "minecraft:written_book".into(), state: 30, count: 1, components: LocalItemComponents { book_pages: vec!["one".into()], book_generation: 0, ..Default::default() }, ..Default::default() });
+        slots[1] = Some(LocalStack { item: "minecraft:writable_book".into(), state: 30, count: 2, ..Default::default() });
+        let (result, _) = LocalInventory::crafter_plan(&slots, &disabled, &recipes, &state_of).unwrap();
+        assert_eq!((result.item.as_str(), result.count, result.components.book_generation), ("minecraft:written_book", 1, 1));
+        LocalInventory::consume_crafter_result(&mut slots, &disabled, &recipes, &state_of);
+        assert_eq!(slots[0].as_ref().unwrap().count, 1);
+        assert_eq!(slots[1].as_ref().unwrap().count, 1);
     }
 }

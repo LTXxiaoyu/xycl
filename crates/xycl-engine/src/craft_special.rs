@@ -327,6 +327,47 @@ pub fn consume_grid_with_recipes(grid: &mut [Option<LocalStack>], size: usize, m
     true
 }
 
+pub fn crafting_remainder(item: &str) -> Option<&'static str> {
+    match item {
+        "minecraft:water_bucket" | "minecraft:lava_bucket" | "minecraft:milk_bucket" => Some("minecraft:bucket"),
+        "minecraft:dragon_breath" | "minecraft:honey_bottle" => Some("minecraft:glass_bottle"),
+        _ => None,
+    }
+}
+
+pub fn remaining_for_slot(cell: &Option<LocalStack>, keep: Option<usize>, idx: usize, state_of: &dyn Fn(&str) -> u32) -> Option<LocalStack> {
+    let stack = cell.as_ref()?;
+    if keep == Some(idx) {
+        let mut copy = stack.clone();
+        copy.count = 1;
+        return Some(copy);
+    }
+    let remainder = crafting_remainder(&stack.item)?;
+    Some(LocalStack { item: remainder.to_string(), state: state_of(remainder), count: 1, ..Default::default() })
+}
+
+pub fn consume_special_with_remainder(grid: &mut [Option<LocalStack>], consumption: Consumption, state_of: &dyn Fn(&str) -> u32) {
+    let keep = match consumption {
+        Consumption::All => None,
+        Consumption::Keep(index) => Some(index),
+    };
+    for i in 0..grid.len() {
+        if let Some(remainder) = remaining_for_slot(&grid[i], keep, i, state_of) {
+            grid[i] = Some(remainder);
+            continue;
+        }
+        let Some(stack) = grid[i].as_mut() else { continue; };
+        stack.count -= 1;
+        if stack.count <= 0 { grid[i] = None; }
+    }
+}
+
+pub fn consume_grid_with_remainder(grid: &mut [Option<LocalStack>], size: usize, maps: Option<&[LocalMap]>, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) -> bool {
+    let Some((_, consumption)) = special_result_with_recipes(grid, size, state_of, maps, recipes) else { return false; };
+    consume_special_with_remainder(grid, consumption, state_of);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +592,28 @@ mod tests {
         assert_eq!(result.components.firework_explosion, Some(LocalFireworkExplosion { shape: 0, colors: vec![], fade_colors: vec![11743532], has_trail: false, has_twinkle: false }));
         let two_targets = grid(&[(0, "minecraft:red_dye", 1), (1, "minecraft:firework_star", 1), (2, "minecraft:firework_star", 1)]);
         assert!(special_result_with_recipes(&two_targets, 2, &|_| 8, None, &recipes).is_none());
+    }
+
+    #[test]
+    fn crafting_remainders_replace_consumed_slots_and_keep_hands_back_copies() {
+        assert_eq!(crafting_remainder("minecraft:water_bucket"), Some("minecraft:bucket"));
+        assert_eq!(crafting_remainder("minecraft:lava_bucket"), Some("minecraft:bucket"));
+        assert_eq!(crafting_remainder("minecraft:milk_bucket"), Some("minecraft:bucket"));
+        assert_eq!(crafting_remainder("minecraft:dragon_breath"), Some("minecraft:glass_bottle"));
+        assert_eq!(crafting_remainder("minecraft:honey_bottle"), Some("minecraft:glass_bottle"));
+        assert_eq!(crafting_remainder("minecraft:stone"), None);
+        let state_of = |item: &str| match item { "minecraft:bucket" => 11u32, "minecraft:glass_bottle" => 12u32, _ => 0u32 };
+        let mut g = vec![Some(stack("minecraft:milk_bucket", 2)), Some(stack("minecraft:stone", 1))];
+        consume_special_with_remainder(&mut g, Consumption::All, &state_of);
+        assert_eq!(g[0].as_ref().unwrap().item, "minecraft:bucket");
+        assert_eq!(g[0].as_ref().unwrap().state, 11);
+        assert_eq!(g[0].as_ref().unwrap().count, 1);
+        assert!(g[1].is_none());
+        let mut keep = vec![Some(stack("minecraft:written_book", 3)), Some(stack("minecraft:honey_bottle", 1))];
+        consume_special_with_remainder(&mut keep, Consumption::Keep(0), &state_of);
+        assert_eq!(keep[0].as_ref().unwrap().item, "minecraft:written_book");
+        assert_eq!(keep[0].as_ref().unwrap().count, 1);
+        assert_eq!(keep[1].as_ref().unwrap().item, "minecraft:glass_bottle");
+        assert_eq!(keep[1].as_ref().unwrap().state, 12);
     }
 }
