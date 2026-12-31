@@ -61,6 +61,7 @@ mod bed;
 mod connections;
 mod skulls;
 mod banners;
+mod craft_special;
 mod villagers;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -1322,32 +1323,10 @@ impl LocalInventory {
         (1..=4).map(|i| self.slots[i].as_ref().map(|s| s.item.clone())).collect()
     }
 
-    fn banner_duplicate(slots: &[Option<LocalStack>]) -> Option<(usize, usize, LocalStack)> {
-        let mut items = slots.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|st| (i, st)));
-        let (ia, a) = items.next()?;
-        let (ib, b) = items.next()?;
-        if items.next().is_some() || a.item != b.item || !banners::is_banner_item(&a.item) {
-            return None;
-        }
-        let pa = &a.components.banner_patterns;
-        let pb = &b.components.banner_patterns;
-        let (source, blank) = if pa.is_empty() && !pb.is_empty() && pb.len() <= banners::MAX_PATTERNS {
-            (ib, ia)
-        } else if pb.is_empty() && !pa.is_empty() && pa.len() <= banners::MAX_PATTERNS {
-            (ia, ib)
-        } else {
-            return None;
-        };
-        let mut result = slots[source].clone()?;
-        result.count = 1;
-        result.damage = 0;
-        Some((source, blank, result))
-    }
-
     /// 按当前输入格重算合成结果（槽 0）。
     fn recompute_craft(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
         let slots: Vec<Option<LocalStack>> = (1..=4).map(|i| self.slots[i].clone()).collect();
-        if let Some((_, _, result)) = Self::banner_duplicate(&slots) {
+        if let Some((result, _)) = craft_special::special_result(&slots, 2, state_of, None) {
             self.slots[0] = Some(result);
             return;
         }
@@ -1358,13 +1337,9 @@ impl LocalInventory {
     }
 
     fn consume_craft_inputs(&mut self) {
-        let grid: Vec<Option<LocalStack>> = (1..=4).map(|i| self.slots[i].clone()).collect();
-        if let Some((_, blank, _)) = Self::banner_duplicate(&grid) {
-            let i = blank + 1;
-            if let Some(s) = self.slots[i].as_mut() {
-                s.count -= 1;
-                if s.count <= 0 { self.slots[i] = None; }
-            }
+        let mut grid: Vec<Option<LocalStack>> = (1..=4).map(|i| self.slots[i].clone()).collect();
+        if craft_special::consume_grid(&mut grid, 2, None) {
+            for (i, cell) in grid.into_iter().enumerate() { self.slots[i + 1] = cell; }
             return;
         }
         for i in 1..=4 {
@@ -1522,7 +1497,7 @@ impl LocalInventory {
                     table[target + 1] = Some(LocalStack { item, state, count: 1, ..Default::default()});
                 }
             }
-            self.recompute_table(recipes, state_of);
+            self.recompute_table(recipes, state_of, None);
         } else {
             for (_, item, state, target) in chosen {
                 self.slots[target + 1] = Some(LocalStack { item, state, count: 1, ..Default::default()});
@@ -3038,7 +3013,7 @@ impl LocalInventory {
         if self.furnace.is_some() { return; }
         self.return_craft(recipes, state_of);
         self.table = Some(vec![None; 10]);
-        self.recompute_table(recipes, state_of);
+        self.recompute_table(recipes, state_of, None);
     }
 
     fn table_grid(table: &[Option<LocalStack>]) -> Vec<Option<String>> {
@@ -3056,20 +3031,15 @@ impl LocalInventory {
         Some(result)
     }
 
-    fn table_result(table: &[Option<LocalStack>], recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) -> Option<LocalStack> {
-        if let Some((_, _, result)) = LocalInventory::banner_duplicate(&table[1..10]) {
+    fn table_result(table: &[Option<LocalStack>], recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32, maps: Option<&[maps::LocalMap]>) -> Option<LocalStack> {
+        if let Some((result, _)) = craft_special::special_result(&table[1..10], 3, state_of, maps) {
             return Some(result);
         }
         Self::grid_result(&Self::table_grid(table), recipes, state_of)
     }
 
-    fn consume_table_inputs(table: &mut [Option<LocalStack>]) {
-        if let Some((_, blank, _)) = LocalInventory::banner_duplicate(&table[1..10]) {
-            let i = blank + 1;
-            if let Some(s) = table[i].as_mut() {
-                s.count -= 1;
-                if s.count <= 0 { table[i] = None; }
-            }
+    fn consume_table_inputs(table: &mut [Option<LocalStack>], maps: Option<&[maps::LocalMap]>) {
+        if craft_special::consume_grid(&mut table[1..10], 3, maps) {
             return;
         }
         for cell in table.iter_mut().skip(1) {
@@ -3081,14 +3051,14 @@ impl LocalInventory {
     }
 
     /// 按 3x3 输入格重算合成台结果（槽 0）。
-    fn recompute_table(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+    fn recompute_table(&mut self, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32, maps: Option<&[maps::LocalMap]>) {
         let Some(mut table) = self.table.take() else { return; };
-        table[0] = Self::table_result(&table, recipes, state_of);
+        table[0] = Self::table_result(&table, recipes, state_of, maps);
         self.table = Some(table);
     }
 
     /// 3x3 合成台点击：0 结果、1..=9 输入格、10..=45 映射到背包 9..=44。
-    fn click_table(&mut self, slot: i32, mode: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32) {
+    fn click_table(&mut self, slot: i32, mode: i32, recipes: &craft::Recipes, state_of: &dyn Fn(&str) -> u32, maps: &mut Vec<maps::LocalMap>) {
         if (10..=45).contains(&slot) {
             self.click(slot - 1, mode);
             return;
@@ -3099,26 +3069,29 @@ impl LocalInventory {
             match mode {
                 0 => {
                     if let Some(result) = table[0].clone() {
-                        let take = match &mut self.cursor {
-                            None => { self.cursor = Some(result.clone()); true }
-                            Some(c) => {
-                                if LocalStack::same_kind(c, &result) && c.count + result.count <= 64 {
-                                    c.count += result.count;
-                                    true
-                                } else { false }
-                            }
+                        let take = match &self.cursor {
+                            None => true,
+                            Some(c) => LocalStack::same_kind(c, &result) && c.count + result.count <= 64,
                         };
                         if take {
-                            Self::consume_table_inputs(&mut table);
+                            let mut result = result;
+                            local_cartography_post_process(&mut result, maps);
+                            match &mut self.cursor {
+                                None => self.cursor = Some(result),
+                                Some(c) => c.count += result.count,
+                            }
+                            Self::consume_table_inputs(&mut table, Some(maps.as_slice()));
                         }
                     }
                 }
                 1 => loop {
                     let Some(result) = table[0].clone() else { break; };
                     if !self.can_fit_stack(&result) { break; }
+                    let mut result = result;
+                    local_cartography_post_process(&mut result, maps);
                     self.add_stack(&result);
-                    Self::consume_table_inputs(&mut table);
-                    table[0] = Self::table_result(&table, recipes, state_of);
+                    Self::consume_table_inputs(&mut table, Some(maps.as_slice()));
+                    table[0] = Self::table_result(&table, recipes, state_of, Some(maps.as_slice()));
                 },
                 _ => {}
             }
@@ -3139,7 +3112,7 @@ impl LocalInventory {
             }
         }
         self.table = Some(table);
-        self.recompute_table(recipes, state_of);
+        self.recompute_table(recipes, state_of, Some(maps));
     }
 
     /// 关闭合成台：输入格物品放回背包；全部放回后关闭界面并恢复 2x2 合成。
@@ -8934,7 +8907,7 @@ fn run_local_loop(
                 } else if inventory.crafter_open() {
                     inventory.click_crafter(slot, mode, &recipes, &item_state);
                 } else if inventory.table_open() {
-                    inventory.click_table(slot, mode, &recipes, &item_state);
+                    inventory.click_table(slot, mode, &recipes, &item_state, &mut local_maps);
                 } else if inventory.furnace_open() {
                     inventory.click_furnace(slot, mode);
                 } else if inventory.stonecutter_open() {
@@ -16655,6 +16628,7 @@ mod tests {
         assert_eq!(inv.slots[2].as_ref().map(|s| s.count), Some(63));
         // 3x3 灌注：中心滞留药水 + 8 支箭 → 8 支药水箭。
         let mut inv = LocalInventory::new(&[]);
+        let mut local_maps = Vec::new();
         inv.open_table(&recipes, &state_of);
         {
             let table = inv.table.as_mut().unwrap();
@@ -16663,9 +16637,9 @@ mod tests {
             }
             table[5] = Some(LocalStack { item: "minecraft:lingering_potion".into(), state: 0, count: 2, ..Default::default()});
         }
-        inv.recompute_table(&recipes, &state_of);
+        inv.recompute_table(&recipes, &state_of, None);
         assert_eq!(inv.table.as_ref().unwrap()[0].as_ref().map(|s| (s.item.as_str(), s.state, s.count)), Some(("minecraft:tipped_arrow", 11, 8)));
-        inv.click_table(0, 0, &recipes, &state_of);
+        inv.click_table(0, 0, &recipes, &state_of, &mut local_maps);
         assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:tipped_arrow", 8)));
         let table = inv.table.as_ref().unwrap();
         assert!(table[1..=9].iter().enumerate().all(|(i, c)| {
@@ -16684,6 +16658,7 @@ mod tests {
         inv.slots[9] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 8, ..Default::default()});
         // 2x2 合成格里的物品在打开合成台时退回背包
         inv.slots[1] = Some(LocalStack { item: "minecraft:stick".into(), state: 3, count: 2, ..Default::default()});
+        let mut local_maps = Vec::new();
         inv.open_table(&recipes, &state_of);
         assert!(inv.slots[1].is_none());
         assert!((9..=44).any(|i| inv.slots[i].as_ref().map_or(false, |s| s.item == "minecraft:stick" && s.count == 2)));
@@ -16694,15 +16669,15 @@ mod tests {
             table[4] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1, ..Default::default()});
             table[5] = Some(LocalStack { item: "minecraft:oak_planks".into(), state: 7, count: 1, ..Default::default()});
         }
-        inv.recompute_table(&recipes, &state_of);
+        inv.recompute_table(&recipes, &state_of, None);
         assert_eq!(inv.table.as_ref().unwrap()[0].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:crafting_table", 1)));
-        inv.click_table(0, 0, &recipes, &state_of);
+        inv.click_table(0, 0, &recipes, &state_of, &mut local_maps);
         assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.state)), Some(("minecraft:crafting_table", 9)));
         assert!(inv.table.as_ref().unwrap().iter().skip(1).all(|c| c.is_none()));
         // 屏幕槽 10 映射到背包槽 9
-        inv.click_table(10, 0, &recipes, &state_of);
+        inv.click_table(10, 0, &recipes, &state_of, &mut local_maps);
         assert_eq!(inv.cursor.as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:oak_planks", 8)));
-        inv.click_table(10, 0, &recipes, &state_of);
+        inv.click_table(10, 0, &recipes, &state_of, &mut local_maps);
         assert_eq!(inv.slots[9].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:oak_planks", 8)));
         let (screen, _) = local_screen_snapshot(&inv);
         let screen = screen.unwrap();
@@ -22206,20 +22181,112 @@ mod tests {
         assert!(inv.slots[0].is_none());
         inv.slots[1] = None;
         inv.slots[2] = None;
+        let mut local_maps = Vec::new();
         inv.open_table(&recipes, &state_of);
         {
             let table = inv.table.as_mut().unwrap();
             table[1] = Some(blank.clone());
             table[2] = Some(patterned.clone());
         }
-        inv.recompute_table(&recipes, &state_of);
+        inv.recompute_table(&recipes, &state_of, None);
         let result = inv.table.as_ref().unwrap()[0].clone().unwrap();
         assert_eq!(result.components.banner_patterns, patterned.components.banner_patterns);
-        inv.click_table(0, 0, &recipes, &state_of);
+        inv.click_table(0, 0, &recipes, &state_of, &mut local_maps);
         assert_eq!(inv.cursor.as_ref().unwrap().components.name.as_deref(), Some("Flag"));
         let table = inv.table.as_ref().unwrap();
         assert!(table[1].is_none());
         assert_eq!(table[2].as_ref().unwrap().count, 1);
         assert!(table[0].is_none());
     }
+
+    #[test]
+    fn local_special_crafting_repair_shield_books_and_maps() {
+        let recipes = craft::Recipes::default();
+        let state_of = |item: &str| match item {
+            "minecraft:diamond_sword" => 21,
+            "minecraft:shield" => 22,
+            "minecraft:filled_map" => 23,
+            _ => 10,
+        };
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[1] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 21, count: 1, damage: 1500, components: xycl_game::drops::LocalItemComponents { name: Some("Old".into()), enchantments: vec![("minecraft:sharpness".into(), 5), ("minecraft:binding_curse".into(), 1)], ..Default::default() }, ..Default::default() });
+        inv.slots[2] = Some(LocalStack { item: "minecraft:diamond_sword".into(), state: 21, count: 1, damage: 1400, components: xycl_game::drops::LocalItemComponents { enchantments: vec![("minecraft:unbreaking".into(), 3), ("minecraft:vanishing_curse".into(), 1), ("minecraft:binding_curse".into(), 1)], ..Default::default() }, ..Default::default() });
+        inv.recompute_craft(&recipes, &state_of);
+        let result = inv.slots[0].clone().unwrap();
+        assert_eq!(result.state, 21);
+        assert_eq!(result.damage, 1261);
+        assert_eq!(result.components.name, None);
+        assert_eq!(result.components.enchantments, vec![("minecraft:binding_curse".into(), 1), ("minecraft:vanishing_curse".into(), 1)]);
+        inv.click_craft(0, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().unwrap().damage, 1261);
+        assert!(inv.slots[1].is_none() && inv.slots[2].is_none());
+
+        inv.cursor = None;
+        inv.slots[1] = Some(LocalStack { item: "minecraft:red_banner".into(), state: 10, count: 1, components: xycl_game::drops::LocalItemComponents { banner_patterns: vec![("minecraft:stripe_top".into(), 14)], ..Default::default() }, ..Default::default() });
+        inv.slots[2] = Some(LocalStack { item: "minecraft:shield".into(), state: 22, count: 1, damage: 20, components: xycl_game::drops::LocalItemComponents { name: Some("Guard".into()), ..Default::default() }, ..Default::default() });
+        inv.recompute_craft(&recipes, &state_of);
+        let result = inv.slots[0].clone().unwrap();
+        assert_eq!(result.item, "minecraft:shield");
+        assert_eq!(result.damage, 20);
+        assert_eq!(result.components.name.as_deref(), Some("Guard"));
+        assert_eq!(result.components.banner_patterns, vec![("minecraft:stripe_top".into(), 14)]);
+        assert_eq!(result.components.base_color, Some(14));
+        inv.click_craft(0, 0, &recipes, &state_of);
+        assert_eq!(inv.cursor.as_ref().unwrap().components.base_color, Some(14));
+        assert!(inv.slots[1].is_none() && inv.slots[2].is_none());
+
+        inv.cursor = None;
+        inv.slots[1] = Some(LocalStack { item: "minecraft:written_book".into(), state: 10, count: 1, components: xycl_game::drops::LocalItemComponents { name: Some("Journal".into()), book_pages: vec!["one".into(), "two".into()], book_generation: 0, ..Default::default() }, ..Default::default() });
+        inv.slots[2] = Some(LocalStack { item: "minecraft:writable_book".into(), state: 10, count: 5, ..Default::default() });
+        inv.slots[3] = Some(LocalStack { item: "minecraft:writable_book".into(), state: 10, count: 2, ..Default::default() });
+        inv.recompute_craft(&recipes, &state_of);
+        let result = inv.slots[0].clone().unwrap();
+        assert_eq!(result.item, "minecraft:written_book");
+        assert_eq!(result.count, 2);
+        assert_eq!(result.components.book_generation, 1);
+        assert_eq!(result.components.name.as_deref(), Some("Journal"));
+        assert_eq!(result.components.book_pages, vec!["one".to_string(), "two".to_string()]);
+        inv.click_craft(0, 0, &recipes, &state_of);
+        let cursor = inv.cursor.clone().unwrap();
+        assert_eq!(cursor.count, 2);
+        assert_eq!(cursor.components.book_generation, 1);
+        assert_eq!(inv.slots[1].as_ref().unwrap().count, 1);
+        assert_eq!(inv.slots[2].as_ref().unwrap().count, 4);
+        assert_eq!(inv.slots[3].as_ref().unwrap().count, 1);
+
+        let mut inv = LocalInventory::new(&[]);
+        let mut local_maps = vec![maps::LocalMap::fresh(5, 100, 200, 1)];
+        inv.open_table(&recipes, &state_of);
+        {
+            let table = inv.table.as_mut().unwrap();
+            for slot in [1, 2, 3, 4, 6, 7, 8, 9] {
+                table[slot] = Some(LocalStack { item: "minecraft:paper".into(), state: 10, count: 3, ..Default::default() });
+            }
+            table[5] = Some(LocalStack { item: "minecraft:filled_map".into(), state: 23, count: 2, components: xycl_game::drops::LocalItemComponents { map_id: Some(5), ..Default::default() }, ..Default::default() });
+        }
+        inv.recompute_table(&recipes, &state_of, Some(&local_maps));
+        let result = inv.table.as_ref().unwrap()[0].clone().unwrap();
+        assert_eq!(result.item, "minecraft:filled_map");
+        assert_eq!(result.count, 1);
+        assert_eq!(result.components.map_id, Some(5));
+        assert_eq!(result.components.map_post_processing, Some(1));
+        inv.click_table(0, 0, &recipes, &state_of, &mut local_maps);
+        let cursor = inv.cursor.clone().unwrap();
+        assert_eq!(cursor.item, "minecraft:filled_map");
+        assert_eq!(cursor.components.map_post_processing, None);
+        assert_ne!(cursor.components.map_id, Some(5));
+        let new_map = local_maps.iter().find(|m| Some(m.id) == cursor.components.map_id).unwrap();
+        assert_eq!(new_map.scale, 2);
+        assert_eq!(local_maps.len(), 2);
+        let table = inv.table.as_ref().unwrap();
+        assert!(table[1..=4].iter().chain(table[6..=9].iter()).all(|c| c.as_ref().unwrap().count == 2));
+        assert_eq!(table[5].as_ref().unwrap().count, 1);
+        assert_eq!(table[0].as_ref().unwrap().components.map_id, Some(5));
+        inv.cursor = Some(LocalStack { item: "minecraft:stone".into(), state: 10, count: 1, ..Default::default() });
+        inv.click_table(0, 0, &recipes, &state_of, &mut local_maps);
+        assert_eq!(local_maps.len(), 2);
+        assert_eq!(inv.cursor.as_ref().unwrap().item, "minecraft:stone");
+        assert_eq!(inv.table.as_ref().unwrap()[5].as_ref().unwrap().count, 1);
+    }
 }
+

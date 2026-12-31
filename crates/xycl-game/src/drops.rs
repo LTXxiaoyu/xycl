@@ -40,6 +40,10 @@ pub struct LocalItemComponents {
     /// back, left, right, front. `None` means the item default (all bricks).
     #[serde(default)]
     pub pot_decorations: Option<[Option<String>; 4]>,
+    #[serde(default)]
+    pub base_color: Option<i32>,
+    #[serde(default)]
+    pub book_generation: i32,
 }
 
 /// Per-entity metadata that `Entity` itself does not carry (block state, age, pickup delay).

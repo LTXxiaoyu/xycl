@@ -100,6 +100,11 @@ fn color_of<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
     BANNER_COLORS.contains(&color).then_some(color)
 }
 
+pub fn color_index(name: &str) -> Option<i32> {
+    let color = color_of(name, "_banner")?;
+    BANNER_COLORS.iter().position(|c| *c == color).map(|i| i as i32)
+}
+
 pub fn is_standing_banner(name: &str) -> bool {
     color_of(name, "_banner").is_some()
 }
