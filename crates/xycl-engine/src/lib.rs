@@ -7527,6 +7527,74 @@ fn local_armor_enchantment(inventory: &LocalInventory, slot: usize, id: &str) ->
         .unwrap_or(0)
 }
 
+
+fn local_mending_repair(inventory: &mut LocalInventory, amount: i64, hotbar: i32, rng: &mut u64) -> i64 {
+    let mut remaining = amount.max(0);
+    loop {
+        let mut candidates: Vec<(usize, i32)> = Vec::new();
+        let mut order = Vec::with_capacity(6);
+        if (0..9).contains(&hotbar) { order.push(36 + hotbar as usize); }
+        order.push(45);
+        order.extend([8usize, 7, 6, 5]);
+        for slot in order {
+            if let Some(stack) = inventory.slots.get(slot).and_then(|slot| slot.as_ref()) {
+                if stack.count <= 0 || stack.damage <= 0 { continue; }
+                let level = stack.components.enchantments.iter().filter(|(name, _)| name == "minecraft:mending").map(|(_, level)| *level).max().unwrap_or(0);
+                if level > 0 { candidates.push((slot, level)); }
+            }
+        }
+        if candidates.is_empty() { return remaining; }
+        let roll = local_next_roll(rng);
+        let index = ((roll as f64) * candidates.len() as f64).floor() as usize;
+        let (slot, level) = candidates[index.min(candidates.len() - 1)];
+        let to_repair = remaining.saturating_mul(2).saturating_mul(level.max(1) as i64);
+        let Some(stack) = inventory.slots[slot].as_mut() else { return remaining; };
+        let repair = to_repair.min(stack.damage as i64);
+        if repair <= 0 { return remaining; }
+        stack.damage -= repair as i32;
+        remaining -= repair * remaining / to_repair;
+        if remaining <= 0 { return 0; }
+    }
+}
+
+fn local_gain_xp(inventory: &mut LocalInventory, xp: &mut i64, amount: i64, hotbar: i32, rng: &mut u64, mending: bool) {
+    let amount = amount.max(0);
+    let remaining = if mending { local_mending_repair(inventory, amount, hotbar, rng) } else { amount };
+    *xp = xp.saturating_add(remaining).min(1_000_000_000);
+}
+
+fn local_frost_walker_apply(world: &mut xycl_game::world::World, table: &xycl_render::blockstate::BlockStateTable, edits: &mut Vec<[i64; 4]>, position: [f64; 3], level: i32) -> Vec<(i32, i32, i32)> {
+    let level = level.clamp(1, 2);
+    let radius = 3.0 + (level - 1) as f64;
+    let Some(frosted) = table.find_state("minecraft:frosted_ice", &[("age", "0")]) else { return Vec::new(); };
+    let reach = radius.floor() as i32;
+    let cx = position[0].floor() as i32;
+    let cy = position[1].floor() as i32 - 1;
+    let cz = position[2].floor() as i32;
+    let mut changed = Vec::new();
+    for dx in -reach..=reach {
+        for dz in -reach..=reach {
+            let x = cx + dx;
+            let z = cz + dz;
+            let ox = x as f64 + 0.5 - position[0];
+            let oy = cy as f64 + 0.5 - position[1];
+            let oz = z as f64 + 0.5 - position[2];
+            if ox * ox + oy * oy + oz * oz >= radius * radius { continue; }
+            let state = world.block_state(x, cy, z);
+            if table.block_name(state) != Some("minecraft:water") { continue; }
+            let props = xycl_render::blockstate::parse_props(table.variant_key(state));
+            let source = props.get("level").and_then(|value| value.parse::<u8>().ok()).unwrap_or(0) == 0;
+            if !source { continue; }
+            if !matches!(table.block_name(world.block_state(x, cy + 1, z)), Some("minecraft:air") | Some("minecraft:cave_air") | Some("minecraft:void_air")) { continue; }
+            if world.set_block_state(x, cy, z, frosted) {
+                record_edit(edits, x, cy, z, frosted);
+                changed.push((x, cy, z));
+            }
+        }
+    }
+    changed
+}
+
 fn local_water_movement_multiplier(inventory: &LocalInventory, on_ground: bool) -> f64 {
     let level = local_armor_enchantment(inventory, 8, "minecraft:depth_strider").clamp(0, 3) as f64;
     let walker = level / 3.0 * if on_ground { 1.0 } else { 0.5 };
@@ -8984,6 +9052,7 @@ fn run_local_loop(
     let mut local_xp = save.xp.max(0);
     let mut local_loot_roll: u64 = 0x1234_5678_9ABC_DEF0;
     let mut local_soul_rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut local_mending_rng: u64 = 0x6A09_E667_F3BC_C909;
     let mut local_effects: Vec<(String, i32, i32)> = save.effects.clone();
     let mut local_absorption = if save.absorption.is_finite() { save.absorption.clamp(0.0, 2048.0) } else { 0.0 };
     let mut local_absorption_max = 0.0f32;
@@ -9007,6 +9076,7 @@ fn run_local_loop(
     let mut local_spear_using = false;
     let mut local_spear_ticks = 0.0f64;
     let mut local_spear_hit_ticks: std::collections::HashMap<i32, i64> = std::collections::HashMap::new();
+    let mut local_frost_last: Option<[i32; 3]> = None;
     let mut local_command_revision: u64 = 0;
     let mut local_food_ticks = 0.0f64;
     let mut local_regen_ticks = 0.0f64;
@@ -9766,6 +9836,29 @@ fn run_local_loop(
                 player.tick_with_fluid_flight_and_effects_water(dt, &input, &solid, &fluid, local_flying, speed_multiplier, jump_multiplier, water_multiplier);
             }
         }
+
+        {
+            let boots_level = local_armor_enchantment(&inventory, 8, "minecraft:frost_walker").clamp(0, 2);
+            let block_pos = [player.position[0].floor() as i32, player.position[1].floor() as i32, player.position[2].floor() as i32];
+            if boots_level > 0 && player.on_ground && !player_dead {
+                if local_frost_last != Some(block_pos) {
+                    local_frost_last = Some(block_pos);
+                    let changed = local_frost_walker_apply(&mut world, &table, &mut edits, player.position, boots_level);
+                    if !changed.is_empty() {
+                        let ccx = (player.position[0].floor() as i32) >> 4;
+                        let ccz = (player.position[2].floor() as i32) >> 4;
+                        for dx in -1..=1 {
+                            for dz in -1..=1 {
+                                xycl_game::light::relight_region(&mut world, ccx + dx, ccz + dz, 0, &|s| local_light_props(s, &table, &solid_states));
+                            }
+                        }
+                        let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &changed);
+                    }
+                }
+            } else {
+                local_frost_last = None;
+            }
+        }
         if local_gliding {
             if glide_collision > 0.0 && !local_creative && !player_dead {
                 let remaining = local_absorb_damage(&mut local_absorption, glide_collision);
@@ -9848,7 +9941,7 @@ fn run_local_loop(
                                 let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
                                 let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
                                 if !local_creative {
-                                    local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                    local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                 }
                             }
                         }
@@ -9882,7 +9975,7 @@ fn run_local_loop(
                             let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
                             let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
                             if !local_creative {
-                                local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                             }
                         }
                     }
@@ -9959,7 +10052,7 @@ fn run_local_loop(
                                             if !local_creative {
                                                 let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:blaze");
                                                 let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
-                                                local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                                local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                             }
                                         }
                                     }
@@ -10042,7 +10135,7 @@ fn run_local_loop(
                                         if !local_creative {
                                             let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:zombie");
                                             let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
-                                            local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                            local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                         }
                                     }
                                 }
@@ -10107,7 +10200,7 @@ fn run_local_loop(
                                         if !local_creative {
                                             let kind_name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("minecraft:zombie");
                                             let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
-                                            local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                            local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                         }
                                     }
                                 }
@@ -10126,7 +10219,7 @@ fn run_local_loop(
                                         if !local_creative {
                                             let kind_name = xycl_game::builtin::entity_type_name(kind as u32).unwrap_or("minecraft:zombie");
                                             let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
-                                            local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                            local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                         }
                                     }
                                 }
@@ -10216,7 +10309,7 @@ fn run_local_loop(
                                         if !local_creative {
                                             let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:zombie");
                                             let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
-                                            local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                            local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                         }
                                     }
                                 }
@@ -10450,7 +10543,7 @@ fn run_local_loop(
                                 local_mobs.health.remove(&id);
                                 local_mob_burning.remove(&id);
                                 if !local_creative {
-                                    local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                    local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                 }
                             }
                         }
@@ -10540,7 +10633,7 @@ fn run_local_loop(
                             let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
                             let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
                             if !local_creative {
-                                local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                             }
                         }
                     }
@@ -10820,7 +10913,7 @@ fn run_local_loop(
                         local_drops.spawn_with_components(&stack.item, stack.state, left, stack.damage.max(0), stack.components.clone(), pos, [0.0, 1.2, 0.0]);
                     }
                     let gained = (local_fishing_rng % 6 + 1) as i64;
-                    local_xp = local_xp.saturating_add(gained).min(1_000_000_000);
+                    local_gain_xp(&mut inventory, &mut local_xp, gained, local_held, &mut local_mending_rng, !local_creative);
                 }
                 if message.is_some() {
                     local_chat.push(message.unwrap());
@@ -10910,7 +11003,7 @@ fn run_local_loop(
                                             }
                                         }
                                         if !local_creative {
-                                            local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                            local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                         }
                                         let listener = [eye[0], eye[1], eye[2]];
                                         play_local_sound(&mut sound_registry, event, [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
@@ -12685,7 +12778,7 @@ fn run_local_loop(
                             "zombie" | "husk" | "drowned" | "skeleton" | "spider" | "creeper" => 5,
                             _ => 3,
                         };
-                        local_xp = local_xp.saturating_add(gained).min(1_000_000_000);
+                        local_gain_xp(&mut inventory, &mut local_xp, gained, local_held, &mut local_mending_rng, !local_creative);
                     }
                     let listener = [eye[0], eye[1], eye[2]];
                     play_local_sound(&mut sound_registry, event, [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
@@ -12769,7 +12862,7 @@ fn run_local_loop(
                                     }
                                 }
                                 if !local_creative {
-                                    local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                    local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                 }
                                 let listener = [eye[0], eye[1], eye[2]];
                                 play_local_sound(&mut sound_registry, event, [entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]], listener, 1.0, 1.0);
@@ -13037,7 +13130,7 @@ fn run_local_loop(
                                 }
                             } else if !local_creative && name == "minecraft:ender_chest" {
                                 if local_gamerules.block_drops && local_block_can_harvest(name, held_tool.as_deref()) {
-                                    local_xp = local_xp.saturating_add(local_block_xp(name)).min(1_000_000_000);
+                                    local_gain_xp(&mut inventory, &mut local_xp, local_block_xp(name), local_held, &mut local_mending_rng, !local_creative);
                                     let silk = local_held_enchantment(&inventory, local_held, "minecraft:silk_touch") > 0;
                                     let (item, count) = local_ender_chest_drops(silk);
                                     let state = if item == "minecraft:ender_chest" { broken } else { table.find_state(item, &[]).unwrap_or(0) };
@@ -13150,7 +13243,7 @@ fn run_local_loop(
                                     local_drops.spawn(name, drop_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
                                 }
                             } else if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
-                                local_xp = local_xp.saturating_add(local_block_xp(name)).min(1_000_000_000);
+                                local_gain_xp(&mut inventory, &mut local_xp, local_block_xp(name), local_held, &mut local_mending_rng, !local_creative);
                                 let silk = local_held_enchantment(&inventory, local_held, "minecraft:silk_touch") > 0;
                                 let fortune = local_held_enchantment(&inventory, local_held, "minecraft:fortune");
                                 let base_drop = local_block_drop(name).unwrap_or(name);
@@ -13233,7 +13326,7 @@ fn run_local_loop(
                             let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
                             let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
                             if !local_creative {
-                                local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                             }
                         }
                     }
@@ -13538,7 +13631,7 @@ fn run_local_loop(
                                     if !local_creative {
                                         let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
                                         let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
-                                        local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                        local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                     }
                                 }
                             }
@@ -13706,7 +13799,7 @@ fn run_local_loop(
                                 let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
                                 let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
                                 if !local_creative {
-                                    local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                    local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                 }
                             }
                         }
@@ -19632,6 +19725,95 @@ mod tests {
         assert_eq!(mobs.health.get(&id), Some(&0.0));
         assert!(!mobs.damage(id, f32::NAN));
         assert!(!mobs.damage(999_999, 1.0));
+    }
+
+
+    #[test]
+    fn local_mending_repairs_equipped_damaged_enchantment_items_from_xp() {
+        let mending = |item: &str, damage: i32| LocalStack { item: item.to_string(), state: 0, count: 1, damage, components: LocalComponents { enchantments: vec![("minecraft:mending".to_string(), 1)], ..Default::default() }, ..Default::default() };
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(mending("minecraft:diamond_sword", 10));
+        let mut rng = 77u64;
+        assert_eq!(local_mending_repair(&mut inv, 3, 0, &mut rng), 0);
+        assert_eq!(inv.slots[36].as_ref().unwrap().damage, 4);
+        inv.slots[36] = Some(mending("minecraft:diamond_sword", 2));
+        assert_eq!(local_mending_repair(&mut inv, 5, 0, &mut rng), 4);
+        assert_eq!(inv.slots[36].as_ref().unwrap().damage, 0);
+        inv.slots[36] = Some(mending("minecraft:diamond_sword", 1));
+        assert_eq!(local_mending_repair(&mut inv, 1, 0, &mut rng), 1);
+        assert_eq!(inv.slots[36].as_ref().unwrap().damage, 0);
+        inv.slots[36] = None;
+        inv.slots[10] = Some(mending("minecraft:diamond_pickaxe", 50));
+        assert_eq!(local_mending_repair(&mut inv, 7, 0, &mut rng), 7);
+        assert_eq!(inv.slots[10].as_ref().unwrap().damage, 50);
+        inv.slots[45] = Some(mending("minecraft:iron_sword", 5));
+        assert_eq!(local_mending_repair(&mut inv, 1, 0, &mut rng), 0);
+        assert_eq!(inv.slots[45].as_ref().unwrap().damage, 3);
+        inv.slots[45] = None;
+        inv.slots[5] = Some(mending("minecraft:diamond_helmet", 5));
+        assert_eq!(local_mending_repair(&mut inv, 1, 0, &mut rng), 0);
+        assert_eq!(inv.slots[5].as_ref().unwrap().damage, 3);
+        inv.slots[45] = None;
+        inv.slots[5] = None;
+        inv.slots[36] = Some(mending("minecraft:diamond_sword", 500));
+        let mut xp = 10i64;
+        local_gain_xp(&mut inv, &mut xp, 100, 0, &mut rng, true);
+        assert_eq!(xp, 10);
+        assert_eq!(inv.slots[36].as_ref().unwrap().damage, 300);
+        inv.slots[36] = Some(mending("minecraft:diamond_sword", 2));
+        let mut xp = 0i64;
+        local_gain_xp(&mut inv, &mut xp, 5, 0, &mut rng, true);
+        assert_eq!(xp, 4);
+        assert_eq!(inv.slots[36].as_ref().unwrap().damage, 0);
+        inv.slots[36] = Some(mending("minecraft:diamond_sword", 100));
+        let mut xp = 0i64;
+        local_gain_xp(&mut inv, &mut xp, 5, 0, &mut rng, false);
+        assert_eq!(xp, 5);
+        assert_eq!(inv.slots[36].as_ref().unwrap().damage, 100);
+    }
+
+    #[test]
+    fn local_frost_walker_freezes_source_water_disc_without_touching_flowing_or_covered_water() {
+        let (table, mut world, _) = beacon_test_world();
+        let water = table.find_state("minecraft:water", &[("level", "0")]).unwrap();
+        let flowing = table.find_state("minecraft:water", &[("level", "1")]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let frosted = table.find_state("minecraft:frosted_ice", &[("age", "0")]).unwrap();
+        let air = table.find_state("minecraft:air", &[]).unwrap_or(0);
+        let mut edits = Vec::new();
+        let (cx, cz, wy) = (8i32, 8i32, 63i32);
+        for x in (cx - 5)..=(cx + 5) {
+            for z in (cz - 5)..=(cz + 5) { world.set_block_state(x, wy, z, water); }
+        }
+        world.set_block_state(cx + 2, wy, cz, flowing);
+        world.set_block_state(cx + 1, wy, cz + 1, water);
+        world.set_block_state(cx + 1, wy + 1, cz + 1, stone);
+        let changed = local_frost_walker_apply(&mut world, table, &mut edits, [cx as f64 + 0.5, 64.0, cz as f64 + 0.5], 1);
+        assert_eq!(changed.len(), 23);
+        assert_eq!(edits.len(), 23);
+        assert_eq!(world.block_state(cx + 2, wy, cz), flowing);
+        assert_eq!(world.block_state(cx + 1, wy, cz + 1), water);
+        assert_eq!(world.block_state(cx, wy, cz), frosted);
+        assert_eq!(world.block_state(cx + 2, wy, cz + 2), frosted);
+        assert_eq!(world.block_state(cx + 3, wy, cz), water);
+        let boots = LocalStack { item: "minecraft:diamond_boots".to_string(), state: 0, count: 1, damage: 0, components: LocalComponents { enchantments: vec![("minecraft:frost_walker".to_string(), 2)], ..Default::default() }, ..Default::default() };
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[8] = Some(boots);
+        assert_eq!(local_armor_enchantment(&inv, 8, "minecraft:frost_walker"), 2);
+        let (table, mut world, _) = beacon_test_world();
+        for x in (cx - 6)..=(cx + 6) {
+            for z in (cz - 6)..=(cz + 6) {
+                world.set_block_state(x, wy, z, water);
+                world.set_block_state(x, wy + 1, z, air);
+            }
+        }
+        let mut edits = Vec::new();
+        let changed = local_frost_walker_apply(&mut world, table, &mut edits, [cx as f64 + 0.5, 64.0, cz as f64 + 0.5], 2);
+        assert_eq!(changed.len(), 45);
+        assert_eq!(world.block_state(cx + 3, wy, cz + 2), frosted);
+        assert_eq!(world.block_state(cx + 3, wy, cz + 3), water);
+        assert_eq!(world.block_state(cx + 4, wy, cz), water);
+        assert_eq!(world.block_state(cx, wy, cz), frosted);
     }
 
     #[test]
