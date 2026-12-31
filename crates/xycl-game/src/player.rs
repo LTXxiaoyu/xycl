@@ -129,28 +129,7 @@ impl Player {
         jump_multiplier: f64,
     ) {
         let dt = dt.clamp(0.0, 0.1);
-        let mut body_fluid = 0u8;
-        {
-            let eps = 1e-6;
-            let half = PLAYER_WIDTH / 2.0 - 0.05;
-            let min_x = (self.position[0] - half).floor() as i32;
-            let max_x = (self.position[0] + half).floor() as i32;
-            let min_y = (self.position[1] + 0.01).floor() as i32;
-            let max_y = (self.position[1] + PLAYER_HEIGHT - eps).floor() as i32;
-            let min_z = (self.position[2] - half).floor() as i32;
-            let max_z = (self.position[2] + half).floor() as i32;
-            'outer: for by in min_y..=max_y {
-                for bz in min_z..=max_z {
-                    for bx in min_x..=max_x {
-                        let f = fluid(bx, by, bz);
-                        if f != 0 {
-                            body_fluid = f;
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        }
+        let body_fluid = self.body_fluid(fluid);
         self.in_water = body_fluid != 0;
         let fwd = (input.forward as i32 - input.backward as i32) as f64;
         let strafe = (input.right as i32 - input.left as i32) as f64;
@@ -201,8 +180,33 @@ impl Player {
             self.velocity[1] = (self.velocity[1] - GRAVITY * dt).max(-60.0);
         }
 
+        self.move_colliding(dt, solid);
+    }
+
+    fn body_fluid(&self, fluid: &dyn Fn(i32, i32, i32) -> u8) -> u8 {
+        let eps = 1e-6;
+        let half = PLAYER_WIDTH / 2.0 - 0.05;
+        let min_x = (self.position[0] - half).floor() as i32;
+        let max_x = (self.position[0] + half).floor() as i32;
+        let min_y = (self.position[1] + 0.01).floor() as i32;
+        let max_y = (self.position[1] + PLAYER_HEIGHT - eps).floor() as i32;
+        let min_z = (self.position[2] - half).floor() as i32;
+        let max_z = (self.position[2] + half).floor() as i32;
+        for by in min_y..=max_y {
+            for bz in min_z..=max_z {
+                for bx in min_x..=max_x {
+                    let f = fluid(bx, by, bz);
+                    if f != 0 {
+                        return f;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    fn move_colliding(&mut self, dt: f64, solid: &dyn Fn(i32, i32, i32) -> bool) {
         self.horizontal_collision = false;
-        // X axis
         let mut next = self.position;
         next[0] += self.velocity[0] * dt;
         if self.collides(next, solid) {
@@ -218,7 +222,6 @@ impl Player {
         } else {
             self.position[0] = next[0];
         }
-        // Z axis
         let mut next = self.position;
         next[2] += self.velocity[2] * dt;
         if self.collides(next, solid) {
@@ -234,7 +237,6 @@ impl Player {
         } else {
             self.position[2] = next[2];
         }
-        // Y axis
         let mut next = self.position;
         next[1] += self.velocity[1] * dt;
         if self.collides(next, solid) {
@@ -244,7 +246,6 @@ impl Player {
             self.velocity[1] = 0.0;
             let mut probe = self.position;
             probe[1] -= 0.001;
-            // settle just above the blocking surface
             while self.collides(probe, solid) && probe[1] > self.position[1] - 0.01 {
                 probe[1] -= 0.001;
             }
@@ -255,6 +256,54 @@ impl Player {
             self.position[1] = next[1];
             self.on_ground = false;
         }
+    }
+
+    pub fn tick_gliding(&mut self, dt: f64, solid: &dyn Fn(i32, i32, i32) -> bool, fluid: &dyn Fn(i32, i32, i32) -> u8) -> f32 {
+        let dt = dt.clamp(0.0, 0.1);
+        let body_fluid = self.body_fluid(fluid);
+        self.in_water = body_fluid != 0;
+        if dt <= 0.0 || self.in_water || self.on_ground {
+            return 0.0;
+        }
+        let ticks = dt * 20.0;
+        let (sin_y, cos_y) = self.yaw.to_radians().sin_cos();
+        let (sin_p, cos_p) = self.pitch.to_radians().sin_cos();
+        let look = [-(sin_y as f64) * (cos_p as f64), -(sin_p as f64), (cos_y as f64) * (cos_p as f64)];
+        let look_h = (look[0] * look[0] + look[2] * look[2]).sqrt();
+        let last_speed = (self.velocity[0] * self.velocity[0] + self.velocity[2] * self.velocity[2]).sqrt();
+        let move_h = last_speed;
+        let lean = self.pitch.to_radians();
+        let lift = (cos_p as f64).powi(2);
+        self.velocity[1] += GRAVITY * (-1.0 + lift * 0.75) * dt;
+        if self.velocity[1] < 0.0 && look_h > 0.0 {
+            let convert = self.velocity[1] * -0.1 * lift * ticks;
+            self.velocity[0] += look[0] * convert / look_h;
+            self.velocity[1] += convert;
+            self.velocity[2] += look[2] * convert / look_h;
+        }
+        if lean < 0.0 && look_h > 0.0 {
+            let convert = move_h * (-(lean as f64).sin()) * 0.04 * ticks;
+            self.velocity[0] -= look[0] * convert / look_h;
+            self.velocity[1] += convert * 3.2;
+            self.velocity[2] -= look[2] * convert / look_h;
+        }
+        if look_h > 0.0 {
+            let blend = 1.0 - 0.9f64.powf(ticks);
+            self.velocity[0] += (look[0] / look_h * move_h - self.velocity[0]) * blend;
+            self.velocity[2] += (look[2] / look_h * move_h - self.velocity[2]) * blend;
+        }
+        self.velocity[0] *= 0.99f64.powf(ticks);
+        self.velocity[1] *= 0.98f64.powf(ticks);
+        self.velocity[2] *= 0.99f64.powf(ticks);
+        self.move_colliding(dt, solid);
+        if self.horizontal_collision {
+            let new_speed = (self.velocity[0] * self.velocity[0] + self.velocity[2] * self.velocity[2]).sqrt();
+            let damage = ((last_speed - new_speed) * 0.5 - 3.0) as f32;
+            if damage > 0.0 {
+                return damage;
+            }
+        }
+        0.0
     }
 }
 
@@ -348,5 +397,36 @@ mod tests {
             p.tick_with_fluid(0.05, &idle, &solid, &fluid);
         }
         assert!((p.position[1] - 64.0).abs() < 0.05, "y={}", p.position[1]);
+    }
+
+    #[test]
+    fn gliding_converts_descent_into_forward_speed() {
+        let solid = |_x: i32, y: i32, _z: i32| y <= 0;
+        let fluid = |_x: i32, _y: i32, _z: i32| 0u8;
+        let mut glider = Player::new([0.5, 200.0, 0.5], 0.0, 25.0);
+        glider.velocity = [0.0, 0.0, 2.0];
+        let mut faller = Player::new([0.5, 200.0, 0.5], 0.0, 0.0);
+        for _ in 0..100 {
+            assert_eq!(glider.tick_gliding(0.05, &solid, &fluid), 0.0);
+            faller.tick(0.05, &PlayerInput::default(), &solid);
+        }
+        assert!(glider.position[2] > 15.0, "z={}", glider.position[2]);
+        assert!(glider.position[1] > faller.position[1] + 30.0, "glide y={} fall y={}", glider.position[1], faller.position[1]);
+        assert!(glider.velocity[1] > -40.0, "vy={}", glider.velocity[1]);
+    }
+
+    #[test]
+    fn gliding_into_a_wall_returns_collision_damage() {
+        let solid = |_x: i32, y: i32, z: i32| y <= 0 || z == 10;
+        let fluid = |_x: i32, _y: i32, _z: i32| 0u8;
+        let mut p = Player::new([0.5, 80.0, 2.5], 0.0, 30.0);
+        p.velocity = [0.0, -2.0, 15.0];
+        let mut collision = 0.0f32;
+        for _ in 0..40 {
+            collision = collision.max(p.tick_gliding(0.05, &solid, &fluid));
+        }
+        assert!(p.horizontal_collision);
+        assert!(p.position[2] < 10.0, "z={}", p.position[2]);
+        assert!(collision > 0.0, "collision={collision}");
     }
 }

@@ -7665,7 +7665,8 @@ fn local_damage_armor(inventory: &mut LocalInventory, damage: f32) -> Vec<String
     let loss = ((damage / 4.0).floor() as i32).max(1);
     let mut broken = Vec::new();
     for index in 5..=8 {
-        let Some(max) = inventory.slots.get(index).and_then(|s| s.as_ref()).and_then(|s| local_tool_max_damage(&s.item)) else { continue; };
+        let Some((item, max)) = inventory.slots.get(index).and_then(|s| s.as_ref()).and_then(|s| local_tool_max_damage(&s.item).map(|m| (s.item.clone(), m))) else { continue; };
+        if item == "minecraft:elytra" { continue; }
         let mut remove = false;
         if let Some(s) = inventory.slots[index].as_mut() {
             s.damage = s.damage.saturating_add(loss);
@@ -7767,6 +7768,7 @@ fn local_tool_max_damage(item: &str) -> Option<i32> {
         "crossbow" => Some(465),
         "fishing_rod" => Some(64),
         "shield" => Some(336),
+        "elytra" => Some(432),
         "chainmail_boots" => Some(195),
         "chainmail_chestplate" => Some(240),
         "chainmail_helmet" => Some(165),
@@ -7810,6 +7812,61 @@ fn local_tool_max_damage(item: &str) -> Option<i32> {
         "wooden_spear" => Some(59),
         "wooden_sword" => Some(59),
         _ => None,
+    }
+}
+
+fn local_equipment_slot(item: &str) -> Option<usize> {
+    if item == "minecraft:elytra" { Some(1) } else { local_armor_stats(item).map(|(slot, _, _)| slot) }
+}
+
+fn local_elytra_glidable(inventory: &LocalInventory) -> bool {
+    inventory.slots.get(6).and_then(|s| s.as_ref()).map_or(false, |s| {
+        s.item == "minecraft:elytra" && s.count > 0 && local_tool_max_damage(&s.item).map_or(false, |max| s.damage + 1 < max)
+    })
+}
+
+fn local_damage_elytra(inventory: &mut LocalInventory) -> bool {
+    let Some(slot) = inventory.slots.get_mut(6) else { return false; };
+    let Some(s) = slot.as_mut() else { return false; };
+    if s.item != "minecraft:elytra" { return false; }
+    let max = local_tool_max_damage(&s.item).unwrap_or(432);
+    s.damage = s.damage.saturating_add(1);
+    if s.damage >= max {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LocalFireworkRocket {
+    remaining: f64,
+    explosions: usize,
+    color: [f32; 3],
+}
+
+fn local_firework_color(color: i32) -> [f32; 3] {
+    [((color >> 16) & 255) as f32 / 255.0, ((color >> 8) & 255) as f32 / 255.0, (color & 255) as f32 / 255.0]
+}
+
+fn local_firework_rocket(components: &LocalComponents, roll6: f32, roll7: f32) -> LocalFireworkRocket {
+    let fireworks = components.fireworks.as_ref();
+    let flight = fireworks.map_or(0, |f| f.flight_duration.max(0));
+    let explosions = fireworks.map_or(0, |f| f.explosions.len());
+    let color = fireworks.and_then(|f| f.explosions.first()).and_then(|e| e.colors.first()).map(|c| local_firework_color(*c)).unwrap_or([1.0, 1.0, 1.0]);
+    let lifetime = 10.0 * (1 + flight) as f64 + (roll6 * 6.0).floor() as f64 + (roll7 * 7.0).floor() as f64;
+    LocalFireworkRocket { remaining: lifetime + 1.0, explosions, color }
+}
+
+fn local_rocket_boost(velocity: &mut [f64; 3], yaw: f32, pitch: f32, dt: f64) {
+    let ticks = (dt * 20.0).max(0.0);
+    let blend = 1.0 - 0.5f64.powf(ticks);
+    let (sin_y, cos_y) = yaw.to_radians().sin_cos();
+    let (sin_p, cos_p) = pitch.to_radians().sin_cos();
+    let look = [-(sin_y as f64) * (cos_p as f64), -(sin_p as f64), (cos_y as f64) * (cos_p as f64)];
+    for i in 0..3 {
+        velocity[i] += (look[i] * 34.0 - velocity[i]) * blend;
     }
 }
 
@@ -8629,6 +8686,10 @@ fn run_local_loop(
     let mut local_flying = false;
     let mut jump_was_down = false;
     let mut last_jump_tap: Option<Instant> = None;
+    let mut local_gliding = false;
+    let mut local_glide_ticks = 0.0f64;
+    let mut last_glide_tap: Option<Instant> = None;
+    let mut local_rocket: Option<LocalFireworkRocket> = None;
     let mut local_command_revision: u64 = 0;
     let mut local_food_ticks = 0.0f64;
     let mut local_regen_ticks = 0.0f64;
@@ -9310,8 +9371,36 @@ fn run_local_loop(
                 status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
             }
         }
+        if player_dead || local_creative || !local_elytra_glidable(&inventory) {
+            local_gliding = false;
+            local_glide_ticks = 0.0;
+            last_glide_tap = None;
+        }
+        if jump_pressed && !local_creative && !player_dead {
+            if local_gliding {
+                local_gliding = false;
+                local_glide_ticks = 0.0;
+                last_glide_tap = None;
+            } else if local_elytra_glidable(&inventory) {
+                let now = Instant::now();
+                if last_glide_tap.map_or(false, |t| now.duration_since(t) <= Duration::from_millis(300)) {
+                    last_glide_tap = None;
+                    if !player.on_ground && !player.in_water {
+                        local_gliding = true;
+                        local_glide_ticks = 0.0;
+                    }
+                } else {
+                    last_glide_tap = Some(now);
+                }
+            }
+        } else if !input.jump && !local_gliding {
+            if let Some(t) = last_glide_tap {
+                if t.elapsed() > Duration::from_millis(300) { last_glide_tap = None; }
+            }
+        }
         player.yaw = yaw;
         player.pitch = pitch;
+        let mut glide_collision = 0.0f32;
         {
             let world_ref = &world;
             let solid = |x: i32, y: i32, z: i32| -> bool {
@@ -9322,9 +9411,106 @@ fn run_local_loop(
                 let state = world_ref.block_state(x, y, z);
                 fluid_states.get(state as usize).copied().unwrap_or(0)
             };
-            let speed_multiplier = potion::movement_multiplier(&local_effects);
-            let jump_multiplier = potion::jump_multiplier(&local_effects);
-            player.tick_with_fluid_flight_and_effects(dt, &input, &solid, &fluid, local_flying, speed_multiplier, jump_multiplier);
+            if local_gliding {
+                if !player_dead && local_rocket.is_some() {
+                    local_rocket_boost(&mut player.velocity, yaw, pitch, dt);
+                }
+                glide_collision = player.tick_gliding(dt, &solid, &fluid);
+            } else {
+                let speed_multiplier = potion::movement_multiplier(&local_effects);
+                let jump_multiplier = potion::jump_multiplier(&local_effects);
+                player.tick_with_fluid_flight_and_effects(dt, &input, &solid, &fluid, local_flying, speed_multiplier, jump_multiplier);
+            }
+        }
+        if local_gliding {
+            if glide_collision > 0.0 && !local_creative && !player_dead {
+                let remaining = local_absorb_damage(&mut local_absorption, glide_collision);
+                local_health = (local_health - remaining).max(0.0);
+                let eye = player.eye_position();
+                play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
+                    player_dead = true;
+                    respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                    local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
+                }
+            }
+            if player.on_ground || player.in_water || player_dead || !local_elytra_glidable(&inventory) {
+                local_gliding = false;
+                local_glide_ticks = 0.0;
+            } else {
+                local_glide_ticks += dt * 20.0;
+                while local_glide_ticks >= 20.0 {
+                    local_glide_ticks -= 20.0;
+                    if local_damage_elytra(&mut inventory) {
+                        local_chat.push("鞘翅已损坏".to_string());
+                        while local_chat.len() > 50 { local_chat.remove(0); }
+                        status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                        break;
+                    }
+                }
+                if !local_elytra_glidable(&inventory) {
+                    local_gliding = false;
+                    local_glide_ticks = 0.0;
+                }
+            }
+        }
+        if let Some(mut rocket) = local_rocket {
+            rocket.remaining -= dt * 20.0;
+            if rocket.remaining > 0.0 {
+                local_rocket = Some(rocket);
+            } else {
+                local_rocket = None;
+                let center = player.eye_position();
+                play_local_sound(&mut sound_registry, "minecraft:entity.firework_rocket.blast", center, center, 1.0, 1.0);
+                local_particles.spawn_burst(center, rocket.color, 24, 1.5, Some("particle/poof"));
+                if rocket.explosions > 0 {
+                    let amount = 5.0 + 2.0 * rocket.explosions as f32;
+                    if !local_creative && !player_dead {
+                        let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                        let raw = amount * potion::damage_multiplier(&local_effects) as f32 * protection;
+                        let (armor, toughness) = local_armor_totals(&inventory);
+                        let reduced = local_armor_reduce(armor, toughness, raw);
+                        if armor > 0.0 && reduced > 0.0 {
+                            for broken in local_damage_armor(&mut inventory, raw) {
+                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                while local_chat.len() > 50 { local_chat.remove(0); }
+                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                            }
+                        }
+                        let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                        local_health = (local_health - remaining).max(0.0);
+                        let eye = player.eye_position();
+                        play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                        if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
+                            player_dead = true;
+                            respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                            local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
+                            local_gliding = false;
+                            local_glide_ticks = 0.0;
+                        }
+                    }
+                    let mut hits: Vec<(i32, f32)> = Vec::new();
+                    for (id, e) in local_mobs.entities.iter() {
+                        let d = ((e.pos[0] - center[0]).powi(2) + (e.pos[1] + 0.9 - center[1]).powi(2) + (e.pos[2] - center[2]).powi(2)).sqrt();
+                        if d < 5.0 {
+                            let damage = amount * (((5.0 - d) / 5.0).sqrt() as f32);
+                            if damage > 0.0 { hits.push((*id, damage)); }
+                        }
+                    }
+                    for (id, damage) in hits {
+                        if local_mobs.damage(id, damage) {
+                            if let Some(entity) = local_mobs.entities.remove(&id) {
+                                local_mobs.health.remove(&id);
+                                let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                                let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                if !local_creative {
+                                    local_xp = local_xp.saturating_add(local_mob_xp(short)).min(1_000_000_000);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         {
             let world_ref = &world;
@@ -10304,7 +10490,7 @@ fn run_local_loop(
             // 右键护甲：对应护甲槽为空时穿上（生存模式从快捷栏移出）。
             if let Some(st) = inventory.held(local_held).cloned() {
                 if st.count > 0 {
-                    if let Some((slot, _, _)) = local_armor_stats(&st.item) {
+                    if let Some(slot) = local_equipment_slot(&st.item) {
                         let armor_index = 5 + slot;
                         if armor_index < 9 && inventory.slots[armor_index].is_none() {
                             inventory.slots[armor_index] = Some(st);
@@ -10314,7 +10500,12 @@ fn run_local_loop(
                                 inventory.slots[36 + local_held as usize] = None;
                             }
                             let eye = player.eye_position();
-                            play_local_sound(&mut sound_registry, "minecraft:item.armor.equip_generic", eye, eye, 1.0, 1.0);
+                            let sound = if inventory.slots[armor_index].as_ref().map_or(false, |s| s.item == "minecraft:elytra") {
+                                "minecraft:item.armor.equip_elytra"
+                            } else {
+                                "minecraft:item.armor.equip_generic"
+                            };
+                            play_local_sound(&mut sound_registry, sound, eye, eye, 1.0, 1.0);
                             uses += 1;
                         }
                     }
@@ -11704,6 +11895,15 @@ fn run_local_loop(
                 }
             } else if let Some(st) = inventory.held(local_held).cloned() {
                 // 对着空气按“放”键：投掷物投出，药水直接饮用，食物在饥饿值未满时吃一个。
+                if st.item == "minecraft:firework_rocket" && st.count > 0 && local_gliding {
+                    let r1 = local_next_roll(&mut local_projectile_rng);
+                    let r2 = local_next_roll(&mut local_projectile_rng);
+                    local_rocket = Some(local_firework_rocket(&st.components, r1, r2));
+                    inventory.consume_held(local_held);
+                    let launch = player.eye_position();
+                    play_local_sound(&mut sound_registry, "minecraft:entity.firework_rocket.launch", launch, launch, 1.0, 1.0);
+                    uses += 1;
+                }
                 if st.item == "minecraft:map" && st.count > 0 {
                     if local_use_empty_map(&mut inventory, local_held, &mut local_maps, &item_state, player.position[0], player.position[2]) {
                         uses += 1;
@@ -22347,5 +22547,45 @@ mod tests {
         assert_eq!(inv.cursor.as_ref().unwrap().count, 3);
         let table = inv.table.as_ref().unwrap();
         assert!(table[1..=4].iter().all(|c| c.is_none()));
+    }
+
+    #[test]
+    fn elytra_wear_and_glide_gate_follow_next_damage_break() {
+        let mut inv = LocalInventory::new(&[]);
+        assert!(!local_elytra_glidable(&inv));
+        inv.slots[6] = Some(LocalStack { item: "minecraft:elytra".into(), state: 0, count: 1, damage: 431, ..Default::default() });
+        assert!(!local_elytra_glidable(&inv));
+        inv.slots[6].as_mut().unwrap().damage = 0;
+        assert!(local_elytra_glidable(&inv));
+        assert_eq!(local_equipment_slot("minecraft:elytra"), Some(1));
+        assert!(local_damage_armor(&mut inv, 40.0).is_empty());
+        assert_eq!(inv.slots[6].as_ref().unwrap().damage, 0);
+        for i in 0..432 {
+            let broken = local_damage_elytra(&mut inv);
+            assert_eq!(broken, i == 431);
+        }
+        assert!(inv.slots[6].is_none());
+        assert!(!local_elytra_glidable(&inv));
+    }
+
+    #[test]
+    fn firework_rocket_boost_and_lifetime_follow_components() {
+        use xycl_game::drops::{LocalFireworkExplosion, LocalFireworks};
+        let mut components = LocalComponents::default();
+        components.fireworks = Some(LocalFireworks {
+            flight_duration: 2,
+            explosions: vec![LocalFireworkExplosion { shape: 0, colors: vec![0xFF0000], fade_colors: vec![], has_trail: false, has_twinkle: false }],
+        });
+        let rocket = local_firework_rocket(&components, 0.5, 0.0);
+        assert_eq!(rocket.explosions, 1);
+        assert!((rocket.remaining - 34.0).abs() < 1e-6);
+        assert_eq!(rocket.color, [1.0, 0.0, 0.0]);
+        let mut velocity = [0.0, 0.0, 0.0];
+        local_rocket_boost(&mut velocity, 0.0, 0.0, 0.05);
+        assert!((velocity[2] - 17.0).abs() < 1e-6);
+        assert_eq!(velocity[1], 0.0);
+        local_rocket_boost(&mut velocity, 0.0, -45.0, 0.05);
+        assert!(velocity[1] > 0.0);
+        assert!(velocity[2] > 17.0);
     }
 }
