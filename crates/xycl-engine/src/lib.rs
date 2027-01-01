@@ -13616,6 +13616,13 @@ fn run_local_loop(
                                 let decorations = decorated_pot::effective_decorations(&st.components);
                                 local_pots.insert([tx, ty, tz], decorated_pot::Pot::new(decorations));
                             }
+                            if table.block_name(place_state).map(|name| name.ends_with("shulker_box")).unwrap_or(false) {
+                                local_chests.remove(&[tx, ty, tz]);
+                                let restored = local_shulker_component_restore(&st.components.container, &item_state);
+                                if restored.iter().any(|slot| slot.is_some()) {
+                                    local_chests.insert([tx, ty, tz], restored);
+                                }
+                            }
                             if table.block_name(place_state) == Some("minecraft:conduit") {
                                 local_conduits.insert([tx, ty, tz], conduit::Conduit::default());
                             }
@@ -14447,7 +14454,7 @@ fn run_local_loop(
                                     local_drops.spawn("minecraft:bone_meal", state, 1, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
                                 }
                             }
-                            if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:hopper") || name.ends_with("shulker_box") {
+                            if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:hopper") {
                                 if open_chest_pos != Some([hx, hy, hz]) {
                                     if let Some(contents) = local_chests.remove(&[hx, hy, hz]) {
                                         for stack in contents.into_iter().flatten() {
@@ -14708,6 +14715,17 @@ fn run_local_loop(
                                 if !local_creative && local_gamerules.block_drops && local_block_can_harvest(name, held_tool.as_deref()) {
                                     let drop_state = table.find_state(name, &[]).unwrap_or(broken);
                                     local_drops.spawn(name, drop_state, 1, [hx as f64 + 0.5, hy as f64 + 0.3, hz as f64 + 0.5], [0.0, 1.6, 0.0]);
+                                }
+                            } else if name.ends_with("shulker_box") {
+                                let pos = [hx, hy, hz];
+                                let open_here = open_chest_pos == Some(pos) && inventory.chest_menu == 21 && inventory.chest_open();
+                                let contents = if open_here {
+                                    inventory.take_chest().unwrap_or_else(|| vec![None; 27])
+                                } else {
+                                    local_chests.remove(&pos).unwrap_or_else(|| vec![None; 27])
+                                };
+                                if let Some(components) = local_shulker_drop_components(local_creative, local_gamerules.block_drops, &contents) {
+                                    local_drops.spawn_with_components(name, broken, 1, 0, components, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
                                 }
                             } else if !local_creative && local_block_can_harvest(name, held_tool.as_deref()) {
                                 local_gain_xp(&mut inventory, &mut local_xp, local_block_xp(name), local_held, &mut local_mending_rng, !local_creative);
@@ -17377,6 +17395,51 @@ fn local_finish_crafter_close(
 /// 潜影盒能否打开：上方被潜影盒压住时无法开启（26.4 的完整开盖碰撞盒检查在此简化）。
 fn local_shulker_blocked(table: &xycl_render::blockstate::BlockStateTable, above_state: u32) -> bool {
     table.block_name(above_state).map(|n| n.ends_with("shulker_box")).unwrap_or(false)
+}
+
+fn local_shulker_component_entries(contents: &[Option<LocalStack>]) -> Vec<xycl_game::drops::LocalContainerStack> {
+    contents
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, stack)| {
+            let stack = stack.as_ref()?;
+            if stack.count <= 0 || stack.item.is_empty() { return None; }
+            Some(xycl_game::drops::LocalContainerStack {
+                slot: slot as i32,
+                item: stack.item.clone(),
+                state: stack.state,
+                count: stack.count,
+                damage: stack.damage,
+                components: stack.components.clone(),
+            })
+        })
+        .collect()
+}
+
+fn local_shulker_component_restore(entries: &[xycl_game::drops::LocalContainerStack], state_of: &dyn Fn(&str) -> u32) -> Vec<Option<LocalStack>> {
+    let mut slots = vec![None; 27];
+    for entry in entries {
+        if entry.slot < 0 || entry.slot >= 27 || entry.count <= 0 || entry.item.is_empty() { continue; }
+        slots[entry.slot as usize] = Some(LocalStack {
+            item: entry.item.clone(),
+            state: if entry.state != 0 { entry.state } else { state_of(&entry.item) },
+            count: entry.count,
+            damage: entry.damage,
+            components: entry.components.clone(),
+        });
+    }
+    slots
+}
+
+fn local_shulker_drop_components(creative: bool, block_drops: bool, contents: &[Option<LocalStack>]) -> Option<LocalComponents> {
+    let container = local_shulker_component_entries(contents);
+    if creative {
+        if container.is_empty() { None } else { Some(LocalComponents { container, ..Default::default() }) }
+    } else if block_drops {
+        Some(LocalComponents { container, ..Default::default() })
+    } else {
+        None
+    }
 }
 
 /// 容器给比较器的模拟信号强度（26.4 Container.getRedstoneSignal 的简化：每格按 64 堆叠上限）：
@@ -25094,6 +25157,79 @@ mod tests {
         let pulled = chests.get(&[6, 69, 5]).unwrap();
         assert!(pulled.iter().flatten().any(|s| s.item == "minecraft:stone" && s.count == 1));
         assert!(chests.get(&[6, 70, 5]).is_none());
+    }
+
+    #[test]
+    fn local_shulker_boxes_keep_contents_in_item_component_across_break_and_place() {
+        let (table, _world, _solids) = beacon_test_world();
+        let stone_state = table.find_state("minecraft:stone", &[]).unwrap();
+        let stack = |item: &str, state: u32, count: i32, damage: i32, components: LocalComponents| LocalStack { item: item.into(), state, count, damage, components };
+        let inner = xycl_game::drops::LocalContainerStack {
+            slot: 2,
+            item: "minecraft:torch".into(),
+            state: 0,
+            count: 16,
+            damage: 0,
+            components: Default::default(),
+        };
+        let mut contents = vec![None; 27];
+        contents[0] = Some(stack("minecraft:stone", stone_state, 7, 0, Default::default()));
+        contents[5] = Some(stack("minecraft:diamond_pickaxe", 0, 1, 12, LocalComponents {
+            name: Some("A".into()),
+            enchantments: vec![("minecraft:unbreaking".into(), 3)],
+            ..Default::default()
+        }));
+        contents[26] = Some(stack("minecraft:black_shulker_box", 0, 1, 0, LocalComponents {
+            name: Some("Inner".into()),
+            container: vec![inner.clone()],
+            ..Default::default()
+        }));
+        let entries = local_shulker_component_entries(&contents);
+        assert_eq!(entries.iter().map(|e| e.slot).collect::<Vec<_>>(), vec![0, 5, 26]);
+        assert_eq!(entries[1].item, "minecraft:diamond_pickaxe");
+        assert_eq!(entries[1].damage, 12);
+        assert_eq!(entries[1].components.name.as_deref(), Some("A"));
+        assert_eq!(entries[2].components.container, vec![inner.clone()]);
+        let state_of = |item: &str| if item == "minecraft:torch" { stone_state + 1 } else { 0u32 };
+        let restored = local_shulker_component_restore(&entries, &state_of);
+        assert_eq!(restored.len(), 27);
+        let stone = restored[0].as_ref().unwrap();
+        assert_eq!((stone.item.as_str(), stone.state, stone.count, stone.damage), ("minecraft:stone", stone_state, 7, 0));
+        let pick = restored[5].as_ref().unwrap();
+        assert_eq!(pick.damage, 12);
+        assert_eq!(pick.components.enchantments, vec![("minecraft:unbreaking".to_string(), 3)]);
+        let boxed = restored[26].as_ref().unwrap();
+        assert_eq!(boxed.components.name.as_deref(), Some("Inner"));
+        assert_eq!(boxed.components.container[0].slot, 2);
+        assert_eq!(boxed.components.container[0].count, 16);
+        assert!(restored.iter().filter(|slot| slot.is_some()).count() == 3);
+        let json = serde_json::to_string(&entries).unwrap();
+        let decoded: Vec<xycl_game::drops::LocalContainerStack> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, entries);
+        let legacy: LocalComponents = serde_json::from_str("{}").unwrap();
+        assert!(legacy.container.is_empty());
+
+        let survival = local_shulker_drop_components(false, true, &contents).unwrap();
+        assert_eq!(survival.container.len(), 3);
+        assert!(survival.container.iter().any(|e| e.slot == 26 && e.components.container == vec![inner.clone()]));
+        let empty: Vec<Option<LocalStack>> = vec![None; 27];
+        let survival_empty = local_shulker_drop_components(false, true, &empty).unwrap();
+        assert!(survival_empty.container.is_empty());
+        assert!(local_shulker_drop_components(false, false, &contents).is_none());
+        assert!(local_shulker_drop_components(true, true, &contents).is_some());
+        assert!(local_shulker_drop_components(true, false, &empty).is_none());
+
+        let mut placed = restored;
+        placed[1] = Some(stack("minecraft:torch", 0, 3, 0, Default::default()));
+        let entries = local_shulker_component_entries(&placed);
+        let restored = local_shulker_component_restore(&entries, &state_of);
+        assert_eq!(restored[1].as_ref().unwrap().state, stone_state + 1);
+        let mut invalid = entries;
+        invalid.push(xycl_game::drops::LocalContainerStack { slot: 27, item: "minecraft:stone".into(), state: 0, count: 1, damage: 0, components: Default::default() });
+        invalid.push(xycl_game::drops::LocalContainerStack { slot: 4, item: "minecraft:stone".into(), state: 0, count: 0, damage: 0, components: Default::default() });
+        let restored = local_shulker_component_restore(&invalid, &state_of);
+        assert!(restored[4].is_none());
+        assert!(restored[27 - 1].is_some());
     }
 
     #[test]

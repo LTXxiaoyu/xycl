@@ -50,6 +50,24 @@ pub struct LocalItemComponents {
     pub fireworks: Option<LocalFireworks>,
     #[serde(default)]
     pub armor_trim: Option<LocalArmorTrim>,
+    #[serde(default)]
+    pub container: Vec<LocalContainerStack>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct LocalContainerStack {
+    #[serde(default)]
+    pub slot: i32,
+    #[serde(default)]
+    pub item: String,
+    #[serde(default)]
+    pub state: u32,
+    #[serde(default)]
+    pub count: i32,
+    #[serde(default)]
+    pub damage: i32,
+    #[serde(default)]
+    pub components: LocalItemComponents,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
