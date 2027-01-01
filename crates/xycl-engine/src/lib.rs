@@ -8187,6 +8187,42 @@ fn local_player_armor_absorb(inventory: &mut LocalInventory, amount: f32, kind: 
     (after_armor * potion::damage_multiplier(effects) as f32 * protection, broken)
 }
 
+fn local_explosion_knockback_resistance(inventory: &LocalInventory) -> f64 {
+    let mut resistance = 0.0f64;
+    for slot in 5..=8 {
+        resistance += 0.15 * local_armor_enchantment(inventory, slot, "minecraft:blast_protection").max(0) as f64;
+    }
+    resistance.clamp(0.0, 1.0)
+}
+
+fn local_explosion_player_impulse(center: [f64; 3], eye: [f64; 3], power: f32, resistance: f64) -> Option<[f64; 3]> {
+    let radius = power as f64 * 2.0;
+    if !radius.is_finite() || radius <= 0.0 { return None; }
+    let dx = eye[0] - center[0];
+    let dy = eye[1] - center[1];
+    let dz = eye[2] - center[2];
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !distance.is_finite() || distance <= 1e-9 || distance / radius >= 1.0 { return None; }
+    let strength = (1.0 - distance / radius) * (1.0 - resistance.clamp(0.0, 1.0));
+    Some([dx / distance * strength, dy / distance * strength, dz / distance * strength])
+}
+
+fn local_burning_time_multiplier(inventory: &LocalInventory) -> f64 {
+    let mut reduction = 0.0f64;
+    for slot in 5..=8 {
+        reduction += 0.15 * local_armor_enchantment(inventory, slot, "minecraft:fire_protection").max(0) as f64;
+    }
+    (1.0 - reduction).clamp(0.0, 1.0)
+}
+
+fn local_thunder_ignite_player(current: i32, inventory: &LocalInventory) -> i32 {
+    if current <= 0 {
+        (lightning::FIRE_SECONDS as f64 * 20.0 * local_burning_time_multiplier(inventory)).ceil() as i32
+    } else {
+        current + 1
+    }
+}
+
 fn local_looting_bonus(level: i32, roll: u64) -> i32 {
     if level <= 0 { 0 } else { (roll % (level.clamp(1, 255) as u64 + 1)) as i32 }
 }
@@ -10393,6 +10429,13 @@ fn run_local_loop(
                         }
                     }
                 }
+                if !player_dead {
+                    if let Some(kb) = local_explosion_player_impulse(center, player.eye_position(), LOCAL_TNT_POWER, local_explosion_knockback_resistance(&inventory)) {
+                        player.velocity[0] += kb[0];
+                        player.velocity[1] += kb[1];
+                        player.velocity[2] += kb[2];
+                    }
+                }
             }
         }
         if local_trident_spin_ticks > 0.0 && !player_dead {
@@ -11190,6 +11233,13 @@ fn run_local_loop(
                             respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                             local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
                         }
+                    }
+                }
+                if !player_dead {
+                    if let Some(kb) = local_explosion_player_impulse(center, player.eye_position(), LOCAL_CREEPER_EXPLOSION_RADIUS, local_explosion_knockback_resistance(&inventory)) {
+                        player.velocity[0] += kb[0];
+                        player.velocity[1] += kb[1];
+                        player.velocity[2] += kb[2];
                     }
                 }
             }
@@ -14303,7 +14353,7 @@ fn run_local_loop(
                             }
                         }
                         if !player_dead && !local_creative && bolt.hits(player.position, 1.8) {
-                            local_environment.fire_ticks = lightning::ignite_remaining(local_environment.fire_ticks as i32) as f64;
+                            local_environment.fire_ticks = local_thunder_ignite_player(local_environment.fire_ticks as i32, &inventory) as f64;
                             let (reduced, broken) = local_player_armor_absorb(&mut inventory, lightning::ATTACK_DAMAGE, LocalDamageKind::Generic, &local_effects);
                             for broken in broken {
                                 local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
@@ -21248,6 +21298,49 @@ mod tests {
         assert!((local_player_protection_reduce(&bypass, 10.0, LocalDamageKind::Generic, &[]) - 8.4).abs() < 1e-4);
         let (reduced, _) = local_player_armor_absorb(&mut bypass, 10.0, LocalDamageKind::Generic, &[]);
         assert!((reduced - 9.84 * 0.84).abs() < 1e-4, "{}", reduced);
+    }
+
+    #[test]
+    fn local_explosion_knockback_and_burning_time_follow_26_4() {
+        use super::{local_burning_time_multiplier, local_explosion_knockback_resistance, local_explosion_player_impulse, local_thunder_ignite_player, LocalComponents, LocalInventory, LocalStack};
+        fn gear(item: &str, enchants: &[(&str, i32)]) -> LocalStack {
+            LocalStack {
+                item: item.to_string(),
+                count: 1,
+                components: LocalComponents {
+                    enchantments: enchants.iter().map(|(id, level)| (id.to_string(), *level)).collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+        let mut inv = LocalInventory::new(&[]);
+        assert_eq!(local_explosion_knockback_resistance(&inv), 0.0);
+        inv.slots[6] = Some(gear("minecraft:iron_chestplate", &[("minecraft:blast_protection", 2)]));
+        assert!((local_explosion_knockback_resistance(&inv) - 0.3).abs() < 1e-6);
+        let mut full = LocalInventory::new(&[]);
+        for slot in 5..=8 {
+            full.slots[slot] = Some(gear("minecraft:iron_helmet", &[("minecraft:blast_protection", 4)]));
+        }
+        assert_eq!(local_explosion_knockback_resistance(&full), 1.0);
+        let kb = local_explosion_player_impulse([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], 4.0, 0.0).unwrap();
+        assert!((kb[0] - 0.75).abs() < 1e-6 && kb[1] == 0.0 && kb[2] == 0.0);
+        assert!(local_explosion_player_impulse([0.0, 0.0, 0.0], [8.0, 0.0, 0.0], 4.0, 0.0).is_none());
+        assert!(local_explosion_player_impulse([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 4.0, 0.0).is_none());
+        let reduced = local_explosion_player_impulse([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], 4.0, 0.6).unwrap();
+        assert!((reduced[0] - 0.3).abs() < 1e-6);
+        let mut fire = LocalInventory::new(&[]);
+        assert_eq!(local_burning_time_multiplier(&fire), 1.0);
+        fire.slots[6] = Some(gear("minecraft:iron_chestplate", &[("minecraft:fire_protection", 2)]));
+        assert!((local_burning_time_multiplier(&fire) - 0.7).abs() < 1e-6);
+        for slot in 5..=8 {
+            fire.slots[slot] = Some(gear("minecraft:iron_helmet", &[("minecraft:fire_protection", 4)]));
+        }
+        assert_eq!(local_burning_time_multiplier(&fire), 0.0);
+        let mut burning = LocalInventory::new(&[]);
+        burning.slots[5] = Some(gear("minecraft:iron_helmet", &[("minecraft:fire_protection", 1)]));
+        assert_eq!(local_thunder_ignite_player(0, &burning), 136);
+        assert_eq!(local_thunder_ignite_player(100, &burning), 101);
     }
 
     #[test]
