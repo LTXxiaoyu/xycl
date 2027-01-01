@@ -8280,6 +8280,36 @@ fn local_thunder_ignite_player(current: i32, inventory: &LocalInventory) -> i32 
     }
 }
 
+fn local_fire_block_ignite_player(current: i32, inventory: &LocalInventory) -> i32 {
+    current.max((8.0 * 20.0 * local_burning_time_multiplier(inventory)).ceil() as i32)
+}
+
+fn local_entity_in_fire(world: &xycl_game::world::World, table: &xycl_render::blockstate::BlockStateTable, min: [f64; 3], max: [f64; 3]) -> bool {
+    if max[0] <= min[0] || max[1] <= min[1] || max[2] <= min[2] {
+        return false;
+    }
+    let x0 = (min[0] + 1.0e-7).floor() as i32;
+    let y0 = (min[1] + 1.0e-7).floor() as i32;
+    let z0 = (min[2] + 1.0e-7).floor() as i32;
+    let x1 = (max[0] - 1.0e-7).floor() as i32;
+    let y1 = (max[1] - 1.0e-7).floor() as i32;
+    let z1 = (max[2] - 1.0e-7).floor() as i32;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                if table.block_name(world.block_state(x, y, z)).map_or(false, fire::is_fire) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn local_mob_fire_immune(short: &str) -> bool {
+    matches!(short, "blaze" | "ender_dragon" | "ghast" | "magma_cube" | "shulker" | "strider" | "vex" | "wither" | "wither_skeleton" | "zoglin" | "zombified_piglin")
+}
+
 fn local_looting_bonus(level: i32, roll: u64) -> i32 {
     if level <= 0 { 0 } else { (roll % (level.clamp(1, 255) as u64 + 1)) as i32 }
 }
@@ -11339,6 +11369,11 @@ fn run_local_loop(
             let water_breathing = potion::amplifier(&local_effects, "minecraft:water_breathing").is_some()
                 || potion::amplifier(&local_effects, "minecraft:conduit_power").is_some();
             let breath_of_the_nautilus = potion::amplifier(&local_effects, "breath_of_the_nautilus").is_some();
+            let pfire = player.position;
+            let in_fire_block = local_entity_in_fire(&world, &table, [pfire[0] - 0.3, pfire[1], pfire[2] - 0.3], [pfire[0] + 0.3, pfire[1] + 1.8, pfire[2] + 0.3]);
+            if in_fire_block {
+                local_environment.fire_ticks = local_fire_block_ignite_player(local_environment.fire_ticks as i32, &inventory) as f64;
+            }
             let mut env_damage = local_environment.tick_parts(dt, head_kind, feet_kind, fire_resistant, local_creative, respiration, water_breathing, breath_of_the_nautilus);
             let feet_block_x = player.position[0].floor() as i32;
             let feet_block_y = player.position[1].floor() as i32;
@@ -11349,6 +11384,9 @@ fn run_local_loop(
             let can_freeze = !local_wearing_freeze_immune(&inventory);
             let has_freezing = potion::amplifier(&local_effects, "freezing").is_some();
             env_damage.freeze = if local_creative { 0.0 } else { local_environment.tick_frozen(dt, in_powder_snow, can_freeze, has_freezing) };
+            if in_fire_block {
+                local_environment.frozen = 0.0;
+            }
             if env_damage.total() > 0.0 {
                 let mut env_reduced = 0.0f32;
                 if env_damage.lava > 0.0 {
@@ -14633,6 +14671,18 @@ fn run_local_loop(
             // 火焰每 20 刻造成 1 点伤害（岩浆中不受伤），剩余火焰刻每刻减 1，不存档。
             {
                 let burn_ids: Vec<i32> = local_mobs.entities.iter().filter(|(_, e)| xycl_game::mobs::burns_in_daylight(e.kind)).map(|(id, _)| *id).collect();
+                let fire_ids: Vec<i32> = local_mobs.entities.iter().filter(|(_, e)| {
+                    let (w, h) = xycl_game::mobs::mob_size(e.kind);
+                    local_entity_in_fire(&world, &table, [e.pos[0] - w * 0.5, e.pos[1], e.pos[2] - w * 0.5], [e.pos[0] + w * 0.5, e.pos[1] + h, e.pos[2] + w * 0.5])
+                }).map(|(id, _)| *id).collect();
+                for id in fire_ids {
+                    let Some(entity) = local_mobs.entities.get(&id) else { continue; };
+                    let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                    let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                    if local_mob_fire_immune(short) { continue; }
+                    let remaining = local_mob_burning.entry(id).or_insert(0);
+                    local_ignite_mob_fire(remaining, 160);
+                }
                 let burning_ids: Vec<i32> = local_mob_burning.keys().copied().collect();
                 for id in burning_ids {
                     if !local_mobs.entities.contains_key(&id) { local_mob_burning.remove(&id); continue; }
@@ -18838,6 +18888,53 @@ mod tests {
         assert_eq!(wb.air, 140.0);
         assert_eq!(wb.tick(0.5, 1, 1, false, false, 0, true), 0.0);
         assert_eq!(wb.air, 180.0);
+    }
+
+    #[test]
+    fn local_fire_blocks_ignite_player_and_fire_immune_mobs_follow_26_4() {
+        use super::{local_burning_time_multiplier, local_entity_in_fire, local_fire_block_ignite_player, local_mob_fire_immune, LocalComponents, LocalInventory, LocalStack};
+        let (table, mut world, _solids) = crate::tests::beacon_test_world();
+        let fire = table.find_state("minecraft:fire", &[]).unwrap();
+        world.set_block_state(4, 64, 4, fire);
+        assert!(local_entity_in_fire(&world, table, [4.2, 64.0, 4.2], [5.2, 65.8, 5.2]));
+        assert!(!local_entity_in_fire(&world, table, [4.2, 65.0, 4.2], [5.2, 66.8, 5.2]));
+        assert!(!local_entity_in_fire(&world, table, [6.0, 64.0, 4.2], [7.0, 65.8, 5.2]));
+        world.set_block_state(4, 64, 4, table.find_state("minecraft:soul_fire", &[]).unwrap());
+        assert!(local_entity_in_fire(&world, table, [4.2, 64.0, 4.2], [5.2, 65.8, 5.2]));
+        world.set_block_state(4, 64, 4, table.find_state("minecraft:stone", &[]).unwrap());
+        assert!(!local_entity_in_fire(&world, table, [4.2, 64.0, 4.2], [5.2, 65.8, 5.2]));
+        let plain = LocalInventory::new(&[]);
+        assert_eq!(local_fire_block_ignite_player(0, &plain), 160);
+        assert_eq!(local_fire_block_ignite_player(200, &plain), 200);
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[5] = Some(LocalStack {
+            item: "minecraft:iron_helmet".to_string(),
+            count: 1,
+            components: LocalComponents { enchantments: vec![("minecraft:fire_protection".to_string(), 1)], ..Default::default() },
+            ..Default::default()
+        });
+        assert!((local_burning_time_multiplier(&inv) - 0.85).abs() < 1e-6);
+        assert_eq!(local_fire_block_ignite_player(0, &inv), 136);
+        assert_eq!(local_fire_block_ignite_player(150, &inv), 150);
+        for name in ["blaze", "ghast", "magma_cube", "strider", "wither_skeleton", "zombified_piglin", "wither"] {
+            assert!(local_mob_fire_immune(name), "{name} should be fire immune");
+        }
+        for name in ["zombie", "skeleton", "creeper", "sheep", "pig", "villager"] {
+            assert!(!local_mob_fire_immune(name), "{name} should burn");
+        }
+        let mut burning = 0i32;
+        super::local_ignite_mob_fire(&mut burning, 160);
+        assert_eq!(burning, 160);
+        assert!(super::local_mob_fire_tick(&mut burning, false));
+        assert_eq!(burning, 159);
+        let mut env = super::LocalEnvironment::default();
+        let mut total = 0.0f32;
+        for _ in 0..40 {
+            env.fire_ticks = local_fire_block_ignite_player(env.fire_ticks as i32, &plain) as f64;
+            total += env.tick(0.05, 0, 0, false, false, 0, false);
+        }
+        assert_eq!(total, 2.0);
+        assert!(env.fire_ticks > 150.0);
     }
 
     #[test]
