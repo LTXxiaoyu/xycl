@@ -1,6 +1,6 @@
 //! wgpu world renderer (Metal on iOS, DX12 on Windows for headless tests).
 use crate::atlas::{cell_pixels, Atlas, ATLAS_SIZE, CELL, GRID};
-use crate::math::Camera;
+use crate::math::{mat_mul, spinning_screen_transform, Camera};
 use crate::mesh::{ChunkMesh, Vertex, MIN_Y};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -209,6 +209,8 @@ pub struct WorldRenderer {
     fog_color_override: Option<[f32; 3]>,
     night_vision: f32,
     darkness: f32,
+    screen_intensity: f32,
+    screen_angle: f32,
     weather_pipeline: wgpu::RenderPipeline,
     weather: Option<(wgpu::Buffer, u32)>,
     border_pipeline: wgpu::RenderPipeline,
@@ -668,6 +670,8 @@ impl WorldRenderer {
             fog_color_override: None,
             night_vision: 0.0,
             darkness: 0.0,
+            screen_intensity: 0.0,
+            screen_angle: 0.0,
             weather_pipeline,
             weather: None,
             border_pipeline,
@@ -1054,6 +1058,11 @@ impl WorldRenderer {
         self.darkness = darkness.clamp(0.0, 1.0);
     }
 
+    pub fn set_spinning_effect(&mut self, intensity: f32, angle_deg: f32) {
+        self.screen_intensity = intensity.clamp(0.0, 1.0);
+        self.screen_angle = angle_deg;
+    }
+
     pub fn render(
         &self,
         gpu: &Gpu,
@@ -1063,7 +1072,11 @@ impl WorldRenderer {
         camera: &Camera,
         sky_darken: f32,
     ) {
-        let vp = camera.view_proj();
+        let mut vp = camera.view_proj();
+        if self.screen_intensity > 0.0 {
+            let transform = spinning_screen_transform(self.screen_intensity, self.screen_angle);
+            vp = mat_mul(&vp, &transform);
+        }
         let mut uniform = [0.0f32; 32];
         uniform[..16].copy_from_slice(&vp);
         uniform[16] = sky_darken.clamp(0.0, 1.0);

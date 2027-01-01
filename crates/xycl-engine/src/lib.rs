@@ -6265,6 +6265,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
     let mut last_block_updates = 0u64;
     let mut last_change = Instant::now();
     let anim_start = Instant::now();
+    let mut online_nausea = NauseaState::default();
     let mut mining_was = false;
     let mut use_held = false;
     let mut use_started: Option<Instant> = None;
@@ -7018,6 +7019,9 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             anim_tick as f32,
         );
         renderer.set_lightmap_effects(night_vision, darkness);
+        let online_nausea_duration = client.effects().iter().find(|e| e.0 == "minecraft:nausea").map(|e| e.2);
+        online_nausea.advance(frame_dt, online_nausea_duration);
+        renderer.set_spinning_effect(online_nausea.intensity(), online_nausea.angle());
         renderer.update_animated_atlas(&gpu, &atlas, anim_tick);
         renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera, (xycl_render::gpu::sky_darken_for_time(day) * weather_dim).max(0.12));
         gpu.queue.submit(Some(encoder.finish()));
@@ -8450,6 +8454,57 @@ fn blindness_fog(duration: Option<i32>, render_distance: f32) -> Option<(f32, f3
     Some((distance * 0.25, distance))
 }
 
+#[derive(Default)]
+struct NauseaState {
+    blend: f32,
+    spin_time: f32,
+    speed: f32,
+    residual: f64,
+}
+
+fn nausea_blend_step(blend: f32, duration: Option<i32>) -> f32 {
+    let Some(duration) = duration else {
+        return 0.0;
+    };
+    let target = if duration < 0 || duration > 60 { 1.0 } else { 0.0 };
+    if (blend - target).abs() < f32::EPSILON {
+        return target;
+    }
+    let max_delta = if target > blend { 1.0 / 150.0 } else { 1.0 / 20.0 };
+    blend + (target - blend).clamp(-max_delta, max_delta)
+}
+
+impl NauseaState {
+    fn advance(&mut self, dt: f64, duration: Option<i32>) {
+        if duration.is_none() {
+            self.blend = 0.0;
+            self.speed = 0.0;
+            self.residual = 0.0;
+            return;
+        }
+        self.residual += dt.max(0.0) * 20.0;
+        let steps = self.residual.floor() as i32;
+        self.residual -= steps as f64;
+        for _ in 0..steps.min(20) {
+            self.blend = nausea_blend_step(self.blend, duration);
+            if self.blend > 0.0 {
+                self.speed = 7.0;
+                self.spin_time += self.speed;
+            } else {
+                self.speed = 0.0;
+            }
+        }
+    }
+
+    fn intensity(&self) -> f32 {
+        self.blend
+    }
+
+    fn angle(&self) -> f32 {
+        self.spin_time + self.residual as f32 * self.speed
+    }
+}
+
 fn local_attack_full_strength(scale: f32) -> bool {
     scale > 0.9
 }
@@ -9595,6 +9650,7 @@ fn run_local_loop(
     let mut local_beacon_ticks = 0.0f64;
     let mut last_local_loom_json = String::new();
     let mut local_effect_ticks = 0.0f64;
+    let mut local_nausea = NauseaState::default();
     let mut local_regen_effect_ticks = 0.0f64;
     let mut local_poison_effect_ticks = 0.0f64;
     let mut local_flying = false;
@@ -15635,6 +15691,9 @@ fn run_local_loop(
             anim_tick as f32,
         );
         renderer.set_lightmap_effects(night_vision, darkness);
+        let local_nausea_duration = local_effects.iter().find(|(name, _, _)| name == "minecraft:nausea").map(|(_, _, duration)| *duration);
+        local_nausea.advance(dt, local_nausea_duration);
+        renderer.set_spinning_effect(local_nausea.intensity(), local_nausea.angle());
         renderer.update_animated_atlas(gpu, atlas, anim_tick);
         renderer.render(gpu, &mut encoder, &view, depth_view, &camera, (xycl_render::gpu::sky_darken_for_time(day_time as i64) * weather_dim).max(0.12));
         gpu.queue.submit(Some(encoder.finish()));
@@ -26858,5 +26917,38 @@ mod tests {
         assert!((start - end * 0.25).abs() < 1e-3);
         let (_, end) = blindness_fog(Some(20), 128.0).unwrap();
         assert!((end - 5.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn nausea_blend_and_spinning_effect_follow_26_4() {
+        let mut state = NauseaState::default();
+        for _ in 0..14 {
+            state.advance(0.5, Some(400));
+        }
+        assert!((state.intensity() - 140.0 / 150.0).abs() < 1e-4);
+        state.advance(0.5, Some(400));
+        assert!((state.intensity() - 1.0).abs() < 1e-4);
+        assert!((state.angle() - 1050.0).abs() < 1e-3);
+        state.advance(0.5, Some(55));
+        assert!((state.intensity() - 0.5).abs() < 1e-4);
+        assert!((state.angle() - 1120.0).abs() < 1e-3);
+        state.advance(0.5, Some(45));
+        assert!(state.intensity() < 1e-5);
+        let stopped = state.angle();
+        state.advance(0.5, None);
+        assert_eq!(state.intensity(), 0.0);
+        assert_eq!(state.angle(), stopped);
+        let mut infinite = NauseaState::default();
+        for _ in 0..15 {
+            infinite.advance(0.5, Some(-1));
+        }
+        assert!((infinite.intensity() - 1.0).abs() < 1e-4);
+        assert!((infinite.angle() - 1050.0).abs() < 1e-3);
+        let mut fading = NauseaState::default();
+        for _ in 0..15 {
+            fading.advance(0.5, Some(400));
+        }
+        fading.advance(0.5, Some(60));
+        assert!((fading.intensity() - 0.5).abs() < 1e-4);
     }
 }

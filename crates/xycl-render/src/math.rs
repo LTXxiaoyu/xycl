@@ -77,6 +77,35 @@ impl Camera {
     }
 }
 
+pub fn rotation_about_axis(angle: f32, axis: [f32; 3]) -> Mat4 {
+    let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    let (x, y, z) = if l > 1e-8 { (axis[0] / l, axis[1] / l, axis[2] / l) } else { (0.0, 0.0, 1.0) };
+    let c = angle.cos();
+    let s = angle.sin();
+    let t = 1.0 - c;
+    [
+        t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0.0,
+        t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0.0,
+        t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+pub fn spinning_screen_transform(intensity: f32, angle_deg: f32) -> Mat4 {
+    let i = intensity.clamp(0.0, 1.0);
+    if i <= 0.0 {
+        return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    }
+    let mut skew = 5.0 / (i * i + 5.0) - i * 0.04;
+    skew *= skew;
+    let axis = [0.0, std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2];
+    let angle = angle_deg.to_radians();
+    let r = rotation_about_axis(angle, axis);
+    let rn = rotation_about_axis(-angle, axis);
+    let scale: Mat4 = [1.0 / skew, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    mat_mul(&r, &mat_mul(&scale, &rn))
+}
+
 /// Six clip-space frustum planes (left, right, bottom, top, near, far) extracted from a
 /// column-major view-projection matrix (wgpu clip space: z in 0..1).
 pub fn frustum_planes(vp: &Mat4) -> [[f32; 4]; 6] {
@@ -110,5 +139,25 @@ mod tests {
         assert!(aabb_in_frustum(&planes, [-8.0, 60.0, 16.0], [8.0, 100.0, 32.0]));
         assert!(!aabb_in_frustum(&planes, [-8.0, 60.0, -32.0], [8.0, 100.0, -16.0]));
         assert!(!aabb_in_frustum(&planes, [200.0, 60.0, 16.0], [216.0, 100.0, 32.0]));
+    }
+
+    #[test]
+    fn spinning_screen_transform_matches_vanilla_projection_skew() {
+        let identity = spinning_screen_transform(0.0, 40.0);
+        assert_eq!(identity, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        let t = spinning_screen_transform(1.0, 0.0);
+        let base = 5.0f32 / 6.0 - 0.04;
+        let skew = base * base;
+        assert!((t[0] - 1.0 / skew).abs() < 1e-4);
+        assert!((t[5] - 1.0).abs() < 1e-5);
+        assert!((t[10] - 1.0).abs() < 1e-5);
+        let a = spinning_screen_transform(0.5, 33.0);
+        let b = spinning_screen_transform(0.5, 393.0);
+        for i in 0..16 {
+            assert!((a[i] - b[i]).abs() < 1e-4);
+        }
+        let det = a[0] * (a[5] * a[10] - a[6] * a[9]) - a[4] * (a[1] * a[10] - a[2] * a[9]) + a[8] * (a[1] * a[6] - a[2] * a[5]);
+        let half = 5.0f32 / 5.25 - 0.02;
+        assert!((det - 1.0 / (half * half)).abs() < 1e-4);
     }
 }
