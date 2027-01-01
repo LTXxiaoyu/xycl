@@ -10556,24 +10556,10 @@ fn run_local_loop(
         }
         for i in 0..local_minecarts.len() {
             if local_minecarts[i].kind != minecart::CartKind::Hopper || !local_minecarts[i].enabled { continue; }
-            let min = [local_minecarts[i].x - 0.74, local_minecarts[i].y - 0.25, local_minecarts[i].z - 0.74];
-            let max = [local_minecarts[i].x + 0.74, local_minecarts[i].y + minecart::MINECART_HEIGHT + 0.25, local_minecarts[i].z + 0.74];
+            let (x, y, z) = (local_minecarts[i].x, local_minecarts[i].y, local_minecarts[i].z);
             let mut slots = std::mem::take(&mut local_minecarts[i].chest_items);
-            let mut picked: Vec<(i32, i32)> = Vec::new();
-            for (id, e) in local_drops.entities.iter() {
-                if e.pos[0] < min[0] || e.pos[0] > max[0] || e.pos[1] < min[1] || e.pos[1] > max[1] || e.pos[2] < min[2] || e.pos[2] > max[2] { continue; }
-                let Some(meta) = local_drops.meta.get(id) else { continue; };
-                let Some((item_id, count)) = e.item else { continue; };
-                let Some(name) = xycl_game::builtin::item_name(item_id) else { continue; };
-                let stack = LocalStack { item: name.to_string(), state: meta.state, count, damage: meta.damage, components: meta.components.clone() };
-                let moved = local_container_move(&mut slots, stack, count);
-                if moved > 0 { picked.push((*id, count - moved)); }
-            }
+            let _ = local_hopper_minecart_tick(&mut slots, x, y, z, &table, &world, &mut local_chests, open_chest_pos, &mut local_drops);
             local_minecarts[i].chest_items = slots;
-            for (id, left) in picked {
-                if left <= 0 { local_drops.remove(id); }
-                else if let Some(e) = local_drops.entities.get_mut(&id) { if let Some((item_id, _)) = e.item { e.item = Some((item_id, left)); } }
-            }
         }
         for stand in local_armor_stands.iter_mut() { stand.tick(dt, &world, &solid_states); }
         let mut glide_collision = 0.0f32;
@@ -17476,6 +17462,71 @@ fn local_hopper_tick(
     changed
 }
 
+fn local_hopper_minecart_tick(
+    slots: &mut Vec<Option<LocalStack>>,
+    x: f64,
+    y: f64,
+    z: f64,
+    table: &xycl_render::blockstate::BlockStateTable,
+    world: &xycl_game::world::World,
+    chests: &mut std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+    open: Option<[i32; 3]>,
+    drops: &mut xycl_game::drops::LocalDrops,
+) -> bool {
+    if slots.len() < 5 { slots.resize(5, None); }
+    let above = [x.floor() as i32, (y + 1.5).floor() as i32, z.floor() as i32];
+    let above_state = world.block_state(above[0], above[1], above[2]);
+    if let Some(size) = local_container_size(table, above_state) {
+        if open != Some(above) {
+            let mut source = local_take_container(chests, above, size);
+            let mut moved = false;
+            for slot in source.iter_mut() {
+                let Some(stack) = slot.as_ref() else { continue; };
+                if stack.count <= 0 { continue; }
+                let mut one = stack.clone();
+                one.count = 1;
+                if local_container_move(slots, one, 1) == 1 {
+                    if let Some(s) = slot {
+                        s.count -= 1;
+                        if s.count <= 0 { *slot = None; }
+                    }
+                    moved = true;
+                    break;
+                }
+            }
+            local_put_container(chests, above, source);
+            if moved { return true; }
+        }
+    }
+    let min = [x - 0.74, y, z - 0.74];
+    let max = [x + 0.74, y + minecart::MINECART_HEIGHT, z + 0.74];
+    let mut ids: Vec<i32> = drops.entities.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let candidate = {
+            let Some(entity) = drops.entities.get(&id) else { continue; };
+            let Some((item_id, count)) = entity.item else { continue; };
+            if count <= 0 { continue; }
+            let p = entity.pos;
+            let overlaps = p[0] + 0.125 >= min[0] && p[0] - 0.125 <= max[0]
+                && p[1] + 0.25 >= min[1] && p[1] <= max[1]
+                && p[2] + 0.125 >= min[2] && p[2] - 0.125 <= max[2];
+            if !overlaps { continue; }
+            let Some(meta) = drops.meta.get(&id) else { continue; };
+            let Some(name) = xycl_game::builtin::item_name(item_id) else { continue; };
+            (LocalStack { item: name.to_string(), state: meta.state, count, damage: meta.damage, components: meta.components.clone() }, count)
+        };
+        let (stack, count) = candidate;
+        let moved = local_container_move(slots, stack, count);
+        if moved > 0 {
+            if moved >= count { drops.remove(id); }
+            else if let Some(entity) = drops.entities.get_mut(&id) { if let Some((item_id, _)) = entity.item { entity.item = Some((item_id, count - moved)); } }
+            return true;
+        }
+    }
+    false
+}
+
 fn local_tnt_prime(tnts: &mut Vec<LocalTntSave>, pos: [f64; 3], velocity: [f64; 3], fuse: f64) {
     if !pos.iter().all(|v| v.is_finite()) || !velocity.iter().all(|v| v.is_finite()) || !fuse.is_finite() {
         return;
@@ -24311,6 +24362,56 @@ mod tests {
         // 目标容器正被玩家打开时不推出（物品留在漏斗中）。
         assert!(!local_hopper_tick(&mut world, table, &solids, [5, 70, 5], &mut chests, &mut drops, Some([6, 70, 5]), &mut nature::NatureRng::new(1), &mut Vec::new()));
         assert_eq!(chests.get(&[6, 70, 5]).unwrap()[0].as_ref().unwrap().count, 2);
+    }
+
+    #[test]
+    fn local_hopper_minecart_sucks_one_item_from_container_above_then_drops() {
+        let (table, mut world, _solids) = beacon_test_world();
+        let chest = table.find_state("minecraft:chest", &[("facing", "north")]).unwrap();
+        world.set_block_state(2, 71, 2, chest);
+        let mut chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let mut top = vec![None; 27];
+        top[4] = Some(LocalStack { item: "minecraft:stone".into(), state: 0, count: 2, ..Default::default() });
+        top[7] = Some(LocalStack { item: "minecraft:dirt".into(), state: 0, count: 3, ..Default::default() });
+        chests.insert([2, 71, 2], top);
+        let mut slots = vec![None; 5];
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        drops.spawn("minecraft:emerald", 0, 2, [2.5, 70.05, 2.5], [0.0, 0.0, 0.0]);
+        assert!(local_hopper_minecart_tick(&mut slots, 2.5, 70.0, 2.5, table, &world, &mut chests, None, &mut drops));
+        assert!(local_hopper_minecart_tick(&mut slots, 2.5, 70.0, 2.5, table, &world, &mut chests, None, &mut drops));
+        assert_eq!(slots.iter().flatten().filter(|s| s.item == "minecraft:stone").map(|s| s.count).sum::<i32>(), 2);
+        assert_eq!(chests.get(&[2, 71, 2]).unwrap()[7].as_ref().unwrap().count, 3);
+        assert_eq!(drops.entities.len(), 1);
+        assert!(local_hopper_minecart_tick(&mut slots, 2.5, 70.0, 2.5, table, &world, &mut chests, None, &mut drops));
+        assert_eq!(slots.iter().flatten().filter(|s| s.item == "minecraft:dirt").map(|s| s.count).sum::<i32>(), 1);
+        assert_eq!(chests.get(&[2, 71, 2]).unwrap()[7].as_ref().unwrap().count, 2);
+        assert_eq!(drops.entities.len(), 1);
+        let mut open_slots = vec![None; 5];
+        let mut open_map: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let mut open_source = vec![None; 27];
+        open_source[2] = Some(LocalStack { item: "minecraft:iron_ingot".into(), state: 0, count: 2, ..Default::default() });
+        open_map.insert([2, 71, 2], open_source);
+        let mut no_drops = xycl_game::drops::LocalDrops::new();
+        assert!(!local_hopper_minecart_tick(&mut open_slots, 2.5, 70.0, 2.5, table, &world, &mut open_map, Some([2, 71, 2]), &mut no_drops));
+        assert_eq!(open_map.get(&[2, 71, 2]).unwrap()[2].as_ref().unwrap().count, 2);
+        world.set_block_state(2, 71, 2, 0);
+        drops.spawn("minecraft:emerald", 0, 2, [2.5, 70.05, 2.5], [0.0, 0.0, 0.0]);
+        assert!(local_hopper_minecart_tick(&mut open_slots, 2.5, 70.0, 2.5, table, &world, &mut open_map, Some([2, 71, 2]), &mut drops));
+        assert_eq!(open_slots.iter().flatten().filter(|s| s.item == "minecraft:emerald").map(|s| s.count).sum::<i32>(), 2);
+        assert_eq!(drops.entities.len(), 1);
+        world.set_block_state(2, 71, 2, chest);
+        chests.insert([2, 71, 2], vec![None; 27]);
+        assert!(local_hopper_minecart_tick(&mut open_slots, 2.5, 70.0, 2.5, table, &world, &mut chests, None, &mut drops));
+        assert!(drops.entities.is_empty());
+        assert_eq!(open_slots.iter().flatten().filter(|s| s.item == "minecraft:emerald").map(|s| s.count).sum::<i32>(), 4);
+        world.set_block_state(2, 71, 2, 0);
+        for cell in open_slots.iter_mut() {
+            *cell = Some(LocalStack { item: "minecraft:stone".into(), state: 0, count: 64, ..Default::default() });
+        }
+        let mut full_drops = xycl_game::drops::LocalDrops::new();
+        full_drops.spawn("minecraft:emerald", 0, 1, [2.5, 70.05, 2.5], [0.0, 0.0, 0.0]);
+        assert!(!local_hopper_minecart_tick(&mut open_slots, 2.5, 70.0, 2.5, table, &world, &mut open_map, Some([2, 71, 2]), &mut full_drops));
+        assert_eq!(full_drops.entities.len(), 1);
     }
 
     #[test]
