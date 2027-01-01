@@ -1111,6 +1111,53 @@ pub fn food_nutrition(item: &str) -> Option<i32> {
     Some(nutrition)
 }
 
+pub fn food_saturation(item: &str) -> Option<f32> {
+    let modifier = match item {
+        "minecraft:apple" => 0.3,
+        "minecraft:baked_potato" => 0.6,
+        "minecraft:beef" => 0.3,
+        "minecraft:beetroot" => 0.6,
+        "minecraft:beetroot_soup" => 0.6,
+        "minecraft:bread" => 0.6,
+        "minecraft:carrot" => 0.6,
+        "minecraft:chicken" => 0.3,
+        "minecraft:chorus_fruit" => 0.3,
+        "minecraft:cod" => 0.1,
+        "minecraft:cooked_beef" => 0.8,
+        "minecraft:cooked_chicken" => 0.6,
+        "minecraft:cooked_cod" => 0.6,
+        "minecraft:cooked_mutton" => 0.8,
+        "minecraft:cooked_porkchop" => 0.8,
+        "minecraft:cooked_rabbit" => 0.6,
+        "minecraft:cooked_salmon" => 0.8,
+        "minecraft:cookie" => 0.1,
+        "minecraft:dried_kelp" => 0.3,
+        "minecraft:enchanted_golden_apple" => 1.2,
+        "minecraft:golden_apple" => 1.2,
+        "minecraft:golden_carrot" => 1.2,
+        "minecraft:honey_bottle" => 0.1,
+        "minecraft:melon_slice" => 0.3,
+        "minecraft:mushroom_stew" => 0.6,
+        "minecraft:mutton" => 0.3,
+        "minecraft:glow_berries" => 0.1,
+        "minecraft:poisonous_potato" => 0.3,
+        "minecraft:porkchop" => 0.3,
+        "minecraft:potato" => 0.3,
+        "minecraft:pufferfish" => 0.1,
+        "minecraft:pumpkin_pie" => 0.3,
+        "minecraft:rabbit" => 0.3,
+        "minecraft:rabbit_stew" => 0.6,
+        "minecraft:rotten_flesh" => 0.1,
+        "minecraft:salmon" => 0.1,
+        "minecraft:spider_eye" => 0.8,
+        "minecraft:suspicious_stew" => 0.6,
+        "minecraft:sweet_berries" => 0.1,
+        "minecraft:tropical_fish" => 0.1,
+        _ => return None,
+    };
+    Some(food_nutrition(item)? as f32 * modifier * 2.0)
+}
+
 fn ingredient_from_value(v: &serde_json::Value) -> Option<Ingredient> {
     match v {
         serde_json::Value::String(s) => Some(if let Some(tag) = s.strip_prefix('#') {

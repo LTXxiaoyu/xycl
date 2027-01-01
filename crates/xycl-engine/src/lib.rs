@@ -82,6 +82,7 @@ struct Status {
     destroyed: u64,
     health: f32,
     food: i32,
+    food_saturation: f32,
     held_slot: i32,
     exp_level: i32,
     exp_progress: f32,
@@ -203,6 +204,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     destroyed: 0,
     health: 20.0,
     food: 20,
+    food_saturation: 5.0,
     held_slot: 0,
     exp_level: 0,
     exp_progress: 0.0,
@@ -298,6 +300,12 @@ struct LocalSave {
     /// 单机饥饿值（0..=20）；旧存档缺省为满饥饿值。
     #[serde(default = "default_local_food")]
     food: i32,
+    #[serde(default = "default_local_food_saturation")]
+    food_saturation: f32,
+    #[serde(default)]
+    food_exhaustion: f32,
+    #[serde(default)]
+    food_tick_timer: i32,
     /// 单机生命值（1..=20）；旧存档缺省为满生命值。
     #[serde(default = "default_local_health")]
     health: f32,
@@ -466,6 +474,10 @@ fn default_local_true() -> bool {
 
 fn default_local_food() -> i32 {
     20
+}
+
+fn default_local_food_saturation() -> f32 {
+    5.0
 }
 
 fn default_local_health() -> f32 {
@@ -5270,7 +5282,7 @@ fn local_effect_key(raw: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// 单机 /effect：give <效果> [秒数] [等级] 与 clear [效果]，直接修改本地效果列表。
-fn local_effect_command(rest: &str, effects: &mut Vec<(String, i32, i32)>, health: &mut f32, food: &mut i32, creative: bool) -> String {
+fn local_effect_command(rest: &str, effects: &mut Vec<(String, i32, i32)>, health: &mut f32, food: &mut LocalFoodData, creative: bool) -> String {
     let usage = "用法: /effect give <效果> [秒数] [等级] | /effect clear [效果]";
     let parts: Vec<&str> = rest.split_whitespace().collect();
     let Some((mode, rest_parts)) = parts.split_first() else { return usage.to_string(); };
@@ -5309,7 +5321,7 @@ fn local_effect_command(rest: &str, effects: &mut Vec<(String, i32, i32)>, healt
             let amp = level - 1;
             if short == "saturation" {
                 if !creative {
-                    *food = (*food + level).min(20);
+                    food.eat_nutrition(level, 1.0);
                 }
             } else if short == "instant_health" || short == "instant_damage" {
                 if !creative {
@@ -9205,47 +9217,117 @@ fn settle_placed_falling_block(
     settle_falling_blocks(world, table, x, ground, z, edits, 64)
 }
 
-/// 单机简化饥饿：每 30 秒消耗 1 点饥饿值；饥饿值 >= 18 时每 4 秒回复 1 点生命；
-/// 饥饿值为 0 时每 4 秒流失 1 点生命（最低保留 1 点，不致死）。
-fn local_food_tick(
-    food: &mut i32, health: &mut f32, food_ticks: &mut f64,
-    regen_ticks: &mut f64, starve_ticks: &mut f64, hunger: Option<i32>, natural_regeneration: bool, dt: f64,
-    max_health: f32,
-) {
-    let interval = 30.0 / (1.0 + hunger.map_or(0, |amp| amp.clamp(0, 9) + 1) as f64);
-    *food_ticks += dt;
-    while *food_ticks >= interval {
-        *food_ticks -= interval;
-        if *food > 0 { *food -= 1; }
-    }
-    if natural_regeneration && *food >= 18 && *health < max_health {
-        *regen_ticks += dt;
-        while *regen_ticks >= 4.0 {
-            *regen_ticks -= 4.0;
-            *health = (*health + 1.0).min(max_health);
-        }
-        *starve_ticks = 0.0;
-    } else if *food == 0 && *health > 1.0 {
-        *starve_ticks += dt;
-        while *starve_ticks >= 4.0 {
-            *starve_ticks -= 4.0;
-            *health = (*health - 1.0).max(1.0);
-        }
-        *regen_ticks = 0.0;
-    } else {
-        *regen_ticks = 0.0;
-        *starve_ticks = 0.0;
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LocalFoodData {
+    food: i32,
+    saturation: f32,
+    exhaustion: f32,
+    tick_timer: i32,
+    tick_residual: f64,
+}
+
+impl Default for LocalFoodData {
+    fn default() -> Self {
+        Self { food: 20, saturation: 5.0, exhaustion: 0.0, tick_timer: 0, tick_residual: 0.0 }
     }
 }
 
-/// 吃一个食物：仅 26.4 食物表或牛奶桶可食用；饥饿值未满（或始终可食用）时恢复
-/// `food_nutrition(item)`，返回是否吃掉了物品。
-fn local_eat(food: &mut i32, item: &str) -> bool {
-    if !food::is_consumable(item) { return false; }
-    if !food::always_edible(item) && *food >= 20 { return false; }
-    let restore = craft::food_nutrition(item).unwrap_or(0);
-    *food = (*food + restore).min(20);
-    true
+impl LocalFoodData {
+    fn new(food: i32, saturation: f32, tick_timer: i32, exhaustion: f32) -> Self {
+        let food = food.clamp(0, 20);
+        let saturation = if saturation.is_finite() { saturation.clamp(0.0, food as f32) } else { 0.0 };
+        let exhaustion = if exhaustion.is_finite() { exhaustion.clamp(0.0, 40.0) } else { 0.0 };
+        Self { food, saturation, exhaustion, tick_timer: tick_timer.max(0), tick_residual: 0.0 }
+    }
+
+    fn add(&mut self, nutrition: i32, saturation: f32) {
+        self.food = (self.food + nutrition).clamp(0, 20);
+        let saturation = if saturation.is_finite() { saturation } else { 0.0 };
+        self.saturation = (self.saturation + saturation).clamp(0.0, self.food as f32);
+    }
+
+    fn eat_item(&mut self, item: &str) -> bool {
+        if !food::is_consumable(item) { return false; }
+        if !food::always_edible(item) && self.food >= 20 { return false; }
+        let nutrition = craft::food_nutrition(item).unwrap_or(0);
+        let saturation = craft::food_saturation(item).unwrap_or(0.0);
+        self.add(nutrition, saturation);
+        true
+    }
+
+    fn eat_nutrition(&mut self, nutrition: i32, modifier: f32) {
+        self.add(nutrition, nutrition as f32 * modifier * 2.0);
+    }
+
+    fn add_exhaustion(&mut self, amount: f32) {
+        if amount.is_finite() && amount > 0.0 {
+            self.exhaustion = (self.exhaustion + amount).min(40.0);
+        }
+    }
+
+    fn heal_naturally(&self, health: &mut f32, max_health: f32, amount: f32) {
+        if amount > 0.0 && *health > 0.0 && *health < max_health {
+            *health = (*health + amount).min(max_health);
+        }
+    }
+
+    fn tick_once(&mut self, health: &mut f32, max_health: f32, natural_regeneration: bool) {
+        if self.exhaustion > 4.0 {
+            self.exhaustion -= 4.0;
+            if self.saturation > 0.0 {
+                self.saturation = (self.saturation - 1.0).max(0.0);
+            } else {
+                self.food = (self.food - 1).max(0);
+            }
+        }
+        let can_heal = *health > 0.0 && *health < max_health;
+        if natural_regeneration && self.saturation > 0.0 && can_heal && self.food >= 20 {
+            self.tick_timer += 1;
+            if self.tick_timer >= 10 {
+                let spent = self.saturation.min(6.0);
+                self.heal_naturally(health, max_health, spent / 6.0);
+                self.add_exhaustion(spent);
+                self.tick_timer = 0;
+            }
+        } else if natural_regeneration && self.food >= 18 && can_heal {
+            self.tick_timer += 1;
+            if self.tick_timer >= 80 {
+                self.heal_naturally(health, max_health, 1.0);
+                self.add_exhaustion(6.0);
+                self.tick_timer = 0;
+            }
+        } else if self.food <= 0 {
+            self.tick_timer += 1;
+            if self.tick_timer >= 80 {
+                if *health > 1.0 {
+                    *health = (*health - 1.0).max(1.0);
+                }
+                self.tick_timer = 0;
+            }
+        } else {
+            self.tick_timer = 0;
+        }
+    }
+
+    fn tick(&mut self, dt: f64, health: &mut f32, max_health: f32, natural_regeneration: bool) {
+        if !dt.is_finite() || dt <= 0.0 || !health.is_finite() || *health <= 0.0 { return; }
+        self.tick_residual = (self.tick_residual + dt * 20.0).min(1_000_000.0);
+        let steps = self.tick_residual.floor() as i32;
+        self.tick_residual -= steps as f64;
+        for _ in 0..steps.min(400) {
+            self.tick_once(health, max_health, natural_regeneration);
+        }
+    }
+}
+
+fn local_eat(food: &mut LocalFoodData, item: &str) -> bool {
+    food.eat_item(item)
+}
+
+fn local_food_damage_exhaustion(food: &mut LocalFoodData, remaining: f32, creative: bool, amount: f32) {
+    if remaining > 0.0 && !creative {
+        food.add_exhaustion(amount);
+    }
 }
 
 fn block_sound_kind(block: &str) -> &'static str {
@@ -9669,7 +9751,7 @@ fn run_local_loop(
         .collect();
     let mut local_health_max = local_max_health(&save.effects);
     let mut local_health = save.health.clamp(1.0, local_health_max);
-    let mut local_food = save.food.clamp(0, 20);
+    let mut local_food = LocalFoodData::new(save.food, save.food_saturation, save.food_tick_timer, save.food_exhaustion);
     let mut local_creative = save.creative;
     let mut local_gamerules = save.gamerules.clone();
     let mut local_xp = save.xp.max(0);
@@ -9704,9 +9786,6 @@ fn run_local_loop(
     let mut local_spear_hit_ticks: std::collections::HashMap<i32, i64> = std::collections::HashMap::new();
     let mut local_frost_last: Option<[i32; 3]> = None;
     let mut local_command_revision: u64 = 0;
-    let mut local_food_ticks = 0.0f64;
-    let mut local_regen_ticks = 0.0f64;
-    let mut local_starve_ticks = 0.0f64;
     let mut player_dead = false;
     let mut respawn_at: Option<Instant> = None;
     let mut local_prev_dead = false;
@@ -10221,6 +10300,11 @@ fn run_local_loop(
         local_effect_ticks -= effect_steps as f64;
         effect_steps = effect_steps.min(4);
         if effect_steps > 0 {
+            if !player_dead && !local_creative {
+                if let Some(amp) = potion::amplifier(&local_effects, "hunger") {
+                    local_food.add_exhaustion(0.005 * (amp.clamp(0, 255) + 1) as f32 * effect_steps as f32);
+                }
+            }
             potion::tick(&mut local_effects, effect_steps);
             local_health_max = local_max_health(&local_effects);
             local_health = local_health.min(local_health_max);
@@ -10559,6 +10643,7 @@ fn run_local_loop(
                         status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                     }
                     let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                    local_food_damage_exhaustion(&mut local_food, remaining, local_creative, 0.1);
                     local_health = (local_health - remaining).max(0.0);
                     let eye = player.eye_position();
                     play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
@@ -10599,6 +10684,9 @@ fn run_local_loop(
         }
         for stand in local_armor_stands.iter_mut() { stand.tick(dt, &world, &solid_states); }
         let mut glide_collision = 0.0f32;
+        let food_pos_before = player.position;
+        let food_jump_started = input.jump && player.on_ground && !local_flying && !local_gliding;
+        let food_riding = local_riding.is_some() || local_cart_riding.is_some();
         {
             let world_ref = &world;
             let solid = |x: i32, y: i32, z: i32| -> bool {
@@ -10646,6 +10734,21 @@ fn run_local_loop(
                 let water_multiplier = local_water_movement_multiplier(&inventory, player.on_ground);
                 let movement_effects = PlayerMovementEffects { slow_falling: local_slow_falling, levitation: local_levitation, dolphins_grace: local_dolphins_grace };
                 player.tick_with_fluid_flight_and_effects_movement(dt, &input, &solid, &fluid, local_flying, speed_multiplier, jump_multiplier, water_multiplier, movement_effects);
+            }
+        }
+        if !player_dead && !local_creative && !food_riding {
+            if food_jump_started && !local_gliding {
+                local_food.add_exhaustion(if input.sprint { 0.2 } else { 0.05 });
+            }
+            let dx = player.position[0] - food_pos_before[0];
+            let dy = player.position[1] - food_pos_before[1];
+            let dz = player.position[2] - food_pos_before[2];
+            if player.in_water {
+                let distance = ((dx * dx + dy * dy + dz * dz).sqrt() * 100.0).round();
+                if distance > 0.0 { local_food.add_exhaustion((0.01 * distance * 0.01) as f32); }
+            } else if player.on_ground && input.sprint && !local_flying {
+                let distance = ((dx * dx + dz * dz).sqrt() * 100.0).round();
+                if distance > 0.0 { local_food.add_exhaustion((0.1 * distance * 0.01) as f32); }
             }
         }
 
@@ -10723,6 +10826,7 @@ fn run_local_loop(
                             status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                         }
                         let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                        local_food_damage_exhaustion(&mut local_food, remaining, local_creative, 0.1);
                         local_health = (local_health - remaining).max(0.0);
                         let eye = player.eye_position();
                         play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
@@ -10799,6 +10903,7 @@ fn run_local_loop(
                             status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                         }
                         let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                        local_food_damage_exhaustion(&mut local_food, remaining, local_creative, 0.1);
                         local_health = (local_health - remaining).max(0.0);
                         let eye = player.eye_position();
                         play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
@@ -11023,6 +11128,7 @@ fn run_local_loop(
                                             status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                                         }
                                         let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                                        local_food_damage_exhaustion(&mut local_food, remaining, local_creative, 0.1);
                                         local_health = (local_health - remaining).max(0.0);
                                         let eye = player.eye_position();
                                         play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
@@ -11537,6 +11643,7 @@ fn run_local_loop(
                     status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                 }
                 let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                local_food_damage_exhaustion(&mut local_food, remaining, local_creative, 0.1);
                 local_health = (local_health - remaining).max(0.0);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
@@ -11629,6 +11736,7 @@ fn run_local_loop(
                             status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                         }
                         let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                        local_food_damage_exhaustion(&mut local_food, remaining, local_creative, 0.1);
                         local_health = (local_health - remaining).max(0.0);
                         let eye = player.eye_position();
                         play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
@@ -11696,10 +11804,6 @@ fn run_local_loop(
                     player = xycl_game::Player::new(spawn, 0.0, 0.0);
                     local_health = 20.0;
                     local_health_max = 20.0;
-                    local_food = 20;
-                    local_food_ticks = 0.0;
-                    local_regen_ticks = 0.0;
-                    local_starve_ticks = 0.0;
                     local_effects.clear();
                     local_absorption = 0.0;
                     local_absorption_max = 0.0;
@@ -11714,8 +11818,7 @@ fn run_local_loop(
                 }
             }
             if !player_dead && !local_creative {
-                let hunger = potion::amplifier(&local_effects, "hunger");
-                local_food_tick(&mut local_food, &mut local_health, &mut local_food_ticks, &mut local_regen_ticks, &mut local_starve_ticks, hunger, local_gamerules.natural_health_regeneration, dt, local_health_max);
+                local_food.tick(dt, &mut local_health, local_health_max, local_gamerules.natural_health_regeneration);
             }
             if xycl_render::entity::prepare_banners(&world, entity_atlas, banner_atlas, &table) {
                 renderer.set_entity_atlas(gpu, entity_atlas);
@@ -13080,9 +13183,9 @@ fn run_local_loop(
                     // bites==6 时再吃移除方块。无法进食时 PASS，可继续放置方块。
                     let state = world.block_state(hx, hy, hz);
                     if let Some(current_bites) = cake::bites(&table, state) {
-                        if let Some(result) = cake::eat_result(current_bites, local_food, local_creative) {
-                            local_food = result.food;
-                            local_food_ticks = 0.0;
+                        if let Some(result) = cake::eat_result(current_bites, local_food.food, local_food.saturation, local_creative) {
+                            local_food.food = result.food;
+                            local_food.saturation = result.saturation;
                             let next_state = match result.bites {
                                 Some(next_bites) => cake::state_with_bites(&table, state, next_bites).unwrap_or(0),
                                 None => 0,
@@ -13175,15 +13278,15 @@ fn run_local_loop(
                                 }
                             }
                         } else if !flint && !charge {
-                            if let Some(result) = cake::eat_result(0, local_food, local_creative) {
+                            if let Some(result) = cake::eat_result(0, local_food.food, local_food.saturation, local_creative) {
                                 let cake_state = table.find_state("minecraft:cake", &[]).unwrap_or(0);
                                 let next_state = match result.bites {
                                     Some(next_bites) => cake::state_with_bites(&table, cake_state, next_bites).unwrap_or(cake_state),
                                     None => 0,
                                 };
                                 if world.set_block_state(hx, hy, hz, next_state) {
-                                    local_food = result.food;
-                                    local_food_ticks = 0.0;
+                                    local_food.food = result.food;
+                                    local_food.saturation = result.saturation;
                                     if let Some(item) = candle::candle_item_for_cake(block_now) {
                                         let item_state_value = table.find_state(&item, &[]).unwrap_or(0);
                                         local_drops.spawn(&item, item_state_value, 1, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 0.2, 0.0]);
@@ -13820,7 +13923,6 @@ fn run_local_loop(
                         local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
                     }
                 } else if st.count > 0 && local_eat(&mut local_food, &st.item) {
-                    local_food_ticks = 0.0;
                     inventory.consume_held(local_held);
                     let cleared = food::apply(&st.item, &mut local_effects, &mut local_food_rng);
                     if cleared {
@@ -14237,6 +14339,7 @@ fn run_local_loop(
                 mining_timer = 0.0;
                 mining_target = None;
                 if !local_creative {
+                    local_food_damage_exhaustion(&mut local_food, 1.0, local_creative, 0.1);
                     if let Some(broken_tool) = local_damage_held_tool(&mut inventory, local_held) {
                         local_chat.push(format!("{} 已损坏", broken_tool.strip_prefix("minecraft:").unwrap_or(&broken_tool)));
                         while local_chat.len() > 50 { local_chat.remove(0); }
@@ -14326,6 +14429,7 @@ fn run_local_loop(
                         local_particles.spawn_burst([hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.62, 0.62, 0.62], 14, 1.8, Some("particle/poof"));
                         destroyed += 1;
                         if !local_creative {
+                            local_food_damage_exhaustion(&mut local_food, 1.0, local_creative, 0.005);
                             if let Some(broken_tool) = local_damage_held_tool(&mut inventory, local_held) {
                                 local_chat.push(format!("{} 已损坏", broken_tool.strip_prefix("minecraft:").unwrap_or(&broken_tool)));
                                 while local_chat.len() > 50 { local_chat.remove(0); }
@@ -15023,6 +15127,7 @@ fn run_local_loop(
                                 status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                             }
                             let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                            local_food_damage_exhaustion(&mut local_food, remaining, local_creative, 0.1);
                             local_health = (local_health - remaining).max(0.0);
                             let eye = player.eye_position();
                             play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
@@ -15584,7 +15689,8 @@ fn run_local_loop(
             s.health = local_health;
             s.max_health = local_health_max;
             s.frozen = (local_environment.frozen.max(0.0) as f32).min(140.0);
-            s.food = local_food;
+            s.food = local_food.food;
+            s.food_saturation = local_food.saturation;
             s.dead = player_dead;
             s.exp_level = exp_level;
             s.exp_progress = exp_progress;
@@ -15669,7 +15775,7 @@ fn run_local_loop(
                         let boat_save: Vec<boat::LocalBoatSave> = local_boats.iter().map(|b| b.to_save(None)).collect();
                         let cart_save: Vec<minecart::LocalMinecartSave> = local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect();
         let stand_save: Vec<armor_stand::LocalArmorStandSave> = local_armor_stands.iter().map(|s| s.to_save()).collect();
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save, &cart_save, &stand_save);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food.food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save, &cart_save, &stand_save, local_food.saturation, local_food.exhaustion, local_food.tick_timer);
                 last_autosave = Instant::now();
             }
         }
@@ -15865,7 +15971,7 @@ fn run_local_loop(
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>(), &local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect::<Vec<_>>(), &local_armor_stands.iter().map(|s| s.to_save()).collect::<Vec<_>>());
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food.food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>(), &local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect::<Vec<_>>(), &local_armor_stands.iter().map(|s| s.to_save()).collect::<Vec<_>>(), local_food.saturation, local_food.exhaustion, local_food.tick_timer);
     }
     Ok(())
 }
@@ -18043,7 +18149,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave], crafters: &[LocalCrafterSave], boats: &[boat::LocalBoatSave], minecarts: &[minecart::LocalMinecartSave], armor_stands: &[armor_stand::LocalArmorStandSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave], crafters: &[LocalCrafterSave], boats: &[boat::LocalBoatSave], minecarts: &[minecart::LocalMinecartSave], armor_stands: &[armor_stand::LocalArmorStandSave], food_saturation: f32, food_exhaustion: f32, food_tick_timer: i32) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -18053,6 +18159,9 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         inventory: inventory.to_vec(),
         chests: chests.to_vec(),
         food: food.clamp(0, 20),
+        food_saturation: if food_saturation.is_finite() { food_saturation.clamp(0.0, food.clamp(0, 20) as f32) } else { 0.0 },
+        food_exhaustion: if food_exhaustion.is_finite() { food_exhaustion.clamp(0.0, 40.0) } else { 0.0 },
+        food_tick_timer: food_tick_timer.max(0),
         health: if health.is_finite() { health.clamp(1.0, 2048.0) } else { 20.0 },
         day_time: if day_time.is_finite() { day_time.rem_euclid(24000.0) } else { 6000.0 },
         creative,
@@ -18138,7 +18247,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
     if let Ok(mut input) = ACTION_INPUT.lock() { *input = (false, false, false, false); }
     status_with(|s| {
         s.error = None; s.connected = false; s.chunks = 0; s.meshed = 0; s.frames = 0; s.blocks = 0;
-        s.uses = 0; s.destroyed = 0; s.health = 20.0; s.food = 20; s.held_slot = 0;
+        s.uses = 0; s.destroyed = 0; s.health = 20.0; s.food = 20; s.food_saturation = 5.0; s.held_slot = 0;
         s.exp_level = 0; s.exp_progress = 0.0; s.chat.clear();
         s.title.clear(); s.subtitle.clear(); s.action_bar.clear();
         s.boss_bars.clear();
@@ -18225,6 +18334,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
                   s.health, s.food, s.held_slot, s.exp_level, s.exp_progress, s.chat.clone(), s.dead, s.death_message.clone()),
         Err(_) => (Some("status unavailable".into()), false, 0, 0, 0, 0, 0, 0, 20.0, 20, 0, 0, 0.0, Vec::new(), false, String::new()),
     };
+    let food_saturation = STATUS.lock().map(|s| s.food_saturation).unwrap_or(5.0);
     let hotbar: Vec<serde_json::Value> = STATUS.lock().map(|s| s.hotbar.iter().map(|(slot, id, name, count)| serde_json::json!({"slot": slot, "id": id, "name": name, "count": count})).collect()).unwrap_or_default();
     let (screen, cursor) = STATUS.lock().map(|s| (s.screen.clone(), s.cursor.clone())).unwrap_or((None, None));
     let screen_json: Option<serde_json::Value> = screen.map(|sc| {
@@ -18271,6 +18381,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "destroyed": destroyed,
         "health": health,
         "food": food,
+        "foodSaturation": food_saturation,
         "heldSlot": held_slot,
         "hotbar": hotbar,
         "screen": screen_json,
@@ -19311,7 +19422,7 @@ mod tests {
             patterns: vec![("minecraft:stripe_top".to_string(), 14), ("minecraft:cross".to_string(), 1)],
             name: Some("Flag".to_string()),
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves, &[], &[], &[], &[]);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves, &[], &[], &[], &[], 7.5, 2.25, 33);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -19342,6 +19453,12 @@ mod tests {
         assert_eq!(legacy_save.enchant_seed, 0);
         assert!(legacy_save.effects.is_empty());
         assert_eq!(legacy_save.absorption, 0.0);
+        assert_eq!(parsed.food_saturation, 7.5);
+        assert_eq!(parsed.food_exhaustion, 2.25);
+        assert_eq!(parsed.food_tick_timer, 33);
+        assert_eq!(legacy_save.food_saturation, 5.0);
+        assert_eq!(legacy_save.food_exhaustion, 0.0);
+        assert_eq!(legacy_save.food_tick_timer, 0);
         assert_eq!(parsed.player, [1.5, 70.0, -2.5, 45.0, -10.0]);
         assert_eq!(parsed.inventory, inventory);
         let legacy_stack: LocalSaveStack = serde_json::from_str("{\"slot\":0,\"item\":\"minecraft:dirt\",\"state\":0,\"count\":1}").unwrap();
@@ -20798,51 +20915,99 @@ mod tests {
 
     #[test]
     fn local_hunger_drains_regens_starves_and_eats_food() {
-        let mut food = 20;
-        let mut health = 20.0f32;
-        let (mut food_ticks, mut regen_ticks, mut starve_ticks) = (0.0, 0.0, 0.0);
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 30.0, 20.0);
-        assert_eq!(food, 19);
-        food = 18;
-        health = 10.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0, 20.0);
-        assert_eq!((food, health), (18, 11.0));
-        food = 0;
-        health = 2.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 8.0, 20.0);
-        assert_eq!((food, health), (0, 1.0));
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 8.0, 20.0);
+        let mut health = 10.0f32;
+        let mut food = LocalFoodData::default();
+        food.saturation = 0.0;
+        food.add_exhaustion(4.25);
+        food.tick_once(&mut health, 20.0, true);
+        assert_eq!((food.food, food.saturation, food.exhaustion), (19, 0.0, 0.25));
+        let mut food = LocalFoodData::new(19, 5.0, 0, 0.0);
+        food.add_exhaustion(4.5);
+        food.tick_once(&mut health, 20.0, false);
+        assert_eq!((food.food, food.saturation), (19, 4.0));
+        let mut food = LocalFoodData::new(18, 0.0, 0, 0.0);
+        for _ in 0..79 { food.tick_once(&mut health, 20.0, true); }
+        assert_eq!(health, 10.0);
+        food.tick_once(&mut health, 20.0, true);
+        assert_eq!((health, food.exhaustion), (11.0, 6.0));
+        let mut food = LocalFoodData::new(0, 0.0, 0, 0.0);
+        let mut health = 2.0f32;
+        for _ in 0..80 { food.tick_once(&mut health, 20.0, true); }
         assert_eq!(health, 1.0);
-        food = 10;
+        let mut food = LocalFoodData::new(10, 0.0, 0, 0.0);
         assert!(local_eat(&mut food, "minecraft:cooked_beef"));
-        assert_eq!(food, 18);
+        assert_eq!((food.food, food.saturation), (18, 12.8));
         assert!(!local_eat(&mut food, "minecraft:stone"));
-        food = 20;
-        assert!(!local_eat(&mut food, "minecraft:bread"));
-        assert_eq!(food, 20);
-        // 饥饿效果加快食物消耗：等级 2（amplifier+1=3）时 30 秒间隔变为 10 秒。
-        food = 10;
-        food_ticks = 0.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, Some(2), true, 10.0, 20.0);
-        assert_eq!(food, 9);
+        let mut full = LocalFoodData::default();
+        assert!(!local_eat(&mut full, "minecraft:bread"));
+        assert_eq!(full.food, 20);
+        let mut capped = LocalFoodData::default();
+        capped.add_exhaustion(100.0);
+        assert_eq!(capped.exhaustion, 40.0);
+    }
+
+    #[test]
+    fn local_food_saturation_regeneration_and_tick_order_follow_26_4() {
+        let mut food = LocalFoodData::new(20, 7.0, 0, 0.0);
+        let mut health = 10.0f32;
+        for _ in 0..9 { food.tick_once(&mut health, 20.0, true); }
+        assert_eq!((health, food.tick_timer), (10.0, 9));
+        food.tick_once(&mut health, 20.0, true);
+        assert_eq!((health, food.saturation, food.exhaustion, food.food), (11.0, 7.0, 6.0, 20));
+        food.tick_once(&mut health, 20.0, true);
+        assert_eq!((food.saturation, food.exhaustion, food.food), (6.0, 2.0, 20));
+        let mut food = LocalFoodData::new(20, 1.5, 0, 0.0);
+        let mut health = 20.0f32;
+        food.add_exhaustion(4.5);
+        food.tick_once(&mut health, 20.0, false);
+        assert_eq!(food.food, 20);
+        assert!((food.saturation - 0.5).abs() < 1e-5);
+        assert!((food.exhaustion - 0.5).abs() < 1e-5);
+        food.add_exhaustion(4.0);
+        food.tick_once(&mut health, 20.0, false);
+        assert_eq!((food.food, food.saturation), (20, 0.0));
+        assert!((food.exhaustion - 0.5).abs() < 1e-5);
+        food.add_exhaustion(4.0);
+        food.tick_once(&mut health, 20.0, false);
+        assert_eq!((food.food, food.saturation), (19, 0.0));
+        assert!((food.exhaustion - 0.5).abs() < 1e-5);
+        let mut hurt = 10.0f32;
+        let mut food = LocalFoodData::new(20, 0.0, 0, 0.0);
+        food.add_exhaustion(0.02);
+        local_food_damage_exhaustion(&mut food, 1.0, false, 0.1);
+        assert!((food.exhaustion - 0.12).abs() < 1e-5);
+        local_food_damage_exhaustion(&mut food, 0.0, false, 0.1);
+        local_food_damage_exhaustion(&mut food, 1.0, true, 0.1);
+        assert!((food.exhaustion - 0.12).abs() < 1e-5);
+        food.add_exhaustion(3.9);
+        assert!((food.exhaustion - 4.02).abs() < 1e-4);
+        food.tick(0.05, &mut hurt, 20.0, false);
+        assert_eq!((food.food, food.saturation), (19, 0.0));
+        assert!((food.exhaustion - 0.02).abs() < 1e-4);
     }
 
     #[test]
     fn local_food_effects_absorption_and_containers_use_26_4_rules() {
         // 始终可食用物品在饥饿值满时也可吃；普通食物不行。
-        let mut food = 20;
+        let mut food = LocalFoodData::default();
         assert!(local_eat(&mut food, "minecraft:golden_apple"));
-        assert_eq!(food, 20);
+        assert_eq!(food.food, 20);
+        assert!((food.saturation - 14.6).abs() < 1e-4);
         assert!(local_eat(&mut food, "minecraft:milk_bucket"));
-        assert_eq!(food, 20);
-        food = 10;
+        assert_eq!(food.food, 20);
+        assert!((food.saturation - 14.6).abs() < 1e-4);
+        let mut food = LocalFoodData::new(10, 0.0, 0, 0.0);
         assert!(local_eat(&mut food, "minecraft:mushroom_stew"));
-        assert_eq!(food, 16);
+        assert_eq!(food.food, 16);
+        assert!((food.saturation - 7.2).abs() < 1e-4);
         assert_eq!(craft::food_nutrition("minecraft:poisonous_potato"), Some(2));
         assert_eq!(craft::food_nutrition("minecraft:glow_berries"), Some(2));
-        food = 19;
+        assert_eq!(craft::food_saturation("minecraft:poisonous_potato"), Some(1.2));
+        assert_eq!(craft::food_saturation("minecraft:rabbit_stew"), Some(12.0));
+        let mut food = LocalFoodData::new(19, 0.0, 0, 0.0);
         assert!(local_eat(&mut food, "minecraft:poisonous_potato"));
-        assert_eq!(food, 20);
+        assert_eq!(food.food, 20);
+        assert!((food.saturation - 1.2).abs() < 1e-4);
 
         // 金苹果：再生 100 刻 I + 吸收 2400 刻 I；护盾上限 4。
         let mut active = Vec::new();
@@ -21759,7 +21924,7 @@ mod tests {
     fn local_effect_command_applies_clears_and_validates() {
         let mut effects: Vec<(String, i32, i32)> = Vec::new();
         let mut health = 10.0f32;
-        let mut food = 0i32;
+        let mut food = LocalFoodData::new(0, 0.0, 0, 0.0);
         assert!(local_effect_command("", &mut effects, &mut health, &mut food, false).contains("用法"));
         assert!(local_effect_command("give nope", &mut effects, &mut health, &mut food, false).contains("未知效果"));
         assert!(local_effect_command("give speed 0", &mut effects, &mut health, &mut food, false).contains("秒数"));
@@ -21854,27 +22019,24 @@ mod tests {
     fn local_saturation_effect_feeds_the_player_without_being_stored() {
         let mut effects: Vec<(String, i32, i32)> = Vec::new();
         let mut health = 10.0f32;
-        let mut food = 4i32;
+        let mut food = LocalFoodData::new(4, 0.0, 0, 0.0);
         let reply = local_effect_command("give saturation 5 2", &mut effects, &mut health, &mut food, false);
         assert!(reply.contains("saturation"), "{reply}");
-        assert_eq!(food, 6);
+        assert_eq!((food.food, food.saturation), (6, 4.0));
         assert!(effects.is_empty());
         local_effect_command("give saturation 5 5", &mut effects, &mut health, &mut food, false);
-        assert_eq!(food, 11);
+        assert_eq!((food.food, food.saturation), (11, 11.0));
         local_effect_command("give saturation 5 1", &mut effects, &mut health, &mut food, true);
-        assert_eq!(food, 11);
+        assert_eq!((food.food, food.saturation), (11, 11.0));
     }
 
     #[test]
     fn local_health_boost_raises_regeneration_ceiling() {
-        let mut food = 20;
+        let mut food = LocalFoodData::new(20, 6.0, 0, 0.0);
         let mut health = 23.0f32;
-        let mut food_ticks = 0.0;
-        let mut regen_ticks = 0.0;
-        let mut starve_ticks = 0.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0, 24.0);
+        food.tick(0.5, &mut health, 24.0, true);
         assert_eq!(health, 24.0);
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0, 24.0);
+        food.tick(0.5, &mut health, 24.0, true);
         assert_eq!(health, 24.0);
     }
 
@@ -23820,17 +23982,13 @@ mod tests {
 
     #[test]
     fn local_gamerule_hooks_cover_natural_regeneration_and_keep_inventory() {
-        let mut food = 20;
+        let mut food = LocalFoodData::new(20, 6.0, 0, 0.0);
         let mut health = 10.0f32;
-        let mut food_ticks = 0.0;
-        let mut regen_ticks = 0.0;
-        let mut starve_ticks = 0.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, false, 4.0, 20.0);
+        food.tick(4.0, &mut health, 20.0, false);
         assert_eq!(health, 10.0);
-        assert_eq!(regen_ticks, 0.0);
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0, 20.0);
+        food.tick(0.5, &mut health, 20.0, true);
         assert_eq!(health, 11.0);
-        assert_eq!(regen_ticks, 0.0);
+        assert_eq!((food.saturation, food.exhaustion), (6.0, 6.0));
 
         let stack = |item: &str, count: i32| LocalStack { item: format!("minecraft:{item}"), state: 0, count, components: LocalComponents::default(), ..Default::default() };
         let mut inv = LocalInventory::new(&[]);

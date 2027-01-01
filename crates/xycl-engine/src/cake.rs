@@ -43,10 +43,11 @@ pub fn support_ok(solids: &[bool], below_state: u32) -> bool {
 }
 
 /// Result of eating one slice.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct CakeEat {
     /// New hunger value (capped at 20).
     pub food: i32,
+    pub saturation: f32,
     /// `Some(next_bites)` to update the block, `None` when the last slice removes it.
     pub bites: Option<i32>,
 }
@@ -58,15 +59,16 @@ pub fn can_eat(food: i32, creative: bool) -> bool {
 
 /// One slice of cake: `FoodData.eat(2, 0.1f)` and the bite/remove transition.
 /// Returns `None` when the player cannot eat (vanilla PASS).
-pub fn eat_result(bites: i32, food: i32, creative: bool) -> Option<CakeEat> {
+pub fn eat_result(bites: i32, food: i32, saturation: f32, creative: bool) -> Option<CakeEat> {
     if !can_eat(food, creative) {
         return None;
     }
     let food = (food + 2).min(20);
+    let saturation = (saturation + 0.4).min(food as f32).max(0.0);
     if bites < MAX_BITES {
-        Some(CakeEat { food, bites: Some((bites + 1).clamp(0, MAX_BITES)) })
+        Some(CakeEat { food, saturation, bites: Some((bites + 1).clamp(0, MAX_BITES)) })
     } else {
-        Some(CakeEat { food, bites: None })
+        Some(CakeEat { food, saturation, bites: None })
     }
 }
 
@@ -98,11 +100,13 @@ mod tests {
         assert!(!can_eat(20, false));
         assert!(can_eat(20, true));
         assert!(can_eat(19, false));
-        assert_eq!(eat_result(0, 20, false), None);
+        assert_eq!(eat_result(0, 20, 5.0, false), None);
         let mut bites = 0;
         let mut food = 14;
-        while let Some(result) = eat_result(bites, food, false) {
+        let mut saturation = 0.0f32;
+        while let Some(result) = eat_result(bites, food, saturation, false) {
             food = result.food;
+            saturation = result.saturation;
             match result.bites {
                 Some(next) => {
                     assert_eq!(next, bites + 1);
@@ -117,7 +121,15 @@ mod tests {
         }
         assert_eq!(food, 20);
         // Seven slices: bites 0 -> 6 then the block is removed.
-        assert_eq!(eat_result(6, 18, false), Some(CakeEat { food: 20, bites: None }));
+        assert_eq!(eat_result(6, 18, 0.0, false), Some(CakeEat { food: 20, saturation: 0.4, bites: None }));
+        let capped = eat_result(0, 19, 5.0, false).unwrap();
+        assert_eq!((capped.food, capped.saturation), (20, 5.4));
+        let creative = eat_result(0, 20, 5.0, true).unwrap();
+        assert_eq!((creative.food, creative.saturation), (20, 5.4));
+        let high = eat_result(0, 19, 19.9, false).unwrap();
+        assert_eq!(high.saturation, 20.0);
+        let low = eat_result(0, 1, 0.0, false).unwrap();
+        assert_eq!((low.food, low.saturation), (3, 0.4));
     }
 
     #[test]
