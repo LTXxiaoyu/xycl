@@ -39,7 +39,8 @@ struct VsOut {
     let sky = in.light.x * camera.light.x;
     let l = max(sky, in.light.y);
     let b = 0.06 + 0.94 * pow(l, 1.2);
-    let lit = c.rgb * in.color * b;
+    let brightness = clamp(max(b, camera.light.y) - camera.light.z, 0.0, 1.0);
+    let lit = c.rgb * in.color * brightness;
     let dist = distance(in.world, camera.eye.xyz);
     let fog = clamp((dist - camera.fog.x) / max(camera.fog.y - camera.fog.x, 0.001), 0.0, 1.0);
     return vec4<f32>(mix(lit, camera.fog_color.rgb, fog * fog), c.a);
@@ -206,6 +207,8 @@ pub struct WorldRenderer {
     fog_end: f32,
     /// Optional fog/clear color override (underwater or lava), otherwise derived from sky light.
     fog_color_override: Option<[f32; 3]>,
+    night_vision: f32,
+    darkness: f32,
     weather_pipeline: wgpu::RenderPipeline,
     weather: Option<(wgpu::Buffer, u32)>,
     border_pipeline: wgpu::RenderPipeline,
@@ -663,6 +666,8 @@ impl WorldRenderer {
             fog_start: 100.0,
             fog_end: 180.0,
             fog_color_override: None,
+            night_vision: 0.0,
+            darkness: 0.0,
             weather_pipeline,
             weather: None,
             border_pipeline,
@@ -1044,6 +1049,11 @@ impl WorldRenderer {
         self.fog_color_override = color;
     }
 
+    pub fn set_lightmap_effects(&mut self, night_vision: f32, darkness: f32) {
+        self.night_vision = night_vision.clamp(0.0, 1.0);
+        self.darkness = darkness.clamp(0.0, 1.0);
+    }
+
     pub fn render(
         &self,
         gpu: &Gpu,
@@ -1057,6 +1067,8 @@ impl WorldRenderer {
         let mut uniform = [0.0f32; 32];
         uniform[..16].copy_from_slice(&vp);
         uniform[16] = sky_darken.clamp(0.0, 1.0);
+        uniform[17] = self.night_vision;
+        uniform[18] = self.darkness;
         uniform[20] = camera.eye[0];
         uniform[21] = camera.eye[1];
         uniform[22] = camera.eye[2];
@@ -1293,7 +1305,7 @@ pub type SharedGpu = Arc<Gpu>;
 
 #[cfg(test)]
 mod tests {
-    use super::{sky_color_for_darken, sky_darken_for_time};
+    use super::{darkness_lightmap_scale, night_vision_scale, sky_color_for_darken, sky_darken_for_time};
     #[test]
     fn daylight_curve_follows_day_time() {
         assert!((sky_darken_for_time(6000) - 1.0).abs() < 1e-4);
@@ -1308,6 +1320,23 @@ mod tests {
         let day = sky_color_for_darken(1.0);
         assert!((night[0] - 0.02).abs() < 1e-4 && (night[2] - 0.08).abs() < 1e-4);
         assert!((day[0] - 0.55).abs() < 1e-4 && (day[2] - 0.95).abs() < 1e-4);
+    }
+    #[test]
+    fn night_vision_fades_in_last_ten_seconds() {
+        assert!((night_vision_scale(201) - 1.0).abs() < 1e-4);
+        assert!((night_vision_scale(-1) - 1.0).abs() < 1e-4);
+        assert!((night_vision_scale(200) - 0.7).abs() < 1e-4);
+        let expected = 0.7 + 0.3 * (126.0f32 * std::f32::consts::PI * 0.2).sin();
+        assert!((night_vision_scale(126) - expected).abs() < 1e-4);
+    }
+    #[test]
+    fn darkness_pulses_and_scales_with_blend() {
+        assert!((darkness_lightmap_scale(1.0, 0.0) - 0.45).abs() < 1e-4);
+        assert!(darkness_lightmap_scale(1.0, 20.0) < 1e-4);
+        assert!(darkness_lightmap_scale(1.0, 40.0) < 1e-4);
+        assert!((darkness_lightmap_scale(1.0, 80.0) - 0.45).abs() < 1e-4);
+        assert!((darkness_lightmap_scale(0.5, 0.0) - 0.225).abs() < 1e-4);
+        assert!(darkness_lightmap_scale(1.0, -80.0) > 0.0);
     }
 }
 
@@ -1327,4 +1356,16 @@ pub fn sky_color_for_darken(sky_darken: f32) -> [f32; 3] {
         0.03 + (0.72 - 0.03) * t,
         0.08 + (0.95 - 0.08) * t,
     ]
+}
+
+pub fn night_vision_scale(duration_ticks: i32) -> f32 {
+    if duration_ticks <= 0 || duration_ticks > 200 {
+        1.0
+    } else {
+        0.7 + 0.3 * ((duration_ticks as f32) * std::f32::consts::PI * 0.2).sin()
+    }
+}
+
+pub fn darkness_lightmap_scale(blend: f32, tick_count: f32) -> f32 {
+    (tick_count * std::f32::consts::PI * 0.025).cos().max(0.0) * 0.45 * blend.clamp(0.0, 1.0)
 }

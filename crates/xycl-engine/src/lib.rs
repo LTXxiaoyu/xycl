@@ -6962,6 +6962,7 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
             }
         }
         let weather_dim = (1.0 - 0.25 * client.rain_level() - 0.1 * client.thunder_level()).clamp(0.3, 1.0);
+        let online_blindness = client.effects().iter().find(|e| e.0 == "minecraft:blindness").map(|e| e.2);
         let weather_verts = xycl_render::mesh::build_weather_mesh(camera.eye, client.rain_level(), anim_start.elapsed().as_secs_f32(), false);
         renderer.upload_weather(&gpu, &weather_verts);
         let border = client.world_border();
@@ -6982,11 +6983,18 @@ fn run_game(layer: Layer, width: u32, height: u32, request: LaunchRequest) -> Re
                 renderer.set_fog_color_override(Some([0.45, 0.14, 0.04]));
             }
             _ => {
-                renderer.set_fog(fog_end * 0.75, fog_end);
+                let (start, end) = blindness_fog(online_blindness, fog_end).unwrap_or((fog_end * 0.75, fog_end));
+                renderer.set_fog(start, end);
                 renderer.set_fog_color_override(None);
             }
         }
         let anim_tick = (anim_start.elapsed().as_millis() / 50) as u32;
+        let (night_vision, darkness) = view_lighting(
+            client.effects().iter().find(|e| e.0 == "minecraft:night_vision").map(|e| e.2),
+            client.effects().iter().find(|e| e.0 == "minecraft:darkness").map(|e| e.2),
+            anim_tick as f32,
+        );
+        renderer.set_lightmap_effects(night_vision, darkness);
         renderer.update_animated_atlas(&gpu, &atlas, anim_tick);
         renderer.render(&gpu, &mut encoder, &view, &depth_view, &camera, (xycl_render::gpu::sky_darken_for_time(day) * weather_dim).max(0.12));
         gpu.queue.submit(Some(encoder.finish()));
@@ -8378,6 +8386,27 @@ fn local_effect_mining_multiplier(effects: &[(String, i32, i32)]) -> f32 {
 fn local_effect_mining_seconds(seconds: f32, effects: &[(String, i32, i32)]) -> f32 {
     if !seconds.is_finite() { return seconds; }
     seconds / local_effect_mining_multiplier(effects)
+}
+
+fn view_lighting(night_vision: Option<i32>, darkness: Option<i32>, tick_count: f32) -> (f32, f32) {
+    let night = night_vision.map(xycl_render::gpu::night_vision_scale).unwrap_or(0.0);
+    let blend = match darkness {
+        Some(d) if d < 0 => 1.0,
+        Some(d) => (d.min(22) as f32 / 22.0).clamp(0.0, 1.0),
+        None => 0.0,
+    };
+    (night, xycl_render::gpu::darkness_lightmap_scale(blend, tick_count))
+}
+
+fn blindness_fog(duration: Option<i32>, render_distance: f32) -> Option<(f32, f32)> {
+    let duration = duration?;
+    let distance = if duration < 0 {
+        5.0
+    } else {
+        let t = (duration as f32 / 20.0).min(1.0);
+        render_distance + (5.0 - render_distance) * t
+    };
+    Some((distance * 0.25, distance))
 }
 
 fn local_attack_full_strength(scale: f32) -> bool {
@@ -15013,6 +15042,7 @@ fn run_local_loop(
             }
         }
         let weather_dim = (1.0 - 0.25 * local_weather.rain - 0.1 * local_weather.thunder).clamp(0.3, 1.0);
+        let local_blindness = local_effects.iter().find(|(name, _, _)| name == "minecraft:blindness").map(|(_, _, duration)| *duration);
         let weather_verts = xycl_render::mesh::build_weather_mesh(camera.eye, local_weather.rain, anim_start.elapsed().as_secs_f32(), false);
         renderer.upload_weather(gpu, &weather_verts);
         let cloud_verts = xycl_render::mesh::build_cloud_mesh(camera.eye, anim_start.elapsed().as_secs_f32());
@@ -15031,11 +15061,18 @@ fn run_local_loop(
                 renderer.set_fog_color_override(Some([0.45, 0.14, 0.04]));
             }
             _ => {
-                renderer.set_fog(fog_end * 0.75, fog_end);
+                let (start, end) = blindness_fog(local_blindness, fog_end).unwrap_or((fog_end * 0.75, fog_end));
+                renderer.set_fog(start, end);
                 renderer.set_fog_color_override(None);
             }
         }
         let anim_tick = (anim_start.elapsed().as_millis() / 50) as u32;
+        let (night_vision, darkness) = view_lighting(
+            local_effects.iter().find(|(name, _, _)| name == "minecraft:night_vision").map(|(_, _, duration)| *duration),
+            local_effects.iter().find(|(name, _, _)| name == "minecraft:darkness").map(|(_, _, duration)| *duration),
+            anim_tick as f32,
+        );
+        renderer.set_lightmap_effects(night_vision, darkness);
         renderer.update_animated_atlas(gpu, atlas, anim_tick);
         renderer.render(gpu, &mut encoder, &view, depth_view, &camera, (xycl_render::gpu::sky_darken_for_time(day_time as i64) * weather_dim).max(0.12));
         gpu.queue.submit(Some(encoder.finish()));
@@ -25553,5 +25590,26 @@ mod tests {
         LocalInventory::consume_crafter_result(&mut slots, &disabled, &recipes, &state_of);
         assert_eq!(slots[0].as_ref().unwrap().count, 1);
         assert_eq!(slots[1].as_ref().unwrap().count, 1);
+    }
+
+    #[test]
+    fn local_view_lighting_applies_night_vision_darkness_and_blindness_fog() {
+        let (night, dark) = view_lighting(Some(400), Some(100), 0.0);
+        assert_eq!(night, 1.0);
+        assert!((dark - 0.45).abs() < 1e-4);
+        assert_eq!(view_lighting(None, None, 0.0), (0.0, 0.0));
+        let (night, dark) = view_lighting(Some(126), Some(11), 0.0);
+        assert!((night - (0.7 + 0.3 * (126.0f32 * std::f32::consts::PI * 0.2).sin())).abs() < 1e-4);
+        assert!((dark - 0.225).abs() < 1e-4);
+        let (night, dark) = view_lighting(Some(-1), Some(-1), 40.0);
+        assert_eq!(night, 1.0);
+        assert!(dark < 1e-4);
+        assert_eq!(blindness_fog(None, 128.0), None);
+        assert_eq!(blindness_fog(Some(-1), 128.0), Some((1.25, 5.0)));
+        let (start, end) = blindness_fog(Some(10), 128.0).unwrap();
+        assert!((end - 66.5).abs() < 1e-3);
+        assert!((start - end * 0.25).abs() < 1e-3);
+        let (_, end) = blindness_fog(Some(20), 128.0).unwrap();
+        assert!((end - 5.0).abs() < 1e-3);
     }
 }
