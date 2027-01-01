@@ -266,6 +266,9 @@ pub struct World {
     pub crafter_crafting_until: HashMap<[i32; 3], u64>,
     /// Disabled slot masks of crafters known to the simulation.
     pub crafter_disabled: HashMap<[i32; 3], [bool; 9]>,
+    pub rail_broken: Vec<([i32; 3], String)>,
+    pub rail_detector_rails: HashSet<[i32; 3]>,
+    pub rail_detector_due: HashMap<[i32; 3], u64>,
 }
 
 impl Default for World {
@@ -309,6 +312,9 @@ impl Default for World {
             crafter_fired: Vec::new(),
             crafter_crafting_until: HashMap::new(),
             crafter_disabled: HashMap::new(),
+            rail_broken: Vec::new(),
+            rail_detector_rails: HashSet::new(),
+            rail_detector_due: HashMap::new(),
         }
     }
 }

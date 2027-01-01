@@ -213,6 +213,22 @@ impl EntityAtlas {
                 cells.insert(key, Cell { cx, cy, tw: w, th: h });
             }
         }
+        if let Some(bytes) = assets.read("assets/minecraft/textures/entity/minecart/minecart.png") {
+            if let Some((w, h, rgba)) = decode_png(&bytes) {
+                if next_cell < COLS * ROWS {
+                    let cx = (next_cell % COLS) * CELL;
+                    let cy = (next_cell / COLS) * CELL;
+                    next_cell += 1;
+                    let skin = fit_skin(w, h, &rgba);
+                    for y in 0..CELL {
+                        let dst = (((cy + y) * width + cx) * 4) as usize;
+                        let src_row = (y * CELL * 4) as usize;
+                        pixels[dst..dst + (CELL * 4) as usize].copy_from_slice(&skin[src_row..src_row + (CELL * 4) as usize]);
+                    }
+                    cells.insert("minecart".to_string(), Cell { cx, cy, tw: w, th: h });
+                }
+            }
+        }
         Self { width, height, pixels, cells, next_cell, player_skins: HashMap::new() }
     }
 
@@ -2487,6 +2503,42 @@ pub fn build_boat_mesh(boats: &[BoatMeshState], atlas: &EntityAtlas, world: &Wor
     out
 }
 
+pub struct MinecartMeshState {
+    pub position: [f64; 3],
+    pub yaw: f32,
+    pub kind: u8,
+    pub fuel_on: bool,
+}
+
+pub fn build_minecart_mesh(carts: &[MinecartMeshState], atlas: &EntityAtlas, world: &World) -> Vec<Vertex> {
+    let mut out = Vec::with_capacity(carts.len() * 120);
+    for cart in carts {
+        let light = world_light(world, cart.position);
+        let (x, y, z) = (cart.position[0] as f32, cart.position[1] as f32, cart.position[2] as f32);
+        let yaw = cart.yaw.to_radians();
+        let (c, s) = (yaw.cos(), yaw.sin());
+        let xf = |q: [f32; 3]| -> [f32; 3] {
+            let (px, py, pz) = (q[0] / 16.0, q[1] / 16.0, q[2] / 16.0);
+            [x + px * c - pz * s, y + py, z + px * s + pz * c]
+        };
+        let body_key = if atlas.has("minecart") { "minecart" } else { "white" };
+        let body_color = if atlas.has("minecart") { [1.0, 1.0, 1.0] } else { [0.55, 0.55, 0.58] };
+        let body = PartBox { u: 0.0, v: 0.0, ox: -8.0, oy: 0.0, oz: -8.0, w: 16.0, h: 8.0, d: 16.0, mirror: false };
+        push_box(&mut out, &body, body_key, atlas, body_color, light, &xf);
+        let display = match cart.kind {
+            1 => Some(([0.65, 0.42, 0.2], 5.0)),
+            2 => Some(([0.4, 0.4, 0.42], 3.0)),
+            3 => Some((if cart.fuel_on { [0.85, 0.4, 0.1] } else { [0.28, 0.28, 0.3] }, 6.0)),
+            4 => Some(([0.75, 0.18, 0.15], 6.0)),
+            _ => None,
+        };
+        if let Some((color, h)) = display {
+            let b = PartBox { u: 0.0, v: 0.0, ox: -6.0, oy: 8.0, oz: -6.0, w: 12.0, h, d: 12.0, mirror: false };
+            push_box(&mut out, &b, "white", atlas, color, light, &xf);
+        }
+    }
+    out
+}
 #[cfg(test)]
 mod tests {
     use super::*;

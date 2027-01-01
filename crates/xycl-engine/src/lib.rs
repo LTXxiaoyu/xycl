@@ -64,6 +64,8 @@ mod banners;
 mod craft_special;
 mod villagers;
 mod boat;
+mod rail;
+mod minecart;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -371,6 +373,8 @@ struct LocalSave {
     crafters: Vec<LocalCrafterSave>,
     #[serde(default)]
     boats: Vec<boat::LocalBoatSave>,
+    #[serde(default)]
+    minecarts: Vec<minecart::LocalMinecartSave>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -5077,6 +5081,11 @@ fn local_redstone_refresh(
     tripwire::neighbor_update(world, table, solid_states, seeds);
     let mut changes = connections::neighbor_update(world, table, solid_states, seeds);
     changes.extend(redstone::update(world, table, seeds));
+    let rail_changes = rail::neighbor_update(world, table, solid_states, seeds);
+    if !rail_changes.is_empty() {
+        changes.extend(rail_changes);
+        changes.extend(redstone::update(world, table, seeds));
+    }
     if changes.is_empty() {
         return Vec::new();
     }
@@ -9452,6 +9461,9 @@ fn run_local_loop(
     let mut local_boats: Vec<boat::LocalBoat> = save.boats.iter().filter_map(|b| boat::LocalBoat::from_save(b, &state_of_item)).collect();
     let mut local_riding: Option<usize> = None;
     let mut open_chest_boat: Option<usize> = None;
+    let mut local_minecarts: Vec<minecart::LocalMinecart> = save.minecarts.iter().filter_map(|c| minecart::LocalMinecart::from_save(c, &state_of_item)).collect();
+    let mut local_cart_riding: Option<usize> = None;
+    let mut open_chest_cart: Option<usize> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let mut local_bells: std::collections::HashMap<[i32; 3], bell::Bell> = edits.iter()
         .filter(|e| table.block_name(e[3] as u32) == Some("minecraft:bell"))
@@ -9532,6 +9544,7 @@ fn run_local_loop(
     world.full_cube_states = (0..table.len() as u32)
         .map(|state| models.state_geometry(state).full_cube)
         .collect();
+    rail::rebuild_detector_registry(&mut world, &table, &edits);
     world.crafter_disabled = std::mem::take(&mut local_crafter_disabled);
     let mut local_spawn: Option<[f64; 3]> = save.spawn.filter(|p| p.iter().all(|v| v.is_finite()));
     if let Some(p) = local_spawn.as_mut() {
@@ -9952,6 +9965,12 @@ fn run_local_loop(
                             b.chest_items = contents;
                         }
                     }
+                } else if let Some(idx) = open_chest_cart.take() {
+                    if let Some(contents) = inventory.take_chest() {
+                        if let Some(c) = local_minecarts.get_mut(idx) {
+                            c.chest_items = contents;
+                        }
+                    }
                 } else if let Some(contents) = inventory.take_chest() {
                     local_ender_chest = contents;
                 }
@@ -10361,6 +10380,141 @@ fn run_local_loop(
                 local_glide_ticks = 0.0;
             }
         }
+        let mut cart_rider_dismount = false;
+        if player_dead || input.sneak {
+            if let Some(idx) = local_cart_riding.take() {
+                if let Some(cart) = local_minecarts.get(idx) {
+                    player.position = minecart::dismount_position(cart, 0.6, &world, &solid_states);
+                    player.velocity = [0.0, 0.0, 0.0];
+                }
+            }
+        }
+        let mut cart_explosions: Vec<([f64; 3], f32, usize)> = Vec::new();
+        {
+            let (sin_y, cos_y) = yaw.to_radians().sin_cos();
+            let fwd = (input.forward as i32 - input.backward as i32) as f64;
+            let strafe = (input.right as i32 - input.left as i32) as f64;
+            let intent = [-sin_y as f64 * fwd - cos_y as f64 * strafe, cos_y as f64 * fwd - sin_y as f64 * strafe];
+            for (i, cart) in local_minecarts.iter_mut().enumerate() {
+                let rider = if local_cart_riding == Some(i) { Some(intent) } else { None };
+                let ticked = cart.tick(dt, rider, &table, &world, &solid_states);
+                if ticked.eject_passenger && local_cart_riding == Some(i) { cart_rider_dismount = true; }
+                if let Some(power) = ticked.explode_power {
+                    cart_explosions.push(([cart.x, cart.y + 0.35, cart.z], power, i));
+                }
+            }
+        }
+        if let Some(idx) = local_cart_riding {
+            let missing = idx >= local_minecarts.len();
+            if missing || cart_rider_dismount {
+                if let Some(cart) = local_minecarts.get(idx) {
+                    player.position = minecart::dismount_position(cart, 0.6, &world, &solid_states);
+                    player.velocity = [0.0, 0.0, 0.0];
+                }
+                local_cart_riding = None;
+            } else {
+                let cart = &local_minecarts[idx];
+                player.position = [cart.x, cart.y + minecart::MINECART_HEIGHT * 0.75, cart.z];
+                player.velocity = cart.velocity;
+                player.on_ground = false;
+                local_gliding = false;
+                local_glide_ticks = 0.0;
+            }
+        }
+        cart_explosions.sort_by(|a, b| b.2.cmp(&a.2));
+        for (center, power, idx) in cart_explosions {
+            if local_cart_riding == Some(idx) {
+                if let Some(cart) = local_minecarts.get(idx) {
+                    player.position = minecart::dismount_position(cart, 0.6, &world, &solid_states);
+                    player.velocity = [0.0, 0.0, 0.0];
+                }
+                local_cart_riding = None;
+            }
+            let _ = local_tnt_explode_blocks(&mut world, &table, &solid_states, &mut edits, &mut local_tnts, center, power, &mut local_tnt_rng);
+            let eye = player.eye_position();
+            play_local_sound(&mut sound_registry, "minecraft:entity.generic.explode", center, eye, 1.0, 1.0);
+            local_particles.spawn_burst([center[0], center[1] + 0.2, center[2]], [0.95, 0.85, 0.6], 24, 2.0, Some("particle/poof"));
+            let mut hits: Vec<(i32, f32)> = Vec::new();
+            for (id, e) in local_mobs.entities.iter() {
+                let d = ((e.pos[0] - center[0]).powi(2) + (e.pos[1] + 0.45 - center[1]).powi(2) + (e.pos[2] - center[2]).powi(2)).sqrt();
+                let damage = local_tnt_damage(d, power);
+                if damage > 0.0 { hits.push((*id, damage)); }
+            }
+            for (id, damage) in hits {
+                if local_mobs.damage(id, damage) {
+                    if let Some(entity) = local_mobs.entities.remove(&id) {
+                        local_mobs.health.remove(&id);
+                        let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                        let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                        if !local_creative {
+                            local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
+                        }
+                    }
+                }
+            }
+            if !player_dead && !local_creative {
+                let d = ((player.position[0] - center[0]).powi(2) + (player.position[1] + 0.9 - center[1]).powi(2) + (player.position[2] - center[2]).powi(2)).sqrt();
+                let blast = local_tnt_damage(d, power);
+                if blast > 0.0 {
+                    let (reduced, broken) = local_player_armor_absorb(&mut inventory, blast, LocalDamageKind::Explosion, &local_effects);
+                    for broken in broken {
+                        local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                        while local_chat.len() > 50 { local_chat.remove(0); }
+                        status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                    }
+                    let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                    local_health = (local_health - remaining).max(0.0);
+                    let eye = player.eye_position();
+                    play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                    if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
+                        player_dead = true;
+                        respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                        local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
+                    }
+                }
+            }
+            if idx < local_minecarts.len() {
+                local_minecarts.remove(idx);
+                if open_chest_cart == Some(idx) { open_chest_cart = None; }
+                if let Some(j) = open_chest_cart { if j > idx { open_chest_cart = Some(j - 1); } }
+                if let Some(j) = local_cart_riding { if j > idx { local_cart_riding = Some(j - 1); } else if j == idx { local_cart_riding = None; } }
+            }
+        }
+        let cart_boxes: Vec<([f64; 3], [f64; 3])> = local_minecarts.iter().map(|c| (c.aabb_min(), c.aabb_max())).collect();
+        let cart_time = world.game_time;
+        let detector_changes = rail::detector_tick(&mut world, &table, &cart_boxes, cart_time);
+        if !detector_changes.is_empty() {
+            let seeds: Vec<(i32, i32, i32)> = detector_changes.iter().map(|&(x, y, z, _)| (x, y, z)).collect();
+            let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
+        }
+        if !world.rail_broken.is_empty() {
+            let broken = std::mem::take(&mut world.rail_broken);
+            for (pos, name) in broken {
+                let drop = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+                local_drops.spawn_with_components(&name, item_state(&name), 1, 0, Default::default(), drop, [0.0, 0.2, 0.0]);
+            }
+        }
+        for i in 0..local_minecarts.len() {
+            if local_minecarts[i].kind != minecart::CartKind::Hopper || !local_minecarts[i].enabled { continue; }
+            let min = [local_minecarts[i].x - 0.74, local_minecarts[i].y - 0.25, local_minecarts[i].z - 0.74];
+            let max = [local_minecarts[i].x + 0.74, local_minecarts[i].y + minecart::MINECART_HEIGHT + 0.25, local_minecarts[i].z + 0.74];
+            let mut slots = std::mem::take(&mut local_minecarts[i].chest_items);
+            let mut picked: Vec<(i32, i32)> = Vec::new();
+            for (id, e) in local_drops.entities.iter() {
+                if e.pos[0] < min[0] || e.pos[0] > max[0] || e.pos[1] < min[1] || e.pos[1] > max[1] || e.pos[2] < min[2] || e.pos[2] > max[2] { continue; }
+                let Some(meta) = local_drops.meta.get(id) else { continue; };
+                let Some((item_id, count)) = e.item else { continue; };
+                let Some(name) = xycl_game::builtin::item_name(item_id) else { continue; };
+                let stack = LocalStack { item: name.to_string(), state: meta.state, count, damage: meta.damage, components: meta.components.clone() };
+                let moved = local_container_move(&mut slots, stack, count);
+                if moved > 0 { picked.push((*id, count - moved)); }
+            }
+            local_minecarts[i].chest_items = slots;
+            for (id, left) in picked {
+                if left <= 0 { local_drops.remove(id); }
+                else if let Some(e) = local_drops.entities.get_mut(&id) { if let Some((item_id, _)) = e.item { e.item = Some((item_id, left)); } }
+            }
+        }
         let mut glide_collision = 0.0f32;
         {
             let world_ref = &world;
@@ -10372,13 +10526,13 @@ fn run_local_loop(
                 let state = world_ref.block_state(x, y, z);
                 fluid_states.get(state as usize).copied().unwrap_or(0)
             };
-            if local_gliding && local_riding.is_none() {
+            if local_gliding && local_riding.is_none() && local_cart_riding.is_none() {
                 if !player_dead && local_rocket.is_some() {
                     local_rocket_boost(&mut player.velocity, yaw, pitch, dt);
                 }
                 let gravity = player.effective_gravity(local_slow_falling);
                 glide_collision = player.tick_gliding_with_gravity(dt, &solid, &fluid, gravity);
-            } else if local_riding.is_none() {
+            } else if local_riding.is_none() && local_cart_riding.is_none() {
                 let mut speed_multiplier = potion::movement_multiplier(&local_effects);
                 let jump_multiplier = potion::jump_multiplier(&local_effects);
                 if input.sneak && !local_flying {
@@ -11105,7 +11259,7 @@ fn run_local_loop(
             (feet, head)
         };
         let feet_fluid = feet_kind != 0;
-        if player_dead || feet_fluid || local_creative || local_slow_falling || local_levitation.is_some() || local_riding.is_some() {
+        if player_dead || feet_fluid || local_creative || local_slow_falling || local_levitation.is_some() || local_riding.is_some() || local_cart_riding.is_some() {
             fall_peak = None;
         } else if player.on_ground {
             if let Some(peak) = fall_peak.take() {
@@ -11455,6 +11609,8 @@ fn run_local_loop(
                     local_absorption_max = 0.0;
                     local_environment.reset();
                     local_riding = None;
+                    local_cart_riding = None;
+                    open_chest_cart = None;
                     local_regen_effect_ticks = 0.0;
                     local_poison_effect_ticks = 0.0;
                     player_dead = false;
@@ -11491,6 +11647,13 @@ fn run_local_loop(
                 right_paddle: b.right_paddle,
             }).collect();
             entity_verts.extend(xycl_render::entity::build_boat_mesh(&boat_meshes, entity_atlas, &world));
+            let cart_meshes: Vec<xycl_render::entity::MinecartMeshState> = local_minecarts.iter().map(|c| xycl_render::entity::MinecartMeshState {
+                position: [c.x, c.y, c.z],
+                yaw: c.yaw,
+                kind: match c.kind { minecart::CartKind::Rideable => 0, minecart::CartKind::Chest => 1, minecart::CartKind::Hopper => 2, minecart::CartKind::Furnace => 3, minecart::CartKind::Tnt => 4 },
+                fuel_on: c.fuel > 0,
+            }).collect();
+            entity_verts.extend(xycl_render::entity::build_minecart_mesh(&cart_meshes, entity_atlas, &world));
             renderer.upload_entities(gpu, &entity_verts);
             let item_verts = xycl_render::mesh::build_item_sprite_mesh(
                 &local_drops.entities,
@@ -11890,7 +12053,7 @@ fn run_local_loop(
 
         // 26.4 Villager.mobInteract：空手或任意物品右键村民打开交易界面（不消耗物品）。
         let mut villager_used = false;
-        if place && local_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+        if place && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
             if let Some(id) = local_entity_target(&local_mobs.entities, eye, dir, 4.0) {
                 let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
                 if xycl_game::builtin::entity_type_name(kind as u32) == Some("minecraft:villager") {
@@ -11911,7 +12074,7 @@ fn run_local_loop(
             }
         }
         let mut boat_used = false;
-        if place && local_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+        if place && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
             if let Some(idx) = boat::raycast(&local_boats, eye, dir, 5.0) {
                 let chest = local_boats.get(idx).map_or(false, |b| b.chest);
                 let controllable = local_boats.get(idx).map_or(false, |b| b.out_of_control < boat::TIME_TO_EJECT);
@@ -11931,7 +12094,50 @@ fn run_local_loop(
                 }
             }
         }
-        if place && !villager_used && !boat_used && local_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+        if place && local_riding.is_none() && local_cart_riding.is_none() && !boat_used && charge_weapon.is_none() && !rod_held && !spear_held {
+            let mut cart_used = false;
+            if let Some(idx) = minecart::raycast(&local_minecarts, eye, dir, 5.0) {
+                let kind = local_minecarts[idx].kind;
+                let pos = [local_minecarts[idx].x, local_minecarts[idx].y + 0.35, local_minecarts[idx].z];
+                if matches!(kind, minecart::CartKind::Chest | minecart::CartKind::Hopper) {
+                    let state_of = |item: &str| item_state(item);
+                    if minecart::open_cart_container(&mut inventory, &local_minecarts[idx], &recipes, &state_of) {
+                        open_chest_cart = Some(idx);
+                        cart_used = true;
+                        uses += 1;
+                        play_local_sound(&mut sound_registry, "minecraft:block.chest.open", pos, eye, 1.0, 1.0);
+                    }
+                } else if kind == minecart::CartKind::Furnace {
+                    let mut fueled = false;
+                    if let Some(stack) = inventory.held(local_held).cloned() {
+                        let fuel = minecart::furnace_fuel(&stack.item);
+                        if fuel > 0 && local_minecarts[idx].fuel < 32000 {
+                            let cart = &mut local_minecarts[idx];
+                            cart.fuel = (cart.fuel + fuel).min(32000);
+                            let dx = cart.x - player.position[0];
+                            let dz = cart.z - player.position[2];
+                            let len = (dx * dx + dz * dz).sqrt();
+                            cart.push = if len > 1e-6 { [dx / len, 0.0, dz / len] } else { [0.0, 0.0, 0.0] };
+                            if !local_creative { inventory.consume_held(local_held); }
+                            play_local_sound(&mut sound_registry, "minecraft:entity.furnace_minecart.fuel", pos, eye, 1.0, 1.0);
+                            fueled = true;
+                            cart_used = true;
+                            uses += 1;
+                        }
+                    }
+                    if !fueled && !input.sneak {
+                        local_cart_riding = Some(idx);
+                        cart_used = true;
+                        uses += 1;
+                    }
+                } else if !input.sneak {
+                    local_cart_riding = Some(idx);
+                    cart_used = true;
+                    uses += 1;
+                }
+            }
+            if cart_used { boat_used = true; }
+        }        if place && !villager_used && !boat_used && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
             // 26.4 ItemFrame.interact：空框手持物品插入一个，之后任意点击旋转物品；
             // 有物品的框每次点击 rotation+1（mod 8）。
             let mut frame_used = false;
@@ -13514,7 +13720,7 @@ fn run_local_loop(
             }
             }
         }
-        if place && !boat_used && local_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+        if place && !boat_used && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
             if let Some(stack) = inventory.held(local_held).cloned() {
                 if let Some((wood, chest)) = boat::boat_for_item(&stack.item) {
                     if let Some((hx, hy, hz, _face, hit_point)) = raycast_hit(&world, eye, dir, 5.0) {
@@ -13530,7 +13736,25 @@ fn run_local_loop(
                 }
             }
         }
-        let mut frame_attacked = false;
+        if place && !boat_used && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+            if let Some(stack) = inventory.held(local_held).cloned() {
+                if let Some(kind) = minecart::CartKind::from_item(&stack.item) {
+                    if let Some((hx, hy, hz, _face, _hit_point)) = raycast_hit(&world, eye, dir, 5.0) {
+                        let state = world.block_state(hx, hy, hz);
+                        if rail::is_rail(&table, state) {
+                            let shape = rail::shape_of(&table, state);
+                            let y = hy as f64 + 0.0625 + if rail::is_ascending(shape) { 0.5 } else { 0.0 };
+                            let mut cart = minecart::LocalMinecart::new(kind, hx as f64 + 0.5, y, hz as f64 + 0.5);
+                            cart.yaw = yaw;
+                            local_minecarts.push(cart);
+                            if !local_creative { inventory.consume_held(local_held); }
+                            uses += 1;
+                            play_local_sound(&mut sound_registry, "minecraft:entity.minecart.inside", [hx as f64 + 0.5, y, hz as f64 + 0.5], eye, 1.0, 1.0);
+                        }
+                    }
+                }
+            }
+        }        let mut frame_attacked = false;
         if mine {
             if let Some((key, _)) = item_frame::raycast(&local_frames, eye, dir, 5.0) {
                 if let Some(frame) = local_frames.get_mut(&key) {
@@ -15134,6 +15358,17 @@ fn run_local_loop(
                     }
                 }
             }
+            if let Some(idx) = open_chest_cart {
+                if let Some(contents) = inventory.chest.clone() {
+                    if let Some(c) = local_minecarts.get_mut(idx) {
+                        let mut v = contents;
+                        let slots = c.kind.container_slots();
+                        v.truncate(slots);
+                        while v.len() < slots { v.push(None); }
+                        c.chest_items = v;
+                    }
+                }
+            }
             if let Some((inv_save, chest_save, ender_save)) = local_save_snapshot(&inventory, &local_chests, &local_ender_chest, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
                         let mut campfire_save: Vec<LocalCampfireSave> = local_campfires.iter().filter_map(|(pos, c)| c.to_save(*pos)).collect();
@@ -15160,7 +15395,8 @@ fn run_local_loop(
                         banner_save.sort_by_key(|b| (b.x, b.y, b.z));
                         let crafter_save = local_crafters_save(&world, &table);
                         let boat_save: Vec<boat::LocalBoatSave> = local_boats.iter().map(|b| b.to_save(None)).collect();
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save);
+                        let cart_save: Vec<minecart::LocalMinecartSave> = local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect();
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save, &cart_save);
                 last_autosave = Instant::now();
             }
         }
@@ -15353,7 +15589,7 @@ fn run_local_loop(
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>());
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>(), &local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect::<Vec<_>>());
     }
     Ok(())
 }
@@ -17169,7 +17405,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave], crafters: &[LocalCrafterSave], boats: &[boat::LocalBoatSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave], crafters: &[LocalCrafterSave], boats: &[boat::LocalBoatSave], minecarts: &[minecart::LocalMinecartSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -17205,6 +17441,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         banners: banners.to_vec(),
         crafters: crafters.to_vec(),
         boats: boats.to_vec(),
+        minecarts: minecarts.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -18387,7 +18624,7 @@ mod tests {
             patterns: vec![("minecraft:stripe_top".to_string(), 14), ("minecraft:cross".to_string(), 1)],
             name: Some("Flag".to_string()),
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves, &[], &[]);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves, &[], &[], &[]);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);

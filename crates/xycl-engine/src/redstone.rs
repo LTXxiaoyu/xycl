@@ -154,6 +154,7 @@ fn is_connector(name: &str) -> bool {
                 | "minecraft:note_block"
                 | "minecraft:tripwire_hook"
                 | "minecraft:bell"
+                | "minecraft:detector_rail"
         )
         || crate::lightning::is_rod(name)
 }
@@ -168,6 +169,7 @@ pub fn source_power(table: &BlockStateTable, state: u32) -> i32 {
         }
         "minecraft:lever" => if prop_true(table, state, "powered") { 15 } else { 0 },
         "minecraft:tripwire_hook" => if prop_true(table, state, "powered") { 15 } else { 0 },
+        "minecraft:detector_rail" => if prop_true(table, state, "powered") { 15 } else { 0 },
         "minecraft:target" => prop_i32(table, state, "power").clamp(0, 15),
         _ if crate::lightning::is_rod(name) => if prop_true(table, state, "powered") { 15 } else { 0 },
         _ if is_button_name(name) => if prop_true(table, state, "powered") { 15 } else { 0 },
@@ -186,6 +188,8 @@ pub fn default_placement(table: &BlockStateTable, state: u32) -> u32 {
         table.state_with(state, &[("powered", "false")]).unwrap_or(state)
     } else if is_redstone_torch(name) {
         table.state_with(state, &[("lit", "true")]).unwrap_or(state)
+    } else if name == "minecraft:powered_rail" || name == "minecraft:detector_rail" || name == "minecraft:activator_rail" {
+        table.state_with(state, &[("powered", "false")]).unwrap_or(state)
     } else if name == "minecraft:redstone_lamp" {
         table.state_with(state, &[("lit", "false")]).unwrap_or(state)
     } else if name == "minecraft:target" {
