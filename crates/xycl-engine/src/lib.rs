@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use xycl_game::{GameClient, PlayerInput};
+use xycl_game::{GameClient, PlayerInput, PlayerMovementEffects};
 use xycl_render::assets::Assets;
 use xycl_render::atlas::Atlas;
 use xycl_render::gpu::{Gpu, WorldRenderer};
@@ -10191,7 +10191,9 @@ fn run_local_loop(
                 status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
             }
         }
-        if player_dead || local_creative || !local_elytra_glidable(&inventory) {
+        let local_slow_falling = potion::amplifier(&local_effects, "slow_falling").is_some();
+        let local_levitation = potion::amplifier(&local_effects, "levitation");
+        if player_dead || local_creative || local_levitation.is_some() || !local_elytra_glidable(&inventory) {
             local_gliding = false;
             local_glide_ticks = 0.0;
             last_glide_tap = None;
@@ -10205,7 +10207,7 @@ fn run_local_loop(
                 let now = Instant::now();
                 if last_glide_tap.map_or(false, |t| now.duration_since(t) <= Duration::from_millis(300)) {
                     last_glide_tap = None;
-                    if !player.on_ground && !player.in_water {
+                    if !player.on_ground && !player.in_water && local_levitation.is_none() {
                         local_gliding = true;
                         local_glide_ticks = 0.0;
                     }
@@ -10235,7 +10237,8 @@ fn run_local_loop(
                 if !player_dead && local_rocket.is_some() {
                     local_rocket_boost(&mut player.velocity, yaw, pitch, dt);
                 }
-                glide_collision = player.tick_gliding(dt, &solid, &fluid);
+                let gravity = player.effective_gravity(local_slow_falling);
+                glide_collision = player.tick_gliding_with_gravity(dt, &solid, &fluid, gravity);
             } else {
                 let mut speed_multiplier = potion::movement_multiplier(&local_effects);
                 let jump_multiplier = potion::jump_multiplier(&local_effects);
@@ -10265,7 +10268,8 @@ fn run_local_loop(
                     }
                 }
                 let water_multiplier = local_water_movement_multiplier(&inventory, player.on_ground);
-                player.tick_with_fluid_flight_and_effects_water(dt, &input, &solid, &fluid, local_flying, speed_multiplier, jump_multiplier, water_multiplier);
+                let movement_effects = PlayerMovementEffects { slow_falling: local_slow_falling, levitation: local_levitation };
+                player.tick_with_fluid_flight_and_effects_movement(dt, &input, &solid, &fluid, local_flying, speed_multiplier, jump_multiplier, water_multiplier, movement_effects);
             }
         }
 
@@ -10962,7 +10966,7 @@ fn run_local_loop(
             (feet, head)
         };
         let feet_fluid = feet_kind != 0;
-        if player_dead || feet_fluid || local_creative || potion::amplifier(&local_effects, "slow_falling").is_some() {
+        if player_dead || feet_fluid || local_creative || local_slow_falling || local_levitation.is_some() {
             fall_peak = None;
         } else if player.on_ground {
             if let Some(peak) = fall_peak.take() {

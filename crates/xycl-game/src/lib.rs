@@ -41,6 +41,6 @@ pub use tablist::{PlayerListEntry, TabList};
 pub use entities::Entity;
 pub use nbt::{component_text, read_component};
 pub use particles::{Particle, ParticleSystem};
-pub use player::{Player, PlayerInput, EYE_HEIGHT};
+pub use player::{Player, PlayerInput, PlayerMovementEffects, EYE_HEIGHT};
 pub use registry::Registries;
 pub use sounds::{SoundEvent, StopSound};

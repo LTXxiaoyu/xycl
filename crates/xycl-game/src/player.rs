@@ -26,6 +26,12 @@ impl PlayerInput {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlayerMovementEffects {
+    pub slow_falling: bool,
+    pub levitation: Option<i32>,
+}
+
 pub const PLAYER_WIDTH: f64 = 0.6;
 pub const PLAYER_HEIGHT: f64 = 1.8;
 pub const EYE_HEIGHT: f64 = 1.62;
@@ -142,6 +148,21 @@ impl Player {
         jump_multiplier: f64,
         water_multiplier: f64,
     ) {
+        self.tick_with_fluid_flight_and_effects_movement(dt, input, solid, fluid, flying, speed_multiplier, jump_multiplier, water_multiplier, PlayerMovementEffects::default());
+    }
+
+    pub fn tick_with_fluid_flight_and_effects_movement(
+        &mut self,
+        dt: f64,
+        input: &PlayerInput,
+        solid: &dyn Fn(i32, i32, i32) -> bool,
+        fluid: &dyn Fn(i32, i32, i32) -> u8,
+        flying: bool,
+        speed_multiplier: f64,
+        jump_multiplier: f64,
+        water_multiplier: f64,
+        movement_effects: PlayerMovementEffects,
+    ) {
         let dt = dt.clamp(0.0, 0.1);
         let body_fluid = self.body_fluid(fluid);
         self.in_water = body_fluid != 0;
@@ -176,7 +197,10 @@ impl Player {
             let swim_speed = speed * 0.55 * water_multiplier;
             self.velocity[0] += (dir_x * swim_speed - self.velocity[0]) * 0.22;
             self.velocity[2] += (dir_z * swim_speed - self.velocity[2]) * 0.22;
-            let gravity = if body_fluid == 2 { 22.0 } else { 9.0 };
+            let mut gravity = if body_fluid == 2 { 22.0 } else { 9.0 };
+            if movement_effects.slow_falling && self.velocity[1] <= 0.0 {
+                gravity *= 0.125;
+            }
             self.velocity[1] -= gravity * dt;
             if input.jump {
                 self.velocity[1] += 30.0 * dt;
@@ -191,7 +215,15 @@ impl Player {
                 self.velocity[1] = JUMP_VELOCITY * jump_multiplier;
                 self.on_ground = false;
             }
-            self.velocity[1] = (self.velocity[1] - GRAVITY * dt).max(-60.0);
+            if let Some(amplifier) = movement_effects.levitation {
+                let ticks = dt * 20.0;
+                let target = 0.05 * (amplifier as f64 + 1.0);
+                let vertical = self.velocity[1] / 20.0;
+                self.velocity[1] = 20.0 * 0.98f64.powf(ticks) * (target + 0.8f64.powf(ticks) * (vertical - target));
+            } else {
+                let gravity = self.effective_gravity(movement_effects.slow_falling);
+                self.velocity[1] = (self.velocity[1] - gravity * dt).max(-60.0);
+            }
         }
 
         self.move_colliding(dt, solid);
@@ -272,7 +304,15 @@ impl Player {
         }
     }
 
+    pub fn effective_gravity(&self, slow_falling: bool) -> f64 {
+        if slow_falling && self.velocity[1] <= 0.0 { GRAVITY * 0.125 } else { GRAVITY }
+    }
+
     pub fn tick_gliding(&mut self, dt: f64, solid: &dyn Fn(i32, i32, i32) -> bool, fluid: &dyn Fn(i32, i32, i32) -> u8) -> f32 {
+        self.tick_gliding_with_gravity(dt, solid, fluid, GRAVITY)
+    }
+
+    pub fn tick_gliding_with_gravity(&mut self, dt: f64, solid: &dyn Fn(i32, i32, i32) -> bool, fluid: &dyn Fn(i32, i32, i32) -> u8, gravity: f64) -> f32 {
         let dt = dt.clamp(0.0, 0.1);
         let body_fluid = self.body_fluid(fluid);
         self.in_water = body_fluid != 0;
@@ -288,7 +328,7 @@ impl Player {
         let move_h = last_speed;
         let lean = self.pitch.to_radians();
         let lift = (cos_p as f64).powi(2);
-        self.velocity[1] += GRAVITY * (-1.0 + lift * 0.75) * dt;
+        self.velocity[1] += gravity * (-1.0 + lift * 0.75) * dt;
         if self.velocity[1] < 0.0 && look_h > 0.0 {
             let convert = self.velocity[1] * -0.1 * lift * ticks;
             self.velocity[0] += look[0] * convert / look_h;
@@ -442,5 +482,95 @@ mod tests {
         assert!(p.horizontal_collision);
         assert!(p.position[2] < 10.0, "z={}", p.position[2]);
         assert!(collision > 0.0, "collision={collision}");
+    }
+
+    #[test]
+    fn slow_falling_reduces_falling_gravity_but_not_rising_or_creative_flight() {
+        let solid = |_x: i32, _y: i32, _z: i32| false;
+        let air = |_x: i32, _y: i32, _z: i32| 0u8;
+        let idle = PlayerInput::default();
+        let slow = PlayerMovementEffects { slow_falling: true, levitation: None };
+        let mut falling = Player::new([0.5, 100.0, 0.5], 0.0, 0.0);
+        let mut normal = falling;
+        falling.velocity[1] = -1.0;
+        normal.velocity[1] = -1.0;
+        falling.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &air, false, 1.0, 1.0, 1.0, slow);
+        normal.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &air, false, 1.0, 1.0, 1.0, PlayerMovementEffects::default());
+        assert!((falling.velocity[1] + 1.2).abs() < 1e-6, "vy={}", falling.velocity[1]);
+        assert!((normal.velocity[1] + 2.6).abs() < 1e-6, "vy={}", normal.velocity[1]);
+        let mut rising_slow = Player::new([0.5, 100.0, 0.5], 0.0, 0.0);
+        let mut rising_normal = rising_slow;
+        rising_slow.velocity[1] = 8.0;
+        rising_normal.velocity[1] = 8.0;
+        rising_slow.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &air, false, 1.0, 1.0, 1.0, slow);
+        rising_normal.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &air, false, 1.0, 1.0, 1.0, PlayerMovementEffects::default());
+        assert!((rising_slow.velocity[1] - rising_normal.velocity[1]).abs() < 1e-9);
+        assert!((rising_slow.velocity[1] - 6.4).abs() < 1e-6);
+        let water = |_x: i32, y: i32, _z: i32| if (90..=100).contains(&y) { 1u8 } else { 0 };
+        let mut sinking_slow = Player::new([0.5, 98.0, 0.5], 0.0, 0.0);
+        let mut sinking_normal = sinking_slow;
+        sinking_slow.velocity[1] = -1.0;
+        sinking_normal.velocity[1] = -1.0;
+        sinking_slow.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &water, false, 1.0, 1.0, 1.0, slow);
+        sinking_normal.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &water, false, 1.0, 1.0, 1.0, PlayerMovementEffects::default());
+        assert!(sinking_slow.velocity[1] > sinking_normal.velocity[1]);
+        assert!(sinking_slow.position[1] > sinking_normal.position[1]);
+        let mut fly_slow = Player::new([0.5, 100.0, 0.5], 0.0, 0.0);
+        let down = PlayerInput { sneak: true, ..Default::default() };
+        let mut fly_normal = fly_slow;
+        for _ in 0..20 {
+            fly_slow.tick_with_fluid_flight_and_effects_movement(0.05, &down, &solid, &air, true, 1.0, 1.0, 1.0, slow);
+            fly_normal.tick_with_fluid_flight_and_effects_movement(0.05, &down, &solid, &air, true, 1.0, 1.0, 1.0, PlayerMovementEffects::default());
+        }
+        assert!((fly_slow.position[1] - fly_normal.position[1]).abs() < 1e-9);
+        let mut gauge = Player::new([0.5, 100.0, 0.5], 0.0, 0.0);
+        assert!((gauge.effective_gravity(true) - 4.0).abs() < 1e-9);
+        gauge.velocity[1] = 1.0;
+        assert!((gauge.effective_gravity(true) - 32.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn levitation_uses_26_4_vertical_blend_and_scales_with_amplifier() {
+        let solid = |_x: i32, _y: i32, _z: i32| false;
+        let air = |_x: i32, _y: i32, _z: i32| 0u8;
+        let idle = PlayerInput::default();
+        let mut low = Player::new([0.5, 100.0, 0.5], 0.0, 0.0);
+        let mut high = low;
+        let low_fx = PlayerMovementEffects { slow_falling: false, levitation: Some(0) };
+        let high_fx = PlayerMovementEffects { slow_falling: false, levitation: Some(1) };
+        for _ in 0..100 {
+            low.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &air, false, 1.0, 1.0, 1.0, low_fx);
+            high.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &air, false, 1.0, 1.0, 1.0, high_fx);
+        }
+        let terminal = 20.0 * 0.05 * 0.98 * 0.2 / (1.0 - 0.98 * 0.8);
+        assert!((low.velocity[1] - terminal).abs() < 0.01, "vy={}", low.velocity[1]);
+        assert!((high.velocity[1] - terminal * 2.0).abs() < 0.02, "vy={}", high.velocity[1]);
+        assert!((low.position[1] - 100.0 - 4.372).abs() < 0.01, "y={}", low.position[1]);
+        let water = |_x: i32, y: i32, _z: i32| if (90..=100).contains(&y) { 1u8 } else { 0 };
+        let mut submerged = Player::new([0.5, 98.0, 0.5], 0.0, 0.0);
+        submerged.velocity[1] = 0.0;
+        submerged.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &water, false, 1.0, 1.0, 1.0, low_fx);
+        assert!(submerged.velocity[1] <= 0.0, "vy={}", submerged.velocity[1]);
+        let mut flying = Player::new([0.5, 100.0, 0.5], 0.0, 0.0);
+        for _ in 0..20 {
+            flying.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &air, true, 1.0, 1.0, 1.0, low_fx);
+        }
+        assert!(flying.velocity[1].abs() < 1e-9, "vy={}", flying.velocity[1]);
+    }
+
+    #[test]
+    fn gliding_gravity_scales_with_slow_falling() {
+        let solid = |_x: i32, y: i32, _z: i32| y <= 0;
+        let air = |_x: i32, _y: i32, _z: i32| 0u8;
+        let mut normal = Player::new([0.5, 200.0, 0.5], 0.0, 20.0);
+        let mut slow = normal;
+        normal.velocity = [0.0, 0.0, 2.0];
+        slow.velocity = [0.0, 0.0, 2.0];
+        for _ in 0..40 {
+            let gravity = normal.effective_gravity(false);
+            normal.tick_gliding_with_gravity(0.05, &solid, &air, gravity);
+            slow.tick_gliding_with_gravity(0.05, &solid, &air, 4.0);
+        }
+        assert!(slow.position[1] > normal.position[1] + 3.0, "slow={} normal={}", slow.position[1], normal.position[1]);
     }
 }
