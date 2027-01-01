@@ -99,6 +99,8 @@ struct Status {
     blocking: bool,
     /// Local absorption shield points from the absorption effect.
     absorption: f32,
+    max_health: f32,
+    frozen: f32,
     /// Use-key charge progress 0..1 while drawing a bow or charging a crossbow.
     use_charge: f32,
     /// Hotbar slots 0..8: (slot, item id, display name, count) for non-empty slots.
@@ -214,6 +216,8 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     burning: false,
     blocking: false,
     absorption: 0.0,
+    max_health: 20.0,
+    frozen: 0.0,
     use_charge: 0.0,
     hotbar: Vec::new(),
     screen: None,
@@ -5247,7 +5251,7 @@ fn local_effect_key(raw: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// 单机 /effect：give <效果> [秒数] [等级] 与 clear [效果]，直接修改本地效果列表。
-fn local_effect_command(rest: &str, effects: &mut Vec<(String, i32, i32)>, health: &mut f32, creative: bool) -> String {
+fn local_effect_command(rest: &str, effects: &mut Vec<(String, i32, i32)>, health: &mut f32, food: &mut i32, creative: bool) -> String {
     let usage = "用法: /effect give <效果> [秒数] [等级] | /effect clear [效果]";
     let parts: Vec<&str> = rest.split_whitespace().collect();
     let Some((mode, rest_parts)) = parts.split_first() else { return usage.to_string(); };
@@ -5284,10 +5288,14 @@ fn local_effect_command(rest: &str, effects: &mut Vec<(String, i32, i32)>, healt
                 None => 1,
             };
             let amp = level - 1;
-            if short == "instant_health" || short == "instant_damage" {
+            if short == "saturation" {
+                if !creative {
+                    *food = (*food + level).min(20);
+                }
+            } else if short == "instant_health" || short == "instant_damage" {
                 if !creative {
                     if short == "instant_health" {
-                        *health = (*health + 4.0 * level as f32).min(20.0);
+                        *health = (*health + 4.0 * level as f32).min(local_max_health(effects));
                     } else {
                         *health = (*health - 6.0 * level as f32).max(0.0);
                     }
@@ -7985,6 +7993,23 @@ fn local_absorption_cap(amplifier: Option<i32>) -> f32 {
     amplifier.map_or(0.0, |amp| 4.0 * (amp.clamp(0, 3) + 1) as f32)
 }
 
+fn local_max_health(effects: &[(String, i32, i32)]) -> f32 {
+    20.0 + potion::amplifier(effects, "health_boost").map_or(0.0, |amp| 4.0 * (amp.clamp(0, 255) + 1) as f32)
+}
+
+fn local_player_luck(effects: &[(String, i32, i32)]) -> i32 {
+    let luck = potion::amplifier(effects, "luck").map_or(0, |amp| amp.clamp(0, 255) + 1);
+    let unluck = potion::amplifier(effects, "unluck").map_or(0, |amp| amp.clamp(0, 255) + 1);
+    luck - unluck
+}
+
+fn local_wearing_freeze_immune(inventory: &LocalInventory) -> bool {
+    [5usize, 6, 7, 8].iter().any(|slot| {
+        inventory.slots.get(*slot).and_then(|s| s.as_ref()).map(|st| matches!(st.item.as_str(),
+            "minecraft:leather_boots" | "minecraft:leather_leggings" | "minecraft:leather_chestplate" | "minecraft:leather_helmet")).unwrap_or(false)
+    })
+}
+
 /// 先扣除吸收护盾，返回仍需由生命值承受的伤害。
 fn local_absorb_damage(absorption: &mut f32, amount: f32) -> f32 {
     if !amount.is_finite() || amount <= 0.0 {
@@ -8158,11 +8183,12 @@ struct LocalEnvironmentDamage {
     drown: f32,
     lava: f32,
     burning: f32,
+    freeze: f32,
 }
 
 impl LocalEnvironmentDamage {
     fn total(&self) -> f32 {
-        self.drown + self.lava + self.burning
+        self.drown + self.lava + self.burning + self.freeze
     }
 }
 
@@ -8787,12 +8813,14 @@ struct LocalEnvironment {
     fire_ticks: f64,
     lava_ticks: f64,
     fire_damage_ticks: f64,
+    frozen: f64,
+    freeze_damage_ticks: f64,
     air_roll: u64,
 }
 
 impl Default for LocalEnvironment {
     fn default() -> Self {
-        Self { air: 300.0, fire_ticks: 0.0, lava_ticks: 0.0, fire_damage_ticks: 0.0, air_roll: 0x243F_6A88_85A3_08D3 }
+        Self { air: 300.0, fire_ticks: 0.0, lava_ticks: 0.0, fire_damage_ticks: 0.0, frozen: 0.0, freeze_damage_ticks: 0.0, air_roll: 0x243F_6A88_85A3_08D3 }
     }
 }
 
@@ -8803,12 +8831,12 @@ impl LocalEnvironment {
     /// 头在水中 300 刻后每秒 2 点溺水；接触岩浆每 0.5 秒 4 点并点燃 15 秒；
     /// 离水后着火每秒 1 点，入水或创造立即熄灭；抗火免疫岩浆/着火伤害。
     fn tick(&mut self, dt: f64, head_fluid: u8, feet_fluid: u8, fire_resistant: bool, creative: bool, respiration: i32, water_breathing: bool) -> f32 {
-        self.tick_parts(dt, head_fluid, feet_fluid, fire_resistant, creative, respiration, water_breathing).total()
+        self.tick_parts(dt, head_fluid, feet_fluid, fire_resistant, creative, respiration, water_breathing, false).total()
     }
 
-    fn tick_parts(&mut self, dt: f64, head_fluid: u8, feet_fluid: u8, fire_resistant: bool, creative: bool, respiration: i32, water_breathing: bool) -> LocalEnvironmentDamage {
+    fn tick_parts(&mut self, dt: f64, head_fluid: u8, feet_fluid: u8, fire_resistant: bool, creative: bool, respiration: i32, water_breathing: bool, breath_of_the_nautilus: bool) -> LocalEnvironmentDamage {
         let ticks = (dt.max(0.0) * 20.0).min(10.0);
-        let mut damage = LocalEnvironmentDamage { drown: 0.0, lava: 0.0, burning: 0.0 };
+        let mut damage = LocalEnvironmentDamage { drown: 0.0, lava: 0.0, burning: 0.0, freeze: 0.0 };
         let in_water = head_fluid == 1 || feet_fluid == 1;
         let in_lava = head_fluid == 2 || feet_fluid == 2;
         if creative {
@@ -8823,7 +8851,7 @@ impl LocalEnvironment {
         if head_fluid == 1 && !in_lava {
             if water_breathing {
                 self.air = (self.air + ticks * 4.0).min(300.0);
-            } else {
+            } else if !breath_of_the_nautilus {
                 let mut remaining = ticks.floor() as i32;
                 while remaining > 0 {
                     remaining -= 1;
@@ -8840,7 +8868,7 @@ impl LocalEnvironment {
                     }
                 }
             }
-        } else {
+        } else if water_breathing || !breath_of_the_nautilus {
             self.air = (self.air + ticks * 4.0).min(300.0);
         }
         if in_lava {
@@ -8870,6 +8898,29 @@ impl LocalEnvironment {
                 }
             } else {
                 self.fire_damage_ticks = 0.0;
+            }
+        }
+        damage
+    }
+
+    fn tick_frozen(&mut self, dt: f64, in_powder_snow: bool, can_freeze: bool, freezing: bool) -> f32 {
+        let ticks = (dt.max(0.0) * 20.0).min(10.0);
+        let mut damage = 0.0;
+        if !can_freeze {
+            self.frozen = 0.0;
+        } else {
+            let add = if freezing { ticks } else { 0.0 } + if in_powder_snow { ticks } else { 0.0 };
+            if add > 0.0 {
+                self.frozen = (self.frozen + add).min(140.0);
+            } else {
+                self.frozen = (self.frozen - 2.0 * ticks).max(0.0);
+            }
+        }
+        self.freeze_damage_ticks += ticks;
+        while self.freeze_damage_ticks >= 40.0 {
+            self.freeze_damage_ticks -= 40.0;
+            if can_freeze && self.frozen >= 140.0 {
+                damage += if freezing { 1.5 } else { 1.0 };
             }
         }
         damage
@@ -9055,6 +9106,7 @@ fn settle_placed_falling_block(
 fn local_food_tick(
     food: &mut i32, health: &mut f32, food_ticks: &mut f64,
     regen_ticks: &mut f64, starve_ticks: &mut f64, hunger: Option<i32>, natural_regeneration: bool, dt: f64,
+    max_health: f32,
 ) {
     let interval = 30.0 / (1.0 + hunger.map_or(0, |amp| amp.clamp(0, 9) + 1) as f64);
     *food_ticks += dt;
@@ -9062,11 +9114,11 @@ fn local_food_tick(
         *food_ticks -= interval;
         if *food > 0 { *food -= 1; }
     }
-    if natural_regeneration && *food >= 18 && *health < 20.0 {
+    if natural_regeneration && *food >= 18 && *health < max_health {
         *regen_ticks += dt;
         while *regen_ticks >= 4.0 {
             *regen_ticks -= 4.0;
-            *health = (*health + 1.0).min(20.0);
+            *health = (*health + 1.0).min(max_health);
         }
         *starve_ticks = 0.0;
     } else if *food == 0 && *health > 1.0 {
@@ -9500,7 +9552,8 @@ fn run_local_loop(
         .iter()
         .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
         .collect();
-    let mut local_health = save.health.clamp(1.0, 20.0);
+    let mut local_health_max = local_max_health(&save.effects);
+    let mut local_health = save.health.clamp(1.0, local_health_max);
     let mut local_food = save.food.clamp(0, 20);
     let mut local_creative = save.creative;
     let mut local_gamerules = save.gamerules.clone();
@@ -9749,7 +9802,7 @@ fn run_local_loop(
                         } else if let Some(rest) = xp_tail {
                             local_xp_command(rest, &mut local_xp)
                         } else if let Some(rest) = effect_tail {
-                            local_effect_command(rest, &mut local_effects, &mut local_health, local_creative)
+                            local_effect_command(rest, &mut local_effects, &mut local_health, &mut local_food, local_creative)
                         } else if let Some(rest) = enchant_tail {
                             local_enchant_command(rest, &mut inventory, local_held)
                         } else if let Some(rest) = gamerule_tail {
@@ -9757,6 +9810,8 @@ fn run_local_loop(
                         } else {
                             local_command(command, &mut player, &mut inventory, &mut day_time, &mut local_creative, &mut local_xp, &item_state)
                         };
+                        local_health_max = local_max_health(&local_effects);
+                        local_health = local_health.min(local_health_max);
                         if local_health <= 0.0 && !player_dead && !local_creative {
                             player_dead = true;
                             respawn_at = Some(Instant::now() + Duration::from_millis(1500));
@@ -10039,13 +10094,15 @@ fn run_local_loop(
         effect_steps = effect_steps.min(4);
         if effect_steps > 0 {
             potion::tick(&mut local_effects, effect_steps);
+            local_health_max = local_max_health(&local_effects);
+            local_health = local_health.min(local_health_max);
             if !player_dead && !local_creative {
                 if let Some(amp) = potion::amplifier(&local_effects, "regeneration") {
                     let interval = (50 >> amp.min(5)).max(1) as f64;
                     local_regen_effect_ticks += effect_steps as f64;
                     while local_regen_effect_ticks >= interval {
                         local_regen_effect_ticks -= interval;
-                        local_health = (local_health + 1.0).min(20.0);
+                        local_health = (local_health + 1.0).min(local_health_max);
                     }
                 } else {
                     local_regen_effect_ticks = 0.0;
@@ -10222,6 +10279,7 @@ fn run_local_loop(
         }
         let local_slow_falling = potion::amplifier(&local_effects, "slow_falling").is_some();
         let local_levitation = potion::amplifier(&local_effects, "levitation");
+        let local_dolphins_grace = potion::amplifier(&local_effects, "dolphins_grace").is_some();
         if player_dead || local_creative || local_levitation.is_some() || !local_elytra_glidable(&inventory) {
             local_gliding = false;
             local_glide_ticks = 0.0;
@@ -10297,7 +10355,7 @@ fn run_local_loop(
                     }
                 }
                 let water_multiplier = local_water_movement_multiplier(&inventory, player.on_ground);
-                let movement_effects = PlayerMovementEffects { slow_falling: local_slow_falling, levitation: local_levitation };
+                let movement_effects = PlayerMovementEffects { slow_falling: local_slow_falling, levitation: local_levitation, dolphins_grace: local_dolphins_grace };
                 player.tick_with_fluid_flight_and_effects_movement(dt, &input, &solid, &fluid, local_flying, speed_multiplier, jump_multiplier, water_multiplier, movement_effects);
             }
         }
@@ -10614,7 +10672,7 @@ fn run_local_loop(
                             let scale = local_splash_effect_scale(d);
                             if scale > 0.0 && !player_dead {
                                 let protection = local_armor_protection_multiplier(&inventory, LocalDamageKind::Generic);
-                                local_splash_apply_player(&ev.potion, scale, scale, &mut local_health, &mut local_absorption, &mut local_effects, protection, local_creative);
+                                local_splash_apply_player(&ev.potion, scale, scale, &mut local_health, &mut local_absorption, &mut local_effects, protection, local_creative, local_health_max);
                                 if local_health <= 0.0 && !local_creative && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
                                     player_dead = true;
                                     respawn_at = Some(Instant::now() + Duration::from_millis(1500));
@@ -10885,7 +10943,7 @@ fn run_local_loop(
                         if in_player_range && !player_dead && age >= local_potion_clouds[ci].player_next_tick {
                             local_potion_clouds[ci].player_next_tick = age + 20.0;
                             let protection = local_armor_protection_multiplier(&inventory, LocalDamageKind::Generic);
-                            local_splash_apply_player(&potion_id, 0.5, 1.0, &mut local_health, &mut local_absorption, &mut local_effects, protection, local_creative);
+                            local_splash_apply_player(&potion_id, 0.5, 1.0, &mut local_health, &mut local_absorption, &mut local_effects, protection, local_creative, local_health_max);
                             local_potion_clouds[ci].radius -= 0.5;
                             if local_potion_clouds[ci].radius < 0.5 {
                                 local_potion_clouds.swap_remove(ci);
@@ -11021,7 +11079,17 @@ fn run_local_loop(
             let respiration = local_held_enchantment(&inventory, local_held, "minecraft:respiration");
             let water_breathing = potion::amplifier(&local_effects, "minecraft:water_breathing").is_some()
                 || potion::amplifier(&local_effects, "minecraft:conduit_power").is_some();
-            let env_damage = local_environment.tick_parts(dt, head_kind, feet_kind, fire_resistant, local_creative, respiration, water_breathing);
+            let breath_of_the_nautilus = potion::amplifier(&local_effects, "breath_of_the_nautilus").is_some();
+            let mut env_damage = local_environment.tick_parts(dt, head_kind, feet_kind, fire_resistant, local_creative, respiration, water_breathing, breath_of_the_nautilus);
+            let feet_block_x = player.position[0].floor() as i32;
+            let feet_block_y = player.position[1].floor() as i32;
+            let feet_block_z = player.position[2].floor() as i32;
+            let head_block_y = (player.position[1] + 1.0).floor() as i32;
+            let in_powder_snow = table.block_name(world.block_state(feet_block_x, feet_block_y, feet_block_z)) == Some("minecraft:powder_snow")
+                || table.block_name(world.block_state(feet_block_x, head_block_y, feet_block_z)) == Some("minecraft:powder_snow");
+            let can_freeze = !local_wearing_freeze_immune(&inventory);
+            let has_freezing = potion::amplifier(&local_effects, "freezing").is_some();
+            env_damage.freeze = if local_creative { 0.0 } else { local_environment.tick_frozen(dt, in_powder_snow, can_freeze, has_freezing) };
             if env_damage.total() > 0.0 {
                 let mut env_reduced = 0.0f32;
                 if env_damage.lava > 0.0 {
@@ -11035,6 +11103,7 @@ fn run_local_loop(
                 }
                 env_reduced += local_player_protection_reduce(&inventory, env_damage.burning, LocalDamageKind::Fire, &local_effects);
                 env_reduced += local_player_protection_reduce(&inventory, env_damage.drown, LocalDamageKind::Generic, &local_effects);
+                env_reduced += local_player_protection_reduce(&inventory, env_damage.freeze, LocalDamageKind::Generic, &local_effects);
                 let remaining = local_absorb_damage(&mut local_absorption, env_reduced);
                 local_health = (local_health - remaining).max(0.0);
                 let eye = player.eye_position();
@@ -11324,6 +11393,7 @@ fn run_local_loop(
                 if player_dead && Instant::now() >= deadline {
                     player = xycl_game::Player::new(spawn, 0.0, 0.0);
                     local_health = 20.0;
+                    local_health_max = 20.0;
                     local_food = 20;
                     local_food_ticks = 0.0;
                     local_regen_ticks = 0.0;
@@ -11340,7 +11410,7 @@ fn run_local_loop(
             }
             if !player_dead && !local_creative {
                 let hunger = potion::amplifier(&local_effects, "hunger");
-                local_food_tick(&mut local_food, &mut local_health, &mut local_food_ticks, &mut local_regen_ticks, &mut local_starve_ticks, hunger, local_gamerules.natural_health_regeneration, dt);
+                local_food_tick(&mut local_food, &mut local_health, &mut local_food_ticks, &mut local_regen_ticks, &mut local_starve_ticks, hunger, local_gamerules.natural_health_regeneration, dt, local_health_max);
             }
             if xycl_render::entity::prepare_banners(&world, entity_atlas, banner_atlas, &table) {
                 renderer.set_entity_atlas(gpu, entity_atlas);
@@ -11606,7 +11676,7 @@ fn run_local_loop(
                 local_fishing_ticks = 0.0;
                 let mut message = None;
                 if bite {
-                    let luck = local_held_enchantment(&inventory, local_held, "minecraft:luck_of_the_sea");
+                    let luck = local_held_enchantment(&inventory, local_held, "minecraft:luck_of_the_sea") + local_player_luck(&local_effects);
                     let loot = fishing::loot(luck, open_water, &mut local_fishing_rng);
                     message = Some(format!("钓到了 {} x{}", loot.item.trim_start_matches("minecraft:"), loot.count));
                     let state = if loot.state != 0 { loot.state } else { item_state(&loot.item) };
@@ -11635,7 +11705,7 @@ fn run_local_loop(
                 play_local_sound(&mut sound_registry, "minecraft:fishing_bobber_retrieve", eye, eye, 1.0, 0.4 / (roll * 0.4 + 0.8));
                 uses += 1;
             } else {
-                let luck = local_held_enchantment(&inventory, local_held, "minecraft:luck_of_the_sea");
+                let luck = local_held_enchantment(&inventory, local_held, "minecraft:luck_of_the_sea") + local_player_luck(&local_effects);
                 let lure = local_held_enchantment(&inventory, local_held, "minecraft:lure") * 20;
                 let bobber = fishing::cast(eye, dir, yaw, luck, lure, &mut local_fishing_rng);
                 local_fishing = Some(bobber);
@@ -13301,7 +13371,7 @@ fn run_local_loop(
                     }
                     for (id, duration, amp) in potion::potion_effects(&potion_id) {
                         if id == "instant_health" {
-                            local_health = (local_health + 4.0 * (amp as f32 + 1.0)).min(20.0);
+                            local_health = (local_health + 4.0 * (amp as f32 + 1.0)).min(local_health_max);
                         } else if id == "instant_damage" {
                             let reduced = local_player_protection_reduce(&inventory, 6.0 * (amp as f32 + 1.0), LocalDamageKind::Generic, &local_effects);
                             let remaining = local_absorb_damage(&mut local_absorption, reduced);
@@ -13310,6 +13380,8 @@ fn run_local_loop(
                             potion::apply(&mut local_effects, id, amp, duration);
                         }
                     }
+                    local_health_max = local_max_health(&local_effects);
+                    local_health = local_health.min(local_health_max);
                     local_chat.push(format!("喝下了{}", potion::potion_title(&potion_id)));
                     while local_chat.len() > 50 { local_chat.remove(0); }
                     status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
@@ -14904,6 +14976,8 @@ fn run_local_loop(
             None => 0.0,
         };
         let (exp_level, exp_progress) = local_xp_progress(local_xp);
+        local_health_max = local_max_health(&local_effects);
+        local_health = local_health.min(local_health_max);
         let sign_editor_now = local_sign_editor;
         let sign_lines_now: [String; 4] = sign_editor_now
             .and_then(|(pos, front)| local_signs.get(&pos).map(|s| s.side(front).lines.clone()))
@@ -14913,6 +14987,8 @@ fn run_local_loop(
             s.uses = uses;
             s.destroyed = destroyed;
             s.health = local_health;
+            s.max_health = local_health_max;
+            s.frozen = (local_environment.frozen.max(0.0) as f32).min(140.0);
             s.food = local_food;
             s.dead = player_dead;
             s.exp_level = exp_level;
@@ -15832,10 +15908,11 @@ fn local_splash_apply_player(
     effects: &mut Vec<(String, i32, i32)>,
     protection: f32,
     creative: bool,
+    max_health: f32,
 ) {
     for (id, duration, amp) in potion::potion_effects(potion_id) {
         if id == "instant_health" {
-            *health = (*health + local_instant_potion_amount(id, amp, instant_scale)).min(20.0);
+            *health = (*health + local_instant_potion_amount(id, amp, instant_scale)).min(max_health);
         } else if id == "instant_damage" {
             if creative { continue; }
             let amount = local_instant_potion_amount(id, amp, instant_scale)
@@ -16992,7 +17069,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         inventory: inventory.to_vec(),
         chests: chests.to_vec(),
         food: food.clamp(0, 20),
-        health: if health.is_finite() { health.clamp(1.0, 20.0) } else { 20.0 },
+        health: if health.is_finite() { health.clamp(1.0, 2048.0) } else { 20.0 },
         day_time: if day_time.is_finite() { day_time.rem_euclid(24000.0) } else { 6000.0 },
         creative,
         drops: drops.to_vec(),
@@ -17080,7 +17157,7 @@ pub extern "C" fn xycl_game_start(layer: *mut c_void, width: u32, height: u32, r
         s.boss_bars.clear();
         s.dead = false; s.death_message.clear();
         s.raining = false; s.rain_level = 0.0; s.thunder_level = 0.0;
-        s.air_supply = 300.0; s.burning = false; s.blocking = false; s.absorption = 0.0; s.use_charge = 0.0;
+        s.air_supply = 300.0; s.burning = false; s.blocking = false; s.absorption = 0.0; s.max_health = 20.0; s.frozen = 0.0; s.use_charge = 0.0;
         s.hotbar.clear();
         s.screen = None; s.cursor = None;
         s.sounds.clear();
@@ -17174,7 +17251,7 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
     let (title, subtitle, action_bar) = STATUS.lock().map(|s| (s.title.clone(), s.subtitle.clone(), s.action_bar.clone())).unwrap_or_default();
     let boss_bars: Vec<serde_json::Value> = STATUS.lock().map(|s| s.boss_bars.iter().map(|(name, progress, color)| serde_json::json!({"name": name, "progress": progress, "color": color})).collect()).unwrap_or_default();
     let (raining, rain_level, thunder_level) = STATUS.lock().map(|s| (s.raining, s.rain_level, s.thunder_level)).unwrap_or((false, 0.0, 0.0));
-    let (air_supply, burning, blocking, absorption, use_charge) = STATUS.lock().map(|s| (s.air_supply, s.burning, s.blocking, s.absorption, s.use_charge)).unwrap_or((300.0, false, false, 0.0, 0.0));
+    let (air_supply, burning, blocking, absorption, max_health, frozen, use_charge) = STATUS.lock().map(|s| (s.air_supply, s.burning, s.blocking, s.absorption, s.max_health, s.frozen, s.use_charge)).unwrap_or((300.0, false, false, 0.0, 20.0, 0.0, 0.0));
     let (effects, cooldowns) = STATUS.lock().map(|s| (s.effects.clone(), s.cooldowns.clone())).unwrap_or_default();
     let effects_json: Vec<serde_json::Value> = effects.iter().map(|(name, amplifier, duration)| serde_json::json!({"name": name, "amplifier": amplifier, "duration": duration})).collect();
     let cooldowns_json: Vec<serde_json::Value> = cooldowns.iter().map(|(group, ticks)| serde_json::json!({"group": group, "ticks": ticks})).collect();
@@ -17226,6 +17303,8 @@ pub extern "C" fn xycl_game_status() -> *mut c_char {
         "burning": burning,
         "blocking": blocking,
         "absorption": absorption,
+        "maxHealth": max_health,
+        "frozen": frozen,
         "useCharge": use_charge,
         "tabHeader": tab_header,
         "tabFooter": tab_footer,
@@ -19623,17 +19702,17 @@ mod tests {
         let mut food = 20;
         let mut health = 20.0f32;
         let (mut food_ticks, mut regen_ticks, mut starve_ticks) = (0.0, 0.0, 0.0);
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 30.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 30.0, 20.0);
         assert_eq!(food, 19);
         food = 18;
         health = 10.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0, 20.0);
         assert_eq!((food, health), (18, 11.0));
         food = 0;
         health = 2.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 8.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 8.0, 20.0);
         assert_eq!((food, health), (0, 1.0));
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 8.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 8.0, 20.0);
         assert_eq!(health, 1.0);
         food = 10;
         assert!(local_eat(&mut food, "minecraft:cooked_beef"));
@@ -19645,7 +19724,7 @@ mod tests {
         // 饥饿效果加快食物消耗：等级 2（amplifier+1=3）时 30 秒间隔变为 10 秒。
         food = 10;
         food_ticks = 0.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, Some(2), true, 10.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, Some(2), true, 10.0, 20.0);
         assert_eq!(food, 9);
     }
 
@@ -20581,42 +20660,43 @@ mod tests {
     fn local_effect_command_applies_clears_and_validates() {
         let mut effects: Vec<(String, i32, i32)> = Vec::new();
         let mut health = 10.0f32;
-        assert!(local_effect_command("", &mut effects, &mut health, false).contains("用法"));
-        assert!(local_effect_command("give nope", &mut effects, &mut health, false).contains("未知效果"));
-        assert!(local_effect_command("give speed 0", &mut effects, &mut health, false).contains("秒数"));
-        assert!(local_effect_command("give speed 1000001", &mut effects, &mut health, false).contains("秒数"));
-        assert!(local_effect_command("give speed 30 0", &mut effects, &mut health, false).contains("等级"));
-        assert!(local_effect_command("give speed 30 257", &mut effects, &mut health, false).contains("等级"));
-        assert!(local_effect_command("give speed 30 1 extra", &mut effects, &mut health, false).contains("用法"));
-        let reply = local_effect_command("give speed", &mut effects, &mut health, false);
+        let mut food = 0i32;
+        assert!(local_effect_command("", &mut effects, &mut health, &mut food, false).contains("用法"));
+        assert!(local_effect_command("give nope", &mut effects, &mut health, &mut food, false).contains("未知效果"));
+        assert!(local_effect_command("give speed 0", &mut effects, &mut health, &mut food, false).contains("秒数"));
+        assert!(local_effect_command("give speed 1000001", &mut effects, &mut health, &mut food, false).contains("秒数"));
+        assert!(local_effect_command("give speed 30 0", &mut effects, &mut health, &mut food, false).contains("等级"));
+        assert!(local_effect_command("give speed 30 257", &mut effects, &mut health, &mut food, false).contains("等级"));
+        assert!(local_effect_command("give speed 30 1 extra", &mut effects, &mut health, &mut food, false).contains("用法"));
+        let reply = local_effect_command("give speed", &mut effects, &mut health, &mut food, false);
         assert!(reply.contains("speed") && reply.contains("30 秒") && reply.contains("等级 1"), "{reply}");
         assert_eq!(effects, vec![("minecraft:speed".to_string(), 0, 600)]);
-        let reply = local_effect_command("give minecraft:strength 10 2", &mut effects, &mut health, false);
+        let reply = local_effect_command("give minecraft:strength 10 2", &mut effects, &mut health, &mut food, false);
         assert!(reply.contains("strength") && reply.contains("10 秒") && reply.contains("等级 2"), "{reply}");
         assert_eq!(effects.iter().find(|(n, _, _)| n == "minecraft:strength"), Some(&("minecraft:strength".to_string(), 1, 200)));
         // 同效果再给予更高等级覆盖，低等级不覆盖。
-        local_effect_command("give speed 5 2", &mut effects, &mut health, false);
+        local_effect_command("give speed 5 2", &mut effects, &mut health, &mut food, false);
         assert_eq!(effects.iter().find(|(n, _, _)| n == "minecraft:speed"), Some(&("minecraft:speed".to_string(), 1, 100)));
         // 即时效果直接改血量，创造模式不生效。
-        let reply = local_effect_command("give instant_health 5 2", &mut effects, &mut health, false);
+        let reply = local_effect_command("give instant_health 5 2", &mut effects, &mut health, &mut food, false);
         assert!(reply.contains("instant_health"), "{reply}");
         assert_eq!(health, 18.0);
         assert!(effects.iter().all(|(n, _, _)| n != "minecraft:instant_health"));
         let before = health;
-        local_effect_command("give instant_damage 5 3", &mut effects, &mut health, true);
+        local_effect_command("give instant_damage 5 3", &mut effects, &mut health, &mut food, true);
         assert_eq!(health, before);
-        local_effect_command("give instant_damage 5 3", &mut effects, &mut health, false);
+        local_effect_command("give instant_damage 5 3", &mut effects, &mut health, &mut food, false);
         assert_eq!(health, 0.0);
         // clear 只清除指定效果，全部 clear 清空；不存在的效果提示。
-        let reply = local_effect_command("clear strength", &mut effects, &mut health, false);
+        let reply = local_effect_command("clear strength", &mut effects, &mut health, &mut food, false);
         assert!(reply.contains("strength"), "{reply}");
         assert!(effects.iter().all(|(n, _, _)| n != "minecraft:strength"));
-        assert!(local_effect_command("clear strength", &mut effects, &mut health, false).contains("没有"));
+        assert!(local_effect_command("clear strength", &mut effects, &mut health, &mut food, false).contains("没有"));
         assert!(!effects.is_empty());
-        assert!(local_effect_command("clear", &mut effects, &mut health, false).contains("已清除全部效果"));
+        assert!(local_effect_command("clear", &mut effects, &mut health, &mut food, false).contains("已清除全部效果"));
         assert!(effects.is_empty());
-        assert!(local_effect_command("clear speed extra", &mut effects, &mut health, false).contains("用法"));
-        assert!(local_effect_command("grant speed", &mut effects, &mut health, false).contains("用法"));
+        assert!(local_effect_command("clear speed extra", &mut effects, &mut health, &mut food, false).contains("用法"));
+        assert!(local_effect_command("grant speed", &mut effects, &mut health, &mut food, false).contains("用法"));
     }
 
     #[test]
@@ -20655,6 +20735,114 @@ mod tests {
         inventory.slots[36] = Some(LocalStack { item: "minecraft:bow".to_string(), count: 1, ..Default::default() });
         let reply = local_enchant_command("power 4", &mut inventory, 0);
         assert!(reply.contains("power 4 级"), "{reply}");
+    }
+
+    #[test]
+    fn local_health_boost_and_luck_effects_follow_26_4() {
+        let boost = vec![("minecraft:health_boost".to_string(), 0, 100)];
+        assert_eq!(local_max_health(&boost), 24.0);
+        let strong = vec![("minecraft:health_boost".to_string(), 2, 100)];
+        assert_eq!(local_max_health(&strong), 32.0);
+        assert_eq!(local_max_health(&[]), 20.0);
+        assert_eq!(local_player_luck(&[]), 0);
+        let mixed = vec![("minecraft:luck".to_string(), 1, 100), ("minecraft:unluck".to_string(), 0, 100)];
+        assert_eq!(local_player_luck(&mixed), 1);
+        let unlucky = vec![("minecraft:unluck".to_string(), 2, 100)];
+        assert_eq!(local_player_luck(&unlucky), -3);
+    }
+
+    #[test]
+    fn local_saturation_effect_feeds_the_player_without_being_stored() {
+        let mut effects: Vec<(String, i32, i32)> = Vec::new();
+        let mut health = 10.0f32;
+        let mut food = 4i32;
+        let reply = local_effect_command("give saturation 5 2", &mut effects, &mut health, &mut food, false);
+        assert!(reply.contains("saturation"), "{reply}");
+        assert_eq!(food, 6);
+        assert!(effects.is_empty());
+        local_effect_command("give saturation 5 5", &mut effects, &mut health, &mut food, false);
+        assert_eq!(food, 11);
+        local_effect_command("give saturation 5 1", &mut effects, &mut health, &mut food, true);
+        assert_eq!(food, 11);
+    }
+
+    #[test]
+    fn local_health_boost_raises_regeneration_ceiling() {
+        let mut food = 20;
+        let mut health = 23.0f32;
+        let mut food_ticks = 0.0;
+        let mut regen_ticks = 0.0;
+        let mut starve_ticks = 0.0;
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0, 24.0);
+        assert_eq!(health, 24.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0, 24.0);
+        assert_eq!(health, 24.0);
+    }
+
+    #[test]
+    fn local_nautilus_breath_holds_air_without_refilling() {
+        let mut env = LocalEnvironment::default();
+        env.air = 100.0;
+        for _ in 0..40 {
+            let p = env.tick_parts(0.05, 1, 1, false, false, 0, false, true);
+            assert_eq!(p.drown, 0.0);
+        }
+        assert_eq!(env.air, 100.0);
+        for _ in 0..20 {
+            env.tick_parts(0.05, 0, 0, false, false, 0, false, true);
+        }
+        assert_eq!(env.air, 100.0);
+        env.tick_parts(0.05, 0, 0, false, false, 0, true, true);
+        assert_eq!(env.air, 104.0);
+        let mut losing = LocalEnvironment::default();
+        losing.air = 100.0;
+        for _ in 0..10 {
+            losing.tick_parts(0.05, 1, 1, false, false, 0, false, false);
+        }
+        assert_eq!(losing.air, 90.0);
+    }
+
+    #[test]
+    fn local_freezing_ticks_damage_and_leather_protect() {
+        let mut env = LocalEnvironment::default();
+        let mut total = 0.0;
+        for _ in 0..14 {
+            total += env.tick_frozen(0.5, false, true, true);
+        }
+        assert_eq!(env.frozen, 140.0);
+        assert_eq!(total, 0.0);
+        for _ in 0..2 {
+            total += env.tick_frozen(0.5, false, true, true);
+        }
+        assert_eq!(total, 1.5);
+        for _ in 0..2 {
+            total += env.tick_frozen(0.5, false, true, false);
+        }
+        assert_eq!(env.frozen, 100.0);
+        assert_eq!(total, 1.5);
+        let mut powder = LocalEnvironment::default();
+        let mut powder_damage = 0.0;
+        for _ in 0..14 {
+            powder_damage += powder.tick_frozen(0.5, true, true, false);
+        }
+        assert_eq!(powder.frozen, 140.0);
+        assert_eq!(powder_damage, 0.0);
+        for _ in 0..2 {
+            powder_damage += powder.tick_frozen(0.5, true, true, false);
+        }
+        assert_eq!(powder_damage, 1.0);
+        let mut immune = LocalEnvironment::default();
+        assert_eq!(immune.tick_frozen(0.05, true, false, true), 0.0);
+        assert_eq!(immune.frozen, 0.0);
+        let stack = |item: &str, count: i32| LocalStack { item: format!("minecraft:{item}"), state: 0, count, components: LocalComponents::default(), ..Default::default() };
+        let mut inv = LocalInventory::new(&[]);
+        assert!(!local_wearing_freeze_immune(&inv));
+        inv.slots[8] = Some(stack("leather_boots", 1));
+        assert!(local_wearing_freeze_immune(&inv));
+        inv.slots[8] = Some(stack("diamond_boots", 1));
+        assert!(!local_wearing_freeze_immune(&inv));
+        inv.slots[5] = Some(stack("leather_helmet", 1));
+        assert!(local_wearing_freeze_immune(&inv));
     }
 
     #[test]
@@ -21391,14 +21579,14 @@ mod tests {
         for _ in 0..300 { env.tick(0.05, 1, 1, false, false, 0, false); }
         let mut drown = 0.0;
         for _ in 0..20 {
-            let p = env.tick_parts(0.05, 1, 1, false, false, 0, false);
+            let p = env.tick_parts(0.05, 1, 1, false, false, 0, false, false);
             assert_eq!(p.lava, 0.0);
             assert_eq!(p.burning, 0.0);
             drown += p.drown;
         }
         assert_eq!(drown, 2.0);
         let mut lava = LocalEnvironment::default();
-        let p = lava.tick_parts(0.5, 2, 2, false, false, 0, false);
+        let p = lava.tick_parts(0.5, 2, 2, false, false, 0, false, false);
         assert_eq!(p.lava, 4.0);
         assert_eq!(p.burning, 0.0);
         assert_eq!(p.drown, 0.0);
@@ -21406,7 +21594,7 @@ mod tests {
         burn.fire_ticks = 100.0;
         let mut burned = 0.0;
         for _ in 0..10 {
-            let p = burn.tick_parts(0.5, 0, 0, false, false, 0, false);
+            let p = burn.tick_parts(0.5, 0, 0, false, false, 0, false, false);
             assert_eq!(p.lava, 0.0);
             burned += p.burning;
         }
@@ -21934,28 +22122,28 @@ mod tests {
         let mut effects = Vec::new();
         let mut health = 10.0f32;
         let mut absorb = 0.0f32;
-        local_splash_apply_player("minecraft:healing", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 1.0, false);
+        local_splash_apply_player("minecraft:healing", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 1.0, false, 20.0);
         assert_eq!(health, 14.0);
-        local_splash_apply_player("minecraft:strong_healing", 0.5, 0.5, &mut health, &mut absorb, &mut effects, 1.0, false);
+        local_splash_apply_player("minecraft:strong_healing", 0.5, 0.5, &mut health, &mut absorb, &mut effects, 1.0, false, 20.0);
         assert_eq!(health, 18.0);
         let mut health = 20.0f32;
         let mut absorb = 5.0f32;
-        local_splash_apply_player("minecraft:harming", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 0.5, false);
+        local_splash_apply_player("minecraft:harming", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 0.5, false, 20.0);
         // 6 点伤害 * 保护 0.5 = 3，先由 5 点吸收护盾承担。
         assert_eq!(health, 20.0);
         assert!((absorb - 2.0).abs() < 1e-6);
         let mut health = 20.0f32;
         let mut absorb = 0.0f32;
-        local_splash_apply_player("minecraft:harming", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 0.5, false);
+        local_splash_apply_player("minecraft:harming", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 0.5, false, 20.0);
         assert_eq!(health, 17.0);
         // 创造模式不受瞬间伤害。
         let mut health = 20.0f32;
-        local_splash_apply_player("minecraft:harming", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 1.0, true);
+        local_splash_apply_player("minecraft:harming", 1.0, 1.0, &mut health, &mut absorb, &mut effects, 1.0, true, 20.0);
         assert_eq!(health, 20.0);
         // 非即时效果按 scale 缩短：迅捷 3600 * 0.5 = 1800；缓慢 400 * 0.04 = 16 <= 20 跳过。
-        local_splash_apply_player("minecraft:swiftness", 0.5, 0.5, &mut health, &mut absorb, &mut effects, 1.0, false);
+        local_splash_apply_player("minecraft:swiftness", 0.5, 0.5, &mut health, &mut absorb, &mut effects, 1.0, false, 20.0);
         assert!(effects.iter().any(|(name, _, duration)| name == "minecraft:speed" && *duration == 1800));
-        local_splash_apply_player("minecraft:strong_slowness", 0.04, 0.04, &mut health, &mut absorb, &mut effects, 1.0, false);
+        local_splash_apply_player("minecraft:strong_slowness", 0.04, 0.04, &mut health, &mut absorb, &mut effects, 1.0, false, 20.0);
         assert!(effects.iter().all(|(name, _, _)| name != "minecraft:slowness"));
         // 对生物：只结算即时效果，亡灵的治疗/伤害反向。
         let zombie = xycl_game::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
@@ -22538,10 +22726,10 @@ mod tests {
         let mut food_ticks = 0.0;
         let mut regen_ticks = 0.0;
         let mut starve_ticks = 0.0;
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, false, 4.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, false, 4.0, 20.0);
         assert_eq!(health, 10.0);
         assert_eq!(regen_ticks, 0.0);
-        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0);
+        local_food_tick(&mut food, &mut health, &mut food_ticks, &mut regen_ticks, &mut starve_ticks, None, true, 4.0, 20.0);
         assert_eq!(health, 11.0);
         assert_eq!(regen_ticks, 0.0);
 

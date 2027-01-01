@@ -51,6 +51,8 @@ static const CGFloat kJoyRadius = 46.0;
 @property (nonatomic, assign) NSInteger expLevel;
 @property (nonatomic, assign) float airSupply;
 @property (nonatomic, assign) float absorption;
+@property (nonatomic, assign) float maxHealth;
+@property (nonatomic, assign) float frozen;
 @property (nonatomic, assign) float useCharge;
 @property (nonatomic, assign) BOOL burning;
 @property (nonatomic, assign) BOOL blocking;
@@ -778,6 +780,10 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     if ([v isKindOfClass:[NSNumber class]]) self.hud.airSupply = [v floatValue];
     v = status[@"absorption"];
     if ([v isKindOfClass:[NSNumber class]]) self.hud.absorption = [v floatValue];
+    v = status[@"maxHealth"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.maxHealth = [v floatValue];
+    v = status[@"frozen"];
+    if ([v isKindOfClass:[NSNumber class]]) self.hud.frozen = [v floatValue];
     v = status[@"useCharge"];
     if ([v isKindOfClass:[NSNumber class]]) self.hud.useCharge = [v floatValue];
     v = status[@"burning"];
@@ -2579,6 +2585,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 @synthesize expLevel = _expLevel;
 @synthesize airSupply = _airSupply;
 @synthesize absorption = _absorption;
+@synthesize maxHealth = _maxHealth;
+@synthesize frozen = _frozen;
 @synthesize useCharge = _useCharge;
 @synthesize burning = _burning;
 @synthesize blocking = _blocking;
@@ -2642,6 +2650,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         _expLevel = 0;
         _airSupply = 300.0f;
         _absorption = 0.0f;
+        _maxHealth = 20.0f;
+        _frozen = 0.0f;
     _useCharge = 0.0f;
     _burning = NO;
     _blocking = NO;
@@ -2714,6 +2724,8 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
 - (void)setExpLevel:(NSInteger)expLevel { _expLevel = expLevel; [self setNeedsDisplay]; }
 - (void)setAirSupply:(float)airSupply { if (_airSupply == airSupply) return; _airSupply = airSupply; [self setNeedsDisplay]; }
 - (void)setAbsorption:(float)absorption { if (_absorption == absorption) return; _absorption = absorption; [self setNeedsDisplay]; }
+- (void)setMaxHealth:(float)maxHealth { if (_maxHealth == maxHealth) return; _maxHealth = maxHealth; [self setNeedsDisplay]; }
+- (void)setFrozen:(float)frozen { if (_frozen == frozen) return; _frozen = frozen; [self setNeedsDisplay]; }
 - (void)setUseCharge:(float)useCharge { if (_useCharge == useCharge) return; _useCharge = useCharge; [self setNeedsDisplay]; }
 - (void)setBurning:(BOOL)burning { if (_burning == burning) return; _burning = burning; [self setNeedsDisplay]; }
 - (void)setBlocking:(BOOL)blocking { if (_blocking == blocking) return; _blocking = blocking; [self setNeedsDisplay]; }
@@ -2996,29 +3008,43 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
     // 生命值
     NSInteger hearts = (NSInteger)ceilf(self.health / 2.0f);
     if (hearts < 0) hearts = 0;
-    if (hearts > 10) hearts = 10;
+    NSInteger maxHearts = (NSInteger)ceilf(MAX(0.0f, self.maxHealth) / 2.0f);
+    if (maxHearts > 200) maxHearts = 200;
+    if (hearts > maxHearts && maxHearts > 0) hearts = maxHearts;
     CGFloat icon = MAX(7.0, MIN(10.0, slot * 0.28));
+    NSInteger rows = maxHearts > 0 ? (maxHearts + 9) / 10 : 1;
     CGFloat hpY = expY - icon - 7.0;
-    for (int i = 0; i < 10; i++) {
-        CGRect r = CGRectMake(barX + i * (icon + 2.0), hpY, icon, icon);
-        [[UIColor colorWithWhite:0.0 alpha:0.4] setFill];
-        [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
-        if (i < hearts) {
-            [[UIColor colorWithRed:0.9 green:0.15 blue:0.15 alpha:0.95] setFill];
+    for (NSInteger row = 0; row < rows; row++) {
+        NSInteger rowStart = row * 10;
+        NSInteger rowCount = MIN(10, maxHearts - rowStart);
+        CGFloat rowY = hpY - (rows - 1 - row) * (icon + 4.0);
+        for (NSInteger i = 0; i < rowCount; i++) {
+            CGRect r = CGRectMake(barX + i * (icon + 2.0), rowY, icon, icon);
+            [[UIColor colorWithWhite:0.0 alpha:0.4] setFill];
             [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
+            if (rowStart + i < hearts) {
+                [[UIColor colorWithRed:0.9 green:0.15 blue:0.15 alpha:0.95] setFill];
+                [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
+            }
         }
     }
+    CGFloat hpTopY = hpY - (rows - 1) * (icon + 4.0);
 
     // 吸收护盾（金苹果等）：在生命值上方画黄色心形条。
     if (self.absorption > 0.5f) {
         NSInteger shieldHearts = (NSInteger)ceilf(self.absorption / 2.0f);
         if (shieldHearts < 0) shieldHearts = 0;
-        if (shieldHearts > 10) shieldHearts = 10;
-        CGFloat shieldY = hpY - icon - 5.0;
-        for (int i = 0; i < shieldHearts; i++) {
-            CGRect r = CGRectMake(barX + i * (icon + 2.0), shieldY, icon, icon * 0.7);
-            [[UIColor colorWithRed:0.95 green:0.82 blue:0.2 alpha:0.95] setFill];
-            [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
+        if (shieldHearts > 200) shieldHearts = 200;
+        NSInteger shieldRows = (shieldHearts + 9) / 10;
+        for (NSInteger row = 0; row < shieldRows; row++) {
+            NSInteger rowStart = row * 10;
+            NSInteger rowCount = MIN(10, shieldHearts - rowStart);
+            CGFloat shieldY = hpTopY - (row + 1) * (icon + 4.0);
+            for (NSInteger i = 0; i < rowCount; i++) {
+                CGRect r = CGRectMake(barX + i * (icon + 2.0), shieldY, icon, icon * 0.7);
+                [[UIColor colorWithRed:0.95 green:0.82 blue:0.2 alpha:0.95] setFill];
+                [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:2.0] fill];
+            }
         }
     }
 
@@ -3028,7 +3054,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
         if (frac < 0.0f) frac = 0.0f;
         if (frac > 1.0f) frac = 1.0f;
         NSInteger bubbles = (NSInteger)ceilf(frac * 10.0f);
-        CGFloat airY = hpY - icon - 5.0;
+        CGFloat airY = hpTopY - icon - 5.0;
         for (int i = 0; i < 10; i++) {
             CGFloat x = barX + barW - (i + 1) * (icon + 2.0);
             CGRect r = CGRectMake(x, airY, icon, icon * 0.6);
@@ -3046,7 +3072,7 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
             NSFontAttributeName: [UIFont boldSystemFontOfSize:MAX(10.0, icon)],
             NSForegroundColorAttributeName: [UIColor colorWithRed:1.0 green:0.55 blue:0.15 alpha:1.0]
         };
-        [fireLabel drawInRect:CGRectMake(barX, hpY - icon - 4.0, 80.0, icon + 2.0) withAttributes:fireAttrs];
+        [fireLabel drawInRect:CGRectMake(barX, hpTopY - icon - 4.0, 80.0, icon + 2.0) withAttributes:fireAttrs];
     }
     if (self.blocking) {
         NSString *blockLabel = @"格挡";
@@ -3054,7 +3080,15 @@ static UIImage *XYCLMapImageFromPacked(NSData *packed) {
             NSFontAttributeName: [UIFont boldSystemFontOfSize:MAX(10.0, icon)],
             NSForegroundColorAttributeName: [UIColor colorWithRed:0.55 green:0.8 blue:1.0 alpha:1.0]
         };
-        [blockLabel drawInRect:CGRectMake(barX + 90.0, hpY - icon - 4.0, 80.0, icon + 2.0) withAttributes:blockAttrs];
+        [blockLabel drawInRect:CGRectMake(barX + 90.0, hpTopY - icon - 4.0, 80.0, icon + 2.0) withAttributes:blockAttrs];
+    }
+    if (self.frozen > 0.5f) {
+        NSString *frozenLabel = @"冻结";
+        NSDictionary *frozenAttrs = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:MAX(10.0, icon)],
+            NSForegroundColorAttributeName: [UIColor colorWithRed:0.55 green:0.85 blue:1.0 alpha:1.0]
+        };
+        [frozenLabel drawInRect:CGRectMake(barX + 180.0, hpTopY - icon - 4.0, 80.0, icon + 2.0) withAttributes:frozenAttrs];
     }
 
     // 饥饿值

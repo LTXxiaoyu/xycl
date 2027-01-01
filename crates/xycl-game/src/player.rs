@@ -30,6 +30,7 @@ impl PlayerInput {
 pub struct PlayerMovementEffects {
     pub slow_falling: bool,
     pub levitation: Option<i32>,
+    pub dolphins_grace: bool,
 }
 
 pub const PLAYER_WIDTH: f64 = 0.6;
@@ -194,7 +195,12 @@ impl Player {
             let vertical = (input.jump as i32 - input.sneak as i32) as f64 * 7.5;
             self.velocity[1] += (vertical - self.velocity[1]) * 0.35;
         } else if self.in_water {
-            let swim_speed = speed * 0.55 * water_multiplier;
+            let grace = if movement_effects.dolphins_grace {
+                if sprinting { 0.96 / 0.9 } else { 0.96 / 0.8 }
+            } else {
+                1.0
+            };
+            let swim_speed = speed * 0.55 * water_multiplier * grace;
             self.velocity[0] += (dir_x * swim_speed - self.velocity[0]) * 0.22;
             self.velocity[2] += (dir_z * swim_speed - self.velocity[2]) * 0.22;
             let mut gravity = if body_fluid == 2 { 22.0 } else { 9.0 };
@@ -489,7 +495,7 @@ mod tests {
         let solid = |_x: i32, _y: i32, _z: i32| false;
         let air = |_x: i32, _y: i32, _z: i32| 0u8;
         let idle = PlayerInput::default();
-        let slow = PlayerMovementEffects { slow_falling: true, levitation: None };
+        let slow = PlayerMovementEffects { slow_falling: true, levitation: None, dolphins_grace: false };
         let mut falling = Player::new([0.5, 100.0, 0.5], 0.0, 0.0);
         let mut normal = falling;
         falling.velocity[1] = -1.0;
@@ -536,8 +542,8 @@ mod tests {
         let idle = PlayerInput::default();
         let mut low = Player::new([0.5, 100.0, 0.5], 0.0, 0.0);
         let mut high = low;
-        let low_fx = PlayerMovementEffects { slow_falling: false, levitation: Some(0) };
-        let high_fx = PlayerMovementEffects { slow_falling: false, levitation: Some(1) };
+        let low_fx = PlayerMovementEffects { slow_falling: false, levitation: Some(0), dolphins_grace: false };
+        let high_fx = PlayerMovementEffects { slow_falling: false, levitation: Some(1), dolphins_grace: false };
         for _ in 0..100 {
             low.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &air, false, 1.0, 1.0, 1.0, low_fx);
             high.tick_with_fluid_flight_and_effects_movement(0.05, &idle, &solid, &air, false, 1.0, 1.0, 1.0, high_fx);
@@ -572,5 +578,28 @@ mod tests {
             slow.tick_gliding_with_gravity(0.05, &solid, &air, 4.0);
         }
         assert!(slow.position[1] > normal.position[1] + 3.0, "slow={} normal={}", slow.position[1], normal.position[1]);
+    }
+
+    #[test]
+    fn dolphins_grace_increases_water_swim_speed() {
+        let solid = |_x: i32, _y: i32, _z: i32| false;
+        let water = |_x: i32, y: i32, _z: i32| if y >= 0 { 1u8 } else { 0 };
+        let walk = PlayerInput { forward: true, ..Default::default() };
+        let sprint = PlayerInput { forward: true, sprint: true, ..Default::default() };
+        let grace = PlayerMovementEffects { dolphins_grace: true, ..Default::default() };
+        let mut normal = Player::new([0.5, 200.0, 0.5], 0.0, 0.0);
+        let mut swift = normal;
+        for _ in 0..200 {
+            normal.tick_with_fluid_flight_and_effects_movement(0.05, &walk, &solid, &water, false, 1.0, 1.0, 1.0, PlayerMovementEffects::default());
+            swift.tick_with_fluid_flight_and_effects_movement(0.05, &walk, &solid, &water, false, 1.0, 1.0, 1.0, grace);
+        }
+        assert!((swift.velocity[2] / normal.velocity[2] - 1.2).abs() < 1e-3, "normal={} swift={}", normal.velocity[2], swift.velocity[2]);
+        let mut normal = Player::new([0.5, 200.0, 0.5], 0.0, 0.0);
+        let mut swift = normal;
+        for _ in 0..200 {
+            normal.tick_with_fluid_flight_and_effects_movement(0.05, &sprint, &solid, &water, false, 1.0, 1.0, 1.0, PlayerMovementEffects::default());
+            swift.tick_with_fluid_flight_and_effects_movement(0.05, &sprint, &solid, &water, false, 1.0, 1.0, 1.0, grace);
+        }
+        assert!((swift.velocity[2] / normal.velocity[2] - 0.96 / 0.9).abs() < 1e-3, "normal={} swift={}", normal.velocity[2], swift.velocity[2]);
     }
 }
