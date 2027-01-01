@@ -509,6 +509,10 @@ struct LocalMobSave {
     /// 村民交易状态（职业、等级、经验、报价与补货计数）；仅村民使用。
     #[serde(default)]
     villager: Option<villagers::LocalVillager>,
+    #[serde(default)]
+    charged: bool,
+    #[serde(default)]
+    ignited: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -9626,7 +9630,9 @@ fn run_local_loop(
     // Hostile mobs summoned by command survive the daylight cull that clears night spawns.
     let mut summoned_hostiles: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut local_villagers: std::collections::HashMap<i32, villagers::LocalVillager> = std::collections::HashMap::new();
-    local_mobs_restore(&mut local_mobs, &save.mobs, &mut summoned_hostiles, &mut local_villagers);
+    let mut local_creeper_charged: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    let mut local_creeper_ignited: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    local_mobs_restore(&mut local_mobs, &save.mobs, &mut summoned_hostiles, &mut local_villagers, &mut local_creeper_charged, &mut local_creeper_ignited);
     let hostile_kinds: Vec<i32> = xycl_game::mobs::HOSTILE_IDS
         .iter()
         .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
@@ -11506,7 +11512,7 @@ fn run_local_loop(
             // 单机爬行者：30 刻引信（1.5 秒），目标进入 3 格开始膨胀；7 格外、失去视线或目标死亡时消退；
             // 膨胀完成立即爆炸（半径 3），摧毁方块并伤害生物与玩家。
             local_creeper_ticks += dt * 20.0;
-            let mut local_creeper_explosions: Vec<[f64; 3]> = Vec::new();
+            let mut local_creeper_explosions: Vec<([f64; 3], f32)> = Vec::new();
             if local_creeper_ticks >= 1.0 {
                 let mut steps = 0;
                 while local_creeper_ticks >= 1.0 && steps < 4 {
@@ -11528,7 +11534,7 @@ fn run_local_loop(
                                 has_los = raycast(&world, origin, [vx / len, vy / len, vz / len], len).is_none();
                             }
                         }
-                        let dir = local_creeper_swell_dir(dist_sq, has_los, swell);
+                        let dir = local_creeper_dir(local_creeper_ignited.contains(&id), dist_sq, has_los, swell);
                         let swell_now = local_creeper_swell.entry(id).or_insert(0);
                         let (primed, exploded) = local_creeper_step(swell_now, dir);
                         if primed {
@@ -11536,25 +11542,30 @@ fn run_local_loop(
                             play_local_sound(&mut sound_registry, "minecraft:entity.creeper.primed", pos, eye, 1.0, 0.5);
                         }
                         if exploded {
-                            local_creeper_explosions.push(pos);
+                            let power = local_creeper_explosion_power(local_creeper_charged.contains(&id));
+                            local_creeper_explosions.push((pos, power));
                             local_creeper_swell.remove(&id);
+                            local_creeper_ignited.remove(&id);
+                            local_creeper_charged.remove(&id);
                             local_mobs.entities.remove(&id);
                             local_mobs.health.remove(&id);
                         }
                     }
                     local_creeper_swell.retain(|id, _| local_mobs.entities.contains_key(id));
+                    local_creeper_ignited.retain(|id| local_mobs.entities.contains_key(id));
+                    local_creeper_charged.retain(|id| local_mobs.entities.contains_key(id));
                 }
             }
-            for center in local_creeper_explosions {
+            for (center, power) in local_creeper_explosions {
                 let center = [center[0], center[1].clamp(-64.0, 319.0), center[2]];
-                let _ = local_tnt_explode_blocks(&mut world, &table, &solid_states, &mut edits, &mut local_tnts, center, LOCAL_CREEPER_EXPLOSION_RADIUS, &mut local_tnt_rng);
+                let _ = local_tnt_explode_blocks(&mut world, &table, &solid_states, &mut edits, &mut local_tnts, center, power, &mut local_tnt_rng);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.generic.explode", center, eye, 1.0, 1.0);
                 local_particles.spawn_burst([center[0], center[1] + 0.5, center[2]], [0.95, 0.85, 0.6], 24, 2.0, Some("particle/poof"));
                 let mut hits: Vec<(i32, f32)> = Vec::new();
                 for (id, e) in local_mobs.entities.iter() {
                     let d = ((e.pos[0] - center[0]).powi(2) + (e.pos[1] + 0.9 - center[1]).powi(2) + (e.pos[2] - center[2]).powi(2)).sqrt();
-                    let damage = local_tnt_damage(d, LOCAL_CREEPER_EXPLOSION_RADIUS);
+                    let damage = local_tnt_damage(d, power);
                     if damage > 0.0 { hits.push((*id, damage)); }
                 }
                 for (id, damage) in hits {
@@ -11571,7 +11582,7 @@ fn run_local_loop(
                 }
                 if !player_dead && !local_creative {
                     let d = ((player.position[0] - center[0]).powi(2) + (player.position[1] + 0.9 - center[1]).powi(2) + (player.position[2] - center[2]).powi(2)).sqrt();
-                    let blast = local_tnt_damage(d, LOCAL_CREEPER_EXPLOSION_RADIUS);
+                    let blast = local_tnt_damage(d, power);
                     if blast > 0.0 {
                         let (reduced, broken) = local_player_armor_absorb(&mut inventory, blast, LocalDamageKind::Explosion, &local_effects);
                         for broken in broken {
@@ -11591,7 +11602,7 @@ fn run_local_loop(
                     }
                 }
                 if !player_dead {
-                    if let Some(kb) = local_explosion_player_impulse(center, player.eye_position(), LOCAL_CREEPER_EXPLOSION_RADIUS, local_explosion_knockback_resistance(&inventory)) {
+                    if let Some(kb) = local_explosion_player_impulse(center, player.eye_position(), power, local_explosion_knockback_resistance(&inventory)) {
                         player.velocity[0] += kb[0];
                         player.velocity[1] += kb[1];
                         player.velocity[2] += kb[2];
@@ -12199,6 +12210,33 @@ fn run_local_loop(
             if let Some((idx, hit)) = armor_stand::raycast(&local_armor_stands, eye, dir, 5.0) {
                 let used = local_armor_stands.get_mut(idx).map_or(false, |stand| stand.interact(&mut inventory, local_held, hit, local_creative));
                 if used { boat_used = true; uses += 1; }
+            }
+        }
+        if place && !boat_used && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+            if let Some(stack) = inventory.held(local_held).cloned() {
+                if let Some(fire_charge) = local_creeper_igniter(&stack.item) {
+                    if let Some(id) = local_entity_target(&local_mobs.entities, eye, dir, 4.0) {
+                        let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
+                        if xycl_game::builtin::entity_type_name(kind as u32) == Some("minecraft:creeper") {
+                            let pos = local_mobs.entities.get(&id).map(|e| e.pos).unwrap_or(eye);
+                            local_creeper_ignited.insert(id);
+                            let sound = if fire_charge { "minecraft:item.firecharge.use" } else { "minecraft:item.flintandsteel.use" };
+                            let pitch = 0.8 + local_nature_rng.next_f32() * 0.4;
+                            play_local_sound(&mut sound_registry, sound, pos, eye, 1.0, pitch);
+                            if !local_creative {
+                                if fire_charge {
+                                    inventory.consume_held(local_held);
+                                } else if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                    local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                    while local_chat.len() > 50 { local_chat.remove(0); }
+                                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                }
+                            }
+                            uses += 1;
+                            boat_used = true;
+                        }
+                    }
+                }
             }
         }
         if place && !villager_used && !boat_used && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
@@ -14911,6 +14949,7 @@ fn run_local_loop(
                         for id in hit_ids {
                             let remaining = local_mob_burning.entry(id).or_insert(0);
                             *remaining = lightning::ignite_remaining(*remaining);
+                            let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
                             if local_mobs.damage(id, lightning::ATTACK_DAMAGE) {
                                 if let Some(entity) = local_mobs.entities.remove(&id) {
                                     local_mobs.health.remove(&id);
@@ -14921,6 +14960,8 @@ fn run_local_loop(
                                         local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, !local_creative);
                                     }
                                 }
+                            } else if xycl_game::builtin::entity_type_name(kind as u32) == Some("minecraft:creeper") {
+                                local_creeper_charged.insert(id);
                             }
                         }
                         if !player_dead && !local_creative && bolt.hits(player.position, 1.8) {
@@ -15578,7 +15619,7 @@ fn run_local_loop(
                         let boat_save: Vec<boat::LocalBoatSave> = local_boats.iter().map(|b| b.to_save(None)).collect();
                         let cart_save: Vec<minecart::LocalMinecartSave> = local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect();
         let stand_save: Vec<armor_stand::LocalArmorStandSave> = local_armor_stands.iter().map(|s| s.to_save()).collect();
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save, &cart_save, &stand_save);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save, &cart_save, &stand_save);
                 last_autosave = Instant::now();
             }
         }
@@ -15774,7 +15815,7 @@ fn run_local_loop(
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>(), &local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect::<Vec<_>>(), &local_armor_stands.iter().map(|s| s.to_save()).collect::<Vec<_>>());
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>(), &local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect::<Vec<_>>(), &local_armor_stands.iter().map(|s| s.to_save()).collect::<Vec<_>>());
     }
     Ok(())
 }
@@ -15830,6 +15871,22 @@ const LOCAL_CREEPER_EXPLOSION_RADIUS: f32 = 3.0;
 /// 26.4 SwellGoal：目标在 3 格内开始膨胀；已膨胀后 7 格内且视线可达才继续，否则消退。
 fn local_creeper_swell_dir(dist_sq: f64, has_los: bool, swell: i32) -> i32 {
     if has_los && (dist_sq < 9.0 || (swell > 0 && dist_sq <= 49.0)) { 1 } else { -1 }
+}
+
+fn local_creeper_explosion_power(charged: bool) -> f32 {
+    LOCAL_CREEPER_EXPLOSION_RADIUS * if charged { 2.0 } else { 1.0 }
+}
+
+fn local_creeper_igniter(item: &str) -> Option<bool> {
+    match item {
+        "minecraft:fire_charge" => Some(true),
+        "minecraft:flint_and_steel" => Some(false),
+        _ => None,
+    }
+}
+
+fn local_creeper_dir(ignited: bool, dist_sq: f64, has_los: bool, swell: i32) -> i32 {
+    if ignited { 1 } else { local_creeper_swell_dir(dist_sq, has_los, swell) }
 }
 
 /// 推进爬行者一游戏刻的引信；返回（本刻开始膨胀鸣响, 本刻达到 30 刻爆炸）。
@@ -17608,7 +17665,7 @@ fn local_tnt_explode_blocks(
     power: f32,
     rng: &mut u64,
 ) -> usize {
-    let radius = (power as f64 * 1.5).min(LOCAL_TNT_BLOCK_RADIUS).max(0.0);
+    let radius = (power as f64 * 1.5).min(LOCAL_TNT_BLOCK_RADIUS * 2.0).max(0.0);
     let cx = center[0].floor() as i32;
     let cy = center[1].floor() as i32;
     let cz = center[2].floor() as i32;
@@ -17897,7 +17954,7 @@ fn local_drops_from_save(saved: &[LocalDropSave]) -> xycl_game::drops::LocalDrop
 }
 
 /// 把单机生物实体转换为存档条目（按 id 排序，跳过非有限坐标/朝向）。
-fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Entity>, summoned: &std::collections::HashSet<i32>, health: &std::collections::HashMap<i32, f32>, villagers: &std::collections::HashMap<i32, villagers::LocalVillager>) -> Vec<LocalMobSave> {
+fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Entity>, summoned: &std::collections::HashSet<i32>, health: &std::collections::HashMap<i32, f32>, villagers: &std::collections::HashMap<i32, villagers::LocalVillager>, creeper_charged: &std::collections::HashSet<i32>, creeper_ignited: &std::collections::HashSet<i32>) -> Vec<LocalMobSave> {
     let mut ids: Vec<i32> = entities.keys().copied().collect();
     ids.sort_unstable();
     ids.into_iter().filter_map(|id| {
@@ -17905,12 +17962,14 @@ fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Enti
         if !e.pos.iter().all(|v| v.is_finite()) || !e.yaw.is_finite() { return None; }
         let max = xycl_game::mobs::mob_max_health(e.kind);
         let hp = health.get(&id).copied().filter(|h| h.is_finite() && *h > 0.0).map(|h| h.min(max)).unwrap_or(max);
-        Some(LocalMobSave { kind: e.kind, pos: e.pos, yaw: e.yaw, summoned: summoned.contains(&id), health: hp, villager: villagers.get(&id).cloned() })
+        Some(LocalMobSave { kind: e.kind, pos: e.pos, yaw: e.yaw, summoned: summoned.contains(&id), health: hp, villager: villagers.get(&id).cloned(), charged: creeper_charged.contains(&id), ignited: creeper_ignited.contains(&id) })
     }).collect()
 }
 
 /// 从存档恢复单机生物实体；返回的 id 与存档 id 无关，/summon 召唤的敌对生物重新登记以免被白天清场。
-fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSave], summoned: &mut std::collections::HashSet<i32>, villagers: &mut std::collections::HashMap<i32, villagers::LocalVillager>) {
+fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSave], summoned: &mut std::collections::HashSet<i32>, villagers: &mut std::collections::HashMap<i32, villagers::LocalVillager>, creeper_charged: &mut std::collections::HashSet<i32>, creeper_ignited: &mut std::collections::HashSet<i32>) {
+    creeper_charged.clear();
+    creeper_ignited.clear();
     for s in saved {
         if !s.pos.iter().all(|v| v.is_finite()) || !s.yaw.is_finite() { continue; }
         if xycl_game::builtin::entity_type_name(s.kind as u32).is_none() { continue; }
@@ -17927,6 +17986,10 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
         }
         if s.summoned { summoned.insert(id); }
         if let Some(state) = &s.villager { villagers.insert(id, state.clone()); }
+        if xycl_game::builtin::entity_type_name(s.kind as u32) == Some("minecraft:creeper") {
+            if s.charged { creeper_charged.insert(id); }
+            if s.ignited { creeper_ignited.insert(id); }
+        }
     }
 }
 
@@ -19116,6 +19179,7 @@ mod tests {
                     offers: vec![villagers::TradeOffer { want: "minecraft:potato".to_string(), want_count: 26, want2: None, want2_count: 0, give: "minecraft:emerald".to_string(), give_count: 1, max_uses: 16, uses: 3, xp: 2, price_multiplier: 0.05, demand: 2, special_price_diff: 0 }],
                     last_restock: 1200, restocks_today: 1, rng: 7,
                 }),
+                charged: false, ignited: false,
             },
         ];
         let effects = vec![("minecraft:speed".to_string(), 1, 200)];
@@ -19285,24 +19349,88 @@ mod tests {
         let saved = vec![
             LocalMobSave { kind: pig, pos: [4.5, 66.0, -3.5], yaw: 45.0, summoned: false, health: 10.0, ..Default::default() },
             LocalMobSave { kind: zombie, pos: [8.5, 67.0, -6.5], yaw: 90.0, summoned: true, health: 5.0, ..Default::default() },
-            LocalMobSave { kind: villager_kind, pos: [2.5, 66.0, 4.5], yaw: 15.0, summoned: false, health: 20.0, villager: Some(farmer.clone()) },
+            LocalMobSave { kind: villager_kind, pos: [2.5, 66.0, 4.5], yaw: 15.0, summoned: false, health: 20.0, villager: Some(farmer.clone()), ..Default::default() },
             LocalMobSave { kind: pig, pos: [f64::NAN, 66.0, 0.0], yaw: 0.0, summoned: false, health: 0.0, ..Default::default() },
             LocalMobSave { kind: 999_999, pos: [0.0, 66.0, 0.0], yaw: 0.0, summoned: false, health: 0.0, ..Default::default() },
         ];
         let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
         let mut summoned = std::collections::HashSet::new();
         let mut villagers_map = std::collections::HashMap::new();
-        local_mobs_restore(&mut mobs, &saved, &mut summoned, &mut villagers_map);
+        let mut charged = std::collections::HashSet::new();
+        let mut ignited = std::collections::HashSet::new();
+        local_mobs_restore(&mut mobs, &saved, &mut summoned, &mut villagers_map, &mut charged, &mut ignited);
         assert_eq!(mobs.entities.len(), 3);
         assert_eq!(summoned.len(), 1);
         let villager_id = *mobs.entities.iter().find(|(_, e)| e.kind == villager_kind).unwrap().0;
         assert_eq!(villagers_map.get(&villager_id), Some(&farmer));
         assert!(mobs.health.values().any(|v| (*v - 10.0).abs() < 1e-6));
         assert!(mobs.health.values().any(|v| (*v - 5.0).abs() < 1e-6));
-        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned, &mobs.health, &villagers_map);
+        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned, &mobs.health, &villagers_map, &charged, &ignited);
         assert_eq!(snapshot, saved[..3].to_vec());
         assert!(snapshot[1].summoned);
         assert!(!snapshot[0].summoned);
+    }
+
+    #[test]
+    fn local_creeper_igniters_charged_power_and_forced_fuse_follow_26_4() {
+        assert_eq!(local_creeper_igniter("minecraft:flint_and_steel"), Some(false));
+        assert_eq!(local_creeper_igniter("minecraft:fire_charge"), Some(true));
+        assert_eq!(local_creeper_igniter("minecraft:stick"), None);
+        assert_eq!(local_creeper_explosion_power(false), 3.0);
+        assert_eq!(local_creeper_explosion_power(true), 6.0);
+        assert_eq!(local_creeper_dir(true, 10000.0, false, 0), 1);
+        assert_eq!(local_creeper_dir(false, 10000.0, false, 0), -1);
+        let mut swell = 0;
+        let mut exploded_at = None;
+        for tick in 1..=30 {
+            let dir = local_creeper_dir(true, 10000.0, false, swell);
+            let (_, exploded) = local_creeper_step(&mut swell, dir);
+            if exploded { exploded_at = Some(tick); }
+        }
+        assert_eq!(exploded_at, Some(30));
+        assert_eq!(swell, 30);
+        assert_eq!(local_tnt_damage(0.0, local_creeper_explosion_power(true)), 85.0);
+        assert!(local_tnt_damage(11.5, 6.0) > 0.0);
+        assert_eq!(local_tnt_damage(12.0, 6.0), 0.0);
+        assert_eq!(local_tnt_damage(6.0, local_creeper_explosion_power(false)), 0.0);
+    }
+
+    #[test]
+    fn local_charged_creeper_breaks_blocks_beyond_normal_explosion_radius() {
+        let (table, mut world, solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        world.set_block_state(12, 65, 6, stone);
+        world.set_block_state(14, 65, 6, stone);
+        world.set_block_state(15, 65, 6, stone);
+        let mut edits = Vec::new();
+        let mut tnts = Vec::new();
+        let mut rng = 0x77u64;
+        let normal = local_tnt_explode_blocks(&mut world, table, &solids, &mut edits, &mut tnts, [6.5, 65.0, 6.5], 3.0, &mut rng);
+        assert_eq!(normal, 0);
+        let charged = local_tnt_explode_blocks(&mut world, table, &solids, &mut edits, &mut tnts, [6.5, 65.0, 6.5], local_creeper_explosion_power(true), &mut rng);
+        assert_eq!(charged, 2);
+        assert_eq!(world.block_state(12, 65, 6), 0);
+        assert_eq!(world.block_state(14, 65, 6), 0);
+        assert_eq!(world.block_state(15, 65, 6), stone);
+    }
+
+    #[test]
+    fn local_creeper_charged_and_ignited_flags_roundtrip_through_mob_save() {
+        let creeper = xycl_game::builtin::entity_type_id("minecraft:creeper").unwrap() as i32;
+        let saved = vec![LocalMobSave { kind: creeper, pos: [3.5, 66.0, 1.5], yaw: 30.0, summoned: true, health: 20.0, charged: true, ignited: true, ..Default::default() }];
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let mut summoned = std::collections::HashSet::new();
+        let mut villagers_map = std::collections::HashMap::new();
+        let mut charged = std::collections::HashSet::new();
+        let mut ignited = std::collections::HashSet::new();
+        local_mobs_restore(&mut mobs, &saved, &mut summoned, &mut villagers_map, &mut charged, &mut ignited);
+        assert_eq!(charged.len(), 1);
+        assert_eq!(ignited.len(), 1);
+        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned, &mobs.health, &villagers_map, &charged, &ignited);
+        assert_eq!(snapshot, saved);
+        let legacy: LocalMobSave = serde_json::from_str("{\"kind\":1,\"pos\":[0.0,64.0,0.0],\"yaw\":0.0}").unwrap();
+        assert!(!legacy.charged);
+        assert!(!legacy.ignited);
     }
 
     #[test]
