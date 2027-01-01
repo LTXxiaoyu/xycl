@@ -63,6 +63,7 @@ mod skulls;
 mod banners;
 mod craft_special;
 mod villagers;
+mod boat;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -368,6 +369,8 @@ struct LocalSave {
     banners: Vec<banners::LocalBannerSave>,
     #[serde(default)]
     crafters: Vec<LocalCrafterSave>,
+    #[serde(default)]
+    boats: Vec<boat::LocalBoatSave>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -9445,6 +9448,10 @@ fn run_local_loop(
     let mut local_sign_editor: Option<([i32; 3], bool)> = None;
     let mut open_chest_pos: Option<[i32; 3]> = None;
     let mut open_crafter_pos: Option<[i32; 3]> = None;
+    let state_of_item = |item: &str| table.find_state(item, &[]).unwrap_or(0);
+    let mut local_boats: Vec<boat::LocalBoat> = save.boats.iter().filter_map(|b| boat::LocalBoat::from_save(b, &state_of_item)).collect();
+    let mut local_riding: Option<usize> = None;
+    let mut open_chest_boat: Option<usize> = None;
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let mut local_bells: std::collections::HashMap<[i32; 3], bell::Bell> = edits.iter()
         .filter(|e| table.block_name(e[3] as u32) == Some("minecraft:bell"))
@@ -9939,6 +9946,12 @@ fn run_local_loop(
                     if let Some(contents) = inventory.take_chest() {
                         local_chests.insert(pos, contents);
                     }
+                } else if let Some(idx) = open_chest_boat.take() {
+                    if let Some(contents) = inventory.take_chest() {
+                        if let Some(b) = local_boats.get_mut(idx) {
+                            b.chest_items = contents;
+                        }
+                    }
                 } else if let Some(contents) = inventory.take_chest() {
                     local_ender_chest = contents;
                 }
@@ -10309,6 +10322,45 @@ fn run_local_loop(
         }
         player.yaw = yaw;
         player.pitch = pitch;
+        let boat_input = boat::BoatInput { left: input.left, right: input.right, up: input.forward, down: input.backward };
+        if player_dead || input.sneak {
+            if let Some(idx) = local_riding.take() {
+                if let Some(boat) = local_boats.get(idx) {
+                    let pos = boat::dismount_position(boat, 0.6, &world, &solid_states);
+                    player.position = pos;
+                    player.velocity = [0.0, 0.0, 0.0];
+                }
+            }
+        }
+        for (i, boat) in local_boats.iter_mut().enumerate() {
+            let boat_in = if local_riding == Some(i) {
+                Some(boat::BoatInput { left: boat_input.left, right: boat_input.right, up: boat_input.up, down: boat_input.down })
+            } else {
+                None
+            };
+            let ticked = boat.tick(dt, boat_in, &table, &world, &solid_states);
+            if ticked.paddle_sound {
+                let listener = player.eye_position();
+                play_local_sound(&mut sound_registry, "minecraft:entity.boat.paddle_water", [boat.x, boat.y + 0.5, boat.z], listener, 1.0, 1.0);
+            }
+        }
+        if let Some(idx) = local_riding {
+            let eject = local_boats.get(idx).map_or(true, |b| b.out_of_control >= boat::TIME_TO_EJECT);
+            if eject {
+                if let Some(boat) = local_boats.get(idx) {
+                    let pos = boat::dismount_position(boat, 0.6, &world, &solid_states);
+                    player.position = pos;
+                    player.velocity = [0.0, 0.0, 0.0];
+                }
+                local_riding = None;
+            } else if let Some(boat) = local_boats.get(idx) {
+                player.position = [boat.x, boat.y + boat::RIDE_HEIGHT, boat.z];
+                player.velocity = boat.velocity;
+                player.on_ground = false;
+                local_gliding = false;
+                local_glide_ticks = 0.0;
+            }
+        }
         let mut glide_collision = 0.0f32;
         {
             let world_ref = &world;
@@ -10320,13 +10372,13 @@ fn run_local_loop(
                 let state = world_ref.block_state(x, y, z);
                 fluid_states.get(state as usize).copied().unwrap_or(0)
             };
-            if local_gliding {
+            if local_gliding && local_riding.is_none() {
                 if !player_dead && local_rocket.is_some() {
                     local_rocket_boost(&mut player.velocity, yaw, pitch, dt);
                 }
                 let gravity = player.effective_gravity(local_slow_falling);
                 glide_collision = player.tick_gliding_with_gravity(dt, &solid, &fluid, gravity);
-            } else {
+            } else if local_riding.is_none() {
                 let mut speed_multiplier = potion::movement_multiplier(&local_effects);
                 let jump_multiplier = potion::jump_multiplier(&local_effects);
                 if input.sneak && !local_flying {
@@ -11053,7 +11105,7 @@ fn run_local_loop(
             (feet, head)
         };
         let feet_fluid = feet_kind != 0;
-        if player_dead || feet_fluid || local_creative || local_slow_falling || local_levitation.is_some() {
+        if player_dead || feet_fluid || local_creative || local_slow_falling || local_levitation.is_some() || local_riding.is_some() {
             fall_peak = None;
         } else if player.on_ground {
             if let Some(peak) = fall_peak.take() {
@@ -11402,6 +11454,7 @@ fn run_local_loop(
                     local_absorption = 0.0;
                     local_absorption_max = 0.0;
                     local_environment.reset();
+                    local_riding = None;
                     local_regen_effect_ticks = 0.0;
                     local_poison_effect_ticks = 0.0;
                     player_dead = false;
@@ -11429,6 +11482,15 @@ fn run_local_loop(
                 xycl_render::blockstate::BlockStateTable::load(),
                 &|_, _, _| 0.0,
             ));
+            let boat_meshes: Vec<xycl_render::entity::BoatMeshState> = local_boats.iter().map(|b| xycl_render::entity::BoatMeshState {
+                position: [b.x, b.y, b.z],
+                yaw: b.yaw,
+                wood: b.wood.clone(),
+                chest: b.chest,
+                left_paddle: b.left_paddle,
+                right_paddle: b.right_paddle,
+            }).collect();
+            entity_verts.extend(xycl_render::entity::build_boat_mesh(&boat_meshes, entity_atlas, &world));
             renderer.upload_entities(gpu, &entity_verts);
             let item_verts = xycl_render::mesh::build_item_sprite_mesh(
                 &local_drops.entities,
@@ -11828,7 +11890,7 @@ fn run_local_loop(
 
         // 26.4 Villager.mobInteract：空手或任意物品右键村民打开交易界面（不消耗物品）。
         let mut villager_used = false;
-        if place && charge_weapon.is_none() && !rod_held && !spear_held {
+        if place && local_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
             if let Some(id) = local_entity_target(&local_mobs.entities, eye, dir, 4.0) {
                 let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
                 if xycl_game::builtin::entity_type_name(kind as u32) == Some("minecraft:villager") {
@@ -11848,7 +11910,28 @@ fn run_local_loop(
                 }
             }
         }
-        if place && !villager_used && charge_weapon.is_none() && !rod_held && !spear_held {
+        let mut boat_used = false;
+        if place && local_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+            if let Some(idx) = boat::raycast(&local_boats, eye, dir, 5.0) {
+                let chest = local_boats.get(idx).map_or(false, |b| b.chest);
+                let controllable = local_boats.get(idx).map_or(false, |b| b.out_of_control < boat::TIME_TO_EJECT);
+                if input.sneak && chest {
+                    let state_of = |item: &str| item_state(item);
+                    let pos = local_boats.get(idx).map(|b| [b.x, b.y + 0.3, b.z]).unwrap_or(eye);
+                    if boat::open_boat_chest(&mut inventory, &local_boats[idx], &recipes, &state_of) {
+                        open_chest_boat = Some(idx);
+                        boat_used = true;
+                        uses += 1;
+                        play_local_sound(&mut sound_registry, "minecraft:block.chest.open", pos, eye, 1.0, 1.0);
+                    }
+                } else if controllable {
+                    local_riding = Some(idx);
+                    boat_used = true;
+                    uses += 1;
+                }
+            }
+        }
+        if place && !villager_used && !boat_used && local_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
             // 26.4 ItemFrame.interact：空框手持物品插入一个，之后任意点击旋转物品；
             // 有物品的框每次点击 rotation+1（mod 8）。
             let mut frame_used = false;
@@ -13429,6 +13512,22 @@ fn run_local_loop(
                     play_local_sound(&mut sound_registry, "minecraft:entity.player.burp", eye, eye, 1.0, 1.0);
                 }
             }
+            }
+        }
+        if place && !boat_used && local_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+            if let Some(stack) = inventory.held(local_held).cloned() {
+                if let Some((wood, chest)) = boat::boat_for_item(&stack.item) {
+                    if let Some((hx, hy, hz, _face, hit_point)) = raycast_hit(&world, eye, dir, 5.0) {
+                        if table.block_name(world.block_state(hx, hy, hz)) == Some("minecraft:water")
+                            && boat::placement_free(&world, &solid_states, hit_point[0], hit_point[1], hit_point[2])
+                        {
+                            local_boats.push(boat::LocalBoat::new(wood, chest, hit_point[0], hit_point[1], hit_point[2], yaw));
+                            if !local_creative { inventory.consume_held(local_held); }
+                            uses += 1;
+                            play_local_sound(&mut sound_registry, "minecraft:entity.boat.place", hit_point, eye, 1.0, 1.0);
+                        }
+                    }
+                }
             }
         }
         let mut frame_attacked = false;
@@ -15025,6 +15124,16 @@ fn run_local_loop(
         overlay.extend(xycl_render::mesh::build_particle_mesh(local_particles.particles(), atlas, yaw, pitch));
         renderer.upload_overlay(gpu, &overlay);
         if last_autosave.elapsed() >= Duration::from_secs(30) {
+            if let Some(idx) = open_chest_boat {
+                if let Some(contents) = inventory.chest.clone() {
+                    if let Some(b) = local_boats.get_mut(idx) {
+                        let mut c = contents;
+                        c.truncate(27);
+                        while c.len() < 27 { c.push(None); }
+                        b.chest_items = c;
+                    }
+                }
+            }
             if let Some((inv_save, chest_save, ender_save)) = local_save_snapshot(&inventory, &local_chests, &local_ender_chest, open_chest_pos) {
                         let drop_save = local_drops_snapshot(&local_drops);
                         let mut campfire_save: Vec<LocalCampfireSave> = local_campfires.iter().filter_map(|(pos, c)| c.to_save(*pos)).collect();
@@ -15050,7 +15159,8 @@ fn run_local_loop(
                         let mut banner_save: Vec<banners::LocalBannerSave> = local_banners.iter().map(|(pos, b)| banners::local_banner_to_save(*pos, b)).collect();
                         banner_save.sort_by_key(|b| (b.x, b.y, b.z));
                         let crafter_save = local_crafters_save(&world, &table);
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save);
+                        let boat_save: Vec<boat::LocalBoatSave> = local_boats.iter().map(|b| b.to_save(None)).collect();
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save);
                 last_autosave = Instant::now();
             }
         }
@@ -15243,7 +15353,7 @@ fn run_local_loop(
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>());
     }
     Ok(())
 }
@@ -17059,7 +17169,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave], crafters: &[LocalCrafterSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave], crafters: &[LocalCrafterSave], boats: &[boat::LocalBoatSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -17094,6 +17204,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         item_frames: item_frames.to_vec(),
         banners: banners.to_vec(),
         crafters: crafters.to_vec(),
+        boats: boats.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -18276,7 +18387,7 @@ mod tests {
             patterns: vec![("minecraft:stripe_top".to_string(), 14), ("minecraft:cross".to_string(), 1)],
             name: Some("Flag".to_string()),
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves, &[]);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves, &[], &[]);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);

@@ -195,6 +195,24 @@ impl EntityAtlas {
             }
             cells.insert(key.to_string(), Cell { cx, cy, tw: w, th: h });
         }
+        for wood in ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo", "pale_oak", "poplar"] {
+            for (prefix, folder) in [("boat", "boat"), ("chest_boat", "chest_boat")] {
+                let key = format!("{prefix}:{wood}");
+                let Some(bytes) = assets.read(&format!("assets/minecraft/textures/entity/{folder}/{wood}.png")) else { continue };
+                let Some((w, h, rgba)) = decode_png(&bytes) else { continue };
+                if next_cell >= COLS * ROWS { break; }
+                let cx = (next_cell % COLS) * CELL;
+                let cy = (next_cell / COLS) * CELL;
+                next_cell += 1;
+                let skin = fit_skin(w, h, &rgba);
+                for y in 0..CELL {
+                    let dst = (((cy + y) * width + cx) * 4) as usize;
+                    let src_row = (y * CELL * 4) as usize;
+                    pixels[dst..dst + (CELL * 4) as usize].copy_from_slice(&skin[src_row..src_row + (CELL * 4) as usize]);
+                }
+                cells.insert(key, Cell { cx, cy, tw: w, th: h });
+            }
+        }
         Self { width, height, pixels, cells, next_cell, player_skins: HashMap::new() }
     }
 
@@ -2399,6 +2417,71 @@ pub fn build_entity_mesh(
                     }
                 }
             }
+        }
+    }
+    out
+}
+
+pub struct BoatMeshState {
+    pub position: [f64; 3],
+    pub yaw: f32,
+    pub wood: String,
+    pub chest: bool,
+    pub left_paddle: bool,
+    pub right_paddle: bool,
+}
+
+pub fn build_boat_mesh(boats: &[BoatMeshState], atlas: &EntityAtlas, world: &World) -> Vec<Vertex> {
+    let mut out = Vec::with_capacity(boats.len() * 240);
+    for boat in boats {
+        let key = if boat.chest { format!("chest_boat:{}", boat.wood) } else { format!("boat:{}", boat.wood) };
+        let light = world_light(world, boat.position);
+        let color = [1.0, 1.0, 1.0];
+        let (x, y, z) = (boat.position[0] as f32, boat.position[1] as f32, boat.position[2] as f32);
+        let yaw = boat.yaw.to_radians();
+        let (c, s) = (yaw.cos(), yaw.sin());
+        let fallback = !atlas.has(&key);
+        let uv_key = if fallback { "white".to_string() } else { key.clone() };
+        let fallback_color = if fallback {
+            match boat.wood.as_str() {
+                "spruce" => [0.4, 0.28, 0.16],
+                "birch" => [0.85, 0.8, 0.62],
+                "jungle" => [0.62, 0.44, 0.28],
+                "acacia" => [0.7, 0.4, 0.22],
+                "dark_oak" => [0.25, 0.17, 0.08],
+                "mangrove" => [0.47, 0.14, 0.12],
+                "cherry" => [0.85, 0.58, 0.62],
+                "bamboo" => [0.45, 0.65, 0.25],
+                "pale_oak" => [0.78, 0.76, 0.7],
+                "poplar" => [0.65, 0.62, 0.35],
+                _ => [0.65, 0.5, 0.3],
+            }
+        } else {
+            color
+        };
+        let xf = |q: [f32; 3]| -> [f32; 3] {
+            let (px, py, pz) = (q[0] / 16.0, q[1] / 16.0, q[2] / 16.0);
+            [x + px * c - pz * s, y + py, z + px * s + pz * c]
+        };
+        let boxes: [(f32, f32, f32, f32, f32, f32, f32, f32); 7] = [
+            (0.0, 0.0, -14.0, 0.0, -10.0, 28.0, 3.0, 20.0),
+            (0.0, 19.0, -14.0, 3.0, -11.0, 28.0, 6.0, 2.0),
+            (0.0, 27.0, -14.0, 3.0, 9.0, 28.0, 6.0, 2.0),
+            (0.0, 35.0, -15.0, 3.0, -10.0, 2.0, 6.0, 20.0),
+            (0.0, 43.0, 13.0, 3.0, -10.0, 2.0, 6.0, 20.0),
+            (62.0, 0.0, -12.0, 4.0, -5.0, 2.0, 2.0, 16.0),
+            (62.0, 20.0, 10.0, 4.0, -5.0, 2.0, 2.0, 16.0),
+        ];
+        for (i, (u, v, ox, oy, oz, w, h, d)) in boxes.iter().enumerate() {
+            if i >= 5 && ((i == 5 && !boat.left_paddle) || (i == 6 && !boat.right_paddle)) { continue; }
+            let b = PartBox { u: *u, v: *v, ox: *ox, oy: *oy, oz: *oz, w: *w, h: *h, d: *d, mirror: false };
+            push_box(&mut out, &b, &uv_key, atlas, fallback_color, light, &xf);
+        }
+        if boat.chest && !fallback {
+            let bottom = PartBox { u: 0.0, v: 76.0, ox: -6.0, oy: 3.0, oz: -5.0, w: 12.0, h: 8.0, d: 11.0, mirror: false };
+            let lid = PartBox { u: 0.0, v: 59.0, ox: -6.0, oy: 11.0, oz: -5.0, w: 12.0, h: 4.0, d: 11.0, mirror: false };
+            push_box(&mut out, &bottom, &key, atlas, color, light, &xf);
+            push_box(&mut out, &lid, &key, atlas, color, light, &xf);
         }
     }
     out
