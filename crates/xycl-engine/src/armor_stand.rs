@@ -96,6 +96,53 @@ pub fn placement_yaw(player_yaw: f32) -> f32 {
     ((value + 22.5) / 45.0).floor() * 45.0
 }
 
+pub fn dispenser_equip_slot(item: &str) -> Option<usize> {
+    match item {
+        "minecraft:elytra" => Some(SLOT_CHEST),
+        "minecraft:shield" => Some(SLOT_OFFHAND),
+        "minecraft:carved_pumpkin" | "minecraft:skeleton_skull" | "minecraft:player_head" | "minecraft:zombie_head" | "minecraft:creeper_head" | "minecraft:dragon_head" | "minecraft:piglin_head" => Some(SLOT_HEAD),
+        _ => match crate::local_armor_stats(item) {
+            Some((0, _, _)) => Some(SLOT_HEAD),
+            Some((1, _, _)) => Some(SLOT_CHEST),
+            Some((2, _, _)) => Some(SLOT_LEGS),
+            Some((3, _, _)) => Some(SLOT_FEET),
+            _ => None,
+        },
+    }
+}
+
+pub fn is_dispenser_equipment(item: &str) -> bool {
+    if dispenser_equip_slot(item).is_some() { return true; }
+    let short = item.strip_prefix("minecraft:").unwrap_or(item);
+    if short == "saddle" || short == "wolf_armor" { return true; }
+    if let Some(prefix) = short.strip_suffix("_carpet") {
+        return crate::loom::DYE_COLORS.contains(&prefix);
+    }
+    if let Some(prefix) = short.strip_suffix("_harness") {
+        return crate::loom::DYE_COLORS.contains(&prefix);
+    }
+    if let Some(prefix) = short.strip_suffix("_horse_armor") {
+        return matches!(prefix, "leather" | "copper" | "iron" | "golden" | "diamond" | "netherite");
+    }
+    false
+}
+
+pub fn equip_sound(item: &str) -> Option<&'static str> {
+    if item == "minecraft:elytra" { return Some("minecraft:item.armor.equip_elytra"); }
+    let short = item.strip_prefix("minecraft:").unwrap_or(item);
+    if short.starts_with("leather_") { Some("minecraft:item.armor.equip_leather") }
+    else if short.starts_with("copper_") { Some("minecraft:item.armor.equip_copper") }
+    else if short.starts_with("chainmail_") { Some("minecraft:item.armor.equip_chain") }
+    else if short.starts_with("iron_") { Some("minecraft:item.armor.equip_iron") }
+    else if short.starts_with("golden_") { Some("minecraft:item.armor.equip_gold") }
+    else if short.starts_with("diamond_") { Some("minecraft:item.armor.equip_diamond") }
+    else if short.starts_with("netherite_") { Some("minecraft:item.armor.equip_netherite") }
+    else if short == "turtle_helmet" { Some("minecraft:item.armor.equip_turtle") }
+    else if short.ends_with("_horse_armor") { Some("minecraft:entity.horse.armor") }
+    else if short.ends_with("_harness") { Some("minecraft:entity.happy_ghast.equip") }
+    else { None }
+}
+
 pub fn aabb_overlaps(a_min: [f64; 3], a_max: [f64; 3], b_min: [f64; 3], b_max: [f64; 3]) -> bool {
     a_min[0] < b_max[0] && a_max[0] > b_min[0] && a_min[1] < b_max[1] && a_max[1] > b_min[1] && a_min[2] < b_max[2] && a_max[2] > b_min[2]
 }
@@ -289,6 +336,24 @@ impl LocalArmorStand {
             self.last_hit = now;
             HitResult::Wobble
         }
+    }
+
+    pub fn dispenser_equip(&mut self, item: &LocalStack, slot: usize) -> bool {
+        if dispenser_equip_slot(&item.item) != Some(slot) { return false; }
+        if slot >= 6 || slot == SLOT_MAINHAND || self.is_disabled(slot) || self.has_item(slot) { return false; }
+        let mut stack = item.clone();
+        stack.count = 1;
+        self.equipment[slot] = Some(stack);
+        true
+    }
+
+    pub fn explode(&mut self) -> Vec<LocalStack> {
+        let mut equipment = Vec::new();
+        for slot in self.equipment.iter_mut() {
+            if let Some(stack) = slot.take() { equipment.push(stack); }
+        }
+        self.last_hit = -1000;
+        equipment
     }
 
     fn collides_at(&self, x: f64, y: f64, z: f64, world: &World, solid_states: &[bool]) -> bool {
@@ -552,5 +617,93 @@ mod tests {
         assert!(raycast(&stands, [0.5, 62.0, -2.0], [0.0, 0.0, 1.0], 2.0).is_none());
         stands[0].invisible = true;
         assert!(raycast(&stands, [0.5, 62.0, -2.0], [0.0, 0.0, 1.0], 5.0).is_none());
+    }
+
+    #[test]
+    fn armor_stand_dispenser_equipment_rules_follow_26_4() {
+        assert_eq!(dispenser_equip_slot("minecraft:diamond_helmet"), Some(SLOT_HEAD));
+        assert_eq!(dispenser_equip_slot("minecraft:copper_chestplate"), Some(SLOT_CHEST));
+        assert_eq!(dispenser_equip_slot("minecraft:iron_leggings"), Some(SLOT_LEGS));
+        assert_eq!(dispenser_equip_slot("minecraft:netherite_boots"), Some(SLOT_FEET));
+        assert_eq!(dispenser_equip_slot("minecraft:turtle_helmet"), Some(SLOT_HEAD));
+        assert_eq!(dispenser_equip_slot("minecraft:elytra"), Some(SLOT_CHEST));
+        assert_eq!(dispenser_equip_slot("minecraft:shield"), Some(SLOT_OFFHAND));
+        assert_eq!(dispenser_equip_slot("minecraft:carved_pumpkin"), Some(SLOT_HEAD));
+        assert_eq!(dispenser_equip_slot("minecraft:skeleton_skull"), Some(SLOT_HEAD));
+        assert_eq!(dispenser_equip_slot("minecraft:dragon_head"), Some(SLOT_HEAD));
+        assert_eq!(dispenser_equip_slot("minecraft:wither_skeleton_skull"), None);
+        assert_eq!(dispenser_equip_slot("minecraft:saddle"), None);
+        assert_eq!(dispenser_equip_slot("minecraft:red_carpet"), None);
+        assert_eq!(dispenser_equip_slot("minecraft:iron_horse_armor"), None);
+        assert_eq!(dispenser_equip_slot("minecraft:stone"), None);
+        assert_eq!(dispenser_equip_slot("minecraft:diamond_sword"), None);
+        assert!(is_dispenser_equipment("minecraft:diamond_helmet"));
+        assert!(is_dispenser_equipment("minecraft:saddle"));
+        assert!(is_dispenser_equipment("minecraft:red_carpet"));
+        assert!(is_dispenser_equipment("minecraft:black_harness"));
+        assert!(is_dispenser_equipment("minecraft:iron_horse_armor"));
+        assert!(is_dispenser_equipment("minecraft:wolf_armor"));
+        assert!(is_dispenser_equipment("minecraft:shield"));
+        assert!(is_dispenser_equipment("minecraft:carved_pumpkin"));
+        assert!(is_dispenser_equipment("minecraft:piglin_head"));
+        assert!(!is_dispenser_equipment("minecraft:wither_skeleton_skull"));
+        assert!(!is_dispenser_equipment("minecraft:moss_carpet"));
+        assert!(!is_dispenser_equipment("minecraft:pale_moss_carpet"));
+        assert!(!is_dispenser_equipment("minecraft:stone"));
+        assert!(!is_dispenser_equipment("minecraft:diamond_sword"));
+        assert_eq!(equip_sound("minecraft:leather_chestplate"), Some("minecraft:item.armor.equip_leather"));
+        assert_eq!(equip_sound("minecraft:copper_helmet"), Some("minecraft:item.armor.equip_copper"));
+        assert_eq!(equip_sound("minecraft:chainmail_leggings"), Some("minecraft:item.armor.equip_chain"));
+        assert_eq!(equip_sound("minecraft:iron_boots"), Some("minecraft:item.armor.equip_iron"));
+        assert_eq!(equip_sound("minecraft:golden_helmet"), Some("minecraft:item.armor.equip_gold"));
+        assert_eq!(equip_sound("minecraft:diamond_chestplate"), Some("minecraft:item.armor.equip_diamond"));
+        assert_eq!(equip_sound("minecraft:netherite_leggings"), Some("minecraft:item.armor.equip_netherite"));
+        assert_eq!(equip_sound("minecraft:turtle_helmet"), Some("minecraft:item.armor.equip_turtle"));
+        assert_eq!(equip_sound("minecraft:elytra"), Some("minecraft:item.armor.equip_elytra"));
+        assert_eq!(equip_sound("minecraft:shield"), None);
+        assert_eq!(equip_sound("minecraft:carved_pumpkin"), None);
+        assert_eq!(equip_sound("minecraft:dragon_head"), None);
+        let mut stand = LocalArmorStand::new(0.5, 61.0, 0.5, 0.0);
+        let mut chest = stack("minecraft:iron_chestplate");
+        chest.count = 5;
+        chest.components.name = Some("Armor".into());
+        assert!(stand.dispenser_equip(&chest, SLOT_CHEST));
+        assert_eq!(stand.equipment[SLOT_CHEST].as_ref().map(|s| s.count), Some(1));
+        assert_eq!(stand.equipment[SLOT_CHEST].as_ref().and_then(|s| s.components.name.as_deref()), Some("Armor"));
+        assert!(!stand.dispenser_equip(&chest, SLOT_CHEST));
+        stand.equipment[SLOT_CHEST] = None;
+        stand.disabled_slots |= 1 << FILTER_BITS[SLOT_CHEST];
+        assert!(!stand.dispenser_equip(&chest, SLOT_CHEST));
+        stand.disabled_slots = 0;
+        assert!(!stand.dispenser_equip(&chest, SLOT_MAINHAND));
+        assert!(!stand.dispenser_equip(&chest, SLOT_HEAD));
+        assert!(stand.equipment[SLOT_HEAD].is_none());
+        let mut helmet = stack("minecraft:diamond_helmet");
+        helmet.count = 3;
+        assert!(stand.dispenser_equip(&helmet, SLOT_HEAD));
+        assert_eq!(stand.equipment[SLOT_HEAD].as_ref().map(|s| s.count), Some(1));
+    }
+
+    #[test]
+    fn armor_stand_explosion_drops_equipment_without_stand_item() {
+        let mut stand = LocalArmorStand::new(5.5, 70.25, 2.5, 30.0);
+        let mut helmet = stack("minecraft:diamond_helmet");
+        helmet.components.name = Some("Head".into());
+        stand.equipment[SLOT_HEAD] = Some(helmet);
+        let mut sword = stack("minecraft:diamond_sword");
+        sword.count = 1;
+        sword.damage = 17;
+        stand.equipment[SLOT_MAINHAND] = Some(sword);
+        let mut equipment = stand.explode();
+        assert_eq!(equipment.len(), 2);
+        assert!(equipment.iter().all(|s| s.item != "minecraft:armor_stand"));
+        let head = equipment.iter().find(|s| s.item == "minecraft:diamond_helmet").unwrap();
+        assert_eq!(head.components.name.as_deref(), Some("Head"));
+        let sword = equipment.iter().find(|s| s.item == "minecraft:diamond_sword").unwrap();
+        assert_eq!(sword.damage, 17);
+        assert!(stand.equipment.iter().all(|s| s.is_none()));
+        assert_eq!(stand.last_hit, -1000);
+        let mut empty = LocalArmorStand::new(5.5, 70.0, 2.5, 0.0);
+        assert!(empty.explode().is_empty());
     }
 }

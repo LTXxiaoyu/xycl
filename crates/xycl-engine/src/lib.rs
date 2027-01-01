@@ -10613,6 +10613,9 @@ fn run_local_loop(
             let _ = local_tnt_explode_blocks(&mut world, &table, &solid_states, &mut edits, &mut local_tnts, center, power, &mut local_tnt_rng);
             let eye = player.eye_position();
             play_local_sound(&mut sound_registry, "minecraft:entity.generic.explode", center, eye, 1.0, 1.0);
+            for broken in local_armor_stand_explosion(&mut local_armor_stands, &mut local_drops, center, power) {
+                play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.break", broken, eye, 1.0, 1.0);
+            }
             local_particles.spawn_burst([center[0], center[1] + 0.2, center[2]], [0.95, 0.85, 0.6], 24, 2.0, Some("particle/poof"));
             let mut hits: Vec<(i32, f32)> = Vec::new();
             for (id, e) in local_mobs.entities.iter() {
@@ -10873,6 +10876,9 @@ fn run_local_loop(
                 let _ = local_tnt_explode_blocks(&mut world, &table, &solid_states, &mut edits, &mut local_tnts, center, LOCAL_TNT_POWER, &mut local_tnt_rng);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.generic.explode", center, eye, 1.0, 1.0);
+                for broken in local_armor_stand_explosion(&mut local_armor_stands, &mut local_drops, center, LOCAL_TNT_POWER) {
+                    play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.break", broken, eye, 1.0, 1.0);
+                }
                 local_particles.spawn_burst([center[0], center[1] + 0.5, center[2]], [0.95, 0.85, 0.6], 24, 2.0, Some("particle/poof"));
                 let mut hits: Vec<(i32, f32)> = Vec::new();
                 for (id, e) in local_mobs.entities.iter() {
@@ -11706,6 +11712,9 @@ fn run_local_loop(
                 let _ = local_tnt_explode_blocks(&mut world, &table, &solid_states, &mut edits, &mut local_tnts, center, power, &mut local_tnt_rng);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.generic.explode", center, eye, 1.0, 1.0);
+                for broken in local_armor_stand_explosion(&mut local_armor_stands, &mut local_drops, center, power) {
+                    play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.break", broken, eye, 1.0, 1.0);
+                }
                 local_particles.spawn_burst([center[0], center[1] + 0.5, center[2]], [0.95, 0.85, 0.6], 24, 2.0, Some("particle/poof"));
                 let mut hits: Vec<(i32, f32)> = Vec::new();
                 for (id, e) in local_mobs.entities.iter() {
@@ -17019,6 +17028,26 @@ fn local_dispense_core(
             local_dispense_take_one(contents, idx);
             return true;
         }
+        if armor_stand::is_dispenser_equipment(item) {
+            let Some(slot) = armor_stand::dispenser_equip_slot(item) else { return false; };
+            let box_min = [target[0] as f64, target[1] as f64, target[2] as f64];
+            let box_max = [box_min[0] + 1.0, box_min[1] + 1.0, box_min[2] + 1.0];
+            let mut found = None;
+            for (i, stand) in extra.armor_stands.iter().enumerate() {
+                if !armor_stand::aabb_overlaps(stand.aabb_min(), stand.aabb_max(), box_min, box_max) { continue; }
+                if stand.has_item(slot) || stand.is_disabled(slot) { continue; }
+                found = Some(i);
+                break;
+            }
+            let Some(i) = found else { return false; };
+            if !extra.armor_stands[i].dispenser_equip(&stack, slot) { return false; }
+            local_dispense_take_one(contents, idx);
+            if let Some(sound) = armor_stand::equip_sound(item) {
+                let stand = &extra.armor_stands[i];
+                play_local_sound(extra.sounds, sound, [stand.x, stand.y, stand.z], extra.listener, 1.0, 1.0);
+            }
+            return true;
+        }
         if item == "minecraft:bone_meal" {
             let clicked = t_name.unwrap_or("");
             let changed = if let Some(changes) = crops::bonemeal_any(world, table, target, extra.nature_rng) {
@@ -17857,6 +17886,25 @@ fn local_tnt_damage(distance: f64, power: f32) -> f32 {
     }
     let e = 1.0 - distance / radius;
     ((e * e + e) / 2.0 * 7.0 * radius + 1.0) as f32
+}
+
+fn local_armor_stand_explosion(stands: &mut Vec<armor_stand::LocalArmorStand>, drops: &mut xycl_game::drops::LocalDrops, center: [f64; 3], power: f32) -> Vec<[f64; 3]> {
+    let mut broken = Vec::new();
+    let mut i = 0;
+    while i < stands.len() {
+        if stands[i].marker || stands[i].invisible { i += 1; continue; }
+        let d = ((stands[i].x - center[0]).powi(2) + (stands[i].y + stands[i].height() * 0.5 - center[1]).powi(2) + (stands[i].z - center[2]).powi(2)).sqrt();
+        if local_tnt_damage(d, power) <= 0.0 { i += 1; continue; }
+        let pos = [stands[i].x, stands[i].y, stands[i].z];
+        let base = [pos[0].floor() + 0.5, pos[1].floor() + 1.0, pos[2].floor() + 0.5];
+        let equipment = stands[i].explode();
+        for stack in equipment {
+            drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components, base, [0.0, 0.2, 0.0]);
+        }
+        broken.push(pos);
+        stands.remove(i);
+    }
+    broken
 }
 
 /// 单机爆炸简化的不可破坏方块：基岩类、高爆抗方块与流体。
@@ -24633,6 +24681,111 @@ mod tests {
         assert_eq!(mobs.entities.len(), 1);
         assert_eq!(mobs.entities.values().next().unwrap().kind, pig_kind);
         assert!(contents[0].is_none());
+    }
+
+    #[test]
+    fn local_dispenser_equips_armor_stands_and_explosions_break_them() {
+        let (table, mut world, solids) = beacon_test_world();
+        let dispenser = table.find_state("minecraft:dispenser", &[("facing", "east")]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        for x in 0..8 {
+            for z in 0..8 {
+                world.set_block_state(x, 69, z, stone);
+            }
+        }
+        world.set_block_state(2, 70, 2, dispenser);
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut projectiles: Vec<LocalProjectile> = Vec::new();
+        let mut tnts: Vec<LocalTntSave> = Vec::new();
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut rng = LocalDispenseRng { state: 5 };
+        let mut contents: Vec<Option<LocalStack>> = vec![None; 9];
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let mut hostiles = std::collections::HashSet::new();
+        let mut villagers = std::collections::HashMap::new();
+        let trade_data = villagers::TradeData::default();
+        let mut boats: Vec<boat::LocalBoat> = Vec::new();
+        let mut carts: Vec<minecart::LocalMinecart> = Vec::new();
+        let mut stands = vec![armor_stand::LocalArmorStand::new(3.5, 70.0, 2.5, 0.0)];
+        stands[0].show_arms = true;
+        let mut nature_rng = nature::NatureRng::new(17);
+        let mut particles = xycl_game::ParticleSystem::new();
+        let mut sounds: Option<sound::SoundRegistry> = None;
+        let item_state = |item: &str| table.find_state(item, &[]).unwrap_or(0);
+        let mut call = |world: &mut xycl_game::world::World, contents: &mut Vec<Option<LocalStack>>, stands: &mut Vec<armor_stand::LocalArmorStand>| {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: stands,
+            };
+            local_dispense_core(world, table, &solids, [2, 70, 2], contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        contents[0] = Some(LocalStack { item: "minecraft:iron_chestplate".into(), count: 2, ..Default::default() });
+        assert!(call(&mut world, &mut contents, &mut stands));
+        assert_eq!(stands[0].equipment[armor_stand::SLOT_CHEST].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:iron_chestplate", 1)));
+        assert_eq!(contents[0].as_ref().map(|s| s.count), Some(1));
+        contents[0] = Some(LocalStack { item: "minecraft:diamond_helmet".into(), count: 1, ..Default::default() });
+        stands[0].disabled_slots |= 1 << 4;
+        assert!(!call(&mut world, &mut contents, &mut stands));
+        assert_eq!(contents[0].as_ref().map(|s| s.count), Some(1));
+        assert!(stands[0].equipment[armor_stand::SLOT_HEAD].is_none());
+        stands[0].disabled_slots = 0;
+        assert!(call(&mut world, &mut contents, &mut stands));
+        assert_eq!(stands[0].equipment[armor_stand::SLOT_HEAD].as_ref().map(|s| s.item.as_str()), Some("minecraft:diamond_helmet"));
+        assert!(contents[0].is_none());
+        contents[0] = Some(LocalStack { item: "minecraft:golden_helmet".into(), count: 1, ..Default::default() });
+        assert!(!call(&mut world, &mut contents, &mut stands));
+        assert_eq!(contents[0].as_ref().map(|s| s.item.as_str()), Some("minecraft:golden_helmet"));
+        contents[0] = Some(LocalStack { item: "minecraft:shield".into(), count: 1, ..Default::default() });
+        assert!(call(&mut world, &mut contents, &mut stands));
+        assert_eq!(stands[0].equipment[armor_stand::SLOT_OFFHAND].as_ref().map(|s| s.item.as_str()), Some("minecraft:shield"));
+        contents[0] = Some(LocalStack { item: "minecraft:saddle".into(), count: 1, ..Default::default() });
+        assert!(!call(&mut world, &mut contents, &mut stands));
+        assert_eq!(contents[0].as_ref().map(|s| s.item.as_str()), Some("minecraft:saddle"));
+        contents[0] = Some(LocalStack { item: "minecraft:red_carpet".into(), count: 1, ..Default::default() });
+        assert!(!call(&mut world, &mut contents, &mut stands));
+        assert_eq!(contents[0].as_ref().map(|s| s.item.as_str()), Some("minecraft:red_carpet"));
+        stands[0].equipment = std::array::from_fn(|_| None);
+        contents[0] = Some(LocalStack { item: "minecraft:elytra".into(), count: 2, ..Default::default() });
+        assert!(call(&mut world, &mut contents, &mut stands));
+        assert_eq!(stands[0].equipment[armor_stand::SLOT_CHEST].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:elytra", 1)));
+        assert_eq!(contents[0].as_ref().map(|s| s.count), Some(1));
+        contents[0] = Some(LocalStack { item: "minecraft:iron_helmet".into(), count: 1, ..Default::default() });
+        assert!(call(&mut world, &mut contents, &mut stands));
+        assert_eq!(stands[0].equipment[armor_stand::SLOT_HEAD].as_ref().map(|s| s.item.as_str()), Some("minecraft:iron_helmet"));
+        drop(call);
+        let mut helmet = LocalStack { item: "minecraft:diamond_helmet".into(), count: 1, ..Default::default() };
+        helmet.components.name = Some("Head".into());
+        stands[0].equipment[armor_stand::SLOT_HEAD] = Some(helmet);
+        stands[0].equipment[armor_stand::SLOT_MAINHAND] = Some(LocalStack { item: "minecraft:diamond_sword".into(), count: 1, damage: 17, ..Default::default() });
+        let mut marker = armor_stand::LocalArmorStand::new(5.5, 70.0, 2.5, 0.0);
+        marker.marker = true;
+        marker.equipment[armor_stand::SLOT_HEAD] = Some(LocalStack { item: "minecraft:iron_helmet".into(), count: 1, ..Default::default() });
+        let mut invisible = armor_stand::LocalArmorStand::new(5.5, 70.0, 2.5, 0.0);
+        invisible.invisible = true;
+        invisible.equipment[armor_stand::SLOT_HEAD] = Some(LocalStack { item: "minecraft:iron_helmet".into(), count: 1, ..Default::default() });
+        let mut far = armor_stand::LocalArmorStand::new(14.5, 70.0, 2.5, 0.0);
+        far.equipment[armor_stand::SLOT_HEAD] = Some(LocalStack { item: "minecraft:iron_helmet".into(), count: 1, ..Default::default() });
+        stands.push(marker);
+        stands.push(invisible);
+        stands.push(far);
+        let broken = local_armor_stand_explosion(&mut stands, &mut drops, [5.5, 70.5, 2.5], 4.0);
+        assert_eq!(broken.len(), 1);
+        assert_eq!(stands.len(), 3);
+        assert_eq!(drops.entities.len(), 3);
+        assert!(drops.entities.values().all(|e| e.item.map(|(id, _)| xycl_game::builtin::item_name(id as u32).unwrap()) != Some("minecraft:armor_stand")));
+        let mut names: Vec<String> = drops.entities.values().map(|e| e.item.map(|(id, _)| xycl_game::builtin::item_name(id as u32).unwrap().to_string()).unwrap()).collect();
+        names.sort();
+        assert_eq!(names, vec!["minecraft:diamond_helmet".to_string(), "minecraft:diamond_sword".to_string(), "minecraft:elytra".to_string()]);
+        let sword_meta = drops.meta.values().find(|m| m.damage == 17).unwrap();
+        assert_eq!(sword_meta.damage, 17);
+        assert!(drops.meta.values().any(|m| m.components.name.as_deref() == Some("Head")));
+        let _ = local_armor_stand_explosion(&mut stands, &mut drops, [5.5, 70.5, 2.5], 4.0);
+        assert_eq!(stands.len(), 3);
+        let broken_charged = local_armor_stand_explosion(&mut stands, &mut drops, [5.5, 70.5, 2.5], 6.0);
+        assert_eq!(broken_charged.len(), 1);
+        assert_eq!(stands.len(), 2);
     }
 
     #[test]
