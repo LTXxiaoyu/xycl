@@ -10683,7 +10683,14 @@ fn run_local_loop(
             let (x, y, z) = (local_minecarts[i].x, local_minecarts[i].y, local_minecarts[i].z);
             let mut slots = std::mem::take(&mut local_minecarts[i].chest_items);
             let _ = local_hopper_minecart_tick(&mut slots, x, y, z, &table, &world, &mut local_chests, open_chest_pos, &mut local_drops);
+            let cart_disc = local_hopper_minecart_jukebox_tick(&mut slots, x, y, z, &table, &world, &mut local_jukeboxes, open_chest_pos);
             local_minecarts[i].chest_items = slots;
+            if cart_disc {
+                let seeds = local_sync_jukebox_signals(&mut world, &local_jukeboxes);
+                if !seeds.is_empty() {
+                    let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
+                }
+            }
         }
         for stand in local_armor_stands.iter_mut() { stand.tick(dt, &world, &solid_states); }
         let mut glide_collision = 0.0f32;
@@ -15374,7 +15381,20 @@ fn run_local_loop(
                 contents.truncate(9);
                 while contents.len() < 9 { contents.push(None); }
                 let success = if is_dropper {
-                    local_dropper_dispense(&table, &world, pos, &mut contents, &mut local_chests, open_chest_pos, &mut open_slots, &mut local_dispense_rng)
+                    let (jukebox_ok, song) = local_dropper_jukebox_dispense(&table, &world, pos, &mut contents, &mut local_jukeboxes, &mut local_dispense_rng);
+                    if jukebox_ok {
+                        if let Some(song) = song {
+                            let listener = player.eye_position();
+                            play_local_sound(&mut sound_registry, &jukebox::sound_event(&song), [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], listener, 3.0, 1.0);
+                        }
+                        let seeds = local_sync_jukebox_signals(&mut world, &local_jukeboxes);
+                        if !seeds.is_empty() {
+                            let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
+                        }
+                        true
+                    } else {
+                        local_dropper_dispense(&table, &world, pos, &mut contents, &mut local_chests, open_chest_pos, &mut open_slots, &mut local_dispense_rng)
+                    }
                 } else {
                     let mut extra = LocalDispenseExtra {
                         mobs: &mut local_mobs,
@@ -15500,7 +15520,18 @@ fn run_local_loop(
                     continue;
                 }
                 let moved = local_hopper_tick(&mut world, &table, &solid_states, pos, &mut local_chests, &mut local_drops, open_chest_pos.or(open_crafter_pos), &mut local_nature_rng, &mut edits);
-                if moved {
+                let (jukebox_moved, jukebox_song) = local_hopper_jukebox_tick(&world, &table, pos, &mut local_chests, &mut local_jukeboxes, open_chest_pos.or(open_crafter_pos));
+                if let Some(song) = jukebox_song {
+                    let listener = player.eye_position();
+                    play_local_sound(&mut sound_registry, &jukebox::sound_event(&song), [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], listener, 3.0, 1.0);
+                }
+                if jukebox_moved {
+                    let seeds = local_sync_jukebox_signals(&mut world, &local_jukeboxes);
+                    if !seeds.is_empty() {
+                        let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
+                    }
+                }
+                if moved || jukebox_moved {
                     *cooldown = 8;
                 }
             }
@@ -17257,6 +17288,33 @@ fn local_dropper_dispense(
     true
 }
 
+fn local_dropper_jukebox_dispense(
+    table: &xycl_render::blockstate::BlockStateTable,
+    world: &xycl_game::world::World,
+    pos: [i32; 3],
+    contents: &mut Vec<Option<LocalStack>>,
+    jukeboxes: &mut std::collections::HashMap<[i32; 3], jukebox::Jukebox>,
+    rng: &mut LocalDispenseRng,
+) -> (bool, Option<String>) {
+    let state = world.block_state(pos[0], pos[1], pos[2]);
+    if table.block_name(state) != Some("minecraft:dropper") { return (false, None); }
+    let facing = local_dispense_facing(table, state);
+    let target = [pos[0] + facing[0], pos[1] + facing[1], pos[2] + facing[2]];
+    let target_state = world.block_state(target[0], target[1], target[2]);
+    if table.block_name(target_state) != Some("minecraft:jukebox") { return (false, None); }
+    let available: Vec<usize> = contents.iter().enumerate().filter(|(_, s)| s.as_ref().map_or(false, |x| x.count > 0)).map(|(i, _)| i).collect();
+    if available.is_empty() { return (false, None); }
+    let idx = available[(rng.next_f64() * available.len() as f64).floor() as usize % available.len()];
+    let Some(mut one) = contents[idx].clone() else { return (false, None); };
+    if !jukebox::is_music_disc(&one.item) { return (false, None); }
+    if jukeboxes.get(&target).map_or(false, |j| j.stack.is_some()) { return (false, None); }
+    one.count = 1;
+    let entry = jukeboxes.entry(target).or_insert_with(jukebox::Jukebox::new);
+    let song = entry.set_item(Some(one));
+    local_dispense_take_one(contents, idx);
+    (true, song)
+}
+
 /// 单机可被漏斗存取的容器容量：箱子/木桶 27 格、发射器/投掷器 9 格、漏斗 5 格。
 /// 熔炉等站台不参与漏斗（单机熔炉目前不保存内容）。
 /// 广播唱片机对比较器的模拟信号：正在播放唱片时输出该唱片的比较器强度。
@@ -17767,6 +17825,64 @@ fn local_hopper_tick(
     changed
 }
 
+fn local_hopper_jukebox_tick(
+    world: &xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    pos: [i32; 3],
+    chests: &mut std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+    jukeboxes: &mut std::collections::HashMap<[i32; 3], jukebox::Jukebox>,
+    open: Option<[i32; 3]>,
+) -> (bool, Option<String>) {
+    let state = world.block_state(pos[0], pos[1], pos[2]);
+    if table.block_name(state) != Some("minecraft:hopper") { return (false, None); }
+    let props = xycl_render::blockstate::parse_props(table.variant_key(state));
+    if props.get("enabled").copied().unwrap_or("true") != "true" { return (false, None); }
+    let facing = local_dispense_facing(table, state);
+    let mut changed = false;
+    let mut started = None;
+    let mut hopper_slots = local_take_container(chests, pos, 5);
+    let target = [pos[0] + facing[0], pos[1] + facing[1], pos[2] + facing[2]];
+    let target_state = world.block_state(target[0], target[1], target[2]);
+    if open != Some(pos) && open != Some(target)
+        && table.block_name(target_state) == Some("minecraft:jukebox")
+        && !jukeboxes.get(&target).map_or(false, |j| j.stack.is_some())
+    {
+        for slot in hopper_slots.iter_mut() {
+            let Some(stack) = slot.as_ref() else { continue; };
+            if stack.count <= 0 || !jukebox::is_music_disc(&stack.item) { continue; }
+            let mut disc = stack.clone();
+            disc.count = 1;
+            let entry = jukeboxes.entry(target).or_insert_with(jukebox::Jukebox::new);
+            started = entry.set_item(Some(disc));
+            if let Some(s) = slot {
+                s.count -= 1;
+                if s.count <= 0 { *slot = None; }
+            }
+            changed = true;
+            break;
+        }
+    }
+    let empty_slot = hopper_slots.iter().position(|s| s.is_none() || s.as_ref().map_or(false, |x| x.count <= 0));
+    if let Some(empty_slot) = empty_slot {
+        if open != Some(pos) {
+            let above = [pos[0], pos[1] + 1, pos[2]];
+            let above_state = world.block_state(above[0], above[1], above[2]);
+            if open != Some(above) && table.block_name(above_state) == Some("minecraft:jukebox") {
+                if let Some(entry) = jukeboxes.get_mut(&above) {
+                    if let Some(mut disc) = entry.stack.take() {
+                        disc.count = 1;
+                        entry.set_item(None);
+                        hopper_slots[empty_slot] = Some(disc);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    local_put_container(chests, pos, hopper_slots);
+    (changed, started)
+}
+
 fn local_hopper_minecart_tick(
     slots: &mut Vec<Option<LocalStack>>,
     x: f64,
@@ -17830,6 +17946,31 @@ fn local_hopper_minecart_tick(
         }
     }
     false
+}
+
+fn local_hopper_minecart_jukebox_tick(
+    slots: &mut Vec<Option<LocalStack>>,
+    x: f64,
+    y: f64,
+    z: f64,
+    table: &xycl_render::blockstate::BlockStateTable,
+    world: &xycl_game::world::World,
+    jukeboxes: &mut std::collections::HashMap<[i32; 3], jukebox::Jukebox>,
+    open: Option<[i32; 3]>,
+) -> bool {
+    if slots.len() < 5 { slots.resize(5, None); }
+    let above = [x.floor() as i32, (y + 1.5).floor() as i32, z.floor() as i32];
+    if open == Some(above) { return false; }
+    let above_state = world.block_state(above[0], above[1], above[2]);
+    if table.block_name(above_state) != Some("minecraft:jukebox") { return false; }
+    let Some(entry) = jukeboxes.get_mut(&above) else { return false; };
+    if entry.stack.is_none() { return false; }
+    let Some(empty_slot) = slots.iter().position(|s| s.is_none() || s.as_ref().map_or(false, |x| x.count <= 0)) else { return false; };
+    let Some(mut disc) = entry.stack.take() else { return false; };
+    disc.count = 1;
+    entry.set_item(None);
+    slots[empty_slot] = Some(disc);
+    true
 }
 
 fn local_tnt_prime(tnts: &mut Vec<LocalTntSave>, pos: [f64; 3], velocity: [f64; 3], fuse: f64) {
@@ -26125,6 +26266,111 @@ mod tests {
         assert_eq!(loaded.ticks, 77);
         assert_eq!(loaded.playlist_pos, 7);
         assert_eq!(loaded.comparator_output(), 15);
+    }
+
+    #[test]
+    fn local_jukebox_accepts_hoppers_droppers_and_minecarts() {
+        let (table, mut world, _solids) = beacon_test_world();
+        let jukebox_state = table.find_state("minecraft:jukebox", &[]).unwrap();
+        let hopper_east = table.find_state("minecraft:hopper", &[("facing", "east"), ("enabled", "true")]).unwrap();
+        let hopper_down = table.find_state("minecraft:hopper", &[("facing", "down"), ("enabled", "true")]).unwrap();
+        let dropper_east = table.find_state("minecraft:dropper", &[("facing", "east")]).unwrap();
+        let disc = |item: &str, count: i32| LocalStack { item: item.into(), count, ..Default::default() };
+        let mut chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let mut jukeboxes: std::collections::HashMap<[i32; 3], jukebox::Jukebox> = std::collections::HashMap::new();
+        world.set_block_state(2, 70, 2, hopper_east);
+        world.set_block_state(3, 70, 2, jukebox_state);
+        let mut slots = vec![None; 5];
+        slots[0] = Some(disc("minecraft:music_disc_cat", 1));
+        slots[1] = Some(disc("minecraft:stone", 2));
+        chests.insert([2, 70, 2], slots);
+        let (moved, song) = local_hopper_jukebox_tick(&world, table, [2, 70, 2], &mut chests, &mut jukeboxes, None);
+        assert!(moved);
+        assert_eq!(song.as_deref(), Some("cat"));
+        assert_eq!(jukeboxes.get(&[3, 70, 2]).unwrap().stack.as_ref().unwrap().item, "minecraft:music_disc_cat");
+        assert_eq!(jukeboxes.get(&[3, 70, 2]).unwrap().song.as_deref(), Some("cat"));
+        assert!(chests.get(&[2, 70, 2]).unwrap()[0].is_none());
+        assert_eq!(chests.get(&[2, 70, 2]).unwrap()[1].as_ref().unwrap().count, 2);
+        chests.get_mut(&[2, 70, 2]).unwrap()[0] = Some(disc("minecraft:music_disc_13", 1));
+        let (moved, song) = local_hopper_jukebox_tick(&world, table, [2, 70, 2], &mut chests, &mut jukeboxes, None);
+        assert!(!moved);
+        assert!(song.is_none());
+        assert_eq!(chests.get(&[2, 70, 2]).unwrap()[0].as_ref().unwrap().count, 1);
+        assert_eq!(jukeboxes.get(&[3, 70, 2]).unwrap().stack.as_ref().unwrap().item, "minecraft:music_disc_cat");
+        chests.remove(&[2, 70, 2]);
+        world.set_block_state(5, 70, 5, jukebox_state);
+        world.set_block_state(5, 69, 5, hopper_down);
+        let mut jb = jukebox::Jukebox::new();
+        jb.set_item(Some(disc("minecraft:music_disc_blocks", 1)));
+        jukeboxes.insert([5, 70, 5], jb);
+        let mut below = vec![None; 5];
+        below[0] = Some(disc("minecraft:stone", 64));
+        chests.insert([5, 69, 5], below);
+        let (moved, song) = local_hopper_jukebox_tick(&world, table, [5, 69, 5], &mut chests, &mut jukeboxes, None);
+        assert!(moved);
+        assert!(song.is_none());
+        assert!(jukeboxes.get(&[5, 70, 5]).unwrap().stack.is_none());
+        assert!(jukeboxes.get(&[5, 70, 5]).unwrap().song.is_none());
+        assert_eq!(chests.get(&[5, 69, 5]).unwrap()[1].as_ref().unwrap().item, "minecraft:music_disc_blocks");
+        assert_eq!(chests.get(&[5, 69, 5]).unwrap()[0].as_ref().unwrap().count, 64);
+        let mut jb = jukebox::Jukebox::new();
+        jb.set_item(Some(disc("minecraft:music_disc_cat", 1)));
+        jukeboxes.insert([5, 70, 5], jb);
+        for cell in chests.get_mut(&[5, 69, 5]).unwrap().iter_mut() { *cell = Some(disc("minecraft:stone", 64)); }
+        let (moved, _) = local_hopper_jukebox_tick(&world, table, [5, 69, 5], &mut chests, &mut jukeboxes, None);
+        assert!(!moved);
+        assert!(jukeboxes.get(&[5, 70, 5]).unwrap().stack.is_some());
+        chests.get_mut(&[5, 69, 5]).unwrap()[0] = None;
+        let (moved, _) = local_hopper_jukebox_tick(&world, table, [5, 69, 5], &mut chests, &mut jukeboxes, Some([5, 70, 5]));
+        assert!(!moved);
+        assert!(jukeboxes.get(&[5, 70, 5]).unwrap().stack.is_some());
+        let (moved, _) = local_hopper_jukebox_tick(&world, table, [5, 69, 5], &mut chests, &mut jukeboxes, None);
+        assert!(moved);
+        assert!(jukeboxes.get(&[5, 70, 5]).unwrap().stack.is_none());
+        chests.remove(&[5, 69, 5]);
+        world.set_block_state(8, 70, 8, dropper_east);
+        world.set_block_state(9, 70, 8, jukebox_state);
+        let mut contents = vec![None; 9];
+        contents[0] = Some(disc("minecraft:music_disc_cat", 1));
+        let mut rng = LocalDispenseRng { state: 1 };
+        let (ok, song) = local_dropper_jukebox_dispense(&table, &world, [8, 70, 8], &mut contents, &mut jukeboxes, &mut rng);
+        assert!(ok);
+        assert_eq!(song.as_deref(), Some("cat"));
+        assert_eq!(jukeboxes.get(&[9, 70, 8]).unwrap().stack.as_ref().unwrap().item, "minecraft:music_disc_cat");
+        assert!(contents[0].is_none());
+        contents[0] = Some(disc("minecraft:music_disc_13", 1));
+        let (ok, song) = local_dropper_jukebox_dispense(&table, &world, [8, 70, 8], &mut contents, &mut jukeboxes, &mut rng);
+        assert!(!ok);
+        assert!(song.is_none());
+        assert_eq!(contents[0].as_ref().unwrap().item, "minecraft:music_disc_13");
+        jukeboxes.get_mut(&[9, 70, 8]).unwrap().set_item(None);
+        contents[0] = Some(disc("minecraft:stone", 1));
+        let (ok, _) = local_dropper_jukebox_dispense(&table, &world, [8, 70, 8], &mut contents, &mut jukeboxes, &mut rng);
+        assert!(!ok);
+        assert!(contents[0].is_some());
+        world.set_block_state(9, 70, 8, 0);
+        contents[0] = Some(disc("minecraft:music_disc_cat", 1));
+        let (ok, _) = local_dropper_jukebox_dispense(&table, &world, [8, 70, 8], &mut contents, &mut jukeboxes, &mut rng);
+        assert!(!ok);
+        assert!(contents[0].is_some());
+        world.set_block_state(11, 70, 11, jukebox_state);
+        let mut jb = jukebox::Jukebox::new();
+        jb.set_item(Some(disc("minecraft:music_disc_cat", 1)));
+        jukeboxes.insert([11, 70, 11], jb);
+        let mut cart_slots = vec![None; 5];
+        assert!(local_hopper_minecart_jukebox_tick(&mut cart_slots, 11.5, 69.0, 11.5, table, &world, &mut jukeboxes, None));
+        assert_eq!(cart_slots[0].as_ref().unwrap().item, "minecraft:music_disc_cat");
+        assert!(jukeboxes.get(&[11, 70, 11]).unwrap().stack.is_none());
+        assert!(jukeboxes.get(&[11, 70, 11]).unwrap().song.is_none());
+        let mut jb = jukebox::Jukebox::new();
+        jb.set_item(Some(disc("minecraft:music_disc_cat", 1)));
+        jukeboxes.insert([11, 70, 11], jb);
+        let mut full_cart = vec![Some(disc("minecraft:stone", 64)); 5];
+        assert!(!local_hopper_minecart_jukebox_tick(&mut full_cart, 11.5, 69.0, 11.5, table, &world, &mut jukeboxes, None));
+        assert!(jukeboxes.get(&[11, 70, 11]).unwrap().stack.is_some());
+        let mut empty_cart = vec![None; 5];
+        assert!(!local_hopper_minecart_jukebox_tick(&mut empty_cart, 11.5, 69.0, 11.5, table, &world, &mut jukeboxes, Some([11, 70, 11])));
+        assert!(jukeboxes.get(&[11, 70, 11]).unwrap().stack.is_some());
     }
 
     #[test]
