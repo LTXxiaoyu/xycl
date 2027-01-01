@@ -8137,6 +8137,56 @@ fn local_damage_armor(inventory: &mut LocalInventory, damage: f32) -> Vec<String
 }
 
 /// 单机抢夺额外掉落数量：0..=level 均匀分布（与 LootingEnchantFunction 的 nextInt(level+1) 一致）。
+#[derive(Clone, Copy)]
+enum LocalDamageKind {
+    Generic,
+    Fire,
+    Explosion,
+    Projectile,
+    Fall,
+}
+
+struct LocalEnvironmentDamage {
+    drown: f32,
+    lava: f32,
+    burning: f32,
+}
+
+impl LocalEnvironmentDamage {
+    fn total(&self) -> f32 {
+        self.drown + self.lava + self.burning
+    }
+}
+
+fn local_armor_protection_multiplier(inventory: &LocalInventory, kind: LocalDamageKind) -> f32 {
+    let mut epf = 0i32;
+    for slot in 5..=8 {
+        epf += local_armor_enchantment(inventory, slot, "minecraft:protection").max(0);
+        match kind {
+            LocalDamageKind::Fire => epf += 2 * local_armor_enchantment(inventory, slot, "minecraft:fire_protection").max(0),
+            LocalDamageKind::Explosion => epf += 2 * local_armor_enchantment(inventory, slot, "minecraft:blast_protection").max(0),
+            LocalDamageKind::Projectile => epf += 2 * local_armor_enchantment(inventory, slot, "minecraft:projectile_protection").max(0),
+            LocalDamageKind::Fall => epf += 3 * local_armor_enchantment(inventory, slot, "minecraft:feather_falling").max(0),
+            LocalDamageKind::Generic => {}
+        }
+    }
+    local_protection_multiplier(epf)
+}
+
+fn local_player_protection_reduce(inventory: &LocalInventory, amount: f32, kind: LocalDamageKind, effects: &[(String, i32, i32)]) -> f32 {
+    if amount <= 0.0 { return 0.0; }
+    amount * potion::damage_multiplier(effects) as f32 * local_armor_protection_multiplier(inventory, kind)
+}
+
+fn local_player_armor_absorb(inventory: &mut LocalInventory, amount: f32, kind: LocalDamageKind, effects: &[(String, i32, i32)]) -> (f32, Vec<String>) {
+    if amount <= 0.0 { return (0.0, Vec::new()); }
+    let (armor, toughness) = local_armor_totals(inventory);
+    let after_armor = local_armor_reduce(armor, toughness, amount);
+    let broken = if armor > 0.0 { local_damage_armor(inventory, amount) } else { Vec::new() };
+    let protection = local_armor_protection_multiplier(inventory, kind);
+    (after_armor * potion::damage_multiplier(effects) as f32 * protection, broken)
+}
+
 fn local_looting_bonus(level: i32, roll: u64) -> i32 {
     if level <= 0 { 0 } else { (roll % (level.clamp(1, 255) as u64 + 1)) as i32 }
 }
@@ -8688,13 +8738,17 @@ impl LocalEnvironment {
     /// 头在水中 300 刻后每秒 2 点溺水；接触岩浆每 0.5 秒 4 点并点燃 15 秒；
     /// 离水后着火每秒 1 点，入水或创造立即熄灭；抗火免疫岩浆/着火伤害。
     fn tick(&mut self, dt: f64, head_fluid: u8, feet_fluid: u8, fire_resistant: bool, creative: bool, respiration: i32, water_breathing: bool) -> f32 {
+        self.tick_parts(dt, head_fluid, feet_fluid, fire_resistant, creative, respiration, water_breathing).total()
+    }
+
+    fn tick_parts(&mut self, dt: f64, head_fluid: u8, feet_fluid: u8, fire_resistant: bool, creative: bool, respiration: i32, water_breathing: bool) -> LocalEnvironmentDamage {
         let ticks = (dt.max(0.0) * 20.0).min(10.0);
-        let mut damage = 0.0f32;
+        let mut damage = LocalEnvironmentDamage { drown: 0.0, lava: 0.0, burning: 0.0 };
         let in_water = head_fluid == 1 || feet_fluid == 1;
         let in_lava = head_fluid == 2 || feet_fluid == 2;
         if creative {
             self.reset();
-            return 0.0;
+            return damage;
         }
         if in_water && !in_lava {
             self.fire_ticks = 0.0;
@@ -8716,7 +8770,7 @@ impl LocalEnvironment {
                     }
                     self.air -= 1.0;
                     if self.air <= -20.0 {
-                        damage += 2.0;
+                        damage.drown += 2.0;
                         self.air = 0.0;
                     }
                 }
@@ -8732,7 +8786,7 @@ impl LocalEnvironment {
                 self.fire_ticks = 300.0;
                 self.lava_ticks += ticks;
                 while self.lava_ticks >= 10.0 {
-                    damage += 4.0;
+                    damage.lava += 4.0;
                     self.lava_ticks -= 10.0;
                 }
             }
@@ -8745,7 +8799,7 @@ impl LocalEnvironment {
                 } else {
                     self.fire_damage_ticks += ticks;
                     while self.fire_damage_ticks >= 20.0 {
-                        damage += 1.0;
+                        damage.burning += 1.0;
                         self.fire_damage_ticks -= 20.0;
                     }
                 }
@@ -9937,7 +9991,8 @@ fn run_local_loop(
                     while local_poison_effect_ticks >= interval {
                         local_poison_effect_ticks -= interval;
                         if local_health > 1.0 {
-                            local_health = (local_health - 1.0).max(1.0);
+                            let reduced = local_player_protection_reduce(&inventory, 1.0, LocalDamageKind::Generic, &local_effects);
+                            local_health = (local_health - reduced).max(1.0);
                         }
                     }
                 } else {
@@ -10202,7 +10257,8 @@ fn run_local_loop(
         }
         if local_gliding {
             if glide_collision > 0.0 && !local_creative && !player_dead {
-                let remaining = local_absorb_damage(&mut local_absorption, glide_collision);
+                let reduced = local_player_protection_reduce(&inventory, glide_collision, LocalDamageKind::Generic, &local_effects);
+                let remaining = local_absorb_damage(&mut local_absorption, reduced);
                 local_health = (local_health - remaining).max(0.0);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
@@ -10244,16 +10300,11 @@ fn run_local_loop(
                 if rocket.explosions > 0 {
                     let amount = 5.0 + 2.0 * rocket.explosions as f32;
                     if !local_creative && !player_dead {
-                        let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
-                        let raw = amount * potion::damage_multiplier(&local_effects) as f32 * protection;
-                        let (armor, toughness) = local_armor_totals(&inventory);
-                        let reduced = local_armor_reduce(armor, toughness, raw);
-                        if armor > 0.0 && reduced > 0.0 {
-                            for broken in local_damage_armor(&mut inventory, raw) {
-                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
-                                while local_chat.len() > 50 { local_chat.remove(0); }
-                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
-                            }
+                        let (reduced, broken) = local_player_armor_absorb(&mut inventory, amount, LocalDamageKind::Explosion, &local_effects);
+                        for broken in broken {
+                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                            while local_chat.len() > 50 { local_chat.remove(0); }
+                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                         }
                         let remaining = local_absorb_damage(&mut local_absorption, reduced);
                         local_health = (local_health - remaining).max(0.0);
@@ -10323,17 +10374,13 @@ fn run_local_loop(
                 }
                 if !player_dead && !local_creative {
                     let d = ((player.position[0] - center[0]).powi(2) + (player.position[1] + 0.9 - center[1]).powi(2) + (player.position[2] - center[2]).powi(2)).sqrt();
-                    let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
-                    let raw = local_tnt_damage(d, LOCAL_TNT_POWER) * potion::damage_multiplier(&local_effects) as f32 * protection;
-                    if raw > 0.0 {
-                        let (armor, toughness) = local_armor_totals(&inventory);
-                        let reduced = local_armor_reduce(armor, toughness, raw);
-                        if armor > 0.0 && reduced > 0.0 {
-                            for broken in local_damage_armor(&mut inventory, raw) {
-                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
-                                while local_chat.len() > 50 { local_chat.remove(0); }
-                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
-                            }
+                    let blast = local_tnt_damage(d, LOCAL_TNT_POWER);
+                    if blast > 0.0 {
+                        let (reduced, broken) = local_player_armor_absorb(&mut inventory, blast, LocalDamageKind::Explosion, &local_effects);
+                        for broken in broken {
+                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                            while local_chat.len() > 50 { local_chat.remove(0); }
+                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                         }
                         let remaining = local_absorb_damage(&mut local_absorption, reduced);
                         local_health = (local_health - remaining).max(0.0);
@@ -10473,9 +10520,8 @@ fn run_local_loop(
                                 let teleport_eye = player.eye_position();
                                 play_local_sound(&mut sound_registry, "minecraft:entity.player.teleport", teleport_eye, teleport_eye, 1.0, 1.0);
                                 if !local_creative {
-                                    let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
-                                    let raw = 5.0 * potion::damage_multiplier(&local_effects) as f32 * protection;
-                                    let remaining = local_absorb_damage(&mut local_absorption, raw);
+                                    let reduced = local_player_protection_reduce(&inventory, 5.0, LocalDamageKind::Fall, &local_effects);
+                                    let remaining = local_absorb_damage(&mut local_absorption, reduced);
                                     local_health = (local_health - remaining).max(0.0);
                                     play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", teleport_eye, teleport_eye, 1.0, 1.0);
                                     if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
@@ -10491,7 +10537,7 @@ fn run_local_loop(
                             let d = ((center[0] - ev.pos[0]).powi(2) + (center[1] - ev.pos[1]).powi(2) + (center[2] - ev.pos[2]).powi(2)).sqrt();
                             let scale = local_splash_effect_scale(d);
                             if scale > 0.0 && !player_dead {
-                                let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                                let protection = local_armor_protection_multiplier(&inventory, LocalDamageKind::Generic);
                                 local_splash_apply_player(&ev.potion, scale, scale, &mut local_health, &mut local_absorption, &mut local_effects, protection, local_creative);
                                 if local_health <= 0.0 && !local_creative && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
                                     player_dead = true;
@@ -10547,16 +10593,11 @@ fn run_local_loop(
                                             status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                                         }
                                     } else {
-                                        let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
-                                        let raw = ev.damage * potion::damage_multiplier(&local_effects) as f32 * protection;
-                                        let (armor, toughness) = local_armor_totals(&inventory);
-                                        let reduced = local_armor_reduce(armor, toughness, raw);
-                                        if armor > 0.0 && reduced > 0.0 {
-                                            for broken in local_damage_armor(&mut inventory, raw) {
-                                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
-                                                while local_chat.len() > 50 { local_chat.remove(0); }
-                                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
-                                            }
+                                        let (reduced, broken) = local_player_armor_absorb(&mut inventory, ev.damage, LocalDamageKind::Projectile, &local_effects);
+                                        for broken in broken {
+                                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                            while local_chat.len() > 50 { local_chat.remove(0); }
+                                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                                         }
                                         let remaining = local_absorb_damage(&mut local_absorption, reduced);
                                         local_health = (local_health - remaining).max(0.0);
@@ -10767,7 +10808,7 @@ fn run_local_loop(
                         let in_player_range = local_potion_clouds[ci].contains_player(player.position);
                         if in_player_range && !player_dead && age >= local_potion_clouds[ci].player_next_tick {
                             local_potion_clouds[ci].player_next_tick = age + 20.0;
-                            let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
+                            let protection = local_armor_protection_multiplier(&inventory, LocalDamageKind::Generic);
                             local_splash_apply_player(&potion_id, 0.5, 1.0, &mut local_health, &mut local_absorption, &mut local_effects, protection, local_creative);
                             local_potion_clouds[ci].radius -= 0.5;
                             if local_potion_clouds[ci].radius < 0.5 {
@@ -10884,9 +10925,8 @@ fn run_local_loop(
             if let Some(peak) = fall_peak.take() {
                 let damage = local_fall_damage(peak - player.position[1]);
                 if damage > 0.0 {
-                    let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
-                    let feather = local_feather_falling_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:feather_falling"));
-                    let remaining = local_absorb_damage(&mut local_absorption, damage * potion::damage_multiplier(&local_effects) as f32 * protection * feather);
+                    let reduced = local_player_protection_reduce(&inventory, damage, LocalDamageKind::Fall, &local_effects);
+                    let remaining = local_absorb_damage(&mut local_absorption, reduced);
                     local_health = (local_health - remaining).max(0.0);
                     let eye = player.eye_position();
                     play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 0.8);
@@ -10905,10 +10945,21 @@ fn run_local_loop(
             let respiration = local_held_enchantment(&inventory, local_held, "minecraft:respiration");
             let water_breathing = potion::amplifier(&local_effects, "minecraft:water_breathing").is_some()
                 || potion::amplifier(&local_effects, "minecraft:conduit_power").is_some();
-            let env_damage = local_environment.tick(dt, head_kind, feet_kind, fire_resistant, local_creative, respiration, water_breathing);
-            if env_damage > 0.0 {
-                let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
-                let remaining = local_absorb_damage(&mut local_absorption, env_damage * potion::damage_multiplier(&local_effects) as f32 * protection);
+            let env_damage = local_environment.tick_parts(dt, head_kind, feet_kind, fire_resistant, local_creative, respiration, water_breathing);
+            if env_damage.total() > 0.0 {
+                let mut env_reduced = 0.0f32;
+                if env_damage.lava > 0.0 {
+                    let (reduced, broken) = local_player_armor_absorb(&mut inventory, env_damage.lava, LocalDamageKind::Fire, &local_effects);
+                    env_reduced += reduced;
+                    for broken in broken {
+                        local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                        while local_chat.len() > 50 { local_chat.remove(0); }
+                        status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                    }
+                }
+                env_reduced += local_player_protection_reduce(&inventory, env_damage.burning, LocalDamageKind::Fire, &local_effects);
+                env_reduced += local_player_protection_reduce(&inventory, env_damage.drown, LocalDamageKind::Generic, &local_effects);
+                let remaining = local_absorb_damage(&mut local_absorption, env_reduced);
                 local_health = (local_health - remaining).max(0.0);
                 let eye = player.eye_position();
                 play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
@@ -11037,16 +11088,11 @@ fn run_local_loop(
                     }
                 }
                 if unblocked > 0 {
-                let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
-                let raw = dealt * unblocked as f32 * protection;
-                let (armor, toughness) = local_armor_totals(&inventory);
-                let reduced = local_armor_reduce(armor, toughness, raw);
-                if armor > 0.0 && reduced > 0.0 {
-                    for broken in local_damage_armor(&mut inventory, raw) {
-                        local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
-                        while local_chat.len() > 50 { local_chat.remove(0); }
-                        status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
-                    }
+                let (reduced, broken) = local_player_armor_absorb(&mut inventory, dealt * unblocked as f32, LocalDamageKind::Generic, &local_effects);
+                for broken in broken {
+                    local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                    while local_chat.len() > 50 { local_chat.remove(0); }
+                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                 }
                 let remaining = local_absorb_damage(&mut local_absorption, reduced);
                 local_health = (local_health - remaining).max(0.0);
@@ -11127,17 +11173,13 @@ fn run_local_loop(
                 }
                 if !player_dead && !local_creative {
                     let d = ((player.position[0] - center[0]).powi(2) + (player.position[1] + 0.9 - center[1]).powi(2) + (player.position[2] - center[2]).powi(2)).sqrt();
-                    let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
-                    let raw = local_tnt_damage(d, LOCAL_CREEPER_EXPLOSION_RADIUS) * potion::damage_multiplier(&local_effects) as f32 * protection;
-                    if raw > 0.0 {
-                        let (armor, toughness) = local_armor_totals(&inventory);
-                        let reduced = local_armor_reduce(armor, toughness, raw);
-                        if armor > 0.0 && reduced > 0.0 {
-                            for broken in local_damage_armor(&mut inventory, raw) {
-                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
-                                while local_chat.len() > 50 { local_chat.remove(0); }
-                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
-                            }
+                    let blast = local_tnt_damage(d, LOCAL_CREEPER_EXPLOSION_RADIUS);
+                    if blast > 0.0 {
+                        let (reduced, broken) = local_player_armor_absorb(&mut inventory, blast, LocalDamageKind::Explosion, &local_effects);
+                        for broken in broken {
+                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                            while local_chat.len() > 50 { local_chat.remove(0); }
+                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                         }
                         let remaining = local_absorb_damage(&mut local_absorption, reduced);
                         local_health = (local_health - remaining).max(0.0);
@@ -13178,7 +13220,8 @@ fn run_local_loop(
                         if id == "instant_health" {
                             local_health = (local_health + 4.0 * (amp as f32 + 1.0)).min(20.0);
                         } else if id == "instant_damage" {
-                            let remaining = local_absorb_damage(&mut local_absorption, 6.0 * (amp as f32 + 1.0));
+                            let reduced = local_player_protection_reduce(&inventory, 6.0 * (amp as f32 + 1.0), LocalDamageKind::Generic, &local_effects);
+                            let remaining = local_absorb_damage(&mut local_absorption, reduced);
                             local_health = (local_health - remaining).max(0.0);
                         } else {
                             potion::apply(&mut local_effects, id, amp, duration);
@@ -14261,16 +14304,11 @@ fn run_local_loop(
                         }
                         if !player_dead && !local_creative && bolt.hits(player.position, 1.8) {
                             local_environment.fire_ticks = lightning::ignite_remaining(local_environment.fire_ticks as i32) as f64;
-                            let protection = local_protection_multiplier(local_held_enchantment(&inventory, local_held, "minecraft:protection"));
-                            let raw = lightning::ATTACK_DAMAGE * potion::damage_multiplier(&local_effects) as f32 * protection;
-                            let (armor, toughness) = local_armor_totals(&inventory);
-                            let reduced = local_armor_reduce(armor, toughness, raw);
-                            if armor > 0.0 && reduced > 0.0 {
-                                for broken in local_damage_armor(&mut inventory, raw) {
-                                    local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
-                                    while local_chat.len() > 50 { local_chat.remove(0); }
-                                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
-                                }
+                            let (reduced, broken) = local_player_armor_absorb(&mut inventory, lightning::ATTACK_DAMAGE, LocalDamageKind::Generic, &local_effects);
+                            for broken in broken {
+                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                while local_chat.len() > 50 { local_chat.remove(0); }
+                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                             }
                             let remaining = local_absorb_damage(&mut local_absorption, reduced);
                             local_health = (local_health - remaining).max(0.0);
@@ -21093,6 +21131,152 @@ mod tests {
         assert_eq!(local_held_enchantment(&inv, 0, "minecraft:looting"), 3);
         assert!((local_protection_multiplier(local_held_enchantment(&inv, 0, "minecraft:protection")) - 0.84).abs() < 1e-6);
         assert!((local_feather_falling_multiplier(local_held_enchantment(&inv, 0, "minecraft:feather_falling")) - 0.76).abs() < 1e-6);
+    }
+
+    #[test]
+    fn local_armor_protection_enchants_aggregate_epf_across_armor() {
+        use super::{local_armor_protection_multiplier, LocalComponents, LocalDamageKind, LocalInventory, LocalStack};
+        fn gear(item: &str, enchants: &[(&str, i32)]) -> LocalStack {
+            LocalStack {
+                item: item.to_string(),
+                count: 1,
+                components: LocalComponents {
+                    enchantments: enchants.iter().map(|(id, level)| (id.to_string(), *level)).collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+        let empty = LocalInventory::new(&[]);
+        assert_eq!(local_armor_protection_multiplier(&empty, LocalDamageKind::Generic), 1.0);
+
+        let mut full = LocalInventory::new(&[]);
+        full.slots[5] = Some(gear("minecraft:iron_helmet", &[("minecraft:protection", 4)]));
+        full.slots[6] = Some(gear("minecraft:iron_chestplate", &[("minecraft:protection", 4)]));
+        full.slots[7] = Some(gear("minecraft:iron_leggings", &[("minecraft:protection", 4)]));
+        full.slots[8] = Some(gear("minecraft:iron_boots", &[("minecraft:protection", 4)]));
+        for kind in [LocalDamageKind::Generic, LocalDamageKind::Fire, LocalDamageKind::Explosion, LocalDamageKind::Projectile, LocalDamageKind::Fall] {
+            assert!((local_armor_protection_multiplier(&full, kind) - 0.36).abs() < 1e-6);
+        }
+
+        let mut held = LocalInventory::new(&[]);
+        held.slots[36] = Some(gear("minecraft:diamond_sword", &[("minecraft:protection", 4)]));
+        assert_eq!(local_armor_protection_multiplier(&held, LocalDamageKind::Generic), 1.0);
+
+        let mut fire = LocalInventory::new(&[]);
+        fire.slots[6] = Some(gear("minecraft:iron_chestplate", &[("minecraft:fire_protection", 4)]));
+        assert!((local_armor_protection_multiplier(&fire, LocalDamageKind::Fire) - 0.68).abs() < 1e-6);
+        assert_eq!(local_armor_protection_multiplier(&fire, LocalDamageKind::Generic), 1.0);
+        assert_eq!(local_armor_protection_multiplier(&fire, LocalDamageKind::Explosion), 1.0);
+
+        let mut blast = LocalInventory::new(&[]);
+        blast.slots[6] = Some(gear("minecraft:iron_chestplate", &[("minecraft:blast_protection", 4)]));
+        assert!((local_armor_protection_multiplier(&blast, LocalDamageKind::Explosion) - 0.68).abs() < 1e-6);
+        assert_eq!(local_armor_protection_multiplier(&blast, LocalDamageKind::Generic), 1.0);
+
+        let mut projectile = LocalInventory::new(&[]);
+        projectile.slots[6] = Some(gear("minecraft:iron_chestplate", &[("minecraft:projectile_protection", 4)]));
+        assert!((local_armor_protection_multiplier(&projectile, LocalDamageKind::Projectile) - 0.68).abs() < 1e-6);
+        assert_eq!(local_armor_protection_multiplier(&projectile, LocalDamageKind::Generic), 1.0);
+
+        let mut feather = LocalInventory::new(&[]);
+        feather.slots[8] = Some(gear("minecraft:iron_boots", &[("minecraft:feather_falling", 4)]));
+        assert!((local_armor_protection_multiplier(&feather, LocalDamageKind::Fall) - 0.52).abs() < 1e-6);
+        assert_eq!(local_armor_protection_multiplier(&feather, LocalDamageKind::Generic), 1.0);
+
+        let mut mixed = LocalInventory::new(&[]);
+        mixed.slots[5] = Some(gear("minecraft:iron_helmet", &[("minecraft:protection", 4)]));
+        mixed.slots[6] = Some(gear("minecraft:iron_chestplate", &[("minecraft:fire_protection", 4)]));
+        mixed.slots[7] = Some(gear("minecraft:iron_leggings", &[("minecraft:projectile_protection", 3)]));
+        mixed.slots[8] = Some(gear("minecraft:iron_boots", &[("minecraft:feather_falling", 4)]));
+        assert!((local_armor_protection_multiplier(&mixed, LocalDamageKind::Generic) - 0.84).abs() < 1e-6);
+        assert!((local_armor_protection_multiplier(&mixed, LocalDamageKind::Fire) - 0.52).abs() < 1e-6);
+        assert!((local_armor_protection_multiplier(&mixed, LocalDamageKind::Projectile) - 0.6).abs() < 1e-6);
+        assert!((local_armor_protection_multiplier(&mixed, LocalDamageKind::Fall) - 0.36).abs() < 1e-6);
+        assert!((local_armor_protection_multiplier(&mixed, LocalDamageKind::Explosion) - 0.84).abs() < 1e-6);
+
+        let mut capped = LocalInventory::new(&[]);
+        for slot in 5..=8 {
+            capped.slots[slot] = Some(gear("minecraft:iron_helmet", &[("minecraft:protection", 4), ("minecraft:fire_protection", 4), ("minecraft:blast_protection", 4), ("minecraft:projectile_protection", 4), ("minecraft:feather_falling", 4)]));
+        }
+        assert!((local_armor_protection_multiplier(&capped, LocalDamageKind::Generic) - 0.36).abs() < 1e-6);
+        for kind in [LocalDamageKind::Fire, LocalDamageKind::Explosion, LocalDamageKind::Projectile, LocalDamageKind::Fall] {
+            assert!((local_armor_protection_multiplier(&capped, kind) - 0.2).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn local_player_damage_pipeline_applies_armor_then_resistance_and_protection() {
+        use super::{local_player_armor_absorb, local_player_protection_reduce, LocalComponents, LocalDamageKind, LocalInventory, LocalStack};
+        fn gear(item: &str, enchants: &[(&str, i32)], damage: i32) -> LocalStack {
+            LocalStack {
+                item: item.to_string(),
+                count: 1,
+                damage,
+                components: LocalComponents {
+                    enchantments: enchants.iter().map(|(id, level)| (id.to_string(), *level)).collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[6] = Some(gear("minecraft:diamond_chestplate", &[("minecraft:protection", 4)], 0));
+        let (reduced, broken) = local_player_armor_absorb(&mut inv, 10.0, LocalDamageKind::Generic, &[]);
+        assert!((reduced - 7.056).abs() < 1e-4, "{}", reduced);
+        assert!(broken.is_empty());
+        assert_eq!(inv.slots[6].as_ref().unwrap().damage, 2);
+        assert!((local_player_protection_reduce(&inv, 10.0, LocalDamageKind::Generic, &[]) - 8.4).abs() < 1e-4);
+
+        let mut resisting = LocalInventory::new(&[]);
+        resisting.slots[6] = Some(gear("minecraft:diamond_chestplate", &[("minecraft:protection", 4)], 0));
+        let effects = vec![("minecraft:resistance".to_string(), 1, 100)];
+        let (reduced, _) = local_player_armor_absorb(&mut resisting, 10.0, LocalDamageKind::Generic, &effects);
+        assert!((reduced - 7.056 * 0.6).abs() < 1e-4, "{}", reduced);
+
+        let mut breaking = LocalInventory::new(&[]);
+        breaking.slots[6] = Some(gear("minecraft:diamond_chestplate", &[("minecraft:protection", 4)], 526));
+        let (reduced, broken) = local_player_armor_absorb(&mut breaking, 10.0, LocalDamageKind::Generic, &[]);
+        assert_eq!(broken, vec!["minecraft:diamond_chestplate".to_string()]);
+        assert!(breaking.slots[6].is_none());
+        let expected = 10.0 * (1.0 - (8.0 - 10.0 / 2.5) / 25.0);
+        assert!((reduced - expected).abs() < 1e-4, "{}", reduced);
+
+        let mut bypass = LocalInventory::new(&[]);
+        bypass.slots[8] = Some(gear("minecraft:iron_boots", &[("minecraft:protection", 4), ("minecraft:feather_falling", 4)], 0));
+        assert!((local_player_protection_reduce(&bypass, 10.0, LocalDamageKind::Fall, &[]) - 3.6).abs() < 1e-4);
+        assert!((local_player_protection_reduce(&bypass, 10.0, LocalDamageKind::Generic, &[]) - 8.4).abs() < 1e-4);
+        let (reduced, _) = local_player_armor_absorb(&mut bypass, 10.0, LocalDamageKind::Generic, &[]);
+        assert!((reduced - 9.84 * 0.84).abs() < 1e-4, "{}", reduced);
+    }
+
+    #[test]
+    fn local_environment_damage_parts_separate_drowning_lava_and_burning() {
+        use super::LocalEnvironment;
+        let mut env = LocalEnvironment::default();
+        for _ in 0..300 { env.tick(0.05, 1, 1, false, false, 0, false); }
+        let mut drown = 0.0;
+        for _ in 0..20 {
+            let p = env.tick_parts(0.05, 1, 1, false, false, 0, false);
+            assert_eq!(p.lava, 0.0);
+            assert_eq!(p.burning, 0.0);
+            drown += p.drown;
+        }
+        assert_eq!(drown, 2.0);
+        let mut lava = LocalEnvironment::default();
+        let p = lava.tick_parts(0.5, 2, 2, false, false, 0, false);
+        assert_eq!(p.lava, 4.0);
+        assert_eq!(p.burning, 0.0);
+        assert_eq!(p.drown, 0.0);
+        let mut burn = LocalEnvironment::default();
+        burn.fire_ticks = 100.0;
+        let mut burned = 0.0;
+        for _ in 0..10 {
+            let p = burn.tick_parts(0.5, 0, 0, false, false, 0, false);
+            assert_eq!(p.lava, 0.0);
+            burned += p.burning;
+        }
+        assert_eq!(burned, 5.0);
     }
 
     #[test]
