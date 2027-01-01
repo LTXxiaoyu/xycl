@@ -14987,20 +14987,57 @@ fn run_local_loop(
                     }
                 }
             }
+            let mut open_slots: Option<Vec<Option<LocalStack>>> = if open_chest_pos.is_some() && inventory.chest_open() {
+                inventory.take_chest()
+            } else {
+                None
+            };
             let fired = std::mem::take(&mut world.dispenser_fired);
             for pos in fired {
-                if !matches!(table.block_name(world.block_state(pos[0], pos[1], pos[2])), Some("minecraft:dispenser") | Some("minecraft:dropper")) {
+                let block_state = world.block_state(pos[0], pos[1], pos[2]);
+                let is_dropper = table.block_name(block_state) == Some("minecraft:dropper");
+                if !is_dropper && table.block_name(block_state) != Some("minecraft:dispenser") {
                     continue;
                 }
-                let mut contents = local_chests.remove(&pos).unwrap_or_else(|| vec![None; 9]);
+                let source_open = open_chest_pos == Some(pos) && open_slots.is_some();
+                let mut contents = if source_open {
+                    open_slots.take().unwrap_or_else(|| vec![None; 9])
+                } else {
+                    local_chests.remove(&pos).unwrap_or_else(|| vec![None; 9])
+                };
                 contents.truncate(9);
                 while contents.len() < 9 { contents.push(None); }
-                let success = local_dispense(&mut world, &table, &solid_states, pos, &mut contents, &mut local_drops, &mut local_projectiles, &mut local_tnts, &mut edits, &mut local_dispense_rng);
-                if contents.iter().any(|s| s.is_some()) {
+                let success = if is_dropper {
+                    local_dropper_dispense(&table, &world, pos, &mut contents, &mut local_chests, open_chest_pos, &mut open_slots, &mut local_dispense_rng)
+                } else {
+                    let mut extra = LocalDispenseExtra {
+                        mobs: &mut local_mobs,
+                        summoned_hostiles: &mut summoned_hostiles,
+                        villagers: &mut local_villagers,
+                        trade_data: &trade_data,
+                        boats: &mut local_boats,
+                        minecarts: &mut local_minecarts,
+                        nature_rng: &mut local_nature_rng,
+                        particles: &mut local_particles,
+                        sounds: &mut sound_registry,
+                        listener: [eye[0], eye[1], eye[2]],
+                        item_state: &item_state,
+                    };
+                    local_dispense_core(&mut world, &table, &solid_states, pos, &mut contents, &mut local_drops, &mut local_projectiles, &mut local_tnts, &mut edits, &mut local_dispense_rng, Some(&mut extra))
+                };
+                if source_open {
+                    open_slots = Some(contents);
+                } else if contents.iter().any(|s| s.is_some()) {
                     local_chests.insert(pos, contents);
                 }
-                let event = if success { "minecraft:block.dispenser.dispense" } else { "minecraft:block.dispenser.fail" };
-                play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], player.eye_position(), 1.0, 1.0);
+                if !is_dropper {
+                    let event = if success { "minecraft:block.dispenser.dispense" } else { "minecraft:block.dispenser.fail" };
+                    let listener = [eye[0], eye[1], eye[2]];
+                    play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], listener, 1.0, 1.0);
+                }
+            }
+            if let Some(slots) = open_slots.take() {
+                inventory.chest = Some(slots);
             }
             for pos in std::mem::take(&mut world.crafter_fired) {
                 let state = world.block_state(pos[0], pos[1], pos[2]);
@@ -16410,12 +16447,64 @@ fn local_dispensed_projectile(item: &str) -> Option<(u8, f64, f64, f64)> {
     }
 }
 
-/// 单机发射器/投掷器的一次投掷（26.4 dispense_behavior 的简化实现）：
-/// 水桶/岩浆桶放源并掉落空桶，空桶舀源并掉落满桶，打火石点燃前方 TNT 或点火（耗 1 耐久），
-/// TNT 点燃前方 TNT 方块或在发射口生成点燃的 TNT，投射物按 26.4 速度/散布射出，
-/// 其余物品（含暂未实现的剪刀）从发射口掉落并继承耐久与组件。投掷器同样向前掉落，不做容器插入。
-/// 返回 false 表示发射失败（空容器或打火石未点燃），由调用方播放失败音效。
-fn local_dispense(
+struct LocalDispenseExtra<'a> {
+    mobs: &'a mut xycl_game::mobs::LocalMobs,
+    summoned_hostiles: &'a mut std::collections::HashSet<i32>,
+    villagers: &'a mut std::collections::HashMap<i32, villagers::LocalVillager>,
+    trade_data: &'a villagers::TradeData,
+    boats: &'a mut Vec<boat::LocalBoat>,
+    minecarts: &'a mut Vec<minecart::LocalMinecart>,
+    nature_rng: &'a mut nature::NatureRng,
+    particles: &'a mut xycl_game::ParticleSystem,
+    sounds: &'a mut Option<sound::SoundRegistry>,
+    listener: [f64; 3],
+    item_state: &'a dyn Fn(&str) -> u32,
+}
+
+fn local_dispense_yaw(facing: [i32; 3]) -> f32 {
+    match facing {
+        [0, 0, 1] => 0.0,
+        [-1, 0, 0] => 90.0,
+        [0, 0, -1] => 180.0,
+        [1, 0, 0] => 270.0,
+        _ => 0.0,
+    }
+}
+
+fn local_dispense_take_one(contents: &mut Vec<Option<LocalStack>>, idx: usize) {
+    if let Some(s) = contents[idx].as_mut() {
+        s.count -= 1;
+        if s.count <= 0 { contents[idx] = None; }
+    }
+}
+
+fn local_dispense_remainder(
+    contents: &mut Vec<Option<LocalStack>>,
+    idx: usize,
+    remainder: LocalStack,
+    drops: &mut xycl_game::drops::LocalDrops,
+    drop_pos: [f64; 3],
+    dir: [f64; 3],
+    rng: &mut LocalDispenseRng,
+) {
+    if let Some(s) = contents[idx].as_mut() {
+        s.count -= 1;
+        if s.count <= 0 {
+            contents[idx] = Some(remainder);
+            return;
+        }
+    } else {
+        return;
+    }
+    let mut rest = remainder;
+    let moved = local_container_move(contents, rest.clone(), 64);
+    if moved < rest.count {
+        rest.count -= moved;
+        local_dispense_drop(drops, &rest, rest.count, drop_pos, dir, rng);
+    }
+}
+
+fn local_dispense_core(
     world: &mut xycl_game::world::World,
     table: &xycl_render::blockstate::BlockStateTable,
     solid_states: &[bool],
@@ -16426,6 +16515,7 @@ fn local_dispense(
     tnts: &mut Vec<LocalTntSave>,
     edits: &mut Vec<[i64; 4]>,
     rng: &mut LocalDispenseRng,
+    extra: Option<&mut LocalDispenseExtra<'_>>,
 ) -> bool {
     let block = world.block_state(pos[0], pos[1], pos[2]);
     let Some(block_name) = table.block_name(block) else { return false; };
@@ -16461,6 +16551,168 @@ fn local_dispense(
         record_edit(edits, at[0], at[1], at[2], state);
         true
     };
+    if let Some(extra) = extra {
+        if item == "minecraft:shears" {
+            let mut success = false;
+            if let Some(name) = t_name {
+                if beehive::is_beehive(name) && beehive::honey_level(table, t_state).map_or(false, |l| l >= beehive::MAX_HONEY_LEVEL) {
+                    if let Some(new_state) = beehive::state_with_level(table, t_state, 0) {
+                        if place_success(world, edits, target, new_state) {
+                            let honeycomb = LocalStack { item: "minecraft:honeycomb".to_string(), state: (extra.item_state)("minecraft:honeycomb"), count: beehive::HONEYCOMB_PER_SHEAR, ..Default::default() };
+                            local_dispense_drop(drops, &honeycomb, beehive::HONEYCOMB_PER_SHEAR, [target[0] as f64 + 0.5, target[1] as f64 + 0.5, target[2] as f64 + 0.5], f, rng);
+                            play_local_sound(extra.sounds, "minecraft:block.beehive.shear", [target[0] as f64 + 0.5, target[1] as f64 + 0.5, target[2] as f64 + 0.5], extra.listener, 1.0, 1.0);
+                            success = true;
+                        }
+                    }
+                }
+            }
+            if !success {
+                let item_state = extra.item_state;
+                let mobs = &mut *extra.mobs;
+                for entity in mobs.entities.values_mut() {
+                    let Some(wool) = entity.sheep_wool else { continue; };
+                    if wool & 0x10 != 0 { continue; }
+                    if xycl_game::builtin::entity_type_name(entity.kind as u32) != Some("minecraft:sheep") { continue; }
+                    let inside = entity.pos[0] + 0.45 > target[0] as f64 && entity.pos[0] - 0.45 < target[0] as f64 + 1.0 && entity.pos[1] < target[1] as f64 + 1.0 && entity.pos[1] + 1.3 > target[1] as f64 && entity.pos[2] + 0.45 > target[2] as f64 && entity.pos[2] - 0.45 < target[2] as f64 + 1.0;
+                    if !inside { continue; }
+                    entity.sheep_wool = Some(wool | 0x10);
+                    let color = loom::DYE_COLORS.get((wool & 0x0F) as usize).copied().unwrap_or("white");
+                    let wool_name = format!("minecraft:{}_wool", color);
+                    let output = LocalStack { item: wool_name.clone(), state: item_state(&wool_name), count: 1, ..Default::default() };
+                    local_dispense_drop(drops, &output, 1, [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]], [0.0, 0.1, 0.0], rng);
+                    play_local_sound(extra.sounds, "minecraft:entity.sheep.shear", [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]], extra.listener, 1.0, 1.0);
+                    success = true;
+                    break;
+                }
+            }
+            if success {
+                if let Some(s) = contents[idx].as_mut() {
+                    s.damage += 1;
+                    if s.damage >= 238 { contents[idx] = None; }
+                }
+                return true;
+            }
+            return false;
+        }
+        if let Some((wood, chest)) = boat::boat_for_item(item) {
+            let center = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+            let just_outside = 0.5625 + boat::BOAT_WIDTH / 2.0;
+            let below = world.block_state(target[0], target[1] - 1, target[2]);
+            let y_offset = if t_name == Some("minecraft:water") {
+                1.0
+            } else if t_state == 0 && table.block_name(below) == Some("minecraft:water") {
+                0.0
+            } else {
+                return false;
+            };
+            let x = center[0] + f[0] * just_outside;
+            let y = center[1] + f[1] * 1.125 + y_offset;
+            let z = center[2] + f[2] * just_outside;
+            extra.boats.push(boat::LocalBoat::new(wood, chest, x, y, z, local_dispense_yaw(facing)));
+            local_dispense_take_one(contents, idx);
+            return true;
+        }
+        if let Some(kind) = minecart::CartKind::from_item(item) {
+            let below = world.block_state(target[0], target[1] - 1, target[2]);
+            let offset = if rail::is_rail(table, t_state) {
+                if rail::is_ascending(rail::shape_of(table, t_state)) { 0.6 } else { 0.1 }
+            } else if t_state == 0 && rail::is_rail(table, below) {
+                if facing[1] == -1 || !rail::is_ascending(rail::shape_of(table, below)) { -0.9 } else { -0.4 }
+            } else {
+                return false;
+            };
+            let center = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+            let x = center[0] + f[0] * 1.125;
+            let y = pos[1] as f64 + f[1] as f64 + offset;
+            let z = center[2] + f[2] * 1.125;
+            let mut cart = minecart::LocalMinecart::new(kind, x, y, z);
+            cart.yaw = local_dispense_yaw(facing);
+            extra.minecarts.push(cart);
+            local_dispense_take_one(contents, idx);
+            return true;
+        }
+        if item == "minecraft:bone_meal" {
+            let clicked = t_name.unwrap_or("");
+            let changed = if let Some(changes) = crops::bonemeal_any(world, table, target, extra.nature_rng) {
+                Some(changes)
+            } else if crops::tall_grass_pair(clicked).is_some() {
+                crops::bonemeal_tall_grass(world, table, target)
+            } else if clicked == "minecraft:grass_block" {
+                crops::grass_bonemeal(world, table, solid_states, target, extra.nature_rng)
+            } else if saplings::is_sapling(clicked) {
+                saplings::bone_meal(world, table, target, extra.nature_rng)
+            } else if cocoa::is_cocoa(clicked) {
+                cocoa::bone_meal(world, table, target)
+            } else {
+                None
+            };
+            let Some(changes) = changed else { return false; };
+            for (cx, cy, cz, state) in changes {
+                xycl_game::light::relight_region(world, cx >> 4, cz >> 4, 1, &|state| local_light_props(state, table, solid_states));
+                record_edit(edits, cx, cy, cz, state);
+                extra.particles.spawn_burst([cx as f64 + 0.5, cy as f64 + 0.5, cz as f64 + 0.5], [0.3, 0.95, 0.35], 12, 1.2, Some("particle/generic_4"));
+            }
+            play_local_sound(extra.sounds, "minecraft:item.bone_meal.use", [target[0] as f64 + 0.5, target[1] as f64 + 0.5, target[2] as f64 + 0.5], extra.listener, 1.0, 1.0);
+            local_dispense_take_one(contents, idx);
+            return true;
+        }
+        if let Some(entity_name) = item.strip_prefix("minecraft:").and_then(|name| name.strip_suffix("_spawn_egg")) {
+            let target_entity = format!("minecraft:{}", entity_name);
+            let mut found = None;
+            for kind in 0..512u32 {
+                if xycl_game::builtin::entity_type_name(kind) == Some(target_entity.as_str()) {
+                    found = Some(kind as i32);
+                    break;
+                }
+            }
+            let Some(kind) = found else { return false; };
+            let spawn_pos = [target[0] as f64 + 0.5, target[1] as f64, target[2] as f64 + 0.5];
+            let id = extra.mobs.spawn_at(kind, spawn_pos);
+            if xycl_game::mobs::is_hostile_kind(kind) { extra.summoned_hostiles.insert(id); }
+            if target_entity == "minecraft:villager" {
+                let mut state = villagers::LocalVillager::default();
+                if let Some(profession) = local_nearest_profession(world, table, spawn_pos) {
+                    state.assign_profession(profession, extra.trade_data, world.game_time.wrapping_add(id as u64).wrapping_add(1));
+                }
+                extra.villagers.insert(id, state);
+            }
+            local_dispense_take_one(contents, idx);
+            return true;
+        }
+        if item == "minecraft:glass_bottle" {
+            let item_state = extra.item_state;
+            if let Some(name) = t_name {
+                if beehive::is_beehive(name) && beehive::honey_level(table, t_state).map_or(false, |l| l >= beehive::MAX_HONEY_LEVEL) {
+                    if let Some(new_state) = beehive::state_with_level(table, t_state, 0) {
+                        if !place_success(world, edits, target, new_state) { return false; }
+                        let honey = LocalStack { item: "minecraft:honey_bottle".to_string(), state: item_state("minecraft:honey_bottle"), count: 1, ..Default::default() };
+                        local_dispense_remainder(contents, idx, honey, drops, drop_pos, f, rng);
+                        play_local_sound(extra.sounds, "minecraft:item.bottle.fill", [pos[0] as f64 + 0.5 + f[0] * 0.5, pos[1] as f64 + 0.5 + f[1] * 0.5, pos[2] as f64 + 0.5 + f[2] * 0.5], extra.listener, 1.0, 1.0);
+                        return true;
+                    }
+                }
+            }
+            if t_name == Some("minecraft:water") {
+                let potion = LocalStack { item: "minecraft:potion".to_string(), state: item_state("minecraft:potion"), count: 1, components: LocalComponents { potion: Some("minecraft:water".to_string()), ..Default::default() }, ..Default::default() };
+                local_dispense_remainder(contents, idx, potion, drops, drop_pos, f, rng);
+                play_local_sound(extra.sounds, "minecraft:item.bottle.fill", [pos[0] as f64 + 0.5 + f[0] * 0.5, pos[1] as f64 + 0.5 + f[1] * 0.5, pos[2] as f64 + 0.5 + f[2] * 0.5], extra.listener, 1.0, 1.0);
+                return true;
+            }
+            return false;
+        }
+        if item == "minecraft:potion" {
+            let potion = stack.components.potion.clone().unwrap_or_else(|| "minecraft:water".to_string());
+            if potion != "minecraft:water" { return false; }
+            if !matches!(t_name, Some("minecraft:dirt") | Some("minecraft:coarse_dirt") | Some("minecraft:rooted_dirt")) { return false; }
+            let Some(mud) = table.find_state("minecraft:mud", &[]) else { return false; };
+            if !place_success(world, edits, target, mud) { return false; }
+            let glass = LocalStack { item: "minecraft:glass_bottle".to_string(), state: (extra.item_state)("minecraft:glass_bottle"), count: 1, ..Default::default() };
+            local_dispense_remainder(contents, idx, glass, drops, drop_pos, f, rng);
+            extra.particles.spawn_burst([target[0] as f64 + 0.5, target[1] as f64 + 1.0, target[2] as f64 + 0.5], [0.2, 0.45, 0.55], 5, 1.0, None);
+            play_local_sound(extra.sounds, "minecraft:item.bottle.empty", [target[0] as f64 + 0.5, target[1] as f64 + 0.5, target[2] as f64 + 0.5], extra.listener, 1.0, 1.0);
+            return true;
+        }
+    }
     if item == "minecraft:water_bucket" || item == "minecraft:lava_bucket" {
         let fluid = if item == "minecraft:water_bucket" { "minecraft:water" } else { "minecraft:lava" };
         let placed = t_state == 0 && table.find_state(fluid, &[("level", "0")]).map_or(false, |src| place_success(world, edits, target, src));
@@ -16534,6 +16786,57 @@ fn local_dispense(
         let output = LocalStack { item: name, state: 0, count: 1, ..Default::default() };
         local_dispense_drop(drops, &output, 1, drop_pos, f, rng);
     }
+    true
+}
+
+fn local_dispense(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    pos: [i32; 3],
+    contents: &mut Vec<Option<LocalStack>>,
+    drops: &mut xycl_game::drops::LocalDrops,
+    projectiles: &mut Vec<LocalProjectile>,
+    tnts: &mut Vec<LocalTntSave>,
+    edits: &mut Vec<[i64; 4]>,
+    rng: &mut LocalDispenseRng,
+) -> bool {
+    local_dispense_core(world, table, solid_states, pos, contents, drops, projectiles, tnts, edits, rng, None)
+}
+
+fn local_dropper_dispense(
+    table: &xycl_render::blockstate::BlockStateTable,
+    world: &xycl_game::world::World,
+    pos: [i32; 3],
+    contents: &mut Vec<Option<LocalStack>>,
+    chests: &mut std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+    open_pos: Option<[i32; 3]>,
+    open_slots: &mut Option<Vec<Option<LocalStack>>>,
+    rng: &mut LocalDispenseRng,
+) -> bool {
+    let state = world.block_state(pos[0], pos[1], pos[2]);
+    if table.block_name(state) != Some("minecraft:dropper") { return false; }
+    let facing = local_dispense_facing(table, state);
+    let target = [pos[0] + facing[0], pos[1] + facing[1], pos[2] + facing[2]];
+    let target_state = world.block_state(target[0], target[1], target[2]);
+    let Some(size) = local_container_size(table, target_state) else { return false; };
+    let available: Vec<usize> = contents.iter().enumerate().filter(|(_, s)| s.as_ref().map_or(false, |x| x.count > 0)).map(|(i, _)| i).collect();
+    if available.is_empty() { return false; }
+    let idx = available[(rng.next_f64() * available.len() as f64).floor() as usize % available.len()];
+    let Some(mut one) = contents[idx].clone() else { return false; };
+    one.count = 1;
+    let moved = if open_pos == Some(target) {
+        let Some(slots) = open_slots.as_mut() else { return false; };
+        if slots.len() < size { slots.resize(size, None); }
+        local_container_move(slots, one, 1)
+    } else {
+        let mut slots = local_take_container(chests, target, size);
+        let moved = local_container_move(&mut slots, one, 1);
+        local_put_container(chests, target, slots);
+        moved
+    };
+    if moved <= 0 { return false; }
+    local_dispense_take_one(contents, idx);
     true
 }
 
@@ -23403,6 +23706,279 @@ mod tests {
         assert!(contents[0].is_none());
         // 空发射器失败。
         assert!(!local_dispense(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng));
+    }
+
+    #[test]
+    fn local_dispense_shears_harvest_beehive_and_sheep() {
+        let (table, mut world, solids) = beacon_test_world();
+        let dispenser = table.find_state("minecraft:dispenser", &[("facing", "east")]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        for x in 0..8 {
+            for z in 0..8 {
+                world.set_block_state(x, 69, z, stone);
+            }
+        }
+        world.set_block_state(2, 70, 2, dispenser);
+        let beehive = table.find_state("minecraft:beehive", &[("facing", "north"), ("honey_level", "5")]).unwrap();
+        world.set_block_state(3, 70, 2, beehive);
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut projectiles: Vec<LocalProjectile> = Vec::new();
+        let mut tnts: Vec<LocalTntSave> = Vec::new();
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut rng = LocalDispenseRng { state: 1 };
+        let mut contents: Vec<Option<LocalStack>> = vec![None; 9];
+        contents[0] = Some(LocalStack { item: "minecraft:shears".into(), count: 1, ..Default::default() });
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let mut hostiles = std::collections::HashSet::new();
+        let mut villagers = std::collections::HashMap::new();
+        let trade_data = villagers::TradeData::default();
+        let mut boats: Vec<boat::LocalBoat> = Vec::new();
+        let mut carts: Vec<minecart::LocalMinecart> = Vec::new();
+        let mut nature_rng = nature::NatureRng::new(7);
+        let mut particles = xycl_game::ParticleSystem::new();
+        let mut sounds: Option<sound::SoundRegistry> = None;
+        let item_state = |item: &str| table.find_state(item, &[]).unwrap_or(0);
+        let success = {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener: [0.0; 3], item_state: &item_state,
+            };
+            local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        assert!(success);
+        assert_eq!(beehive::honey_level(table, world.block_state(3, 70, 2)), Some(0));
+        assert_eq!(edits.last().copied(), Some([3, 70, 2, world.block_state(3, 70, 2) as i64]));
+        let honeycomb = xycl_game::builtin::item_id("minecraft:honeycomb").unwrap();
+        assert!(drops.entities.values().any(|e| e.item == Some((honeycomb, 3))));
+        assert_eq!(contents[0].as_ref().unwrap().damage, 1);
+        assert_eq!(contents[0].as_ref().unwrap().count, 1);
+        world.set_block_state(3, 70, 2, 0);
+        let sheep_kind = xycl_game::builtin::entity_type_id("minecraft:sheep").unwrap() as i32;
+        let sheep_id = mobs.spawn_at(sheep_kind, [3.5, 70.0, 2.5]);
+        mobs.entities.get_mut(&sheep_id).unwrap().sheep_wool = Some(14);
+        let success = {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener: [0.0; 3], item_state: &item_state,
+            };
+            local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        assert!(success);
+        assert_eq!(mobs.entities.get(&sheep_id).unwrap().sheep_wool, Some(14 | 0x10));
+        let red_wool = xycl_game::builtin::item_id("minecraft:red_wool").unwrap();
+        let newest = drops.entities.values().max_by_key(|e| e.id).unwrap();
+        assert_eq!(newest.item, Some((red_wool, 1)));
+        assert_eq!(contents[0].as_ref().unwrap().damage, 2);
+        let success = {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener: [0.0; 3], item_state: &item_state,
+            };
+            local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        assert!(!success);
+        assert_eq!(contents[0].as_ref().unwrap().damage, 2);
+        assert_eq!(contents[0].as_ref().unwrap().count, 1);
+    }
+
+    #[test]
+    fn local_dispense_places_boats_minecarts_and_bone_meal() {
+        let (table, mut world, solids) = beacon_test_world();
+        let dispenser = table.find_state("minecraft:dispenser", &[("facing", "east")]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        for x in 0..8 {
+            for z in 0..8 {
+                world.set_block_state(x, 69, z, stone);
+            }
+        }
+        world.set_block_state(2, 70, 2, dispenser);
+        let water = table.find_state("minecraft:water", &[("level", "0")]).unwrap();
+        world.set_block_state(3, 70, 2, water);
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut projectiles: Vec<LocalProjectile> = Vec::new();
+        let mut tnts: Vec<LocalTntSave> = Vec::new();
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut rng = LocalDispenseRng { state: 2 };
+        let mut contents: Vec<Option<LocalStack>> = vec![None; 9];
+        contents[0] = Some(LocalStack { item: "minecraft:oak_boat".into(), count: 1, ..Default::default() });
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let mut hostiles = std::collections::HashSet::new();
+        let mut villagers = std::collections::HashMap::new();
+        let trade_data = villagers::TradeData::default();
+        let mut boats: Vec<boat::LocalBoat> = Vec::new();
+        let mut carts: Vec<minecart::LocalMinecart> = Vec::new();
+        let mut nature_rng = nature::NatureRng::new(11);
+        let mut particles = xycl_game::ParticleSystem::new();
+        let mut sounds: Option<sound::SoundRegistry> = None;
+        let item_state = |item: &str| table.find_state(item, &[]).unwrap_or(0);
+        let success = {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener: [0.0; 3], item_state: &item_state,
+            };
+            local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        assert!(success);
+        assert_eq!(boats.len(), 1);
+        assert_eq!(boats[0].wood, "oak");
+        assert!(!boats[0].chest);
+        assert!((boats[0].x - 3.75).abs() < 1e-9);
+        assert!((boats[0].y - 71.5).abs() < 1e-9);
+        assert!((boats[0].z - 2.5).abs() < 1e-9);
+        assert!((boats[0].yaw - 270.0).abs() < 1e-6);
+        assert!(contents[0].is_none());
+        let rail = table.find_state("minecraft:rail", &[("shape", "north_south")]).or_else(|| table.find_state("minecraft:rail", &[])).unwrap();
+        world.set_block_state(3, 70, 2, rail);
+        contents[0] = Some(LocalStack { item: "minecraft:chest_minecart".into(), count: 1, ..Default::default() });
+        let success = {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener: [0.0; 3], item_state: &item_state,
+            };
+            local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        assert!(success);
+        assert_eq!(carts.len(), 1);
+        assert_eq!(carts[0].kind, minecart::CartKind::Chest);
+        assert!((carts[0].x - 3.625).abs() < 1e-9);
+        assert!((carts[0].y - 70.1).abs() < 1e-9);
+        assert!((carts[0].z - 2.5).abs() < 1e-9);
+        assert!((carts[0].yaw - 270.0).abs() < 1e-6);
+        assert_eq!(carts[0].chest_items.len(), 27);
+        assert!(contents[0].is_none());
+        let grass = table.find_state("minecraft:grass_block", &[]).unwrap();
+        world.set_block_state(3, 70, 2, grass);
+        world.set_block_state(3, 71, 2, 0);
+        contents[0] = Some(LocalStack { item: "minecraft:bone_meal".into(), count: 1, ..Default::default() });
+        let success = {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener: [0.0; 3], item_state: &item_state,
+            };
+            local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        assert!(success);
+        assert_ne!(world.block_state(3, 71, 2), 0);
+        assert!(edits.iter().any(|e| e[0] == 3 && e[1] == 71 && e[2] == 2));
+        assert!(contents[0].is_none());
+    }
+
+    #[test]
+    fn local_dispense_bottles_potions_and_spawn_eggs() {
+        let (table, mut world, solids) = beacon_test_world();
+        let dispenser = table.find_state("minecraft:dispenser", &[("facing", "east")]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        for x in 0..8 {
+            for z in 0..8 {
+                world.set_block_state(x, 69, z, stone);
+            }
+        }
+        world.set_block_state(2, 70, 2, dispenser);
+        let water = table.find_state("minecraft:water", &[("level", "0")]).unwrap();
+        let dirt = table.find_state("minecraft:dirt", &[]).unwrap();
+        let beehive = table.find_state("minecraft:beehive", &[("facing", "north"), ("honey_level", "5")]).unwrap();
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut projectiles: Vec<LocalProjectile> = Vec::new();
+        let mut tnts: Vec<LocalTntSave> = Vec::new();
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut rng = LocalDispenseRng { state: 3 };
+        let mut contents: Vec<Option<LocalStack>> = vec![None; 9];
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let mut hostiles = std::collections::HashSet::new();
+        let mut villagers = std::collections::HashMap::new();
+        let trade_data = villagers::TradeData::default();
+        let mut boats: Vec<boat::LocalBoat> = Vec::new();
+        let mut carts: Vec<minecart::LocalMinecart> = Vec::new();
+        let mut nature_rng = nature::NatureRng::new(13);
+        let mut particles = xycl_game::ParticleSystem::new();
+        let mut sounds: Option<sound::SoundRegistry> = None;
+        let item_state = |item: &str| table.find_state(item, &[]).unwrap_or(0);
+        let mut call = |world: &mut xycl_game::world::World, contents: &mut Vec<Option<LocalStack>>| {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener: [0.0; 3], item_state: &item_state,
+            };
+            local_dispense_core(world, table, &solids, [2, 70, 2], contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        world.set_block_state(3, 70, 2, water);
+        contents[0] = Some(LocalStack { item: "minecraft:glass_bottle".into(), count: 1, ..Default::default() });
+        assert!(call(&mut world, &mut contents));
+        assert_eq!(contents[0].as_ref().unwrap().item, "minecraft:potion");
+        assert_eq!(contents[0].as_ref().unwrap().components.potion.as_deref(), Some("minecraft:water"));
+        assert_eq!(world.block_state(3, 70, 2), water);
+        world.set_block_state(3, 70, 2, beehive);
+        contents[0] = Some(LocalStack { item: "minecraft:glass_bottle".into(), count: 1, ..Default::default() });
+        assert!(call(&mut world, &mut contents));
+        assert_eq!(beehive::honey_level(table, world.block_state(3, 70, 2)), Some(0));
+        assert_eq!(contents[0].as_ref().unwrap().item, "minecraft:honey_bottle");
+        world.set_block_state(3, 70, 2, dirt);
+        contents[0] = Some(LocalStack { item: "minecraft:potion".into(), count: 1, components: LocalComponents { potion: Some("minecraft:water".into()), ..Default::default() }, ..Default::default() });
+        assert!(call(&mut world, &mut contents));
+        assert_eq!(table.block_name(world.block_state(3, 70, 2)), Some("minecraft:mud"));
+        assert_eq!(contents[0].as_ref().unwrap().item, "minecraft:glass_bottle");
+        world.set_block_state(3, 70, 2, dirt);
+        contents[0] = Some(LocalStack { item: "minecraft:potion".into(), count: 1, components: LocalComponents { potion: Some("minecraft:strength".into()), ..Default::default() }, ..Default::default() });
+        assert!(!call(&mut world, &mut contents));
+        assert_eq!(world.block_state(3, 70, 2), dirt);
+        assert_eq!(contents[0].as_ref().unwrap().item, "minecraft:potion");
+        world.set_block_state(3, 70, 2, 0);
+        contents[0] = Some(LocalStack { item: "minecraft:pig_spawn_egg".into(), count: 1, ..Default::default() });
+        assert!(call(&mut world, &mut contents));
+        let pig_kind = xycl_game::builtin::entity_type_id("minecraft:pig").unwrap() as i32;
+        assert_eq!(mobs.entities.len(), 1);
+        assert_eq!(mobs.entities.values().next().unwrap().kind, pig_kind);
+        assert!(contents[0].is_none());
+    }
+
+    #[test]
+    fn local_dropper_inserts_into_facing_container_and_respects_open_slots() {
+        let (table, mut world, _) = beacon_test_world();
+        let dropper = table.find_state("minecraft:dropper", &[("facing", "east")]).unwrap();
+        let chest = table.find_state("minecraft:chest", &[]).unwrap();
+        world.set_block_state(2, 70, 2, dropper);
+        world.set_block_state(3, 70, 2, chest);
+        let mut contents: Vec<Option<LocalStack>> = vec![None; 9];
+        contents[0] = Some(LocalStack { item: "minecraft:stone".into(), count: 2, ..Default::default() });
+        let mut chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let mut rng = LocalDispenseRng { state: 4 };
+        let mut open_slots: Option<Vec<Option<LocalStack>>> = None;
+        assert!(local_dropper_dispense(&table, &world, [2, 70, 2], &mut contents, &mut chests, None, &mut open_slots, &mut rng));
+        assert_eq!(contents[0].as_ref().unwrap().count, 1);
+        let slots = chests.get(&[3, 70, 2]).unwrap();
+        assert!(slots.iter().flatten().any(|s| s.item == "minecraft:stone" && s.count == 1));
+        assert!(local_dropper_dispense(&table, &world, [2, 70, 2], &mut contents, &mut chests, None, &mut open_slots, &mut rng));
+        assert!(contents[0].is_none());
+        let slots = chests.get(&[3, 70, 2]).unwrap();
+        assert_eq!(slots.iter().flatten().map(|s| s.count).sum::<i32>(), 2);
+        let mut full = vec![Some(LocalStack { item: "minecraft:stone".into(), count: 64, ..Default::default() }); 27];
+        chests.insert([3, 70, 2], full.clone());
+        contents[0] = Some(LocalStack { item: "minecraft:stone".into(), count: 1, ..Default::default() });
+        assert!(!local_dropper_dispense(&table, &world, [2, 70, 2], &mut contents, &mut chests, None, &mut open_slots, &mut rng));
+        assert_eq!(contents[0].as_ref().unwrap().count, 1);
+        chests.remove(&[3, 70, 2]);
+        open_slots = Some(vec![None; 27]);
+        assert!(local_dropper_dispense(&table, &world, [2, 70, 2], &mut contents, &mut chests, Some([3, 70, 2]), &mut open_slots, &mut rng));
+        assert!(contents[0].is_none());
+        assert!(open_slots.as_ref().unwrap().iter().flatten().any(|s| s.item == "minecraft:stone" && s.count == 1));
+        assert!(!chests.contains_key(&[3, 70, 2]));
+        world.set_block_state(3, 70, 2, 0);
+        contents[0] = Some(LocalStack { item: "minecraft:stone".into(), count: 1, ..Default::default() });
+        assert!(!local_dropper_dispense(&table, &world, [2, 70, 2], &mut contents, &mut chests, None, &mut open_slots, &mut rng));
+        let _ = &mut full;
     }
 
     #[test]
