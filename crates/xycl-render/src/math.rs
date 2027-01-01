@@ -75,6 +75,15 @@ impl Camera {
         let proj = perspective_rh(self.fov_y_deg.to_radians(), self.aspect.max(0.01), 0.05, 1024.0);
         mat_mul(&proj, &view)
     }
+
+    pub fn view_proj_with_screen_transform(&self, intensity: f32, angle_deg: f32) -> Mat4 {
+        let f = self.look_dir();
+        let center = [self.eye[0] + f[0], self.eye[1] + f[1], self.eye[2] + f[2]];
+        let view = look_at_rh(self.eye, center, [0.0, 1.0, 0.0]);
+        let proj = perspective_rh(self.fov_y_deg.to_radians(), self.aspect.max(0.01), 0.05, 1024.0);
+        let transform = spinning_screen_transform(intensity, angle_deg);
+        mat_mul(&mat_mul(&proj, &transform), &view)
+    }
 }
 
 pub fn rotation_about_axis(angle: f32, axis: [f32; 3]) -> Mat4 {
@@ -159,5 +168,31 @@ mod tests {
         let det = a[0] * (a[5] * a[10] - a[6] * a[9]) - a[4] * (a[1] * a[10] - a[2] * a[9]) + a[8] * (a[1] * a[6] - a[2] * a[5]);
         let half = 5.0f32 / 5.25 - 0.02;
         assert!((det - 1.0 / (half * half)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn screen_transform_is_applied_between_projection_and_view() {
+        let first = Camera { eye: [0.0, 64.0, 0.0], yaw_deg: 30.0, pitch_deg: -12.0, fov_y_deg: 70.0, aspect: 1.5 };
+        let second = Camera { eye: [1000.0, 64.0, -500.0], yaw_deg: 30.0, pitch_deg: -12.0, fov_y_deg: 70.0, aspect: 1.5 };
+        let a = first.view_proj_with_screen_transform(0.6, 45.0);
+        let b = second.view_proj_with_screen_transform(0.6, 45.0);
+        let point = [3.0f32, 1.0, 12.0, 1.0];
+        let shifted = [1003.0f32, 1.0, -488.0, 1.0];
+        let mul = |m: &Mat4, p: &[f32; 4]| -> [f32; 4] {
+            let mut out = [0.0f32; 4];
+            for r in 0..4 {
+                out[r] = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r] * p[3];
+            }
+            out
+        };
+        let ca = mul(&a, &point);
+        let cb = mul(&b, &shifted);
+        for i in 0..4 {
+            assert!((ca[i] - cb[i]).abs() < 1e-2);
+        }
+        let spin = spinning_screen_transform(0.6, 45.0);
+        let wrong = mat_mul(&first.view_proj(), &spin);
+        let cw = mul(&wrong, &point);
+        assert!((cw[0] - ca[0]).abs() > 1e-2 || (cw[1] - ca[1]).abs() > 1e-2);
     }
 }

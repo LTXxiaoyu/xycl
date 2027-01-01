@@ -1,6 +1,6 @@
 //! wgpu world renderer (Metal on iOS, DX12 on Windows for headless tests).
 use crate::atlas::{cell_pixels, Atlas, ATLAS_SIZE, CELL, GRID};
-use crate::math::{mat_mul, spinning_screen_transform, Camera};
+use crate::math::Camera;
 use crate::mesh::{ChunkMesh, Vertex, MIN_Y};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1072,11 +1072,11 @@ impl WorldRenderer {
         camera: &Camera,
         sky_darken: f32,
     ) {
-        let mut vp = camera.view_proj();
-        if self.screen_intensity > 0.0 {
-            let transform = spinning_screen_transform(self.screen_intensity, self.screen_angle);
-            vp = mat_mul(&vp, &transform);
-        }
+        let vp = if self.screen_intensity > 0.0 {
+            camera.view_proj_with_screen_transform(self.screen_intensity, self.screen_angle)
+        } else {
+            camera.view_proj()
+        };
         let mut uniform = [0.0f32; 32];
         uniform[..16].copy_from_slice(&vp);
         uniform[16] = sky_darken.clamp(0.0, 1.0);
