@@ -2539,6 +2539,49 @@ pub fn build_minecart_mesh(carts: &[MinecartMeshState], atlas: &EntityAtlas, wor
     }
     out
 }
+
+pub struct ArmorStandMeshState {
+    pub position: [f64; 3],
+    pub yaw: f32,
+    pub small: bool,
+    pub show_arms: bool,
+    pub no_base_plate: bool,
+    pub marker: bool,
+    pub invisible: bool,
+}
+
+pub fn build_armor_stand_mesh(stands: &[ArmorStandMeshState], atlas: &EntityAtlas, world: &World) -> Vec<Vertex> {
+    let mut out = Vec::with_capacity(stands.len() * 360);
+    let Some(def) = model_for("minecraft:armor_stand") else { return out; };
+    let textured = atlas.has("minecraft:armor_stand");
+    let key = if textured { "minecraft:armor_stand" } else { "white" };
+    let color = if textured { [1.0, 1.0, 1.0] } else { [0.8, 0.65, 0.45] };
+    for stand in stands {
+        if stand.marker || stand.invisible { continue; }
+        let light = world_light(world, stand.position);
+        let (x, y, z) = (stand.position[0] as f32, stand.position[1] as f32, stand.position[2] as f32);
+        let scale = if stand.small { 0.5 } else { 1.0 };
+        let yaw = stand.yaw.to_radians();
+        let (c, s) = (yaw.cos(), yaw.sin());
+        for (i, part) in def.parts.iter().enumerate() {
+            if !stand.show_arms && (i == 2 || i == 3) { continue; }
+            if stand.no_base_plate && i == 9 { continue; }
+            let pivot = part.pivot;
+            let part_scale = part.scale;
+            let xf = |q: [f32; 3]| -> [f32; 3] {
+                let r = rotate_local(q, part.rot);
+                let px = (r[0] * part_scale + pivot[0]) * scale / 16.0;
+                let py = (r[1] * part_scale + pivot[1]) * scale / 16.0;
+                let pz = (r[2] * part_scale + pivot[2]) * scale / 16.0;
+                [x + px * c - pz * s, y + py, z + px * s + pz * c]
+            };
+            for b in &part.boxes {
+                push_box(&mut out, b, key, atlas, color, light, &xf);
+            }
+        }
+    }
+    out
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2983,5 +3026,28 @@ mod tests {
         let child = build("minecraft:zombie", true, None, None);
         assert_eq!(adult.len(), child.len());
         assert!((span_y(&child) / span_y(&adult) - 0.5).abs() < 1e-3, "generic baby mobs render at half scale");
+    }
+
+    #[test]
+    fn armor_stand_mesh_respects_arms_base_plate_small_and_hidden_states() {
+        let atlas = EntityAtlas {
+            player_skins: HashMap::new(), next_cell: 0, width: 64, height: 64, pixels: vec![0; 64 * 64 * 4],
+            cells: [("minecraft:armor_stand".to_string(), Cell { cx: 0, cy: 0, tw: 64, th: 64 })].into_iter().collect(),
+        };
+        let make = |small: bool, show_arms: bool, no_base_plate: bool, marker: bool, invisible: bool| ArmorStandMeshState {
+            position: [0.0, 0.0, 0.0], yaw: 0.0, small, show_arms, no_base_plate, marker, invisible,
+        };
+        let full = build_armor_stand_mesh(&[make(false, true, false, false, false)], &atlas, &World::default());
+        assert_eq!(full.len(), 10 * 36);
+        let no_arms = build_armor_stand_mesh(&[make(false, false, false, false, false)], &atlas, &World::default());
+        assert_eq!(no_arms.len(), 8 * 36);
+        let no_plate = build_armor_stand_mesh(&[make(false, true, true, false, false)], &atlas, &World::default());
+        assert_eq!(no_plate.len(), 9 * 36);
+        let small = build_armor_stand_mesh(&[make(true, true, false, false, false)], &atlas, &World::default());
+        assert_eq!(small.len(), full.len());
+        let top = |v: &[Vertex]| v.iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
+        assert!((top(&small) / top(&full) - 0.5).abs() < 1e-3);
+        assert!(build_armor_stand_mesh(&[make(false, true, false, true, false)], &atlas, &World::default()).is_empty());
+        assert!(build_armor_stand_mesh(&[make(false, true, false, false, true)], &atlas, &World::default()).is_empty());
     }
 }

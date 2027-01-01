@@ -66,6 +66,7 @@ mod villagers;
 mod boat;
 mod rail;
 mod minecart;
+mod armor_stand;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -375,6 +376,8 @@ struct LocalSave {
     boats: Vec<boat::LocalBoatSave>,
     #[serde(default)]
     minecarts: Vec<minecart::LocalMinecartSave>,
+    #[serde(default)]
+    armor_stands: Vec<armor_stand::LocalArmorStandSave>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -9464,6 +9467,7 @@ fn run_local_loop(
     let mut local_minecarts: Vec<minecart::LocalMinecart> = save.minecarts.iter().filter_map(|c| minecart::LocalMinecart::from_save(c, &state_of_item)).collect();
     let mut local_cart_riding: Option<usize> = None;
     let mut open_chest_cart: Option<usize> = None;
+    let mut local_armor_stands: Vec<armor_stand::LocalArmorStand> = save.armor_stands.iter().filter_map(|s| armor_stand::LocalArmorStand::from_save(s, &state_of_item)).collect();
     let mut edits: Vec<[i64; 4]> = save.blocks.clone();
     let mut local_bells: std::collections::HashMap<[i32; 3], bell::Bell> = edits.iter()
         .filter(|e| table.block_name(e[3] as u32) == Some("minecraft:bell"))
@@ -10515,6 +10519,7 @@ fn run_local_loop(
                 else if let Some(e) = local_drops.entities.get_mut(&id) { if let Some((item_id, _)) = e.item { e.item = Some((item_id, left)); } }
             }
         }
+        for stand in local_armor_stands.iter_mut() { stand.tick(dt, &world, &solid_states); }
         let mut glide_collision = 0.0f32;
         {
             let world_ref = &world;
@@ -11654,6 +11659,16 @@ fn run_local_loop(
                 fuel_on: c.fuel > 0,
             }).collect();
             entity_verts.extend(xycl_render::entity::build_minecart_mesh(&cart_meshes, entity_atlas, &world));
+            let stand_meshes: Vec<xycl_render::entity::ArmorStandMeshState> = local_armor_stands.iter().map(|s| xycl_render::entity::ArmorStandMeshState {
+                position: [s.x, s.y, s.z],
+                yaw: s.yaw,
+                small: s.small,
+                show_arms: s.show_arms,
+                no_base_plate: s.no_base_plate,
+                marker: s.marker,
+                invisible: s.invisible,
+            }).collect();
+            entity_verts.extend(xycl_render::entity::build_armor_stand_mesh(&stand_meshes, entity_atlas, &world));
             renderer.upload_entities(gpu, &entity_verts);
             let item_verts = xycl_render::mesh::build_item_sprite_mesh(
                 &local_drops.entities,
@@ -12137,7 +12152,14 @@ fn run_local_loop(
                 }
             }
             if cart_used { boat_used = true; }
-        }        if place && !villager_used && !boat_used && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+        }
+        if place && !boat_used && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+            if let Some((idx, hit)) = armor_stand::raycast(&local_armor_stands, eye, dir, 5.0) {
+                let used = local_armor_stands.get_mut(idx).map_or(false, |stand| stand.interact(&mut inventory, local_held, hit, local_creative));
+                if used { boat_used = true; uses += 1; }
+            }
+        }
+        if place && !villager_used && !boat_used && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
             // 26.4 ItemFrame.interact：空框手持物品插入一个，之后任意点击旋转物品；
             // 有物品的框每次点击 rotation+1（mod 8）。
             let mut frame_used = false;
@@ -13754,7 +13776,59 @@ fn run_local_loop(
                     }
                 }
             }
-        }        let mut frame_attacked = false;
+        }
+        if place && !boat_used && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+            if let Some(stack) = inventory.held(local_held).cloned() {
+                if stack.item == "minecraft:armor_stand" {
+                    if let Some((hx, hy, hz, face, _hit_point)) = raycast_hit(&world, eye, dir, 5.0) {
+                        if face != 0 {
+                            let off = match face { 1 => (0, 1, 0), 2 => (0, 0, -1), 3 => (0, 0, 1), 4 => (-1, 0, 0), _ => (1, 0, 0) };
+                            let tx = hx + off.0;
+                            let ty = hy + off.1;
+                            let tz = hz + off.2;
+                            let x = tx as f64 + 0.5;
+                            let y = ty as f64;
+                            let z = tz as f64 + 0.5;
+                            let stand = armor_stand::LocalArmorStand::new(x, y, z, armor_stand::placement_yaw(yaw));
+                            let amin = stand.aabb_min();
+                            let amax = stand.aabb_max();
+                            let p = player.position;
+                            let mut blocked = armor_stand::aabb_overlaps(amin, amax, [p[0] - 0.3, p[1], p[2] - 0.3], [p[0] + 0.3, p[1] + 1.8, p[2] + 0.3]);
+                            if !blocked {
+                                for e in local_mobs.entities.values() {
+                                    let (w, h) = xycl_game::mobs::mob_size(e.kind);
+                                    let min = [e.pos[0] - w as f64 / 2.0, e.pos[1], e.pos[2] - w as f64 / 2.0];
+                                    let max = [e.pos[0] + w as f64 / 2.0, e.pos[1] + h as f64, e.pos[2] + w as f64 / 2.0];
+                                    if armor_stand::aabb_overlaps(amin, amax, min, max) { blocked = true; break; }
+                                }
+                            }
+                            if !blocked {
+                                for b in local_boats.iter() {
+                                    if armor_stand::aabb_overlaps(amin, amax, b.aabb_min(), b.aabb_max()) { blocked = true; break; }
+                                }
+                            }
+                            if !blocked {
+                                for c in local_minecarts.iter() {
+                                    if armor_stand::aabb_overlaps(amin, amax, c.aabb_min(), c.aabb_max()) { blocked = true; break; }
+                                }
+                            }
+                            if !blocked {
+                                for s in local_armor_stands.iter() {
+                                    if armor_stand::aabb_overlaps(amin, amax, s.aabb_min(), s.aabb_max()) { blocked = true; break; }
+                                }
+                            }
+                            if !blocked && armor_stand::placement_free(&world, &solid_states, x, y, z) {
+                                local_armor_stands.push(stand);
+                                if !local_creative { inventory.consume_held(local_held); }
+                                uses += 1;
+                                play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.place", [x, y, z], eye, 0.75, 0.8);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut frame_attacked = false;
         if mine {
             if let Some((key, _)) = item_frame::raycast(&local_frames, eye, dir, 5.0) {
                 if let Some(frame) = local_frames.get_mut(&key) {
@@ -13798,6 +13872,33 @@ fn run_local_loop(
         let attack_full = local_attack_full_strength(attack_scale);
         let mine_edge = mine && !local_prev_mine;
         local_prev_mine = mine;
+        if mine && !frame_attacked && (mine_edge || attack_full) && spear_charge_ready {
+            if let Some((idx, _)) = armor_stand::raycast(&local_armor_stands, eye, dir, 4.0) {
+                frame_attacked = true;
+                let pos = [local_armor_stands[idx].x, local_armor_stands[idx].y, local_armor_stands[idx].z];
+                let result = local_armor_stands[idx].hit(local_creative, world.game_time as i64);
+                match result {
+                    armor_stand::HitResult::Wobble => {
+                        play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.hit", pos, eye, 0.3, 1.0);
+                    }
+                    armor_stand::HitResult::Broken { drop_stand, equipment } => {
+                        let base = [pos[0].floor() + 0.5, pos[1].floor() + 0.5, pos[2].floor() + 0.5];
+                        if drop_stand {
+                            let state = item_state("minecraft:armor_stand");
+                            local_drops.spawn_with_components("minecraft:armor_stand", state, 1, 0, Default::default(), base, [0.0, 0.2, 0.0]);
+                        }
+                        for stack in equipment {
+                            local_drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components, [base[0], base[1] + 1.0, base[2]], [0.0, 0.2, 0.0]);
+                        }
+                        play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.break", pos, eye, 1.0, 1.0);
+                        local_particles.spawn_burst([pos[0], pos[1] + 0.6667, pos[2]], [0.8, 0.62, 0.4], 10, 0.05, Some("particle/block"));
+                        local_armor_stands.remove(idx);
+                        local_attack_ticks = 0.0;
+                    }
+                    armor_stand::HitResult::Ignored => { frame_attacked = false; }
+                }
+            }
+        }
         if mine && !frame_attacked && (mine_edge || attack_full) && spear_charge_ready {
             // Attack the nearest local mob in the crosshair before mining blocks.
             let mut melee_target: Option<(i32, [f64; 3], f32, &'static str)> = None;
@@ -14024,7 +14125,7 @@ fn run_local_loop(
                         status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
                     }
                 }
-            } else if !melee_cooldown_wait {
+            } else if !melee_cooldown_wait && !frame_attacked {
             mining_timer += dt;
             if let Some((hx, hy, hz, _)) = raycast(&world, eye, dir, 5.0) {
                 let broken = world.block_state(hx, hy, hz);
@@ -15022,6 +15123,7 @@ fn run_local_loop(
                         sounds: &mut sound_registry,
                         listener: [eye[0], eye[1], eye[2]],
                         item_state: &item_state,
+                        armor_stands: &mut local_armor_stands,
                     };
                     local_dispense_core(&mut world, &table, &solid_states, pos, &mut contents, &mut local_drops, &mut local_projectiles, &mut local_tnts, &mut edits, &mut local_dispense_rng, Some(&mut extra))
                 };
@@ -15433,7 +15535,8 @@ fn run_local_loop(
                         let crafter_save = local_crafters_save(&world, &table);
                         let boat_save: Vec<boat::LocalBoatSave> = local_boats.iter().map(|b| b.to_save(None)).collect();
                         let cart_save: Vec<minecart::LocalMinecartSave> = local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect();
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save, &cart_save);
+        let stand_save: Vec<armor_stand::LocalArmorStandSave> = local_armor_stands.iter().map(|s| s.to_save()).collect();
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save, &cart_save, &stand_save);
                 last_autosave = Instant::now();
             }
         }
@@ -15626,7 +15729,7 @@ fn run_local_loop(
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>(), &local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect::<Vec<_>>());
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>(), &local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect::<Vec<_>>(), &local_armor_stands.iter().map(|s| s.to_save()).collect::<Vec<_>>());
     }
     Ok(())
 }
@@ -16459,6 +16562,7 @@ struct LocalDispenseExtra<'a> {
     sounds: &'a mut Option<sound::SoundRegistry>,
     listener: [f64; 3],
     item_state: &'a dyn Fn(&str) -> u32,
+    armor_stands: &'a mut Vec<armor_stand::LocalArmorStand>,
 }
 
 fn local_dispense_yaw(facing: [i32; 3]) -> f32 {
@@ -16628,6 +16732,14 @@ fn local_dispense_core(
             let mut cart = minecart::LocalMinecart::new(kind, x, y, z);
             cart.yaw = local_dispense_yaw(facing);
             extra.minecarts.push(cart);
+            local_dispense_take_one(contents, idx);
+            return true;
+        }
+        if item == "minecraft:armor_stand" {
+            let x = pos[0] as f64 + f[0];
+            let y = pos[1] as f64 + f[1];
+            let z = pos[2] as f64 + f[2];
+            extra.armor_stands.push(armor_stand::LocalArmorStand::new(x, y, z, local_dispense_yaw(facing)));
             local_dispense_take_one(contents, idx);
             return true;
         }
@@ -17708,7 +17820,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave], crafters: &[LocalCrafterSave], boats: &[boat::LocalBoatSave], minecarts: &[minecart::LocalMinecartSave]) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave], crafters: &[LocalCrafterSave], boats: &[boat::LocalBoatSave], minecarts: &[minecart::LocalMinecartSave], armor_stands: &[armor_stand::LocalArmorStandSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -17745,6 +17857,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         crafters: crafters.to_vec(),
         boats: boats.to_vec(),
         minecarts: minecarts.to_vec(),
+        armor_stands: armor_stands.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -18927,7 +19040,7 @@ mod tests {
             patterns: vec![("minecraft:stripe_top".to_string(), 14), ("minecraft:cross".to_string(), 1)],
             name: Some("Flag".to_string()),
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves, &[], &[], &[]);
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves, &[], &[], &[], &[]);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -23734,6 +23847,7 @@ mod tests {
         let trade_data = villagers::TradeData::default();
         let mut boats: Vec<boat::LocalBoat> = Vec::new();
         let mut carts: Vec<minecart::LocalMinecart> = Vec::new();
+        let mut stands: Vec<armor_stand::LocalArmorStand> = Vec::new();
         let mut nature_rng = nature::NatureRng::new(7);
         let mut particles = xycl_game::ParticleSystem::new();
         let mut sounds: Option<sound::SoundRegistry> = None;
@@ -23743,7 +23857,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -23763,7 +23877,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -23778,7 +23892,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -23813,6 +23927,7 @@ mod tests {
         let trade_data = villagers::TradeData::default();
         let mut boats: Vec<boat::LocalBoat> = Vec::new();
         let mut carts: Vec<minecart::LocalMinecart> = Vec::new();
+        let mut stands: Vec<armor_stand::LocalArmorStand> = Vec::new();
         let mut nature_rng = nature::NatureRng::new(11);
         let mut particles = xycl_game::ParticleSystem::new();
         let mut sounds: Option<sound::SoundRegistry> = None;
@@ -23822,7 +23937,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -23843,7 +23958,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -23865,13 +23980,32 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
         assert!(success);
         assert_ne!(world.block_state(3, 71, 2), 0);
         assert!(edits.iter().any(|e| e[0] == 3 && e[1] == 71 && e[2] == 2));
+        assert!(contents[0].is_none());
+        world.set_block_state(3, 70, 2, 0);
+        world.set_block_state(3, 71, 2, 0);
+        contents[0] = Some(LocalStack { item: "minecraft:armor_stand".into(), count: 1, ..Default::default() });
+        let success = {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+            };
+            local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        assert!(success);
+        assert_eq!(stands.len(), 1);
+        assert!((stands[0].x - 3.0).abs() < 1e-9);
+        assert!((stands[0].y - 70.0).abs() < 1e-9);
+        assert!((stands[0].z - 2.0).abs() < 1e-9);
+        assert!((stands[0].yaw - 270.0).abs() < 1e-6);
         assert!(contents[0].is_none());
     }
 
@@ -23901,6 +24035,7 @@ mod tests {
         let trade_data = villagers::TradeData::default();
         let mut boats: Vec<boat::LocalBoat> = Vec::new();
         let mut carts: Vec<minecart::LocalMinecart> = Vec::new();
+        let mut stands: Vec<armor_stand::LocalArmorStand> = Vec::new();
         let mut nature_rng = nature::NatureRng::new(13);
         let mut particles = xycl_game::ParticleSystem::new();
         let mut sounds: Option<sound::SoundRegistry> = None;
@@ -23910,7 +24045,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
             };
             local_dispense_core(world, table, &solids, [2, 70, 2], contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
