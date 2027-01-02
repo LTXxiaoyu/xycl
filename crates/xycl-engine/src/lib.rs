@@ -71,6 +71,7 @@ mod anchor;
 mod statue;
 mod speleothem;
 mod potent_sulfur;
+mod copper_golem;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -569,6 +570,8 @@ struct LocalMobSave {
     charged: bool,
     #[serde(default)]
     ignited: bool,
+    #[serde(default)]
+    golem: Option<copper_golem::GolemState>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -8044,6 +8047,7 @@ fn local_mob_death_info(short: &str) -> (Option<&'static str>, &'static str) {
         "skeleton" => (Some("minecraft:bone"), "minecraft:entity.skeleton.death"),
         "spider" => (Some("minecraft:string"), "minecraft:entity.spider.death"),
         "creeper" => (Some("minecraft:gunpowder"), "minecraft:entity.creeper.death"),
+        "copper_golem" => (Some("minecraft:copper_ingot"), "minecraft:entity.copper_golem.death"),
         _ => (Some("minecraft:porkchop"), "minecraft:entity.pig.death"),
     }
 }
@@ -9879,7 +9883,9 @@ fn run_local_loop(
     let mut local_villagers: std::collections::HashMap<i32, villagers::LocalVillager> = std::collections::HashMap::new();
     let mut local_creeper_charged: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut local_creeper_ignited: std::collections::HashSet<i32> = std::collections::HashSet::new();
-    local_mobs_restore(&mut local_mobs, &save.mobs, &mut summoned_hostiles, &mut local_villagers, &mut local_creeper_charged, &mut local_creeper_ignited);
+    let mut local_golems: std::collections::HashMap<i32, copper_golem::GolemState> = std::collections::HashMap::new();
+    let mut local_golem_rng: u64 = 0x3D1F_8A57_C2B4_9E61;
+    local_mobs_restore(&mut local_mobs, &save.mobs, &mut summoned_hostiles, &mut local_villagers, &mut local_creeper_charged, &mut local_creeper_ignited, &mut local_golems);
     let hostile_kinds: Vec<i32> = xycl_game::mobs::HOSTILE_IDS
         .iter()
         .filter_map(|name| xycl_game::builtin::entity_type_id(name).map(|k| k as i32))
@@ -12655,6 +12661,57 @@ fn run_local_loop(
             }
         }
         if place && !villager_used && !boat_used && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
+            if let Some(id) = local_entity_target(&local_mobs.entities, eye, dir, 4.0) {
+                let kind = local_mobs.entities.get(&id).map(|e| e.kind).unwrap_or(0);
+                if xycl_game::builtin::entity_type_name(kind as u32) == Some("minecraft:copper_golem") {
+                    if let Some(item) = inventory.held(local_held).map(|s| s.item.clone()) {
+                        let pos = local_mobs.entities.get(&id).map(|e| e.pos).unwrap_or(eye);
+                        let state = local_golems.entry(id).or_default();
+                        let result = copper_golem::interact(state, &item);
+                        match result {
+                            copper_golem::Interact::Honeycomb => {
+                                if !local_creative { inventory.consume_held(local_held); }
+                                play_local_sound(&mut sound_registry, "minecraft:item.honeycomb.wax_on", pos, eye, 1.0, 1.0);
+                                boat_used = true;
+                                uses += 1;
+                            }
+                            copper_golem::Interact::AxeWaxOff | copper_golem::Interact::AxeScrape => {
+                                if !local_creative {
+                                    if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                        local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                        while local_chat.len() > 50 { local_chat.remove(0); }
+                                        status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                    }
+                                }
+                                play_local_sound(&mut sound_registry, "minecraft:item.axe.scrape", pos, eye, 1.0, 1.0);
+                                boat_used = true;
+                                uses += 1;
+                            }
+                            copper_golem::Interact::Shears => {
+                                if !local_creative {
+                                    if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                        local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                        while local_chat.len() > 50 { local_chat.remove(0); }
+                                        status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                    }
+                                }
+                                let dx = player.position[0] - pos[0];
+                                let dz = player.position[2] - pos[2];
+                                let len = (dx * dx + dz * dz).sqrt();
+                                let poppy_state = item_state("minecraft:poppy");
+                                let velocity = if len > 1e-6 { [dx / len * 0.2, 0.2, dz / len * 0.2] } else { [0.0, 0.2, 0.0] };
+                                local_drops.spawn("minecraft:poppy", poppy_state, 1, [pos[0], pos[1] + 1.0, pos[2]], velocity);
+                                play_local_sound(&mut sound_registry, "minecraft:entity.copper_golem.shear", pos, eye, 1.0, 1.0);
+                                boat_used = true;
+                                uses += 1;
+                            }
+                            copper_golem::Interact::None => {}
+                        }
+                    }
+                }
+            }
+        }
+        if place && !villager_used && !boat_used && local_riding.is_none() && local_cart_riding.is_none() && charge_weapon.is_none() && !rod_held && !spear_held {
             // 26.4 ItemFrame.interact：空框手持物品插入一个，之后任意点击旋转物品；
             // 有物品的框每次点击 rotation+1（mod 8）。
             let mut frame_used = false;
@@ -13717,8 +13774,32 @@ fn run_local_loop(
                         let state = world.block_state(hx, hy, hz);
                         if local_copper_action(item) == Some("axe") {
                             if copper::decompose(table.block_name(state).unwrap_or("")).map_or(false, |(waxed, _, stage)| !waxed && stage == 0) {
-                                used_on_block = true;
-                                uses += 1;
+                                if world.set_block_state(hx, hy, hz, 0) {
+                                    record_edit(&mut edits, hx, hy, hz, 0);
+                                    let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                                    let yaw_value = copper_golem::statue_yaw(&table, state);
+                                    if let Some(kind) = xycl_game::builtin::entity_type_id(copper_golem::GOLEM_NAME) {
+                                        let id = local_mobs.spawn_at(kind as i32, [hx as f64 + 0.5, hy as f64, hz as f64 + 0.5]);
+                                        if let Some(entity) = local_mobs.entities.get_mut(&id) {
+                                            entity.yaw = yaw_value;
+                                            entity.goal_yaw = yaw_value;
+                                            entity.head_yaw = yaw_value;
+                                            entity.goal_head_yaw = yaw_value;
+                                        }
+                                        local_golems.insert(id, copper_golem::GolemState::default());
+                                    }
+                                    if !local_creative {
+                                        if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                            while local_chat.len() > 50 { local_chat.remove(0); }
+                                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                        }
+                                    }
+                                    let center = [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5];
+                                    play_local_sound(&mut sound_registry, "minecraft:entity.copper_golem.spawn", center, player.eye_position(), 1.0, 1.0);
+                                    used_on_block = true;
+                                    uses += 1;
+                                }
                             }
                         } else if let Some(next) = statue::next_pose_state(&table, state) {
                             if world.set_block_state(hx, hy, hz, next) {
@@ -15176,6 +15257,25 @@ fn run_local_loop(
         while local_redstone_tick_accum >= 1.0 {
             local_redstone_tick_accum -= 1.0;
             world.game_time = world.game_time.saturating_add(1);
+            let golem_turns = copper_golem::tick(&mut local_mobs.entities, &mut local_golems, &world, &table, world.game_time, &mut local_golem_rng);
+            for turn in golem_turns {
+                local_mobs.health.remove(&turn.id);
+                local_mob_burning.remove(&turn.id);
+                if world.set_block_state(turn.pos[0], turn.pos[1], turn.pos[2], turn.state) {
+                    record_edit(&mut edits, turn.pos[0], turn.pos[1], turn.pos[2], turn.state);
+                    let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(turn.pos[0], turn.pos[1], turn.pos[2])]);
+                }
+                let center = [turn.pos[0] as f64 + 0.5, turn.pos[1] as f64 + 0.5, turn.pos[2] as f64 + 0.5];
+                play_local_sound(&mut sound_registry, "minecraft:entity.copper_golem_become_statue", center, player.eye_position(), 1.0, 1.0);
+                if local_gamerules.mob_drops {
+                    let copper_state = item_state("minecraft:copper_ingot");
+                    local_drops.spawn("minecraft:copper_ingot", copper_state, turn.copper, [turn.pos[0] as f64 + 0.5, turn.pos[1] as f64 + 0.4, turn.pos[2] as f64 + 0.5], [0.0, 1.0, 0.0]);
+                    if turn.poppy {
+                        let poppy_state = item_state("minecraft:poppy");
+                        local_drops.spawn("minecraft:poppy", poppy_state, 1, [turn.pos[0] as f64 + 0.5, turn.pos[1] as f64 + 0.4, turn.pos[2] as f64 + 0.5], [0.0, 1.0, 0.0]);
+                    }
+                }
+            }
             // 单机亡灵白昼燃烧：26.4 `burn_in_daylight` 标签 + `Mob.isSunBurnTick`。
             // 白天窗口内按眼睛位置亮度随机点燃 8 秒；水中、淋雨、细雪或看不见天空时不点燃。
             // 火焰每 20 刻造成 1 点伤害（岩浆中不受伤），剩余火焰刻每刻减 1，不存档。
@@ -16366,7 +16466,7 @@ fn run_local_loop(
                         let cart_save: Vec<minecart::LocalMinecartSave> = local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect();
         let stand_save: Vec<armor_stand::LocalArmorStandSave> = local_armor_stands.iter().map(|s| s.to_save()).collect();
                         let arrow_save: Vec<LocalArrowSave> = local_projectiles.iter().filter(|p| p.kind == 5).map(local_arrow_to_save).collect();
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food.food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save, &cart_save, &stand_save, local_food.saturation, local_food.exhaustion, local_food.tick_timer, &arrow_save);
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food.food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited, &local_golems), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save, &cart_save, &stand_save, local_food.saturation, local_food.exhaustion, local_food.tick_timer, &arrow_save);
                 last_autosave = Instant::now();
             }
         }
@@ -16562,7 +16662,7 @@ fn run_local_loop(
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food.food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>(), &local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect::<Vec<_>>(), &local_armor_stands.iter().map(|s| s.to_save()).collect::<Vec<_>>(), local_food.saturation, local_food.exhaustion, local_food.tick_timer, &local_projectiles.iter().filter(|p| p.kind == 5).map(local_arrow_to_save).collect::<Vec<_>>());
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food.food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited, &local_golems), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>(), &local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect::<Vec<_>>(), &local_armor_stands.iter().map(|s| s.to_save()).collect::<Vec<_>>(), local_food.saturation, local_food.exhaustion, local_food.tick_timer, &local_projectiles.iter().filter(|p| p.kind == 5).map(local_arrow_to_save).collect::<Vec<_>>());
     }
     Ok(())
 }
@@ -19548,7 +19648,7 @@ fn local_drops_from_save(saved: &[LocalDropSave]) -> xycl_game::drops::LocalDrop
 }
 
 /// 把单机生物实体转换为存档条目（按 id 排序，跳过非有限坐标/朝向）。
-fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Entity>, summoned: &std::collections::HashSet<i32>, health: &std::collections::HashMap<i32, f32>, villagers: &std::collections::HashMap<i32, villagers::LocalVillager>, creeper_charged: &std::collections::HashSet<i32>, creeper_ignited: &std::collections::HashSet<i32>) -> Vec<LocalMobSave> {
+fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Entity>, summoned: &std::collections::HashSet<i32>, health: &std::collections::HashMap<i32, f32>, villagers: &std::collections::HashMap<i32, villagers::LocalVillager>, creeper_charged: &std::collections::HashSet<i32>, creeper_ignited: &std::collections::HashSet<i32>, golems: &std::collections::HashMap<i32, copper_golem::GolemState>) -> Vec<LocalMobSave> {
     let mut ids: Vec<i32> = entities.keys().copied().collect();
     ids.sort_unstable();
     ids.into_iter().filter_map(|id| {
@@ -19556,14 +19656,15 @@ fn local_mobs_snapshot(entities: &std::collections::HashMap<i32, xycl_game::Enti
         if !e.pos.iter().all(|v| v.is_finite()) || !e.yaw.is_finite() { return None; }
         let max = xycl_game::mobs::mob_max_health(e.kind);
         let hp = health.get(&id).copied().filter(|h| h.is_finite() && *h > 0.0).map(|h| h.min(max)).unwrap_or(max);
-        Some(LocalMobSave { kind: e.kind, pos: e.pos, yaw: e.yaw, summoned: summoned.contains(&id), health: hp, villager: villagers.get(&id).cloned(), charged: creeper_charged.contains(&id), ignited: creeper_ignited.contains(&id) })
+        Some(LocalMobSave { kind: e.kind, pos: e.pos, yaw: e.yaw, summoned: summoned.contains(&id), health: hp, villager: villagers.get(&id).cloned(), charged: creeper_charged.contains(&id), ignited: creeper_ignited.contains(&id), golem: golems.get(&id).cloned() })
     }).collect()
 }
 
 /// 从存档恢复单机生物实体；返回的 id 与存档 id 无关，/summon 召唤的敌对生物重新登记以免被白天清场。
-fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSave], summoned: &mut std::collections::HashSet<i32>, villagers: &mut std::collections::HashMap<i32, villagers::LocalVillager>, creeper_charged: &mut std::collections::HashSet<i32>, creeper_ignited: &mut std::collections::HashSet<i32>) {
+fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSave], summoned: &mut std::collections::HashSet<i32>, villagers: &mut std::collections::HashMap<i32, villagers::LocalVillager>, creeper_charged: &mut std::collections::HashSet<i32>, creeper_ignited: &mut std::collections::HashSet<i32>, golems: &mut std::collections::HashMap<i32, copper_golem::GolemState>) {
     creeper_charged.clear();
     creeper_ignited.clear();
+    golems.clear();
     for s in saved {
         if !s.pos.iter().all(|v| v.is_finite()) || !s.yaw.is_finite() { continue; }
         if xycl_game::builtin::entity_type_name(s.kind as u32).is_none() { continue; }
@@ -19583,6 +19684,11 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
         if xycl_game::builtin::entity_type_name(s.kind as u32) == Some("minecraft:creeper") {
             if s.charged { creeper_charged.insert(id); }
             if s.ignited { creeper_ignited.insert(id); }
+        }
+        if xycl_game::builtin::entity_type_name(s.kind as u32) == Some(copper_golem::GOLEM_NAME) {
+            if let Some(state) = &s.golem {
+                golems.insert(id, state.clone());
+            }
         }
     }
 }
@@ -20827,6 +20933,7 @@ mod tests {
                     last_restock: 1200, restocks_today: 1, rng: 7,
                 }),
                 charged: false, ignited: false,
+                golem: None,
             },
         ];
         let effects = vec![("minecraft:speed".to_string(), 1, 200)];
@@ -21014,14 +21121,15 @@ mod tests {
         let mut villagers_map = std::collections::HashMap::new();
         let mut charged = std::collections::HashSet::new();
         let mut ignited = std::collections::HashSet::new();
-        local_mobs_restore(&mut mobs, &saved, &mut summoned, &mut villagers_map, &mut charged, &mut ignited);
+        let mut golem_map = std::collections::HashMap::new();
+        local_mobs_restore(&mut mobs, &saved, &mut summoned, &mut villagers_map, &mut charged, &mut ignited, &mut golem_map);
         assert_eq!(mobs.entities.len(), 3);
         assert_eq!(summoned.len(), 1);
         let villager_id = *mobs.entities.iter().find(|(_, e)| e.kind == villager_kind).unwrap().0;
         assert_eq!(villagers_map.get(&villager_id), Some(&farmer));
         assert!(mobs.health.values().any(|v| (*v - 10.0).abs() < 1e-6));
         assert!(mobs.health.values().any(|v| (*v - 5.0).abs() < 1e-6));
-        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned, &mobs.health, &villagers_map, &charged, &ignited);
+        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned, &mobs.health, &villagers_map, &charged, &ignited, &golem_map);
         assert_eq!(snapshot, saved[..3].to_vec());
         assert!(snapshot[1].summoned);
         assert!(!snapshot[0].summoned);
@@ -21079,10 +21187,11 @@ mod tests {
         let mut villagers_map = std::collections::HashMap::new();
         let mut charged = std::collections::HashSet::new();
         let mut ignited = std::collections::HashSet::new();
-        local_mobs_restore(&mut mobs, &saved, &mut summoned, &mut villagers_map, &mut charged, &mut ignited);
+        let mut golem_map = std::collections::HashMap::new();
+        local_mobs_restore(&mut mobs, &saved, &mut summoned, &mut villagers_map, &mut charged, &mut ignited, &mut golem_map);
         assert_eq!(charged.len(), 1);
         assert_eq!(ignited.len(), 1);
-        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned, &mobs.health, &villagers_map, &charged, &ignited);
+        let snapshot = local_mobs_snapshot(&mobs.entities, &summoned, &mobs.health, &villagers_map, &charged, &ignited, &golem_map);
         assert_eq!(snapshot, saved);
         let legacy: LocalMobSave = serde_json::from_str("{\"kind\":1,\"pos\":[0.0,64.0,0.0],\"yaw\":0.0}").unwrap();
         assert!(!legacy.charged);
@@ -30379,6 +30488,90 @@ mod tests {
         assert_eq!(potent_sulfur::placement_state(&world, table, [10, 71, 3]), potent_sulfur::state_for(table, Potent::Wet));
         assert_eq!(local_block_hardness("minecraft:potent_sulfur"), 1.5);
         assert_eq!(local_block_tool("minecraft:potent_sulfur"), "pickaxe");
+    }
+
+
+    #[test]
+    fn local_copper_golem_weathering_and_statue_conversion_follow_26_4() {
+        let (table, world, _solids) = beacon_test_world();
+        let kind = xycl_game::builtin::entity_type_id(copper_golem::GOLEM_NAME).unwrap() as i32;
+        assert_eq!(xycl_game::mobs::mob_max_health(kind), 12.0);
+        assert_eq!(xycl_game::mobs::mob_size(kind), (0.49, 0.98));
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let id = mobs.spawn_at(kind, [5.5, 71.0, 5.5]);
+        if let Some(entity) = mobs.entities.get_mut(&id) { entity.yaw = 90.0; }
+        let mut states = std::collections::HashMap::new();
+        let mut rng = 0x1234_5678u64;
+        assert!(copper_golem::tick(&mut mobs.entities, &mut states, &world, &table, 1000, &mut rng).is_empty());
+        let first = states.get(&id).unwrap().next_tick;
+        assert!((504000..=552000).contains(&(first - 1000)));
+        states.get_mut(&id).unwrap().next_tick = 999;
+        assert!(copper_golem::tick(&mut mobs.entities, &mut states, &world, &table, 1000, &mut rng).is_empty());
+        assert_eq!(states.get(&id).unwrap().oxidation, 1);
+        assert!((504000..=552000).contains(&(states.get(&id).unwrap().next_tick - 999)));
+        {
+            let state = states.get_mut(&id).unwrap();
+            state.oxidation = 3;
+            state.next_tick = 0;
+        }
+        let mut conversions = Vec::new();
+        for _ in 0..20000 {
+            let out = copper_golem::tick(&mut mobs.entities, &mut states, &world, &table, 1000, &mut rng);
+            if !out.is_empty() {
+                conversions = out;
+                break;
+            }
+        }
+        assert_eq!(conversions.len(), 1);
+        let turn = &conversions[0];
+        assert!(!turn.poppy);
+        assert!((1..=3).contains(&turn.copper));
+        assert_eq!(table.block_name(turn.state), Some("minecraft:oxidized_copper_golem_statue"));
+        let props = xycl_render::blockstate::parse_props(table.variant_key(turn.state));
+        assert_eq!(props.get("facing").copied(), Some("west"));
+        assert_eq!(props.get("waterlogged").copied(), Some("false"));
+        assert!(statue::pose(&table, turn.state).is_some());
+        assert!(!mobs.entities.contains_key(&id));
+        assert!(!states.contains_key(&id));
+        let star = table.find_state("minecraft:oxidized_copper_golem_statue", &[("facing", "east"), ("copper_golem_pose", "star"), ("waterlogged", "false")]).unwrap();
+        assert_eq!(copper_golem::statue_yaw(&table, star), 270.0);
+        assert_eq!(copper_golem::statue_yaw(&table, turn.state), 90.0);
+        let mut golem = copper_golem::GolemState::default();
+        assert_eq!(copper_golem::interact(&mut golem, "minecraft:honeycomb"), copper_golem::Interact::Honeycomb);
+        assert!(golem.is_waxed());
+        assert_eq!(copper_golem::interact(&mut golem, "minecraft:honeycomb"), copper_golem::Interact::None);
+        assert_eq!(copper_golem::interact(&mut golem, "minecraft:diamond_axe"), copper_golem::Interact::AxeWaxOff);
+        assert!(!golem.is_waxed());
+        assert_eq!(golem.next_tick, copper_golem::UNSET_WEATHERING);
+        golem.oxidation = 2;
+        assert_eq!(copper_golem::interact(&mut golem, "minecraft:diamond_axe"), copper_golem::Interact::AxeScrape);
+        assert_eq!(golem.oxidation, 1);
+        assert_eq!(golem.next_tick, copper_golem::UNSET_WEATHERING);
+        assert_eq!(copper_golem::interact(&mut golem, "minecraft:diamond_axe"), copper_golem::Interact::AxeScrape);
+        assert_eq!(golem.oxidation, 0);
+        assert_eq!(copper_golem::interact(&mut golem, "minecraft:diamond_axe"), copper_golem::Interact::None);
+        golem.set_waxed(true);
+        assert_eq!(copper_golem::interact(&mut golem, "minecraft:diamond_axe"), copper_golem::Interact::AxeWaxOff);
+        assert_eq!(golem.oxidation, 0);
+        golem.antenna = true;
+        assert_eq!(copper_golem::interact(&mut golem, "minecraft:shears"), copper_golem::Interact::Shears);
+        assert!(!golem.antenna);
+        let saved = vec![LocalMobSave { kind, pos: [5.5, 71.0, 5.5], yaw: 90.0, summoned: false, health: 12.0, golem: Some(copper_golem::GolemState { oxidation: 2, next_tick: 77, antenna: true }), ..Default::default() }];
+        let mut restored = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let mut summoned = std::collections::HashSet::new();
+        let mut villagers_map = std::collections::HashMap::new();
+        let mut charged = std::collections::HashSet::new();
+        let mut ignited = std::collections::HashSet::new();
+        let mut golem_map = std::collections::HashMap::new();
+        local_mobs_restore(&mut restored, &saved, &mut summoned, &mut villagers_map, &mut charged, &mut ignited, &mut golem_map);
+        assert_eq!(restored.entities.len(), 1);
+        let gid = *restored.entities.keys().next().unwrap();
+        assert_eq!(restored.entities[&gid].yaw, 90.0);
+        assert_eq!(golem_map.get(&gid), saved[0].golem.as_ref());
+        let legacy: LocalMobSave = serde_json::from_str("{\"kind\":1,\"pos\":[0.0,64.0,0.0],\"yaw\":0.0}").unwrap();
+        assert!(legacy.golem.is_none());
+        let snapshot = local_mobs_snapshot(&restored.entities, &summoned, &restored.health, &villagers_map, &charged, &ignited, &golem_map);
+        assert_eq!(snapshot, saved);
     }
 
 }

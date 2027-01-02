@@ -44,6 +44,7 @@ pub fn mob_max_health(kind: i32) -> f32 {
         "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "camel" => 20.0,
         "zombie" | "husk" | "drowned" | "skeleton" | "creeper" | "panda" => 20.0,
         "polar_bear" => 30.0,
+        "copper_golem" => 12.0,
         "iron_golem" => 100.0,
         _ => 20.0,
     }
@@ -66,6 +67,7 @@ pub fn mob_size(kind: i32) -> (f64, f64) {
         "panda" | "polar_bear" => (1.3, 1.4),
         "spider" | "cave_spider" => (1.4, 0.9),
         "iron_golem" => (1.4, 2.7),
+        "copper_golem" => (0.49, 0.98),
         _ => (0.6, 1.8),
     }
 }
