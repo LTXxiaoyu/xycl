@@ -10770,7 +10770,10 @@ fn run_local_loop(
             if local_minecarts[i].kind != minecart::CartKind::Hopper || !local_minecarts[i].enabled { continue; }
             let (x, y, z) = (local_minecarts[i].x, local_minecarts[i].y, local_minecarts[i].z);
             let mut slots = std::mem::take(&mut local_minecarts[i].chest_items);
-            let _ = local_hopper_minecart_tick(&mut slots, x, y, z, &table, &world, &mut local_chests, open_chest_pos, &mut local_drops);
+            let entity_sucked = local_hopper_minecart_entity_tick(&mut slots, x, y, z, &table, &world, &mut local_minecarts, i, &mut local_boats, open_chest_pos, open_chest_cart, open_chest_boat);
+            if !entity_sucked {
+                let _ = local_hopper_minecart_tick(&mut slots, x, y, z, &table, &world, &mut local_chests, open_chest_pos, &mut local_drops);
+            }
             let cart_disc = local_hopper_minecart_jukebox_tick(&mut slots, x, y, z, &table, &world, &mut local_jukeboxes, open_chest_pos);
             local_minecarts[i].chest_items = slots;
             if cart_disc {
@@ -15566,6 +15569,8 @@ fn run_local_loop(
                             let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
                         }
                         true
+                    } else if local_dropper_entity_dispense(&table, &world, pos, &mut contents, &mut local_minecarts, &mut local_boats, &mut local_dispense_rng, open_chest_cart, open_chest_boat) {
+                        true
                     } else {
                         local_dropper_dispense(&table, &world, pos, &mut contents, &mut local_chests, open_chest_pos, &mut open_slots, &mut local_dispense_rng)
                     }
@@ -15695,6 +15700,7 @@ fn run_local_loop(
                 }
                 let moved = local_hopper_tick(&mut world, &table, &solid_states, pos, &mut local_chests, &mut local_drops, open_chest_pos.or(open_crafter_pos), &mut local_nature_rng, &mut edits);
                 let (jukebox_moved, jukebox_song) = local_hopper_jukebox_tick(&world, &table, pos, &mut local_chests, &mut local_jukeboxes, open_chest_pos.or(open_crafter_pos));
+                let entity_moved = local_hopper_entity_tick(&world, &table, pos, &mut local_chests, &mut local_minecarts, &mut local_boats, open_chest_pos.or(open_crafter_pos), open_chest_cart, open_chest_boat);
                 if let Some(song) = jukebox_song {
                     let listener = player.eye_position();
                     play_local_sound(&mut sound_registry, &jukebox::sound_event(&song), [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], listener, 3.0, 1.0);
@@ -15705,7 +15711,7 @@ fn run_local_loop(
                         let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &seeds);
                     }
                 }
-                if moved || jukebox_moved {
+                if moved || jukebox_moved || entity_moved {
                     *cooldown = 8;
                 }
             }
@@ -18462,6 +18468,219 @@ fn local_hopper_minecart_jukebox_tick(
     entry.set_item(None);
     slots[empty_slot] = Some(disc);
     true
+}
+
+#[derive(Clone, Copy)]
+enum LocalEntityContainerKind {
+    Cart(usize),
+    Boat(usize),
+}
+
+fn local_block_container_at(table: &xycl_render::blockstate::BlockStateTable, state: u32) -> bool {
+    if local_container_size(table, state).is_some() || crate::composter::level(table, state).is_some() { return true; }
+    matches!(table.block_name(state), Some("minecraft:jukebox") | Some("minecraft:furnace") | Some("minecraft:blast_furnace") | Some("minecraft:smoker") | Some("minecraft:brewing_stand") | Some("minecraft:beacon") | Some("minecraft:lectern") | Some("minecraft:decorated_pot") | Some("minecraft:campfire") | Some("minecraft:soul_campfire") | Some("minecraft:chiseled_bookshelf"))
+}
+
+fn local_entity_containers_at(minecarts: &[minecart::LocalMinecart], boats: &[boat::LocalBoat], cell: [i32; 3]) -> Vec<LocalEntityContainerKind> {
+    let min = [cell[0] as f64, cell[1] as f64, cell[2] as f64];
+    let max = [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0];
+    let mut list = Vec::new();
+    for (i, c) in minecarts.iter().enumerate() {
+        if !matches!(c.kind, minecart::CartKind::Chest | minecart::CartKind::Hopper) { continue; }
+        let lo = c.aabb_min();
+        let hi = c.aabb_max();
+        if lo[0] < max[0] && hi[0] > min[0] && lo[1] < max[1] && hi[1] > min[1] && lo[2] < max[2] && hi[2] > min[2] { list.push(LocalEntityContainerKind::Cart(i)); }
+    }
+    for (i, b) in boats.iter().enumerate() {
+        if !b.chest { continue; }
+        let lo = b.aabb_min();
+        let hi = b.aabb_max();
+        if lo[0] < max[0] && hi[0] > min[0] && lo[1] < max[1] && hi[1] > min[1] && lo[2] < max[2] && hi[2] > min[2] { list.push(LocalEntityContainerKind::Boat(i)); }
+    }
+    list
+}
+
+fn local_entity_container_take(kind: LocalEntityContainerKind, minecarts: &mut Vec<minecart::LocalMinecart>, boats: &mut Vec<boat::LocalBoat>) -> Vec<Option<LocalStack>> {
+    match kind {
+        LocalEntityContainerKind::Cart(i) => {
+            let slots = minecarts.get(i).map(|c| c.kind.container_slots()).unwrap_or(0);
+            let mut contents = minecarts.get_mut(i).map(|c| std::mem::take(&mut c.chest_items)).unwrap_or_default();
+            contents.resize(slots, None);
+            contents
+        }
+        LocalEntityContainerKind::Boat(i) => {
+            let mut contents = boats.get_mut(i).map(|b| std::mem::take(&mut b.chest_items)).unwrap_or_default();
+            contents.resize(27, None);
+            contents
+        }
+    }
+}
+
+fn local_entity_container_restore(kind: LocalEntityContainerKind, minecarts: &mut Vec<minecart::LocalMinecart>, boats: &mut Vec<boat::LocalBoat>, contents: Vec<Option<LocalStack>>) {
+    match kind {
+        LocalEntityContainerKind::Cart(i) => { if let Some(c) = minecarts.get_mut(i) { c.chest_items = contents; } }
+        LocalEntityContainerKind::Boat(i) => { if let Some(b) = boats.get_mut(i) { b.chest_items = contents; } }
+    }
+}
+
+fn local_entity_container_push(minecarts: &mut Vec<minecart::LocalMinecart>, boats: &mut Vec<boat::LocalBoat>, cell: [i32; 3], hopper_slots: &mut Vec<Option<LocalStack>>, skip_cart_a: Option<usize>, skip_cart_b: Option<usize>, skip_boat: Option<usize>) -> bool {
+    let list = local_entity_containers_at(minecarts, boats, cell);
+    for kind in list {
+        match kind {
+            LocalEntityContainerKind::Cart(i) if skip_cart_a == Some(i) || skip_cart_b == Some(i) => continue,
+            LocalEntityContainerKind::Boat(i) if skip_boat == Some(i) => continue,
+            _ => {}
+        }
+        let mut target = local_entity_container_take(kind, minecarts, boats);
+        let mut moved = false;
+        for slot in hopper_slots.iter_mut() {
+            let Some(stack) = slot.as_ref() else { continue; };
+            if stack.count <= 0 { continue; }
+            let mut one = stack.clone();
+            one.count = 1;
+            if local_container_move(&mut target, one, 1) == 1 {
+                if let Some(s) = slot {
+                    s.count -= 1;
+                    if s.count <= 0 { *slot = None; }
+                }
+                moved = true;
+                break;
+            }
+        }
+        local_entity_container_restore(kind, minecarts, boats, target);
+        if moved { return true; }
+    }
+    false
+}
+
+fn local_entity_container_pull(minecarts: &mut Vec<minecart::LocalMinecart>, boats: &mut Vec<boat::LocalBoat>, cell: [i32; 3], hopper_slots: &mut Vec<Option<LocalStack>>, skip_cart_a: Option<usize>, skip_cart_b: Option<usize>, skip_boat: Option<usize>) -> bool {
+    let list = local_entity_containers_at(minecarts, boats, cell);
+    for kind in list {
+        match kind {
+            LocalEntityContainerKind::Cart(i) if skip_cart_a == Some(i) || skip_cart_b == Some(i) => continue,
+            LocalEntityContainerKind::Boat(i) if skip_boat == Some(i) => continue,
+            _ => {}
+        }
+        let mut source = local_entity_container_take(kind, minecarts, boats);
+        let mut moved = false;
+        for slot in source.iter_mut() {
+            let Some(stack) = slot.as_ref() else { continue; };
+            if stack.count <= 0 { continue; }
+            let mut one = stack.clone();
+            one.count = 1;
+            if local_container_move(hopper_slots, one, 1) == 1 {
+                if let Some(s) = slot {
+                    s.count -= 1;
+                    if s.count <= 0 { *slot = None; }
+                }
+                moved = true;
+                break;
+            }
+        }
+        local_entity_container_restore(kind, minecarts, boats, source);
+        if moved { return true; }
+    }
+    false
+}
+
+fn local_hopper_entity_tick(
+    world: &xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    pos: [i32; 3],
+    chests: &mut std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+    minecarts: &mut Vec<minecart::LocalMinecart>,
+    boats: &mut Vec<boat::LocalBoat>,
+    open: Option<[i32; 3]>,
+    open_cart: Option<usize>,
+    open_boat: Option<usize>,
+) -> bool {
+    let state = world.block_state(pos[0], pos[1], pos[2]);
+    if table.block_name(state) != Some("minecraft:hopper") { return false; }
+    let props = xycl_render::blockstate::parse_props(table.variant_key(state));
+    if props.get("enabled").copied().unwrap_or("true") != "true" { return false; }
+    if open == Some(pos) { return false; }
+    let facing = local_dispense_facing(table, state);
+    let mut changed = false;
+    let mut hopper_slots = local_take_container(chests, pos, 5);
+    let target = [pos[0] + facing[0], pos[1] + facing[1], pos[2] + facing[2]];
+    let target_state = world.block_state(target[0], target[1], target[2]);
+    if open != Some(target) && !local_block_container_at(table, target_state) {
+        if local_entity_container_push(minecarts, boats, target, &mut hopper_slots, open_cart, None, open_boat) { changed = true; }
+    }
+    let has_space = hopper_slots.iter().any(|s| s.as_ref().map_or(true, |x| x.count < 64));
+    if has_space {
+        let above = [pos[0], pos[1] + 1, pos[2]];
+        let above_state = world.block_state(above[0], above[1], above[2]);
+        if open != Some(above) && !local_block_container_at(table, above_state) {
+            if local_entity_container_pull(minecarts, boats, above, &mut hopper_slots, open_cart, None, open_boat) { changed = true; }
+        }
+    }
+    local_put_container(chests, pos, hopper_slots);
+    changed
+}
+
+fn local_hopper_minecart_entity_tick(
+    slots: &mut Vec<Option<LocalStack>>,
+    x: f64,
+    y: f64,
+    z: f64,
+    table: &xycl_render::blockstate::BlockStateTable,
+    world: &xycl_game::world::World,
+    minecarts: &mut Vec<minecart::LocalMinecart>,
+    cart_index: usize,
+    boats: &mut Vec<boat::LocalBoat>,
+    open: Option<[i32; 3]>,
+    open_cart: Option<usize>,
+    open_boat: Option<usize>,
+) -> bool {
+    if slots.len() < 5 { slots.resize(5, None); }
+    let above = [x.floor() as i32, (y + 1.5).floor() as i32, z.floor() as i32];
+    if open == Some(above) { return false; }
+    let above_state = world.block_state(above[0], above[1], above[2]);
+    if local_block_container_at(table, above_state) { return false; }
+    if !slots.iter().any(|s| s.as_ref().map_or(true, |x| x.count < 64)) { return false; }
+    local_entity_container_pull(minecarts, boats, above, slots, Some(cart_index), open_cart, open_boat)
+}
+
+fn local_dropper_entity_dispense(
+    table: &xycl_render::blockstate::BlockStateTable,
+    world: &xycl_game::world::World,
+    pos: [i32; 3],
+    contents: &mut Vec<Option<LocalStack>>,
+    minecarts: &mut Vec<minecart::LocalMinecart>,
+    boats: &mut Vec<boat::LocalBoat>,
+    rng: &mut LocalDispenseRng,
+    open_cart: Option<usize>,
+    open_boat: Option<usize>,
+) -> bool {
+    let state = world.block_state(pos[0], pos[1], pos[2]);
+    if table.block_name(state) != Some("minecraft:dropper") { return false; }
+    let facing = local_dispense_facing(table, state);
+    let target = [pos[0] + facing[0], pos[1] + facing[1], pos[2] + facing[2]];
+    let target_state = world.block_state(target[0], target[1], target[2]);
+    if local_block_container_at(table, target_state) { return false; }
+    let available: Vec<usize> = contents.iter().enumerate().filter(|(_, s)| s.as_ref().map_or(false, |x| x.count > 0)).map(|(i, _)| i).collect();
+    if available.is_empty() { return false; }
+    let idx = available[(rng.next_f64() * available.len() as f64).floor() as usize % available.len()];
+    let Some(stack) = contents[idx].clone() else { return false; };
+    let mut one = stack;
+    one.count = 1;
+    let list = local_entity_containers_at(minecarts, boats, target);
+    for kind in list {
+        match kind {
+            LocalEntityContainerKind::Cart(i) if open_cart == Some(i) => continue,
+            LocalEntityContainerKind::Boat(i) if open_boat == Some(i) => continue,
+            _ => {}
+        }
+        let mut target_slots = local_entity_container_take(kind, minecarts, boats);
+        let moved = local_container_move(&mut target_slots, one.clone(), 1);
+        local_entity_container_restore(kind, minecarts, boats, target_slots);
+        if moved == 1 {
+            local_dispense_take_one(contents, idx);
+            return true;
+        }
+    }
+    false
 }
 
 fn local_tnt_prime(tnts: &mut Vec<LocalTntSave>, pos: [f64; 3], velocity: [f64; 3], fuse: f64) {
@@ -27413,6 +27632,71 @@ mod tests {
         let mut empty_cart = vec![None; 5];
         assert!(!local_hopper_minecart_jukebox_tick(&mut empty_cart, 11.5, 69.0, 11.5, table, &world, &mut jukeboxes, Some([11, 70, 11])));
         assert!(jukeboxes.get(&[11, 70, 11]).unwrap().stack.is_some());
+    }
+
+    #[test]
+    fn local_hoppers_and_droppers_move_items_to_entity_containers() {
+        let (table, mut world, _solids) = beacon_test_world();
+        let hopper_east = table.find_state("minecraft:hopper", &[("facing", "east"), ("enabled", "true")]).unwrap();
+        let hopper_down = table.find_state("minecraft:hopper", &[("facing", "down"), ("enabled", "true")]).unwrap();
+        let dropper_east = table.find_state("minecraft:dropper", &[("facing", "east")]).unwrap();
+        let stack = |item: &str, count: i32| LocalStack { item: item.into(), count, ..Default::default() };
+        let mut chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let mut minecarts: Vec<minecart::LocalMinecart> = Vec::new();
+        let mut boats: Vec<boat::LocalBoat> = Vec::new();
+        world.set_block_state(2, 70, 2, hopper_east);
+        chests.insert([2, 70, 2], vec![Some(stack("minecraft:stone", 7)), None, None, None, None]);
+        minecarts.push(minecart::LocalMinecart::new(minecart::CartKind::Chest, 3.5, 70.0, 2.5));
+        assert!(local_hopper_entity_tick(&world, table, [2, 70, 2], &mut chests, &mut minecarts, &mut boats, None, None, None));
+        assert_eq!(minecarts[0].chest_items[0].as_ref().unwrap().item, "minecraft:stone");
+        assert_eq!(minecarts[0].chest_items[0].as_ref().unwrap().count, 1);
+        assert_eq!(chests[&[2, 70, 2]][0].as_ref().unwrap().count, 6);
+        assert!(!local_hopper_entity_tick(&world, table, [2, 70, 2], &mut chests, &mut minecarts, &mut boats, None, Some(0), None));
+        assert_eq!(chests[&[2, 70, 2]][0].as_ref().unwrap().count, 6);
+        world.set_block_state(5, 70, 5, hopper_down);
+        minecarts.push(minecart::LocalMinecart::new(minecart::CartKind::Chest, 5.5, 71.0, 5.5));
+        minecarts[1].chest_items[2] = Some(stack("minecraft:iron_ingot", 3));
+        assert!(local_hopper_entity_tick(&world, table, [5, 70, 5], &mut chests, &mut minecarts, &mut boats, None, None, None));
+        assert_eq!(chests[&[5, 70, 5]][0].as_ref().unwrap().item, "minecraft:iron_ingot");
+        assert_eq!(minecarts[1].chest_items[2].as_ref().unwrap().count, 2);
+        assert!(!local_hopper_entity_tick(&world, table, [5, 70, 5], &mut chests, &mut minecarts, &mut boats, None, Some(1), None));
+        assert_eq!(minecarts[1].chest_items[2].as_ref().unwrap().count, 2);
+        world.set_block_state(8, 70, 8, hopper_east);
+        let chest_state = table.find_state("minecraft:chest", &[]).unwrap();
+        world.set_block_state(9, 70, 8, chest_state);
+        chests.insert([8, 70, 8], vec![Some(stack("minecraft:gold_ingot", 2)), None, None, None, None]);
+        chests.insert([9, 70, 8], vec![None; 27]);
+        minecarts.push(minecart::LocalMinecart::new(minecart::CartKind::Chest, 9.5, 70.0, 8.5));
+        assert!(!local_hopper_entity_tick(&world, table, [8, 70, 8], &mut chests, &mut minecarts, &mut boats, None, None, None));
+        assert!(minecarts[2].chest_items.iter().all(|s| s.is_none()));
+        assert_eq!(chests[&[8, 70, 8]][0].as_ref().unwrap().count, 2);
+        let boat = boat::LocalBoat::new("oak", true, 11.5, 70.0, 11.5, 0.0);
+        boats.push(boat);
+        boats[0].chest_items[4] = Some(stack("minecraft:diamond", 2));
+        minecarts.push(minecart::LocalMinecart::new(minecart::CartKind::Hopper, 11.5, 69.0, 11.5));
+        let mut slots = vec![None; 5];
+        assert!(local_hopper_minecart_entity_tick(&mut slots, 11.5, 69.0, 11.5, table, &world, &mut minecarts, 3, &mut boats, None, None, None));
+        assert_eq!(slots[0].as_ref().unwrap().item, "minecraft:diamond");
+        assert_eq!(boats[0].chest_items[4].as_ref().unwrap().count, 1);
+        let mut full = vec![Some(stack("minecraft:stone", 64)); 5];
+        assert!(!local_hopper_minecart_entity_tick(&mut full, 11.5, 69.0, 11.5, table, &world, &mut minecarts, 3, &mut boats, None, None, None));
+        let mut empty = vec![None; 5];
+        assert!(!local_hopper_minecart_entity_tick(&mut empty, 11.5, 69.0, 11.5, table, &world, &mut minecarts, 3, &mut boats, None, None, Some(0)));
+        assert_eq!(boats[0].chest_items[4].as_ref().unwrap().count, 1);
+        world.set_block_state(14, 70, 14, dropper_east);
+        let mut contents = vec![None; 9];
+        contents[0] = Some(stack("minecraft:emerald", 2));
+        minecarts.push(minecart::LocalMinecart::new(minecart::CartKind::Chest, 15.5, 70.0, 14.5));
+        let mut rng = LocalDispenseRng { state: 1 };
+        assert!(local_dropper_entity_dispense(&table, &world, [14, 70, 14], &mut contents, &mut minecarts, &mut boats, &mut rng, None, None));
+        assert_eq!(contents[0].as_ref().unwrap().count, 1);
+        assert_eq!(minecarts[4].chest_items[0].as_ref().unwrap().count, 1);
+        assert!(!local_dropper_entity_dispense(&table, &world, [14, 70, 14], &mut contents, &mut minecarts, &mut boats, &mut rng, Some(4), None));
+        assert_eq!(contents[0].as_ref().unwrap().count, 1);
+        world.set_block_state(15, 70, 14, chest_state);
+        chests.insert([15, 70, 14], vec![None; 27]);
+        assert!(!local_dropper_entity_dispense(&table, &world, [14, 70, 14], &mut contents, &mut minecarts, &mut boats, &mut rng, None, None));
+        assert_eq!(contents[0].as_ref().unwrap().count, 1);
     }
 
     #[test]
