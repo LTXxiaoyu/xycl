@@ -12032,6 +12032,8 @@ fn run_local_loop(
                                             pierce: 0,
                                             pierce_hits: Vec::new(),
                                             trident: Some(LocalTrident { stack: thrown, loyalty, dealt: false, in_ground: false, in_ground_time: 0, returning: false, return_announced: false, creative_only: local_creative }),
+                                            critical: false,
+                                            crit_roll: 0.0,
                                         });
                                         if !local_creative {
                                             let mut remove_item = false;
@@ -12087,9 +12089,28 @@ fn run_local_loop(
                             if ready {
                                 if let Some(slot) = local_arrow_slot(&inventory) {
                                     let shots = if kind == 2 && multishot { 3 } else { 1 };
+                                    let critical = local_arrow_shot_is_critical(kind, power);
                                     for shot in 0..shots {
                                         let offset = if shots == 1 { 0.0 } else { (shot as f32 - 1.0) * 10.0 };
-                                        let mut arrow = local_arrow_projectile(player.eye_position(), yaw + offset, pitch, speed, damage);
+                                        let rolls = [
+                                            local_next_roll(&mut local_projectile_rng),
+                                            local_next_roll(&mut local_projectile_rng),
+                                            local_next_roll(&mut local_projectile_rng),
+                                            local_next_roll(&mut local_projectile_rng),
+                                            local_next_roll(&mut local_projectile_rng),
+                                            local_next_roll(&mut local_projectile_rng),
+                                        ];
+                                        let crit_roll = local_next_roll(&mut local_projectile_rng);
+                                        let shooter_velocity = if kind == 1 {
+                                            Some([
+                                                player.velocity[0] / 20.0,
+                                                if player.on_ground { 0.0 } else { player.velocity[1] / 20.0 },
+                                                player.velocity[2] / 20.0,
+                                            ])
+                                        } else {
+                                            None
+                                        };
+                                        let mut arrow = local_arrow_projectile_shot(player.eye_position(), yaw + offset, pitch, speed, damage, 1.0, rolls, critical, crit_roll, shooter_velocity);
                                         local_apply_bow_enchantments(&mut arrow, kind, flame, punch, piercing);
                                         local_projectiles.push(arrow);
                                     }
@@ -16159,13 +16180,32 @@ fn local_consume_arrow(inventory: &mut LocalInventory, slot: usize, creative: bo
 
 /// 26.4 `Arrow`：从眼下方 0.1 格沿视线射出，重力 0.05，水中阻力 0.6（见 `local_projectile_tick`），命中即停。
 fn local_arrow_projectile(eye: [f64; 3], yaw: f32, pitch: f32, speed: f64, damage: f32) -> LocalProjectile {
+    local_arrow_projectile_shot(eye, yaw, pitch, speed, damage, 0.0, [0.5; 6], false, 0.0, None)
+}
+
+fn local_arrow_projectile_shot(
+    eye: [f64; 3], yaw: f32, pitch: f32, speed: f64, damage: f32,
+    uncertainty: f32, rolls: [f32; 6], critical: bool, crit_roll: f32,
+    shooter_velocity: Option<[f64; 3]>,
+) -> LocalProjectile {
     let yr = (yaw as f64).to_radians();
     let pr = (pitch as f64).to_radians();
     let dir = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+    let noise = |r1: f32, r2: f32| ((r1 + r2 - 1.0) as f64) * 0.0172275 * uncertainty as f64;
+    let mut velocity = [
+        (dir[0] + noise(rolls[0], rolls[1])) * speed,
+        (dir[1] + noise(rolls[2], rolls[3])) * speed,
+        (dir[2] + noise(rolls[4], rolls[5])) * speed,
+    ];
+    if let Some(source) = shooter_velocity {
+        velocity[0] += source[0];
+        velocity[1] += source[1];
+        velocity[2] += source[2];
+    }
     LocalProjectile {
         kind: 5,
         pos: [eye[0], eye[1] - 0.1, eye[2]],
-        velocity: [dir[0] * speed, dir[1] * speed, dir[2] * speed],
+        velocity,
         age: 0.0,
         gravity: 0.05,
         potion: String::new(),
@@ -16177,6 +16217,8 @@ fn local_arrow_projectile(eye: [f64; 3], yaw: f32, pitch: f32, speed: f64, damag
         pierce: 0,
         pierce_hits: Vec::new(),
         trident: None,
+        critical,
+        crit_roll,
     }
 }
 
@@ -16220,6 +16262,8 @@ struct LocalProjectile {
     pierce: i32,
     pierce_hits: Vec<i32>,
     trident: Option<LocalTrident>,
+    critical: bool,
+    crit_roll: f32,
 }
 
 /// 固定刻模拟中的一次投掷物命中。
@@ -16259,6 +16303,8 @@ fn local_projectile_spawn(kind: u8, eye: [f64; 3], dir: [f64; 3]) -> LocalProjec
         pierce: 0,
         pierce_hits: Vec::new(),
         trident: None,
+        critical: false,
+        crit_roll: 0.0,
     }
 }
 
@@ -16283,6 +16329,8 @@ fn local_potion_projectile_spawn(kind: u8, potion_id: &str, eye: [f64; 3], yaw: 
         pierce: 0,
         pierce_hits: Vec::new(),
         trident: None,
+        critical: false,
+        crit_roll: 0.0,
     }
 }
 
@@ -16490,7 +16538,7 @@ fn local_projectile_tick_inner(
                     if p.pierce > 0 {
                         if p.pierce_hits.len() < p.pierce as usize + 1 {
                             let speed = (p.velocity[0] * p.velocity[0] + p.velocity[1] * p.velocity[1] + p.velocity[2] * p.velocity[2]).sqrt() as f32;
-                            let damage = if p.shooter.is_some() { local_arrow_hit_damage(speed, p.damage) } else { p.damage };
+                            let damage = if p.kind == 5 { local_arrow_impact_damage(speed, p.damage, p.critical, p.crit_roll) } else { p.damage };
                             hits.push(LocalProjectileHit {
                                 kind: p.kind,
                                 entity: Some(id),
@@ -16534,9 +16582,9 @@ fn local_projectile_tick_inner(
             } else {
                 pos
             };
-            let damage = if p.shooter.is_some() {
+            let damage = if p.kind == 5 {
                 let speed = (p.velocity[0] * p.velocity[0] + p.velocity[1] * p.velocity[1] + p.velocity[2] * p.velocity[2]).sqrt() as f32;
-                local_arrow_hit_damage(speed, p.damage)
+                local_arrow_impact_damage(speed, p.damage, p.critical, p.crit_roll)
             } else {
                 p.damage
             };
@@ -16605,6 +16653,21 @@ fn local_arrow_hit_damage(speed: f32, base_damage: f32) -> f32 {
     (speed * base_damage).clamp(0.0, i32::MAX as f32).ceil()
 }
 
+fn local_arrow_shot_is_critical(weapon_kind: u8, power: f64) -> bool {
+    weapon_kind == 2 || (weapon_kind == 1 && power == 1.0)
+}
+
+fn local_arrow_impact_damage(speed: f32, base_damage: f32, critical: bool, crit_roll: f32) -> f32 {
+    let damage = local_arrow_hit_damage(speed, base_damage);
+    if !critical {
+        return damage;
+    }
+    let whole = damage as i64;
+    let bound = (whole / 2 + 2).max(1);
+    let bonus = (crit_roll.clamp(0.0, 0.999999) as f64 * bound as f64).floor() as i64;
+    (whole + bonus).min(i32::MAX as i64) as f32
+}
+
 /// 单机骷髅弓 AI 状态（复刻 `RangedBowAttackGoal` 的 seeTime/attackTime/拉弓计数）。
 #[derive(Clone, Debug)]
 struct LocalSkeletonAi {
@@ -16663,6 +16726,8 @@ fn local_skeleton_arrow(shooter: i32, eye: [f64; 3], velocity: [f64; 3], base_da
         pierce: 0,
         pierce_hits: Vec::new(),
         trident: None,
+        critical: false,
+        crit_roll: 0.0,
     }
 }
 
@@ -17220,6 +17285,8 @@ fn local_dispense_core(
             pierce: 0,
             pierce_hits: Vec::new(),
             trident: None,
+            critical: false,
+            crit_roll: 0.0,
         });
     } else {
         local_dispense_drop(drops, &stack, 1, drop_pos, f, rng);
@@ -22520,6 +22587,8 @@ mod tests {
             pierce: 0,
             pierce_hits: Vec::new(),
             trident: Some(LocalTrident { stack: stack.clone(), loyalty, dealt: false, in_ground: false, in_ground_time: 0, returning: false, return_announced: false, creative_only: false }),
+            critical: false,
+            crit_roll: 0.0,
         };
         let entities = std::collections::HashMap::new();
         let mut flying = vec![make_trident(2)];
@@ -23229,6 +23298,54 @@ mod tests {
     }
 
     #[test]
+    fn local_arrow_spread_crit_and_shooter_motion_follow_26_4() {
+        assert!(local_arrow_shot_is_critical(2, 0.2));
+        assert!(!local_arrow_shot_is_critical(1, 0.99));
+        assert!(local_arrow_shot_is_critical(1, 1.0));
+        let center = local_arrow_projectile_shot([0.5, 66.0, 6.5], -90.0, 0.0, 3.15, 2.0, 1.0, [0.5; 6], true, 0.5, None);
+        assert_eq!(center.kind, 5);
+        assert!(center.critical);
+        assert_eq!(center.crit_roll, 0.5);
+        assert!((center.velocity[0] - 3.15).abs() < 1e-9);
+        assert!(center.velocity[1].abs() < 1e-9 && center.velocity[2].abs() < 1e-9);
+        let low = local_arrow_projectile_shot([0.5, 66.0, 6.5], -90.0, 0.0, 3.15, 2.0, 1.0, [0.0; 6], false, 0.0, None);
+        assert!((low.velocity[0] - (1.0 - 0.0172275) * 3.15).abs() < 1e-9);
+        let high = local_arrow_projectile_shot([0.5, 66.0, 6.5], -90.0, 0.0, 3.15, 2.0, 1.0, [1.0; 6], false, 0.0, None);
+        assert!((high.velocity[0] - (1.0 + 0.0172275) * 3.15).abs() < 1e-9);
+        let moving = local_arrow_projectile_shot([0.5, 66.0, 6.5], -90.0, 0.0, 3.15, 2.0, 1.0, [0.5; 6], true, 0.5, Some([0.2, 0.3, -0.4]));
+        assert!((moving.velocity[0] - 3.35).abs() < 1e-9);
+        assert!((moving.velocity[1] - 0.3).abs() < 1e-9);
+        assert!((moving.velocity[2] + 0.4).abs() < 1e-9);
+        assert_eq!(local_arrow_impact_damage(3.0, 2.0, false, 0.99), 6.0);
+        assert_eq!(local_arrow_impact_damage(3.0, 2.0, true, 0.0), 6.0);
+        assert_eq!(local_arrow_impact_damage(3.0, 2.0, true, 0.5), 8.0);
+        assert_eq!(local_arrow_impact_damage(3.15, 2.0, true, 0.5), 9.0);
+        let wall = |x: i32, _: i32, _: i32| x >= 2;
+        let air = |_: i32, _: i32, _: i32| 0u8;
+        let entities = std::collections::HashMap::new();
+        let mut list = vec![local_arrow_projectile_shot([0.5, 66.0, 6.5], -90.0, 0.0, 3.15, 2.0, 0.0, [0.5; 6], true, 0.5, None)];
+        let mut hit_damage = None;
+        for _ in 0..20 {
+            let hits = local_projectile_tick_inner(&mut list, &wall, &air, &entities, None);
+            if let Some(hit) = hits.into_iter().find(|h| h.entity.is_none()) {
+                hit_damage = Some(hit.damage);
+                break;
+            }
+        }
+        assert_eq!(hit_damage, Some(9.0));
+        let mut plain = vec![local_arrow_projectile_shot([0.5, 66.0, 6.5], -90.0, 0.0, 3.0, 2.0, 0.0, [0.5; 6], false, 0.5, None)];
+        let mut plain_damage = None;
+        for _ in 0..20 {
+            let hits = local_projectile_tick_inner(&mut plain, &wall, &air, &entities, None);
+            if let Some(hit) = hits.into_iter().find(|h| h.entity.is_none()) {
+                plain_damage = Some(hit.damage);
+                break;
+            }
+        }
+        assert_eq!(plain_damage, Some(6.0));
+    }
+
+    #[test]
     fn local_skeleton_bow_formulas_follow_26_4() {
         assert_eq!(local_skeleton_short(xycl_game::builtin::entity_type_id("minecraft:skeleton").unwrap() as i32), Some("skeleton"));
         assert_eq!(local_skeleton_short(xycl_game::builtin::entity_type_id("minecraft:bogged").unwrap() as i32), Some("bogged"));
@@ -23317,6 +23434,7 @@ mod tests {
             kind: 5, pos: [0.0, 64.5, -0.4], velocity: [0.0, 0.0, 0.8], age: 0.0, gravity: 0.05,
             potion: String::new(), damage: 2.0, shooter, poison_ticks: if shooter.is_some() { 100 } else { 0 },
             fire_ticks: 0, knockback: 0.0, pierce: 0, pierce_hits: Vec::new(), trident: None,
+            critical: false, crit_roll: 0.0,
         };
         let mut hostile = vec![arrow(Some(7))];
         let hits = local_projectile_tick_inner(&mut hostile, &no_solid, &air, &entities, Some((box_min, box_max)));
@@ -23447,7 +23565,7 @@ mod tests {
         let hit = last.expect("arrow wall hit");
         assert_eq!(hit.kind, 5);
         assert!(hit.entity.is_none());
-        assert_eq!(hit.damage, 2.0);
+        assert_eq!(hit.damage, 6.0);
         assert!(hit.pos[0] <= 2.0 + 1e-9 && list.is_empty());
         let zombie = xycl_game::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
         let mut mobs = xycl_game::mobs::LocalMobs::spawn([4.5, 65.0, 6.5], &[], 0, 1);
@@ -23461,9 +23579,9 @@ mod tests {
         let hit = last.expect("arrow mob hit");
         assert_eq!(hit.kind, 5);
         assert_eq!(hit.entity, Some(id));
-        assert_eq!(hit.damage, 5.0);
+        assert_eq!(hit.damage, 15.0);
         assert!(!mobs.damage(id, hit.damage));
-        assert_eq!(mobs.health[&id], 15.0);
+        assert_eq!(mobs.health[&id], 5.0);
     }
 
     #[test]
