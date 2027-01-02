@@ -72,6 +72,7 @@ mod statue;
 mod speleothem;
 mod potent_sulfur;
 mod copper_golem;
+mod golem_build;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -8022,6 +8023,49 @@ fn local_damage_armor_piece(inventory: &mut LocalInventory, slot: usize, amount:
     broken
 }
 
+fn local_apply_golem_build(
+    build: &golem_build::Build,
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    edits: &mut Vec<[i64; 4]>,
+    mobs: &mut xycl_game::mobs::LocalMobs,
+    golems: Option<&mut std::collections::HashMap<i32, copper_golem::GolemState>>,
+    sounds: &mut Option<sound::SoundRegistry>,
+    listener: [f64; 3],
+) {
+    let mut chunks: Vec<(i32, i32)> = Vec::new();
+    for (pos, state) in &build.changes {
+        if world.set_block_state(pos[0], pos[1], pos[2], *state) {
+            record_edit(edits, pos[0], pos[1], pos[2], *state);
+            let chunk = (pos[0] >> 4, pos[2] >> 4);
+            if !chunks.contains(&chunk) { chunks.push(chunk); }
+        }
+    }
+    for (cx, cz) in chunks {
+        xycl_game::light::relight_region(world, cx, cz, 1, &|state| local_light_props(state, table, solid_states));
+    }
+    let seeds: Vec<(i32, i32, i32)> = build.changes.iter().map(|(p, _)| (p[0], p[1], p[2])).collect();
+    let _ = local_redstone_refresh(world, table, solid_states, edits, &seeds);
+    let Some(kind) = xycl_game::builtin::entity_type_id(build.kind.entity()) else { return; };
+    let id = mobs.spawn_at(kind as i32, build.spawn);
+    if let Some(entity) = mobs.entities.get_mut(&id) {
+        entity.yaw = 0.0;
+        entity.goal_yaw = 0.0;
+        entity.head_yaw = 0.0;
+        entity.goal_head_yaw = 0.0;
+        entity.pitch = 0.0;
+        entity.goal_pitch = 0.0;
+    }
+    if build.kind == golem_build::Kind::Copper {
+        if let Some(map) = golems {
+            map.insert(id, copper_golem::GolemState { oxidation: build.copper_stage, ..Default::default() });
+        }
+        let center = [build.spawn[0], build.spawn[1] + 0.5, build.spawn[2]];
+        play_local_sound(sounds, "minecraft:entity.copper_golem.spawn", center, listener, 1.0, 1.0);
+    }
+}
+
 fn local_mob_death_info(short: &str) -> (Option<&'static str>, &'static str) {
     match short {
         "cow" => (Some("minecraft:beef"), "minecraft:entity.cow.death"),
@@ -13491,6 +13535,36 @@ fn run_local_loop(
                         }
                     }
                 }
+                if !used_on_block && hit_name == Some("minecraft:pumpkin") && held_item.as_deref() == Some("minecraft:shears") {
+                    let facing = golem_build::carved_facing(yaw, face);
+                    if let Some(carved) = golem_build::carved_pumpkin_state(&table, facing) {
+                        if world.set_block_state(hx, hy, hz, carved) {
+                            record_edit(&mut edits, hx, hy, hz, carved);
+                            let listener = player.eye_position();
+                            play_local_sound(&mut sound_registry, "minecraft:block.pumpkin.carve", [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], listener, 1.0, 1.0);
+                            let (dx, dz) = golem_build::facing_vector(facing);
+                            let seed_state = item_state("minecraft:pumpkin_seeds");
+                            let spread_x = (local_nature_rng.next_f32() as f64) * 0.02;
+                            let spread_z = (local_nature_rng.next_f32() as f64) * 0.02;
+                            local_drops.spawn("minecraft:pumpkin_seeds", seed_state, 4, [hx as f64 + 0.5 + dx * 0.65, hy as f64 + 0.1, hz as f64 + 0.5 + dz * 0.65], [0.05 * dx + spread_x, 0.05, 0.05 * dz + spread_z]);
+                            if let Some(build) = golem_build::construct(&world, &table, [hx, hy, hz], carved) {
+                                local_apply_golem_build(&build, &mut world, &table, &solid_states, &mut edits, &mut local_mobs, Some(&mut local_golems), &mut sound_registry, listener);
+                            } else {
+                                xycl_game::light::relight_region(&mut world, hx >> 4, hz >> 4, 1, &|state| local_light_props(state, &table, &solid_states));
+                                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                            }
+                            if !local_creative {
+                                if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                    local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                    while local_chat.len() > 50 { local_chat.remove(0); }
+                                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                }
+                            }
+                            used_on_block = true;
+                            uses += 1;
+                        }
+                    }
+                }
                 if !used_on_block && is_cake {
                     // 26.4 CakeBlock.useItemOn：空蛋糕（bites=0）手持蜡烛时放上蜡烛变成蜡烛蛋糕。
                     let state = world.block_state(hx, hy, hz);
@@ -14155,6 +14229,12 @@ fn run_local_loop(
                                 let event = format!("minecraft:block.{}.place", block_sound_kind(block));
                                 let listener = [player.eye_position()[0], player.eye_position()[1], player.eye_position()[2]];
                                 play_local_sound(&mut sound_registry, &event, [tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], listener, 1.0, 0.8 + 0.4 * ((uses % 5) as f32 / 4.0));
+                            }
+                            if table.block_name(place_state).map(golem_build::is_pumpkin).unwrap_or(false) {
+                                if let Some(build) = golem_build::construct(&world, &table, [tx, ty, tz], place_state) {
+                                    let listener = player.eye_position();
+                                    local_apply_golem_build(&build, &mut world, &table, &solid_states, &mut edits, &mut local_mobs, Some(&mut local_golems), &mut sound_registry, listener);
+                                }
                             }
                         }
                     }
@@ -16040,6 +16120,7 @@ fn run_local_loop(
                         listener: [eye[0], eye[1], eye[2]],
                         item_state: &item_state,
                         armor_stands: &mut local_armor_stands,
+                        golems: Some(&mut local_golems),
                     };
                     local_dispense_core(&mut world, &table, &solid_states, pos, &mut contents, &mut local_drops, &mut local_projectiles, &mut local_tnts, &mut edits, &mut local_dispense_rng, Some(&mut extra))
                 };
@@ -17825,6 +17906,7 @@ struct LocalDispenseExtra<'a> {
     listener: [f64; 3],
     item_state: &'a dyn Fn(&str) -> u32,
     armor_stands: &'a mut Vec<armor_stand::LocalArmorStand>,
+    golems: Option<&'a mut std::collections::HashMap<i32, copper_golem::GolemState>>,
 }
 
 fn local_dispense_yaw(facing: [i32; 3]) -> f32 {
@@ -17918,6 +18000,16 @@ fn local_dispense_core(
         true
     };
     if let Some(extra) = extra {
+        if item == "minecraft:carved_pumpkin" && t_state == 0 && golem_build::can_spawn_base(world, table, target) {
+            if let Some(pumpkin) = golem_build::carved_pumpkin_state(table, "north") {
+                if !place_success(world, edits, target, pumpkin) { return false; }
+                if let Some(build) = golem_build::construct(world, table, target, pumpkin) {
+                    local_apply_golem_build(&build, world, table, solid_states, edits, &mut *extra.mobs, extra.golems.as_deref_mut(), &mut *extra.sounds, extra.listener);
+                }
+                local_dispense_take_one(contents, idx);
+                return true;
+            }
+        }
         if item == "minecraft:glowstone" && t_name == Some("minecraft:respawn_anchor") {
             let current = anchor::charge(table, t_state).unwrap_or(anchor::MAX_CHARGE);
             if current >= anchor::MAX_CHARGE { return false; }
@@ -26315,7 +26407,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands, golems: None,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -26335,7 +26427,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands, golems: None,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -26350,7 +26442,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands, golems: None,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -26395,7 +26487,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands, golems: None,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -26416,7 +26508,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands, golems: None,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -26438,7 +26530,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands, golems: None,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -26454,7 +26546,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands, golems: None,
             };
             local_dispense_core(&mut world, table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -26503,7 +26595,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands, golems: None,
             };
             local_dispense_core(world, table, &solids, [2, 70, 2], contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -26571,7 +26663,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state, armor_stands: stands,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: stands, golems: None,
             };
             local_dispense_core(world, table, &solids, [2, 70, 2], contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -26684,7 +26776,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands, golems: None,
             };
             local_dispense_core(world, table, &solids, [2, 70, 2], contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -30133,7 +30225,7 @@ mod tests {
                 mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
                 trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
                 nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
-                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands, golems: None,
             };
             local_dispense_core(world, table, &solids, [2, 70, 2], contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
         };
@@ -30574,4 +30666,147 @@ mod tests {
         assert_eq!(snapshot, saved);
     }
 
+
+    #[test]
+    fn local_carved_pumpkin_builds_golems_and_dispenser_behavior_follows_26_4() {
+        let (table, mut world, solids) = beacon_test_world();
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let mut golems = std::collections::HashMap::new();
+        let mut sounds: Option<sound::SoundRegistry> = None;
+        let listener = [0.0; 3];
+        let pumpkin = table.find_state("minecraft:carved_pumpkin", &[("facing", "north")]).unwrap();
+        let east_pumpkin = table.find_state("minecraft:carved_pumpkin", &[("facing", "east")]).unwrap();
+        let west_pumpkin = table.find_state("minecraft:carved_pumpkin", &[("facing", "west")]).unwrap();
+        let snow = table.find_state("minecraft:snow_block", &[]).unwrap();
+        let iron = table.find_state("minecraft:iron_block", &[]).unwrap();
+        let exposed = table.find_state("minecraft:exposed_copper", &[]).unwrap();
+        let waxed = table.find_state("minecraft:waxed_weathered_copper", &[]).unwrap();
+        assert!(golem_build::is_pumpkin("minecraft:jack_o_lantern"));
+        assert!(!golem_build::is_pumpkin("minecraft:pumpkin"));
+
+        world.set_block_state(4, 70, 4, pumpkin);
+        world.set_block_state(4, 69, 4, snow);
+        world.set_block_state(4, 68, 4, snow);
+        let build = golem_build::construct(&world, &table, [4, 70, 4], pumpkin).unwrap();
+        assert_eq!(build.kind, golem_build::Kind::Snow);
+        assert_eq!(build.spawn, [4.5, 68.05, 4.5]);
+        assert_eq!(build.changes.len(), 3);
+        local_apply_golem_build(&build, &mut world, &table, &solids, &mut edits, &mut mobs, Some(&mut golems), &mut sounds, listener);
+        assert_eq!(world.block_state(4, 70, 4), 0);
+        assert_eq!(world.block_state(4, 69, 4), 0);
+        assert_eq!(world.block_state(4, 68, 4), 0);
+        let snow_id = xycl_game::builtin::entity_type_id("minecraft:snow_golem").unwrap() as i32;
+        assert!(mobs.entities.values().any(|e| e.kind == snow_id && (e.pos[0] - 4.5).abs() < 1e-9 && (e.pos[1] - 68.05).abs() < 1e-9 && (e.pos[2] - 4.5).abs() < 1e-9));
+
+        for x in [7, 8, 9] { world.set_block_state(x, 69, 8, iron); }
+        world.set_block_state(8, 68, 8, iron);
+        world.set_block_state(8, 70, 8, pumpkin);
+        assert!(!golem_build::construct(&world, &table, [8, 70, 8], 0).is_some());
+        let build = golem_build::construct(&world, &table, [8, 70, 8], pumpkin).unwrap();
+        assert_eq!(build.kind, golem_build::Kind::Iron);
+        assert_eq!(build.spawn, [8.5, 68.05, 8.5]);
+        assert_eq!(build.changes.len(), 9);
+        local_apply_golem_build(&build, &mut world, &table, &solids, &mut edits, &mut mobs, Some(&mut golems), &mut sounds, listener);
+        assert_eq!(world.block_state(8, 70, 8), 0);
+        assert_eq!(world.block_state(8, 69, 7), 0);
+        assert_eq!(world.block_state(8, 69, 8), 0);
+        assert_eq!(world.block_state(8, 69, 9), 0);
+        assert_eq!(world.block_state(8, 68, 8), 0);
+        assert_eq!(world.block_state(7, 70, 8), 0);
+        let iron_id = xycl_game::builtin::entity_type_id("minecraft:iron_golem").unwrap() as i32;
+        assert!(mobs.entities.values().any(|e| e.kind == iron_id && (e.pos[1] - 68.05).abs() < 1e-9));
+        world.set_block_state(8, 70, 8, pumpkin);
+        world.set_block_state(7, 70, 8, iron);
+        for x in [7, 8, 9] { world.set_block_state(x, 69, 8, iron); }
+        world.set_block_state(8, 68, 8, iron);
+        assert!(golem_build::construct(&world, &table, [8, 70, 8], pumpkin).is_none());
+        world.set_block_state(7, 70, 8, 0);
+        world.set_block_state(8, 70, 8, 0);
+
+        world.set_block_state(12, 69, 12, exposed);
+        world.set_block_state(12, 70, 12, east_pumpkin);
+        let build = golem_build::construct(&world, &table, [12, 70, 12], east_pumpkin).unwrap();
+        assert_eq!(build.kind, golem_build::Kind::Copper);
+        assert_eq!(build.copper_stage, 1);
+        assert_eq!(build.spawn, [12.5, 70.05, 12.5]);
+        local_apply_golem_build(&build, &mut world, &table, &solids, &mut edits, &mut mobs, Some(&mut golems), &mut sounds, listener);
+        let copper_kind = xycl_game::builtin::entity_type_id(copper_golem::GOLEM_NAME).unwrap() as i32;
+        let (copper_id, copper_entity) = mobs.entities.iter().find(|(_, e)| e.kind == copper_kind).unwrap();
+        assert_eq!(copper_entity.yaw, 0.0);
+        assert_eq!(copper_entity.pitch, 0.0);
+        let copper_state = golems.get(copper_id).unwrap();
+        assert_eq!(copper_state.oxidation, 1);
+        assert_eq!(copper_state.next_tick, copper_golem::UNSET_WEATHERING);
+        assert!(!copper_state.is_waxed());
+        let chest = world.block_state(12, 69, 12);
+        assert_eq!(table.block_name(chest), Some("minecraft:exposed_copper_chest"));
+        let props = xycl_render::blockstate::parse_props(table.variant_key(chest));
+        assert_eq!(props.get("facing").copied(), Some("east"));
+        assert_eq!(props.get("type").copied(), Some("single"));
+        assert_eq!(props.get("waterlogged").copied(), Some("false"));
+        assert_eq!(world.block_state(12, 70, 12), 0);
+
+        world.set_block_state(4, 62, 12, waxed);
+        world.set_block_state(4, 63, 12, west_pumpkin);
+        let build = golem_build::construct(&world, &table, [4, 63, 12], west_pumpkin).unwrap();
+        assert_eq!(build.copper_stage, 2);
+        local_apply_golem_build(&build, &mut world, &table, &solids, &mut edits, &mut mobs, Some(&mut golems), &mut sounds, listener);
+        assert_eq!(table.block_name(world.block_state(4, 62, 12)), Some("minecraft:waxed_weathered_copper_chest"));
+        assert!(golems.values().any(|s| s.oxidation == 2 && s.next_tick == copper_golem::UNSET_WEATHERING && !s.is_waxed()));
+        assert_eq!(mobs.entities.values().filter(|e| e.kind == copper_kind).count(), 2);
+
+        let dispenser = table.find_state("minecraft:dispenser", &[("facing", "east")]).unwrap();
+        world.set_block_state(2, 70, 2, dispenser);
+        world.set_block_state(3, 69, 2, snow);
+        world.set_block_state(3, 68, 2, snow);
+        assert!(golem_build::can_spawn_base(&world, &table, [3, 70, 2]));
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut projectiles: Vec<LocalProjectile> = Vec::new();
+        let mut tnts: Vec<LocalTntSave> = Vec::new();
+        let mut rng = LocalDispenseRng { state: 1 };
+        let mut contents: Vec<Option<LocalStack>> = vec![None; 9];
+        contents[0] = Some(LocalStack { item: "minecraft:carved_pumpkin".into(), count: 2, ..Default::default() });
+        let mut hostiles = std::collections::HashSet::new();
+        let mut villagers = std::collections::HashMap::new();
+        let trade_data = villagers::TradeData::default();
+        let mut boats: Vec<boat::LocalBoat> = Vec::new();
+        let mut carts: Vec<minecart::LocalMinecart> = Vec::new();
+        let mut stands: Vec<armor_stand::LocalArmorStand> = Vec::new();
+        let mut nature_rng = nature::NatureRng::new(7);
+        let mut particles = xycl_game::ParticleSystem::new();
+        let item_state = |item: &str| table.find_state(item, &[]).unwrap_or(0);
+        let success = {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener, item_state: &item_state, armor_stands: &mut stands, golems: Some(&mut golems),
+            };
+            local_dispense_core(&mut world, &table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        assert!(success);
+        assert_eq!(contents[0].as_ref().unwrap().count, 1);
+        assert_eq!(world.block_state(3, 70, 2), 0);
+        assert_eq!(world.block_state(3, 69, 2), 0);
+        assert_eq!(world.block_state(3, 68, 2), 0);
+        assert_eq!(mobs.entities.values().filter(|e| e.kind == snow_id).count(), 2);
+        assert!(edits.contains(&[3, 70, 2, 0]));
+
+        contents[0] = Some(LocalStack { item: "minecraft:carved_pumpkin".into(), count: 1, ..Default::default() });
+        let success = {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener, item_state: &item_state, armor_stands: &mut stands, golems: Some(&mut golems),
+            };
+            local_dispense_core(&mut world, &table, &solids, [2, 70, 2], &mut contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        assert!(!success);
+        assert_eq!(contents[0].as_ref().unwrap().count, 1);
+        let carved_id = xycl_game::builtin::item_id("minecraft:carved_pumpkin").unwrap();
+        assert!(!drops.entities.values().any(|e| e.item == Some((carved_id, 1))));
+        assert_eq!(mobs.entities.values().filter(|e| e.kind == snow_id).count(), 2);
+    }
 }
