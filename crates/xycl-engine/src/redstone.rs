@@ -92,6 +92,18 @@ fn torch_support_pos(table: &BlockStateTable, state: u32, pos: [i32; 3]) -> Opti
     }
 }
 
+pub fn torch_can_survive(
+    world: &World,
+    table: &BlockStateTable,
+    solids: &[bool],
+    pos: [i32; 3],
+    state: u32,
+) -> bool {
+    let Some(support) = torch_support_pos(table, state, pos) else { return false; };
+    let support_state = world.block_state(support[0], support[1], support[2]);
+    solids.get(support_state as usize).copied().unwrap_or(true)
+}
+
 /// Whether a redstone torch's supporting block receives power from any
 /// neighbour other than the torch itself. Floor torches look at the block
 /// below; wall torches look at the block on their facing-opposite side.
@@ -624,6 +636,7 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
                     desired = false;
                     if toggles.len() >= 8 {
                         world.torch_burned_until.insert(p, now.saturating_add(160));
+                        world.torch_burnout_events.push(p);
                         restart = true;
                     }
                 }

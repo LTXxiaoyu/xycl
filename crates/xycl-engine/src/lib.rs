@@ -7420,6 +7420,50 @@ fn local_plate_tick(
     out
 }
 
+fn local_update_redstone_torches(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solid_states: &[bool],
+    edits: &mut Vec<[i64; 4]>,
+    scan: &mut usize,
+    drops: &mut xycl_game::drops::LocalDrops,
+    block_drops: bool,
+) -> Vec<[i32; 3]> {
+    const DIRS: [[i32; 3]; 6] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
+    let mut changed = Vec::new();
+    while *scan < edits.len() {
+        let edit = edits[*scan];
+        *scan += 1;
+        let base = [edit[0] as i32, edit[1] as i32, edit[2] as i32];
+        let mut candidates = vec![base];
+        for d in DIRS {
+            candidates.push([base[0] + d[0], base[1] + d[1], base[2] + d[2]]);
+        }
+        for p in candidates {
+            let state = world.block_state(p[0], p[1], p[2]);
+            let Some(name) = table.block_name(state) else { continue; };
+            if !redstone::is_redstone_torch(name) {
+                continue;
+            }
+            if redstone::torch_can_survive(world, table, solid_states, p, state) {
+                continue;
+            }
+            if world.set_block_state(p[0], p[1], p[2], 0) {
+                xycl_game::light::relight_region(world, p[0] >> 4, p[2] >> 4, 1, &|s| local_light_props(s, table, solid_states));
+                record_edit(edits, p[0], p[1], p[2], 0);
+                world.torch_toggles.remove(&p);
+                world.torch_burned_until.remove(&p);
+                if block_drops {
+                    let drop_state = table.find_state("minecraft:redstone_torch", &[]).unwrap_or(state);
+                    drops.spawn("minecraft:redstone_torch", drop_state, 1, [p[0] as f64 + 0.5, p[1] as f64 + 0.2, p[2] as f64 + 0.5], [0.0, 0.2, 0.0]);
+                }
+                changed.push(p);
+            }
+        }
+    }
+    changed
+}
+
 /// `createFilledResult`): survival bucket/bottle uses replace the item when the
 /// stack empties, otherwise the container is added to the inventory (dropped at
 /// the player's feet when full). Creative bucket uses keep the held item.
@@ -9722,6 +9766,7 @@ fn run_local_loop(
     let mut local_plates: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32).map(plates::is_plate).unwrap_or(false)).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let mut local_plate_next: std::collections::HashMap<[i32; 3], u64> = std::collections::HashMap::new();
     let mut local_plate_scan: usize = 0;
+    let mut local_torch_scan: usize = 0;
     let mut local_daylights: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| table.block_name(e[3] as u32) == Some("minecraft:daylight_detector")).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let mut local_daylight_scan: usize = 0;
     let mut local_cakes: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| cake::is_cake(table.block_name(e[3] as u32).unwrap_or(""))).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
@@ -15173,6 +15218,9 @@ fn run_local_loop(
                     }
                 }
             }
+            for pos in local_update_redstone_torches(&mut world, &table, &solid_states, &mut edits, &mut local_torch_scan, &mut local_drops, local_gamerules.block_drops) {
+                container_seeds.push((pos[0], pos[1], pos[2]));
+            }
             if world.game_time % 20 == 0 {
                 // 26.4 DaylightDetectorBlock ticker：每 20 刻重算有天空光的维度中的探测器。
                 let daylight_positions: Vec<[i32; 3]> = local_daylights.iter().copied().collect();
@@ -15369,6 +15417,12 @@ fn run_local_loop(
                 let event = if lit { "minecraft:block.copper_bulb.turn_on" } else { "minecraft:block.copper_bulb.turn_off" };
                 let listener = [eye[0], eye[1], eye[2]];
                 play_local_sound(&mut sound_registry, event, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], listener, 1.0, 1.0);
+            }
+            for pos in std::mem::take(&mut world.torch_burnout_events) {
+                let pitch = 2.6 + (local_nature_rng.next_f32() - local_nature_rng.next_f32()) * 0.8;
+                let listener = [eye[0], eye[1], eye[2]];
+                play_local_sound(&mut sound_registry, "minecraft:block.redstone_torch.burnout", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], listener, 0.5, pitch);
+                local_particles.spawn_burst([pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], [0.4, 0.4, 0.4], 5, 0.0, Some("particle/generic_0"));
             }
         }
             // 单机潮涌核心（ConduitBlockEntity）：每 40 刻校验 3x3x3 水与框架方块数，
@@ -27489,6 +27543,69 @@ mod tests {
         assert_eq!(local_block_hardness("minecraft:redstone_torch"), 0.0);
         assert_eq!(local_block_hardness("minecraft:redstone_wall_torch"), 0.0);
         assert_eq!(prop(&world, [7, 70, 4], "facing").as_deref(), Some("east"));
+    }
+
+    #[test]
+    fn local_redstone_torches_drop_when_support_is_removed() {
+        let (table, mut world, solids) = crate::tests::beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let torch = table.find_state("minecraft:redstone_torch", &[("lit", "true")]).unwrap();
+        let wall = table.find_state("minecraft:redstone_wall_torch", &[("facing", "north"), ("lit", "true")]).unwrap();
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut scan = 0usize;
+        world.set_block_state(2, 70, 2, stone);
+        world.set_block_state(2, 71, 2, torch);
+        world.set_block_state(3, 70, 4, stone);
+        world.set_block_state(3, 70, 3, wall);
+        world.set_block_state(5, 70, 5, stone);
+        world.set_block_state(5, 71, 5, torch);
+        assert!(world.set_block_state(2, 70, 2, 0));
+        edits.push([2, 70, 2, 0]);
+        let changed = local_update_redstone_torches(&mut world, &table, &solids, &mut edits, &mut scan, &mut drops, true);
+        assert_eq!(changed, vec![[2, 71, 2]]);
+        assert_eq!(world.block_state(2, 71, 2), 0);
+        assert_eq!(world.block_state(3, 70, 3), wall);
+        assert_eq!(drops.entities.len(), 1);
+        let (id, entity) = drops.entities.iter().next().unwrap();
+        let (item_id, count) = entity.item.unwrap();
+        assert_eq!(xycl_game::builtin::item_name(item_id), Some("minecraft:redstone_torch"));
+        assert_eq!(count, 1);
+        assert_eq!(drops.meta.get(id).unwrap().state, table.find_state("minecraft:redstone_torch", &[]).unwrap());
+        assert!(world.set_block_state(3, 70, 4, 0));
+        edits.push([3, 70, 4, 0]);
+        let changed = local_update_redstone_torches(&mut world, &table, &solids, &mut edits, &mut scan, &mut drops, true);
+        assert_eq!(changed, vec![[3, 70, 3]]);
+        assert_eq!(world.block_state(3, 70, 3), 0);
+        assert_eq!(drops.entities.len(), 2);
+        assert!(world.set_block_state(5, 70, 5, 0));
+        edits.push([5, 70, 5, 0]);
+        let changed = local_update_redstone_torches(&mut world, &table, &solids, &mut edits, &mut scan, &mut drops, false);
+        assert_eq!(changed, vec![[5, 71, 5]]);
+        assert_eq!(drops.entities.len(), 2);
+    }
+
+    #[test]
+    fn local_redstone_torch_burnout_emits_level_event_and_schedules_relight() {
+        let (table, mut world, _solids) = crate::tests::beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let torch = table.find_state("minecraft:redstone_torch", &[("lit", "true")]).unwrap();
+        let lever = table.state_with(table.find_state("minecraft:lever", &[]).unwrap(), &[("powered", "true")]).unwrap();
+        world.game_time = 100;
+        world.set_block_state(2, 70, 2, stone);
+        world.set_block_state(1, 70, 2, lever);
+        world.set_block_state(2, 71, 2, torch);
+        world.torch_toggles.insert([2, 71, 2], vec![99; 7]);
+        let _ = redstone::update(&mut world, &table, &[(1, 70, 2)]);
+        for _ in 0..2 {
+            world.game_time += 1;
+            let _ = redstone::update(&mut world, &table, &[]);
+        }
+        assert_eq!(world.torch_burnout_events, vec![[2, 71, 2]]);
+        assert_eq!(world.torch_burned_until.get(&[2, 71, 2]), Some(&262));
+        assert_ne!(world.block_state(2, 71, 2), torch);
+        let relight = world.scheduled_ticks.iter().any(|&(due, pos)| pos == [2, 71, 2] && due == 262);
+        assert!(relight);
     }
 
     #[test]

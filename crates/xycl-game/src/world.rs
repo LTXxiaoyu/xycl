@@ -222,6 +222,7 @@ pub struct World {
     pub torch_toggles: HashMap<[i32; 3], Vec<u64>>,
     /// Redstone torches that cannot relight until this game time (160-tick burnout).
     pub torch_burned_until: HashMap<[i32; 3], u64>,
+    pub torch_burnout_events: Vec<[i32; 3]>,
     /// Daylight detector output strength (0..=15), keyed by position. The
     /// blockstate has no power property, so the engine tracks it out-of-band
     /// and updates it every 20 game ticks.
@@ -295,6 +296,7 @@ impl Default for World {
             note_fired: Vec::new(),
             torch_toggles: HashMap::new(),
             torch_burned_until: HashMap::new(),
+            torch_burnout_events: Vec::new(),
             daylight_power: HashMap::new(),
             tripwire_powered: HashSet::new(),
             tripwire_disarmed: HashSet::new(),
