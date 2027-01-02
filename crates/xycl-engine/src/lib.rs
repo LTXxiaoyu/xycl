@@ -68,6 +68,7 @@ mod rail;
 mod minecart;
 mod armor_stand;
 mod anchor;
+mod statue;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -12696,6 +12697,7 @@ fn run_local_loop(
                 let is_shulker = hit_name.map(|n| n.ends_with("shulker_box")).unwrap_or(false);
                 let is_ender_chest = hit_name == Some("minecraft:ender_chest");
                 let is_respawn_anchor = hit_name == Some("minecraft:respawn_anchor");
+                let is_statue = hit_name.map(statue::is_statue).unwrap_or(false);
                 let is_stonecutter = hit_name == Some("minecraft:stonecutter");
                 let is_smithing = hit_name == Some("minecraft:smithing_table");
                 let is_crafter = hit_name == Some("minecraft:crafter");
@@ -12745,6 +12747,7 @@ fn run_local_loop(
                 let held_item = inventory.held(local_held).map(|s| s.item.clone());
                 let held_is_conduit = held_item.as_deref() == Some("minecraft:conduit");
                 let held_is_decorated_pot = held_item.as_deref() == Some("minecraft:decorated_pot");
+                let held_is_statue = held_item.as_deref().map(statue::is_statue).unwrap_or(false);
                 if held_item.as_deref() == Some("minecraft:map")
                     && local_use_empty_map(&mut inventory, local_held, &mut local_maps, &item_state, px, pz)
                 {
@@ -13682,7 +13685,27 @@ fn run_local_loop(
                         }
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && (world.block_state(tx, ty, tz) == 0 || ((held_is_conduit || held_is_decorated_pot) && conduit::clicked_water_source(&world, &table, [tx, ty, tz]))) {
+                if !used_on_block && is_statue {
+                    if let Some(item) = held_item.as_deref() {
+                        let state = world.block_state(hx, hy, hz);
+                        if local_copper_action(item) == Some("axe") {
+                            if copper::decompose(table.block_name(state).unwrap_or("")).map_or(false, |(waxed, _, stage)| !waxed && stage == 0) {
+                                used_on_block = true;
+                                uses += 1;
+                            }
+                        } else if let Some(next) = statue::next_pose_state(&table, state) {
+                            if world.set_block_state(hx, hy, hz, next) {
+                                record_edit(&mut edits, hx, hy, hz, next);
+                                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                                let center = [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5];
+                                play_local_sound(&mut sound_registry, "minecraft:entity.copper_golem_become_statue", center, player.eye_position(), 1.0, 1.0);
+                                used_on_block = true;
+                                uses += 1;
+                            }
+                        }
+                    }
+                }
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && (world.block_state(tx, ty, tz) == 0 || ((held_is_conduit || held_is_decorated_pot || held_is_statue) && conduit::clicked_water_source(&world, &table, [tx, ty, tz]))) {
                 if !used_on_block && is_berry {
                     // 26.4 SweetBerryBushBlock.useWithoutItem：age>1 右键收获（age 3 得 2..=3 个，
                     // age 2 得 1..=2 个，无时运加成），方块重置为 age=1；age<=1 返回 PASS。
@@ -13898,6 +13921,10 @@ fn run_local_loop(
                             // 26.4 FenceBlock / IronBarsBlock / WallBlock / FenceGateBlock placement.
                             let water = conduit::clicked_water_source(&world, &table, [tx, ty, tz]);
                             place_state = connections::placement_state(&world, &table, &solid_states, &st.item, [tx, ty, tz], yaw, water).unwrap_or(0);
+                        }
+                        if statue::is_statue(&st.item) {
+                            let water = conduit::clicked_water_source(&world, &table, [tx, ty, tz]);
+                            place_state = statue::placement_state(&table, &st.item, yaw, st.state, water).unwrap_or(0);
                         }
                         if bed::is_bed(&st.item) {
                             // 26.4 AbstractBedBlock.getStateForPlacement：foot 在点击格，
@@ -29855,6 +29882,45 @@ mod tests {
         let fires = (1..=5).flat_map(|x| (1..=5).map(move |z| (x, 71, z))).filter(|&(x, y, z)| table.block_name(world.block_state(x, y, z)) == Some("minecraft:fire")).count();
         assert!(fires > 0);
         assert!(!world.scheduled_ticks.is_empty());
+    }
+
+    #[test]
+    fn local_copper_golem_statue_poses_signals_placement_and_waxing_follow_26_4() {
+        let (table, mut world, solids) = beacon_test_world();
+        let base = table.find_state("minecraft:copper_golem_statue", &[("facing", "north"), ("copper_golem_pose", "standing"), ("waterlogged", "false")]).unwrap();
+        let mut poses = vec![base];
+        for expected in 1..4 {
+            let next = statue::next_pose_state(&table, *poses.last().unwrap()).unwrap();
+            assert_eq!(statue::pose(&table, next), Some(expected));
+            poses.push(next);
+        }
+        assert_eq!(statue::pose(&table, statue::next_pose_state(&table, poses[3]).unwrap()), Some(0));
+        let signals: Vec<i32> = poses.iter().map(|s| statue::analog_signal(&table, *s)).collect();
+        assert_eq!(signals, vec![1, 2, 3, 4]);
+        let placed = statue::placement_state(&table, "minecraft:copper_golem_statue", 0.0, poses[2], true).unwrap();
+        let props = xycl_render::blockstate::parse_props(table.variant_key(placed));
+        assert_eq!(props.get("facing").copied(), Some("north"));
+        assert_eq!(props.get("copper_golem_pose").copied(), Some("running"));
+        assert_eq!(props.get("waterlogged").copied(), Some("true"));
+        let east = statue::placement_state(&table, "minecraft:copper_golem_statue", 90.0, 0, false).unwrap();
+        assert_eq!(statue::pose(&table, east), Some(0));
+        assert_eq!(xycl_render::blockstate::parse_props(table.variant_key(east)).get("facing").copied(), Some("east"));
+        let waxed = copper::transform_state(&table, "honeycomb", "minecraft:copper_golem_statue", poses[2]).unwrap().0;
+        assert_eq!(table.block_name(waxed), Some("minecraft:waxed_copper_golem_statue"));
+        assert_eq!(statue::pose(&table, waxed), Some(2));
+        assert!(!copper::requires_sneak("honeycomb", "minecraft:copper_golem_statue"));
+        let oxidized = table.find_state("minecraft:exposed_copper_golem_statue", &[("facing", "north"), ("copper_golem_pose", "star"), ("waterlogged", "false")]).unwrap();
+        assert_eq!(statue::analog_signal(&table, oxidized), 4);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        world.set_block_state(1, 70, 4, poses[2]);
+        world.set_block_state(2, 70, 4, table.find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]).unwrap());
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(1, 70, 4)]);
+        for _ in 0..2 { world.game_time += 1; let _ = redstone::update(&mut world, &table, &[]); }
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&3));
+        world.set_block_state(1, 70, 4, poses[3]);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(1, 70, 4)]);
+        for _ in 0..2 { world.game_time += 1; let _ = redstone::update(&mut world, &table, &[]); }
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&4));
     }
 
 }

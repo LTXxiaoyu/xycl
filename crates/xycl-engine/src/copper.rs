@@ -183,12 +183,11 @@ pub fn transform_state(table: &BlockStateTable, kind: &str, clicked: &str, state
 }
 
 /// 26.4 useItemOn: doors, trapdoors and chests consume the click, so waxing or
-/// scraping them needs sneak. Statues consume everything but axes.
-pub fn requires_sneak(kind: &str, clicked: &str) -> bool {
+/// scraping them needs sneak. Statues wax without sneak.
+pub fn requires_sneak(_kind: &str, clicked: &str) -> bool {
     let Some((_, base, _)) = decompose(clicked) else { return false; };
     match BASES[base] {
         "copper_door" | "copper_trapdoor" | "copper_chest" => true,
-        "copper_golem_statue" => kind == "honeycomb",
         _ => false,
     }
 }
@@ -385,7 +384,7 @@ mod tests {
         assert!(requires_sneak("axe", "minecraft:copper_door"));
         assert!(requires_sneak("honeycomb", "minecraft:waxed_copper_trapdoor"));
         assert!(!requires_sneak("axe", "minecraft:copper_golem_statue"));
-        assert!(requires_sneak("honeycomb", "minecraft:copper_golem_statue"));
+        assert!(!requires_sneak("honeycomb", "minecraft:copper_golem_statue"));
         assert!(!requires_sneak("axe", "minecraft:copper_block"));
         assert!(!requires_sneak("honeycomb", "minecraft:exposed_chiseled_copper"));
     }

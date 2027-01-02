@@ -414,6 +414,9 @@ fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u3
         if table.block_name(src_state) == Some("minecraft:respawn_anchor") {
             return crate::anchor::analog_signal(table, src_state);
         }
+        if table.block_name(src_state).map(crate::statue::is_statue).unwrap_or(false) {
+            return crate::statue::analog_signal(table, src_state);
+        }
         if table.block_name(src_state) == Some("minecraft:composter") {
             return crate::composter::level(table, src_state).unwrap_or(0).min(15) as i32;
         }
