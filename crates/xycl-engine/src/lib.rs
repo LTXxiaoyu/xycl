@@ -10703,6 +10703,7 @@ fn run_local_loop(
             for broken in local_armor_stand_explosion(&mut local_armor_stands, &mut local_drops, center, power) {
                 play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.break", broken, eye, 1.0, 1.0);
             }
+            local_item_frame_explosion(&mut local_frames, &mut local_drops, center, power);
             local_particles.spawn_burst([center[0], center[1] + 0.2, center[2]], [0.95, 0.85, 0.6], 24, 2.0, Some("particle/poof"));
             let mut hits: Vec<(i32, f32)> = Vec::new();
             for (id, e) in local_mobs.entities.iter() {
@@ -10958,6 +10959,7 @@ fn run_local_loop(
                     for broken in local_armor_stand_explosion(&mut local_armor_stands, &mut local_drops, center, LOCAL_FIREWORK_EXPLOSION_POWER) {
                         play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.break", broken, player.eye_position(), 1.0, 1.0);
                     }
+                    local_item_frame_explosion(&mut local_frames, &mut local_drops, center, LOCAL_FIREWORK_EXPLOSION_POWER);
                 }
             }
         }
@@ -10976,6 +10978,7 @@ fn run_local_loop(
                 for broken in local_armor_stand_explosion(&mut local_armor_stands, &mut local_drops, center, LOCAL_TNT_POWER) {
                     play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.break", broken, eye, 1.0, 1.0);
                 }
+                local_item_frame_explosion(&mut local_frames, &mut local_drops, center, LOCAL_TNT_POWER);
                 local_particles.spawn_burst([center[0], center[1] + 0.5, center[2]], [0.95, 0.85, 0.6], 24, 2.0, Some("particle/poof"));
                 let mut hits: Vec<(i32, f32)> = Vec::new();
                 for (id, e) in local_mobs.entities.iter() {
@@ -11072,7 +11075,7 @@ fn run_local_loop(
             while local_projectile_ticks >= 1.0 && simulated < 4 {
                 local_projectile_ticks -= 1.0;
                 simulated += 1;
-                let events = {
+                let (events, frame_events) = {
                     let world_ref = &world;
                     let solid = |x: i32, y: i32, z: i32| {
                         let state = world_ref.block_state(x, y, z);
@@ -11085,7 +11088,7 @@ fn run_local_loop(
                         [player.position[0] - 0.3, player.position[1], player.position[2] - 0.3],
                         [player.position[0] + 0.3, player.position[1] + 1.8, player.position[2] + 0.3],
                     )) };
-                    local_projectile_tick_inner(&mut local_projectiles, &solid, &fluid, &local_mobs.entities, player_box)
+                    local_projectile_tick_inner_with_frames(&mut local_projectiles, &solid, &fluid, &local_mobs.entities, player_box, Some(&local_frames))
                 };
                 for ev in events {
                     if ev.entity.is_none() && ev.face_axis < 3 {
@@ -11374,6 +11377,11 @@ fn run_local_loop(
                         }
                         _ => {}
                     }
+                }
+                let frame_sounds = local_apply_item_frame_hits(&mut local_frames, &mut local_drops, frame_events, local_creative);
+                for (event, drop) in frame_sounds {
+                    let listener = player.eye_position();
+                    play_local_sound(&mut sound_registry, &event, drop, listener, 1.0, 1.0);
                 }
                 let return_eye = player.eye_position();
                 for p in local_projectiles.iter_mut() {
@@ -11815,6 +11823,7 @@ fn run_local_loop(
                 for broken in local_armor_stand_explosion(&mut local_armor_stands, &mut local_drops, center, power) {
                     play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.break", broken, eye, 1.0, 1.0);
                 }
+                local_item_frame_explosion(&mut local_frames, &mut local_drops, center, power);
                 local_particles.spawn_burst([center[0], center[1] + 0.5, center[2]], [0.95, 0.85, 0.6], 24, 2.0, Some("particle/poof"));
                 let mut hits: Vec<(i32, f32)> = Vec::new();
                 for (id, e) in local_mobs.entities.iter() {
@@ -16613,6 +16622,20 @@ struct LocalProjectileHit {
     channeling: i32,
 }
 
+struct LocalProjectileFrameHit {
+    kind: u8,
+    key: ([i32; 3], u8),
+    shooter: Option<i32>,
+}
+
+fn local_frame_ignore_id(key: ([i32; 3], u8)) -> i32 {
+    let h = (key.0[0] as u32).wrapping_mul(73856093)
+        ^ (key.0[1] as u32).wrapping_mul(19349663)
+        ^ (key.0[2] as u32).wrapping_mul(83492791)
+        ^ (key.1 as u32).wrapping_mul(2654435761);
+    -((h & 0x3fff_ffff) as i32) - 1
+}
+
 /// 雪球/鸡蛋/末影珍珠初速 1.5，从眼睛下方 0.1 格投出（`ThrowableItemProjectile`）。
 fn local_projectile_spawn(kind: u8, eye: [f64; 3], dir: [f64; 3]) -> LocalProjectile {
     LocalProjectile {
@@ -16701,7 +16724,19 @@ fn local_projectile_tick_inner(
     entities: &std::collections::HashMap<i32, xycl_game::Entity>,
     player_box: Option<([f64; 3], [f64; 3])>,
 ) -> Vec<LocalProjectileHit> {
+    local_projectile_tick_inner_with_frames(projectiles, solid, fluid, entities, player_box, None).0
+}
+
+fn local_projectile_tick_inner_with_frames(
+    projectiles: &mut Vec<LocalProjectile>,
+    solid: &dyn Fn(i32, i32, i32) -> bool,
+    fluid: &dyn Fn(i32, i32, i32) -> u8,
+    entities: &std::collections::HashMap<i32, xycl_game::Entity>,
+    player_box: Option<([f64; 3], [f64; 3])>,
+    frames: Option<&std::collections::HashMap<([i32; 3], u8), item_frame::ItemFrame>>,
+) -> (Vec<LocalProjectileHit>, Vec<LocalProjectileFrameHit>) {
     let mut hits = Vec::new();
+    let mut frame_hits = Vec::new();
     let player_eye = player_box.map(|(min, max)| [(min[0] + max[0]) * 0.5, min[1] + 1.62, (min[2] + max[2]) * 0.5]);
     let mut i = 0;
     while i < projectiles.len() {
@@ -16788,10 +16823,27 @@ fn local_projectile_tick_inner(
         let step_len = distance / steps as f64;
         let mut hit: Option<(Option<i32>, [f64; 3], [f64; 3], Option<[i32; 3]>)> = None;
         let mut discard = false;
+        let mut frame_remove = false;
         let mut landed = false;
         if distance > 1e-9 {
             for _ in 0..steps {
                 let next = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
+                if p.kind == 5 {
+                    if let Some(frame_map) = frames {
+                        let seg = [next[0] - p.pos[0], next[1] - p.pos[1], next[2] - p.pos[2]];
+                        let frame_hit = item_frame::raycast_ignoring(frame_map, p.pos, seg, 1.0, |key| p.pierce_hits.contains(&local_frame_ignore_id(key)));
+                        if let Some((key, _)) = frame_hit {
+                            if p.pierce > 0 && p.pierce_hits.len() < p.pierce as usize + 1 {
+                                p.pierce_hits.push(local_frame_ignore_id(key));
+                                frame_hits.push(LocalProjectileFrameHit { kind: p.kind, key, shooter: p.shooter });
+                            } else {
+                                frame_hits.push(LocalProjectileFrameHit { kind: p.kind, key, shooter: p.shooter });
+                                frame_remove = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if solid(next[0].floor() as i32, next[1].floor() as i32, next[2].floor() as i32) {
                     let prev_cell = [p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32];
                     let next_cell = [next[0].floor() as i32, next[1].floor() as i32, next[2].floor() as i32];
@@ -16921,6 +16973,10 @@ fn local_projectile_tick_inner(
                 p.pos = next;
             }
         }
+        if frame_remove {
+            projectiles.swap_remove(i);
+            continue;
+        }
         if discard {
             projectiles.swap_remove(i);
             continue;
@@ -16963,7 +17019,7 @@ fn local_projectile_tick_inner(
             i += 1;
         }
     }
-    hits
+    (hits, frame_hits)
 }
 
 /// 单机统一 LCG 0.0..1.0 随机数（与鸡蛋/发射器一致）。
@@ -18481,6 +18537,63 @@ fn local_armor_stand_explosion(stands: &mut Vec<armor_stand::LocalArmorStand>, d
         stands.remove(i);
     }
     broken
+}
+
+fn local_item_frame_explosion(frames: &mut std::collections::HashMap<([i32; 3], u8), item_frame::ItemFrame>, drops: &mut xycl_game::drops::LocalDrops, center: [f64; 3], power: f32) {
+    let keys: Vec<([i32; 3], u8)> = frames.keys().copied().collect();
+    for key in keys {
+        let d = ((key.0[0] as f64 + 0.5 - center[0]).powi(2) + (key.0[1] as f64 + 0.5 - center[1]).powi(2) + (key.0[2] as f64 + 0.5 - center[2]).powi(2)).sqrt();
+        if local_tnt_damage(d, power) <= 0.0 {
+            continue;
+        }
+        let Some(frame) = frames.remove(&key) else { continue; };
+        let drop = item_frame::drop_pos(key.0, key.1);
+        drops.spawn_with_components(item_frame::frame_item(frame.glow), 0, 1, 0, Default::default(), drop, [0.0, 0.4, 0.0]);
+        if let Some(item) = frame.item {
+            if item.count > 0 {
+                drops.spawn_with_components(&item.item, item.state, item.count, item.damage, item.components, drop, [0.0, 0.4, 0.0]);
+            }
+        }
+    }
+}
+
+fn local_item_frame_drop_allowed(creative: bool, shooter: Option<i32>) -> bool {
+    !creative || shooter.is_some()
+}
+
+fn local_apply_item_frame_hits(
+    frames: &mut std::collections::HashMap<([i32; 3], u8), item_frame::ItemFrame>,
+    drops: &mut xycl_game::drops::LocalDrops,
+    hits: Vec<LocalProjectileFrameHit>,
+    creative: bool,
+) -> Vec<(String, [f64; 3])> {
+    let mut sounds = Vec::new();
+    for fh in hits {
+        let Some(frame) = frames.get_mut(&fh.key) else { continue; };
+        let glow = frame.glow;
+        let drop = item_frame::drop_pos(fh.key.0, fh.key.1);
+        let attacked = item_frame::attack(frame);
+        let drop_allowed = local_item_frame_drop_allowed(creative, fh.shooter);
+        let (event_kind, contents, broken) = match attacked {
+            item_frame::FrameAttack::TakeItem(item) => ("remove_item", item, false),
+            item_frame::FrameAttack::Break => ("break", None, true),
+        };
+        if broken {
+            frames.remove(&fh.key);
+        }
+        if drop_allowed {
+            if broken {
+                drops.spawn_with_components(item_frame::frame_item(glow), 0, 1, 0, Default::default(), drop, [0.0, 0.4, 0.0]);
+            }
+            if let Some(item) = contents {
+                if item.count > 0 {
+                    drops.spawn_with_components(&item.item, item.state, item.count, item.damage, item.components, drop, [0.0, 0.4, 0.0]);
+                }
+            }
+        }
+        sounds.push((item_frame::play_event(glow, event_kind), drop));
+    }
+    sounds
 }
 
 /// 单机爆炸简化的不可破坏方块：基岩类、高爆抗方块与流体。
@@ -26765,6 +26878,139 @@ mod tests {
             let _ = redstone::update(&mut world, &table, &[]);
         }
         assert_eq!(world.comparator_outputs.get(&[2, 70, 4]).copied().unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn local_item_frame_explosion_breaks_frames_and_drops_frame_and_item() {
+        let mut frames: std::collections::HashMap<([i32; 3], u8), item_frame::ItemFrame> = std::collections::HashMap::new();
+        frames.insert(
+            ([0, 70, 0], 3),
+            item_frame::ItemFrame {
+                glow: false,
+                item: Some(LocalStack {
+                    item: "minecraft:diamond_pickaxe".into(),
+                    count: 1,
+                    damage: 17,
+                    components: LocalComponents { name: Some("Pick".into()), ..Default::default() },
+                    ..Default::default()
+                }),
+                rotation: 2,
+            },
+        );
+        frames.insert(([2, 70, 0], 3), item_frame::ItemFrame { glow: true, item: None, rotation: 0 });
+        frames.insert(
+            ([8, 70, 0], 3),
+            item_frame::ItemFrame {
+                glow: false,
+                item: Some(LocalStack { item: "minecraft:apple".into(), count: 1, ..Default::default() }),
+                rotation: 0,
+            },
+        );
+        let mut drops = xycl_game::drops::LocalDrops::default();
+        local_item_frame_explosion(&mut frames, &mut drops, [0.5, 70.5, 0.5], 4.0);
+        assert!(!frames.contains_key(&([0, 70, 0], 3)));
+        assert!(!frames.contains_key(&([2, 70, 0], 3)));
+        assert!(frames.contains_key(&([8, 70, 0], 3)));
+        assert_eq!(drops.entities.len(), 3);
+        let mut names = Vec::new();
+        for e in drops.entities.values() {
+            let (item_id, count) = e.item.unwrap();
+            names.push((xycl_game::builtin::item_name(item_id).unwrap().to_string(), count));
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                ("minecraft:diamond_pickaxe".to_string(), 1),
+                ("minecraft:glow_item_frame".to_string(), 1),
+                ("minecraft:item_frame".to_string(), 1),
+            ]
+        );
+        let pick = drops.meta.values().find(|m| m.damage == 17).unwrap();
+        assert_eq!(pick.components.name.as_deref(), Some("Pick"));
+    }
+
+    #[test]
+    fn local_arrow_hits_item_frames_and_piercing_ignores_them() {
+        let no_solid = |_: i32, _: i32, _: i32| false;
+        let no_fluid = |_: i32, _: i32, _: i32| 0u8;
+        let entities: std::collections::HashMap<i32, xycl_game::Entity> = std::collections::HashMap::new();
+        let mut frames: std::collections::HashMap<([i32; 3], u8), item_frame::ItemFrame> = std::collections::HashMap::new();
+        frames.insert(
+            ([0, 70, 0], 3),
+            item_frame::ItemFrame {
+                glow: false,
+                item: Some(LocalStack { item: "minecraft:diamond".into(), count: 1, ..Default::default() }),
+                rotation: 0,
+            },
+        );
+        let mut arrows = vec![local_arrow_projectile([0.5, 70.5, 0.0], 0.0, 0.0, 1.0, 2.0)];
+        let (hits, frame_hits) = local_projectile_tick_inner_with_frames(&mut arrows, &no_solid, &no_fluid, &entities, None, Some(&frames));
+        assert!(hits.is_empty());
+        assert_eq!(frame_hits.len(), 1);
+        assert_eq!(frame_hits[0].key, ([0, 70, 0], 3));
+        assert!(arrows.is_empty());
+        let mut drops = xycl_game::drops::LocalDrops::default();
+        let sounds = local_apply_item_frame_hits(&mut frames, &mut drops, frame_hits, false);
+        assert_eq!(sounds.len(), 1);
+        assert_eq!(sounds[0].0, "minecraft:entity.item_frame.remove_item");
+        assert!(frames.get(&([0, 70, 0], 3)).map_or(false, |f| f.item.is_none()));
+        assert_eq!(drops.entities.len(), 1);
+        let (item_id, count) = drops.entities.values().next().unwrap().item.unwrap();
+        assert_eq!(xycl_game::builtin::item_name(item_id), Some("minecraft:diamond"));
+        assert_eq!(count, 1);
+
+        frames.clear();
+        frames.insert(([0, 70, 0], 3), item_frame::ItemFrame { glow: true, item: None, rotation: 0 });
+        let mut arrows = vec![local_arrow_projectile([0.5, 70.5, 0.0], 0.0, 0.0, 1.0, 2.0)];
+        let (_, frame_hits) = local_projectile_tick_inner_with_frames(&mut arrows, &no_solid, &no_fluid, &entities, None, Some(&frames));
+        assert_eq!(frame_hits.len(), 1);
+        assert!(arrows.is_empty());
+        let mut drops = xycl_game::drops::LocalDrops::default();
+        let sounds = local_apply_item_frame_hits(&mut frames, &mut drops, frame_hits, false);
+        assert_eq!(sounds[0].0, "minecraft:entity.glow_item_frame.break");
+        assert!(!frames.contains_key(&([0, 70, 0], 3)));
+        assert_eq!(drops.entities.len(), 1);
+        let (item_id, _) = drops.entities.values().next().unwrap().item.unwrap();
+        assert_eq!(xycl_game::builtin::item_name(item_id), Some("minecraft:glow_item_frame"));
+
+        frames.clear();
+        frames.insert(([0, 70, 0], 3), item_frame::ItemFrame { glow: false, item: None, rotation: 0 });
+        let mut drops = xycl_game::drops::LocalDrops::default();
+        let sounds = local_apply_item_frame_hits(
+            &mut frames,
+            &mut drops,
+            vec![LocalProjectileFrameHit { kind: 5, key: ([0, 70, 0], 3), shooter: None }],
+            true,
+        );
+        assert_eq!(sounds[0].0, "minecraft:entity.item_frame.break");
+        assert!(frames.is_empty());
+        assert!(drops.entities.is_empty());
+        frames.insert(([0, 70, 0], 3), item_frame::ItemFrame { glow: false, item: None, rotation: 0 });
+        let _ = local_apply_item_frame_hits(
+            &mut frames,
+            &mut drops,
+            vec![LocalProjectileFrameHit { kind: 5, key: ([0, 70, 0], 3), shooter: Some(7) }],
+            true,
+        );
+        assert_eq!(drops.entities.len(), 1);
+
+        frames.clear();
+        frames.insert(([0, 70, 0], 3), item_frame::ItemFrame { glow: false, item: None, rotation: 0 });
+        let mut arrow = local_arrow_projectile([0.5, 70.5, 0.0], 0.0, 0.0, 1.0, 2.0);
+        arrow.pierce = 1;
+        let mut arrows = vec![arrow];
+        let (hits, frame_hits) = local_projectile_tick_inner_with_frames(&mut arrows, &no_solid, &no_fluid, &entities, None, Some(&frames));
+        assert!(hits.is_empty());
+        assert_eq!(frame_hits.len(), 1);
+        assert_eq!(arrows.len(), 1);
+        assert!(arrows[0].pierce_hits.contains(&local_frame_ignore_id(([0, 70, 0], 3))));
+        arrows[0].pos = [0.5, 70.5, 0.0];
+        arrows[0].velocity = [0.0, 0.0, 2.0];
+        let (_, frame_hits) = local_projectile_tick_inner_with_frames(&mut arrows, &no_solid, &no_fluid, &entities, None, Some(&frames));
+        assert!(frame_hits.is_empty());
+        assert_eq!(arrows.len(), 1);
+        assert!(frames.contains_key(&([0, 70, 0], 3)));
     }
 
     #[test]

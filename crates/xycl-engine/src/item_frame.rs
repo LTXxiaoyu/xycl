@@ -104,8 +104,15 @@ fn ray_box(origin: [f64; 3], dir: [f64; 3], min: [f64; 3], max: [f64; 3]) -> Opt
 
 /// Closest frame hit by a ray within `max_dist`.
 pub fn raycast(frames: &std::collections::HashMap<([i32; 3], u8), ItemFrame>, origin: [f64; 3], dir: [f64; 3], max_dist: f64) -> Option<(([i32; 3], u8), f64)> {
+    raycast_ignoring(frames, origin, dir, max_dist, |_| false)
+}
+
+pub fn raycast_ignoring<F: Fn(([i32; 3], u8)) -> bool>(frames: &std::collections::HashMap<([i32; 3], u8), ItemFrame>, origin: [f64; 3], dir: [f64; 3], max_dist: f64, ignore: F) -> Option<(([i32; 3], u8), f64)> {
     let mut best: Option<(([i32; 3], u8), f64)> = None;
     for (key, frame) in frames {
+        if ignore(*key) {
+            continue;
+        }
         let (min, max) = bounds(key.0, key.1, has_framed_map(frame));
         if let Some(t) = ray_box(origin, dir, min, max) {
             if t <= max_dist && best.map_or(true, |(_, best_t)| t < best_t) {
