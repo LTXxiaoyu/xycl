@@ -274,6 +274,7 @@ pub struct World {
     pub cauldron_due: Vec<[i32; 3]>,
     pub potent_sulfur_countdown: HashMap<[i32; 3], i32>,
     pub potent_sulfur_eruption: HashMap<[i32; 3], u64>,
+    pub shelf_sounds: Vec<([i32; 3], bool)>,
 }
 
 impl Default for World {
@@ -325,6 +326,7 @@ impl Default for World {
             cauldron_due: Vec::new(),
             potent_sulfur_countdown: HashMap::new(),
             potent_sulfur_eruption: HashMap::new(),
+            shelf_sounds: Vec::new(),
         }
     }
 }

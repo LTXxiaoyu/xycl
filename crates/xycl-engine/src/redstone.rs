@@ -417,6 +417,14 @@ fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u3
         if table.block_name(src_state).map(crate::statue::is_statue).unwrap_or(false) {
             return crate::statue::analog_signal(table, src_state);
         }
+        if table.block_name(src_state).map(crate::shelf::is_wooden_shelf).unwrap_or(false) {
+            let Some(shelf_facing) = crate::shelf::facing_of(table, src_state) else { return 0; };
+            let Some(shelf_vec) = crate::shelf::facing_vector(shelf_facing) else { return 0; };
+            if f == [-shelf_vec[0], -shelf_vec[1], -shelf_vec[2]] {
+                return world.container_signals.get(&src).copied().unwrap_or(0).clamp(0, 15);
+            }
+            return 0;
+        }
         if table.block_name(src_state) == Some("minecraft:composter") {
             return crate::composter::level(table, src_state).unwrap_or(0).min(15) as i32;
         }
@@ -1194,6 +1202,37 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
                     changes.push((p[0], p[1], p[2], next));
                 }
             }
+        }
+    }
+    let mut shelf_positions: Vec<[i32; 3]> = consumers.iter().copied().collect();
+    shelf_positions.sort_unstable();
+    shelf_positions.dedup();
+    for p in shelf_positions {
+        let state = world.block_state(p[0], p[1], p[2]);
+        let Some(name) = table.block_name(state) else { continue; };
+        if !crate::shelf::is_wooden_shelf(name) {
+            continue;
+        }
+        let powered = signal(world, p);
+        if powered == prop_true(table, state, "powered") {
+            continue;
+        }
+        let Some(mut next) = table.state_with(state, &[("powered", if powered { "true" } else { "false" })]) else { continue; };
+        if !powered {
+            if let Some(unconnected) = table.state_with(next, &[("side_chain", "unconnected")]) {
+                next = unconnected;
+            }
+        }
+        if next != state && world.set_block_state(p[0], p[1], p[2], next) {
+            changes.push((p[0], p[1], p[2], next));
+            world.shelf_sounds.push((p, powered));
+            let mut extra = Vec::new();
+            if powered {
+                crate::shelf::power_up(world, table, p, next, state, &mut extra);
+            } else {
+                crate::shelf::power_down(world, table, p, next, &mut extra);
+            }
+            changes.extend(extra);
         }
     }
     // Observers schedule a two-tick pulse when the block on their facing side
