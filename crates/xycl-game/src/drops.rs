@@ -62,6 +62,8 @@ pub struct LocalChargedProjectile {
     pub item: String,
     #[serde(default)]
     pub components: LocalItemComponents,
+    #[serde(default)]
+    pub intangible: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]

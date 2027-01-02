@@ -386,6 +386,46 @@ struct LocalSave {
     minecarts: Vec<minecart::LocalMinecartSave>,
     #[serde(default)]
     armor_stands: Vec<armor_stand::LocalArmorStandSave>,
+    #[serde(default)]
+    arrows: Vec<LocalArrowSave>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+struct LocalArrowSave {
+    #[serde(default)]
+    pos: [f64; 3],
+    #[serde(default)]
+    velocity: [f64; 3],
+    #[serde(default)]
+    age: f64,
+    #[serde(default)]
+    damage: f32,
+    #[serde(default)]
+    critical: bool,
+    #[serde(default)]
+    crit_roll: f32,
+    #[serde(default)]
+    fire_ticks: i32,
+    #[serde(default)]
+    knockback: f32,
+    #[serde(default)]
+    pierce: i32,
+    #[serde(default)]
+    shooter: Option<i32>,
+    #[serde(default)]
+    poison_ticks: i32,
+    #[serde(default)]
+    stuck: bool,
+    #[serde(default)]
+    stuck_cell: Option<[i32; 3]>,
+    #[serde(default)]
+    in_ground_time: i32,
+    #[serde(default)]
+    shake_time: i32,
+    #[serde(default)]
+    pickup: u8,
+    #[serde(default)]
+    pickup_stack: Option<LocalSaveStack>,
 }
 
 /// 单机游戏规则（26.4 的 snake_case 规则 id）；旧存档缺省为原版默认值。
@@ -9844,7 +9884,7 @@ fn run_local_loop(
         Some(LocalTntSave { pos: t.pos, velocity, fuse: t.fuse.clamp(1.0, LOCAL_TNT_FUSE) })
     }).collect();
     let mut local_tnt_rng: u64 = 0x7F4A_7C15_9E37_79B9;
-    let mut local_projectiles: Vec<LocalProjectile> = Vec::new();
+    let mut local_projectiles: Vec<LocalProjectile> = save.arrows.iter().filter_map(|a| local_arrow_from_save(a, &state_of_item)).collect();
     let mut local_projectile_ticks = 0.0f64;
     let mut local_projectile_rng: u64 = 0x94D0_49BB_1331_11EB;
     let mut local_potion_clouds: Vec<LocalPotionCloud> = Vec::new();
@@ -11337,6 +11377,9 @@ fn run_local_loop(
                             }
                         }
                     }
+                    if local_pickup_arrows(&mut local_projectiles, &mut inventory, player.position, local_creative) {
+                        play_local_sound(&mut sound_registry, "minecraft:entity.item.pickup", player.position, player.eye_position(), 0.2, 1.0);
+                    }
                 }
                 let mut ci = 0;
                 while ci < local_potion_clouds.len() {
@@ -12097,6 +12140,7 @@ fn run_local_loop(
                                             trident: Some(LocalTrident { stack: thrown, loyalty, dealt: false, in_ground: false, in_ground_time: 0, returning: false, return_announced: false, creative_only: local_creative }),
                                             critical: false,
                                             crit_roll: 0.0,
+                                            arrow: None,
                                         });
                                         if !local_creative {
                                             let mut remove_item = false;
@@ -12155,8 +12199,10 @@ fn run_local_loop(
                                         ]);
                                         let mut arrow = local_arrow_projectile_shot(player.eye_position(), yaw, pitch, power * 3.0, local_bow_arrow_damage(power_level), 1.0, rolls, power == 1.0, crit_roll, shooter_velocity);
                                         local_apply_bow_enchantments(&mut arrow, 1, flame, punch, 0);
+                                        let pickup_stack = inventory.slots.get(slot).and_then(|s| s.as_ref()).map(|s| LocalStack { item: s.item.clone(), state: s.state, count: 1, damage: s.damage, components: s.components.clone() });
+                                        let consumed = local_consume_arrow(&mut inventory, slot, local_creative, infinity);
+                                        arrow.arrow = Some(LocalArrow::new(if consumed { 1 } else { 2 }, pickup_stack));
                                         local_projectiles.push(arrow);
-                                        local_consume_arrow(&mut inventory, slot, local_creative, infinity);
                                         if !local_creative {
                                             if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
                                                 local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
@@ -15895,7 +15941,8 @@ fn run_local_loop(
                         let boat_save: Vec<boat::LocalBoatSave> = local_boats.iter().map(|b| b.to_save(None)).collect();
                         let cart_save: Vec<minecart::LocalMinecartSave> = local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect();
         let stand_save: Vec<armor_stand::LocalArmorStandSave> = local_armor_stands.iter().map(|s| s.to_save()).collect();
-                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food.food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save, &cart_save, &stand_save, local_food.saturation, local_food.exhaustion, local_food.tick_timer);
+                        let arrow_save: Vec<LocalArrowSave> = local_projectiles.iter().filter(|p| p.kind == 5).map(local_arrow_to_save).collect();
+                        save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food.food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &boat_save, &cart_save, &stand_save, local_food.saturation, local_food.exhaustion, local_food.tick_timer, &arrow_save);
                 last_autosave = Instant::now();
             }
         }
@@ -16091,7 +16138,7 @@ fn run_local_loop(
         let ender_save: Vec<LocalSaveStack> = local_ender_chest.iter().enumerate().filter_map(|(i, s)| {
             s.as_ref().map(|st| LocalSaveStack { slot: i as i64, item: st.item.clone(), state: st.state as i64, count: st.count as i64, damage: st.damage as i64, components: st.components.clone(), ..Default::default() })
         }).collect();
-    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food.food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>(), &local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect::<Vec<_>>(), &local_armor_stands.iter().map(|s| s.to_save()).collect::<Vec<_>>(), local_food.saturation, local_food.exhaustion, local_food.tick_timer);
+    save_local_world(&save_path, &player, yaw, pitch, &edits, &inv_save, &chest_save, local_food.food, local_health, day_time, local_creative, &drop_save, &local_weather, local_spawn, local_xp, &local_mobs_snapshot(&local_mobs.entities, &summoned_hostiles, &local_mobs.health, &local_villagers, &local_creeper_charged, &local_creeper_ignited), inventory.enchanting_seed as i64, &local_effects, local_absorption, &local_tnts, &local_gamerules, &local_maps, &campfire_save, &ender_save, &jukebox_save, &lectern_save, &note_save, &shelf_save, &sign_save, &pot_save, &frame_save, &banner_save, &crafter_save, &local_boats.iter().map(|b| b.to_save(None)).collect::<Vec<_>>(), &local_minecarts.iter().enumerate().map(|(i, c)| c.to_save(if open_chest_cart == Some(i) { inventory.chest.as_deref() } else { None })).collect::<Vec<_>>(), &local_armor_stands.iter().map(|s| s.to_save()).collect::<Vec<_>>(), local_food.saturation, local_food.exhaustion, local_food.tick_timer, &local_projectiles.iter().filter(|p| p.kind == 5).map(local_arrow_to_save).collect::<Vec<_>>());
     }
     Ok(())
 }
@@ -16222,11 +16269,11 @@ fn local_crossbow_load(inventory: &mut LocalInventory, hotbar: i32, creative: bo
         None if creative => ("minecraft:arrow".to_string(), LocalComponents::default()),
         None => return false,
     };
-    let mut loaded = vec![xycl_game::drops::LocalChargedProjectile { item: item.clone(), components: components.clone() }];
+    let consumed = match slot { Some(i) => local_consume_arrow(inventory, i, creative, infinity), None => false };
+    let mut loaded = vec![xycl_game::drops::LocalChargedProjectile { item: item.clone(), components: components.clone(), intangible: !consumed }];
     if multishot {
-        for _ in 0..2 { loaded.push(xycl_game::drops::LocalChargedProjectile { item: item.clone(), components: components.clone() }); }
+        for _ in 0..2 { loaded.push(xycl_game::drops::LocalChargedProjectile { item: item.clone(), components: components.clone(), intangible: true }); }
     }
-    if let Some(i) = slot { local_consume_arrow(inventory, i, creative, infinity); }
     match inventory.slots.get_mut(index).and_then(|s| s.as_mut()) {
         Some(s) if s.item == "minecraft:crossbow" && s.components.charged_projectiles.is_empty() => {
             s.components.charged_projectiles = loaded;
@@ -16266,6 +16313,8 @@ fn local_crossbow_fire_charged(
         let crit_roll = local_next_roll(rng);
         let mut arrow = local_arrow_projectile_shot(eye, yaw + angle, pitch, power, 2.0, 1.0, rolls, true, crit_roll, None);
         local_apply_bow_enchantments(&mut arrow, 2, 0, 0, piercing);
+        let pickup_stack = Some(LocalStack { item: proj.item.clone(), state: 0, count: 1, damage: 0, components: proj.components.clone() });
+        arrow.arrow = Some(LocalArrow::new(if proj.intangible { 2 } else { 1 }, pickup_stack));
         projectiles.push(arrow);
         fired = true;
         let sound_pitch = if i == 0 { 1.0f32 } else {
@@ -16279,6 +16328,33 @@ fn local_crossbow_fire_charged(
         }
     }
     (fired, broken, sounds)
+}
+
+fn local_pickup_arrows(projectiles: &mut Vec<LocalProjectile>, inventory: &mut LocalInventory, player_pos: [f64; 3], creative: bool) -> bool {
+    let mut picked = Vec::new();
+    for (idx, p) in projectiles.iter_mut().enumerate() {
+        let Some(a) = p.arrow.as_ref() else { continue; };
+        if !a.stuck || a.shake_time > 0 { continue; }
+        let pickup = a.pickup;
+        if pickup == 0 || (pickup == 2 && !creative) { continue; }
+        let Some(stack) = a.pickup_stack.clone() else { continue; };
+        let dx = p.pos[0] - player_pos[0];
+        let dy = p.pos[1] - player_pos[1];
+        let dz = p.pos[2] - player_pos[2];
+        if dx * dx + dz * dz > 0.5 * 0.5 || dy < -0.3 || dy > 2.1 { continue; }
+        let left = inventory.add_stack(&stack);
+        if left <= 0 {
+            picked.push((idx, pickup == 1));
+        } else if let Some(am) = p.arrow.as_mut().and_then(|a| a.pickup_stack.as_mut()) {
+            am.count = left;
+        }
+    }
+    let mut announced = false;
+    for (idx, allowed) in picked.into_iter().rev() {
+        projectiles.remove(idx);
+        if allowed { announced = true; }
+    }
+    announced
 }
 
 /// 搜索背包（9..=45，含快捷栏与副手）中的箭，返回第一个匹配的槽位。
@@ -16343,6 +16419,7 @@ fn local_arrow_projectile_shot(
         trident: None,
         critical,
         crit_roll,
+        arrow: Some(LocalArrow::new(0, None)),
     }
 }
 
@@ -16388,6 +16465,74 @@ struct LocalProjectile {
     trident: Option<LocalTrident>,
     critical: bool,
     crit_roll: f32,
+    arrow: Option<LocalArrow>,
+}
+
+#[derive(Clone, Debug)]
+struct LocalArrow {
+    stuck: bool,
+    stuck_cell: Option<[i32; 3]>,
+    in_ground_time: i32,
+    shake_time: i32,
+    pickup: u8,
+    pickup_stack: Option<LocalStack>,
+}
+
+impl LocalArrow {
+    fn new(pickup: u8, pickup_stack: Option<LocalStack>) -> Self {
+        LocalArrow { stuck: false, stuck_cell: None, in_ground_time: 0, shake_time: 0, pickup, pickup_stack }
+    }
+}
+
+fn local_arrow_to_save(p: &LocalProjectile) -> LocalArrowSave {
+    let a = p.arrow.as_ref();
+    LocalArrowSave {
+        pos: p.pos,
+        velocity: p.velocity,
+        age: p.age,
+        damage: p.damage,
+        critical: p.critical,
+        crit_roll: p.crit_roll,
+        fire_ticks: p.fire_ticks,
+        knockback: p.knockback,
+        pierce: p.pierce,
+        shooter: p.shooter,
+        poison_ticks: p.poison_ticks,
+        stuck: a.map_or(false, |a| a.stuck),
+        stuck_cell: a.and_then(|a| a.stuck_cell),
+        in_ground_time: a.map_or(0, |a| a.in_ground_time),
+        shake_time: a.map_or(0, |a| a.shake_time),
+        pickup: a.map_or(0, |a| a.pickup),
+        pickup_stack: a.and_then(|a| a.pickup_stack.as_ref()).map(|s| LocalSaveStack { slot: 0, item: s.item.clone(), state: s.state as i64, count: s.count as i64, damage: s.damage as i64, components: s.components.clone() }),
+    }
+}
+
+fn local_arrow_from_save(a: &LocalArrowSave, state_of_item: &dyn Fn(&str) -> u32) -> Option<LocalProjectile> {
+    if !a.pos.iter().all(|v| v.is_finite()) || !a.velocity.iter().all(|v| v.is_finite()) { return None; }
+    let pickup_stack = a.pickup_stack.as_ref().and_then(|s| {
+        if s.item.is_empty() || s.count <= 0 { return None; }
+        let state = if s.state > 0 { s.state as u32 } else { state_of_item(&s.item) };
+        Some(LocalStack { item: s.item.clone(), state, count: s.count as i32, damage: s.damage as i32, components: s.components.clone() })
+    });
+    Some(LocalProjectile {
+        kind: 5,
+        pos: a.pos,
+        velocity: a.velocity,
+        age: a.age.max(0.0),
+        gravity: 0.05,
+        potion: String::new(),
+        damage: a.damage,
+        shooter: a.shooter,
+        poison_ticks: a.poison_ticks,
+        fire_ticks: a.fire_ticks,
+        knockback: a.knockback,
+        pierce: a.pierce,
+        pierce_hits: Vec::new(),
+        trident: None,
+        critical: a.critical,
+        crit_roll: a.crit_roll,
+        arrow: Some(LocalArrow { stuck: a.stuck, stuck_cell: a.stuck_cell, in_ground_time: a.in_ground_time, shake_time: a.shake_time, pickup: a.pickup.min(2), pickup_stack }),
+    })
 }
 
 /// 固定刻模拟中的一次投掷物命中。
@@ -16429,6 +16574,7 @@ fn local_projectile_spawn(kind: u8, eye: [f64; 3], dir: [f64; 3]) -> LocalProjec
         trident: None,
         critical: false,
         crit_roll: 0.0,
+        arrow: None,
     }
 }
 
@@ -16455,6 +16601,7 @@ fn local_potion_projectile_spawn(kind: u8, potion_id: &str, eye: [f64; 3], yaw: 
         trident: None,
         critical: false,
         crit_roll: 0.0,
+        arrow: None,
     }
 }
 
@@ -16503,6 +16650,30 @@ fn local_projectile_tick_inner(
         let p = &mut projectiles[i];
         let old_pos = p.pos;
         p.age += 1.0;
+        if p.arrow.as_ref().map_or(false, |a| a.stuck) {
+            let supported = p.arrow.as_ref().and_then(|a| a.stuck_cell).map_or(false, |c| solid(c[0], c[1], c[2]));
+            if supported {
+                let mut despawn = false;
+                if let Some(a) = p.arrow.as_mut() {
+                    if a.shake_time > 0 { a.shake_time -= 1; }
+                    a.in_ground_time += 1;
+                    if a.in_ground_time >= 600 && a.pickup_stack.as_ref().map_or(false, |s| s.item != "minecraft:arrow" || s.components.potion.is_some()) {
+                        a.pickup_stack = Some(LocalStack { item: "minecraft:arrow".to_string(), state: 0, count: 1, damage: 0, components: LocalComponents::default() });
+                    }
+                    despawn = a.in_ground_time >= 1200;
+                }
+                if despawn { projectiles.swap_remove(i); } else { i += 1; }
+                continue;
+            }
+            if let Some(a) = p.arrow.as_mut() {
+                a.stuck = false;
+                a.stuck_cell = None;
+                a.in_ground_time = 0;
+                a.shake_time = 0;
+            }
+            p.age = 0.0;
+            p.velocity = [0.0; 3];
+        }
         let mut returning = false;
         if let Some(t) = p.trident.as_mut() {
             if t.returning {
@@ -16713,8 +16884,21 @@ fn local_projectile_tick_inner(
                 p.damage
             };
             let face_axis = if entity.is_none() { target::face_axis(normal).unwrap_or(3) } else { 3 };
+            let arrow_block_hit = p.kind == 5 && entity.is_none() && block.is_some() && p.arrow.is_some();
             hits.push(LocalProjectileHit { kind: p.kind, entity, old_pos, pos, potion: p.potion.clone(), damage, shooter: p.shooter, poison_ticks: p.poison_ticks, block, face_axis, velocity: p.velocity, ignite_ticks: if p.fire_ticks > 0 { 100 } else { 0 }, knockback: p.knockback, channeling: 0 });
-            projectiles.swap_remove(i);
+            if arrow_block_hit {
+                if let Some(a) = p.arrow.as_mut() {
+                    a.stuck = true;
+                    a.stuck_cell = block;
+                    a.in_ground_time = 0;
+                    a.shake_time = 7;
+                }
+                p.pos = pos;
+                p.velocity = [0.0; 3];
+                i += 1;
+            } else {
+                projectiles.swap_remove(i);
+            }
         } else if p.age >= 1200.0 && !p.trident.as_ref().map_or(false, |t| t.loyalty > 0 && !t.creative_only) {
             projectiles.swap_remove(i);
         } else {
@@ -16852,6 +17036,7 @@ fn local_skeleton_arrow(shooter: i32, eye: [f64; 3], velocity: [f64; 3], base_da
         trident: None,
         critical: false,
         crit_roll: 0.0,
+        arrow: Some(LocalArrow::new(0, None)),
     }
 }
 
@@ -17411,6 +17596,7 @@ fn local_dispense_core(
             trident: None,
             critical: false,
             crit_roll: 0.0,
+            arrow: None,
         });
     } else {
         local_dispense_drop(drops, &stack, 1, drop_pos, f, rng);
@@ -18592,7 +18778,7 @@ fn local_mobs_restore(mobs: &mut xycl_game::mobs::LocalMobs, saved: &[LocalMobSa
     }
 }
 
-fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave], crafters: &[LocalCrafterSave], boats: &[boat::LocalBoatSave], minecarts: &[minecart::LocalMinecartSave], armor_stands: &[armor_stand::LocalArmorStandSave], food_saturation: f32, food_exhaustion: f32, food_tick_timer: i32) {
+fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32, pitch: f32, edits: &[[i64; 4]], inventory: &[LocalSaveStack], chests: &[LocalChestSave], food: i32, health: f32, day_time: f64, creative: bool, drops: &[LocalDropSave], weather: &LocalWeatherSave, spawn: Option<[f64; 3]>, xp: i64, mobs: &[LocalMobSave], enchant_seed: i64, effects: &[(String, i32, i32)], absorption: f32, tnts: &[LocalTntSave], gamerules: &LocalGamerules, maps: &[maps::LocalMap], campfires: &[LocalCampfireSave], ender_chest: &[LocalSaveStack], jukeboxes: &[LocalJukeboxSave], lecterns: &[LocalLecternSave], notes: &[LocalNoteSave], shelves: &[LocalShelfSave], signs: &[signs::LocalSignSave], pots: &[LocalPotSave], item_frames: &[LocalFrameSave], banners: &[banners::LocalBannerSave], crafters: &[LocalCrafterSave], boats: &[boat::LocalBoatSave], minecarts: &[minecart::LocalMinecartSave], armor_stands: &[armor_stand::LocalArmorStandSave], food_saturation: f32, food_exhaustion: f32, food_tick_timer: i32, arrows: &[LocalArrowSave]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -18633,6 +18819,7 @@ fn save_local_world(path: &std::path::Path, player: &xycl_game::Player, yaw: f32
         boats: boats.to_vec(),
         minecarts: minecarts.to_vec(),
         armor_stands: armor_stands.to_vec(),
+        arrows: arrows.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&out) {
         let _ = std::fs::write(path, text);
@@ -19865,7 +20052,8 @@ mod tests {
             patterns: vec![("minecraft:stripe_top".to_string(), 14), ("minecraft:cross".to_string(), 1)],
             name: Some("Flag".to_string()),
         }];
-        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves, &[], &[], &[], &[], 7.5, 2.25, 33);
+        let arrow_saves = vec![LocalArrowSave { pos: [1.0, 64.0, 2.0], velocity: [0.0; 3], damage: 2.0, critical: true, crit_roll: 0.5, stuck: true, stuck_cell: Some([1, 64, 2]), in_ground_time: 33, shake_time: 4, pickup: 1, pickup_stack: Some(LocalSaveStack { slot: 0, item: "minecraft:arrow".to_string(), state: 0, count: 1, damage: 0, components: Default::default() }), ..Default::default() }];
+        save_local_world(&path, &player, 45.0, -10.0, &edits, &inventory, &chests, 13, 7.5, 7000.0, true, &drops, &weather, Some([2.5, 72.0, 3.5]), 42, &mobs, 987654321, &effects, 6.0, &[], &LocalGamerules::default(), &saved_maps, &campfire_saves, &ender_saves, &jukebox_saves, &lectern_saves, &note_saves, &shelf_saves, &sign_saves, &pot_saves, &frame_saves, &banner_saves, &[], &[], &[], &[], 7.5, 2.25, 33, &arrow_saves);
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: LocalSave = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.blocks, edits);
@@ -19881,7 +20069,9 @@ mod tests {
         assert_eq!(parsed.pots, pot_saves);
         assert_eq!(parsed.item_frames, frame_saves);
         assert_eq!(parsed.banners, banner_saves);
+        assert_eq!(parsed.arrows, arrow_saves);
         let legacy_save: LocalSave = serde_json::from_str("{}").unwrap();
+        assert!(legacy_save.arrows.is_empty());
         assert!(legacy_save.ender_chest.is_empty());
         assert!(legacy_save.item_frames.is_empty());
         assert!(legacy_save.jukeboxes.is_empty());
@@ -22713,6 +22903,7 @@ mod tests {
             trident: Some(LocalTrident { stack: stack.clone(), loyalty, dealt: false, in_ground: false, in_ground_time: 0, returning: false, return_announced: false, creative_only: false }),
             critical: false,
             crit_roll: 0.0,
+            arrow: None,
         };
         let entities = std::collections::HashMap::new();
         let mut flying = vec![make_trident(2)];
@@ -23524,7 +23715,7 @@ mod tests {
         wrong.slots[37] = Some(LocalStack { item: "minecraft:arrow".to_string(), count: 1, ..Default::default() });
         assert!(!local_crossbow_load(&mut wrong, 0, false, false, false));
         let comps = xycl_game::drops::LocalItemComponents {
-            charged_projectiles: vec![xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default() }],
+            charged_projectiles: vec![xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default(), intangible: false }],
             ..Default::default()
         };
         let json = serde_json::to_string(&comps).unwrap();
@@ -23562,7 +23753,7 @@ mod tests {
         let mut piercing = LocalInventory::new(&[]);
         let mut crossbow = LocalStack { item: "minecraft:crossbow".to_string(), count: 1, ..Default::default() };
         crossbow.components.enchantments.push(("minecraft:piercing".to_string(), 2));
-        crossbow.components.charged_projectiles.push(xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default() });
+        crossbow.components.charged_projectiles.push(xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default(), intangible: false });
         piercing.slots[36] = Some(crossbow);
         let mut no_ammo = Vec::new();
         let (fired, _, _) = local_crossbow_fire_charged(&mut piercing, 0, [0.5, 66.0, 0.5], 0.0, 0.0, false, &mut rng, &mut no_ammo);
@@ -23572,9 +23763,9 @@ mod tests {
         let mut breaking = LocalInventory::new(&[]);
         let mut crossbow = LocalStack { item: "minecraft:crossbow".to_string(), count: 1, damage: 464, ..Default::default() };
         crossbow.components.charged_projectiles = vec![
-            xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default() },
-            xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default() },
-            xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default() },
+            xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default(), intangible: false },
+            xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default(), intangible: false },
+            xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default(), intangible: false },
         ];
         breaking.slots[36] = Some(crossbow);
         let mut broken_arrows = Vec::new();
@@ -23676,6 +23867,7 @@ mod tests {
             potion: String::new(), damage: 2.0, shooter, poison_ticks: if shooter.is_some() { 100 } else { 0 },
             fire_ticks: 0, knockback: 0.0, pierce: 0, pierce_hits: Vec::new(), trident: None,
             critical: false, crit_roll: 0.0,
+            arrow: Some(LocalArrow::new(0, None)),
         };
         let mut hostile = vec![arrow(Some(7))];
         let hits = local_projectile_tick_inner(&mut hostile, &no_solid, &air, &entities, Some((box_min, box_max)));
@@ -23807,7 +23999,12 @@ mod tests {
         assert_eq!(hit.kind, 5);
         assert!(hit.entity.is_none());
         assert_eq!(hit.damage, 6.0);
-        assert!(hit.pos[0] <= 2.0 + 1e-9 && list.is_empty());
+        assert!(hit.pos[0] <= 2.0 + 1e-9);
+        assert_eq!(list.len(), 1);
+        let stuck = list[0].arrow.as_ref().expect("stuck arrow state");
+        assert!(stuck.stuck && stuck.pickup == 0 && stuck.shake_time == 7);
+        assert_eq!(stuck.stuck_cell.map(|c| c[0]), Some(2));
+        assert_eq!(list[0].velocity, [0.0; 3]);
         let zombie = xycl_game::builtin::entity_type_id("minecraft:zombie").unwrap() as i32;
         let mut mobs = xycl_game::mobs::LocalMobs::spawn([4.5, 65.0, 6.5], &[], 0, 1);
         let id = mobs.spawn_at(zombie, [2.5, 65.0, 6.5]);
@@ -23823,6 +24020,173 @@ mod tests {
         assert_eq!(hit.damage, 15.0);
         assert!(!mobs.damage(id, hit.damage));
         assert_eq!(mobs.health[&id], 5.0);
+    }
+
+
+    #[test]
+    fn local_stuck_arrows_shake_revert_despawn_and_fall_without_support() {
+        use std::cell::Cell;
+        let support = Cell::new(true);
+        let solid = |x: i32, _: i32, _: i32| x >= 2 && support.get();
+        let no_fluid = |_: i32, _: i32, _: i32| 0u8;
+        let entities = std::collections::HashMap::new();
+        let mut list = vec![local_arrow_projectile([0.5, 66.0, 6.5], -90.0, 0.0, 3.0, 2.0)];
+        let mut hits = local_projectile_tick(&mut list, &solid, &no_fluid, &entities);
+        while hits.is_empty() { hits = local_projectile_tick(&mut list, &solid, &no_fluid, &entities); }
+        assert_eq!(list.len(), 1);
+        {
+            let a = list[0].arrow.as_mut().unwrap();
+            assert!(a.stuck && a.shake_time == 7 && a.in_ground_time == 0);
+            a.pickup = 1;
+            a.pickup_stack = Some(LocalStack { item: "minecraft:tipped_arrow".to_string(), state: 0, count: 1, damage: 0, components: LocalComponents { potion: Some("minecraft:poison".to_string()), ..Default::default() } });
+        }
+        for _ in 0..7 { let h = local_projectile_tick(&mut list, &solid, &no_fluid, &entities); assert!(h.is_empty()); }
+        assert_eq!(list[0].arrow.as_ref().unwrap().shake_time, 0);
+        for _ in 0..592 { local_projectile_tick(&mut list, &solid, &no_fluid, &entities); }
+        let a = list[0].arrow.as_ref().unwrap();
+        assert_eq!(a.in_ground_time, 599);
+        assert_eq!(a.pickup_stack.as_ref().unwrap().item, "minecraft:tipped_arrow");
+        local_projectile_tick(&mut list, &solid, &no_fluid, &entities);
+        let a = list[0].arrow.as_ref().unwrap();
+        assert_eq!(a.in_ground_time, 600);
+        let stack = a.pickup_stack.as_ref().unwrap();
+        assert_eq!(stack.item, "minecraft:arrow");
+        assert!(stack.components.potion.is_none());
+        for _ in 0..599 { local_projectile_tick(&mut list, &solid, &no_fluid, &entities); }
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].arrow.as_ref().unwrap().in_ground_time, 1199);
+        local_projectile_tick(&mut list, &solid, &no_fluid, &entities);
+        assert!(list.is_empty());
+        support.set(true);
+        let mut list = vec![local_arrow_projectile([0.5, 66.0, 6.5], -90.0, 0.0, 3.0, 2.0)];
+        let mut hits = local_projectile_tick(&mut list, &solid, &no_fluid, &entities);
+        while hits.is_empty() { hits = local_projectile_tick(&mut list, &solid, &no_fluid, &entities); }
+        support.set(false);
+        let x = list[0].pos[0];
+        let y = list[0].pos[1];
+        local_projectile_tick(&mut list, &solid, &no_fluid, &entities);
+        let a = list[0].arrow.as_ref().unwrap();
+        assert!(!a.stuck && a.stuck_cell.is_none() && a.in_ground_time == 0 && a.shake_time == 0);
+        assert_eq!(list[0].age, 0.0);
+        assert!(list[0].pos[1] < y && (list[0].pos[0] - x).abs() < 1e-9);
+    }
+
+    #[test]
+    fn local_arrow_pickup_obeys_pickup_rules_and_ammo_components() {
+        let stuck_arrow = |pickup: u8, item: &str, potion: Option<&str>, x: f64| {
+            let mut p = local_arrow_projectile([x, 64.0, 0.2], 0.0, 0.0, 1.0, 2.0);
+            p.arrow = Some(LocalArrow {
+                stuck: true, stuck_cell: Some([x.floor() as i32, 64, 0]), in_ground_time: 0, shake_time: 0, pickup,
+                pickup_stack: Some(LocalStack { item: item.to_string(), state: 0, count: 1, damage: 0, components: LocalComponents { potion: potion.map(|p| p.to_string()), ..Default::default() } }),
+            });
+            p
+        };
+        let mut inventory = LocalInventory::new(&[]);
+        let mut list = vec![stuck_arrow(0, "minecraft:arrow", None, 0.2)];
+        assert!(!local_pickup_arrows(&mut list, &mut inventory, [0.0, 63.0, 0.0], false));
+        assert_eq!(list.len(), 1);
+        assert!(inventory.slots.iter().all(|s| s.is_none()));
+        let mut list = vec![stuck_arrow(2, "minecraft:arrow", None, 0.2)];
+        assert!(!local_pickup_arrows(&mut list, &mut inventory, [0.0, 63.0, 0.0], false));
+        assert_eq!(list.len(), 1);
+        assert!(!local_pickup_arrows(&mut list, &mut inventory, [0.0, 63.0, 0.0], true));
+        assert!(list.is_empty());
+        assert_eq!(inventory.slots[36].as_ref().map(|s| s.item.as_str()), Some("minecraft:arrow"));
+        let mut inventory = LocalInventory::new(&[]);
+        let mut list = vec![stuck_arrow(1, "minecraft:tipped_arrow", Some("minecraft:poison"), 0.2)];
+        assert!(local_pickup_arrows(&mut list, &mut inventory, [0.0, 63.0, 0.0], false));
+        assert!(list.is_empty());
+        let got = inventory.slots[36].as_ref().unwrap();
+        assert_eq!(got.item, "minecraft:tipped_arrow");
+        assert_eq!(got.count, 1);
+        assert_eq!(got.components.potion.as_deref(), Some("minecraft:poison"));
+        let mut list = vec![stuck_arrow(1, "minecraft:arrow", None, 0.2)];
+        {
+            let a = list[0].arrow.as_mut().unwrap();
+            a.shake_time = 1;
+        }
+        assert!(!local_pickup_arrows(&mut list, &mut inventory, [0.0, 63.0, 0.0], false));
+        list[0].arrow.as_mut().unwrap().shake_time = 0;
+        {
+            let mut far = stuck_arrow(1, "minecraft:arrow", None, 5.0);
+            let mut one = vec![far];
+            assert!(!local_pickup_arrows(&mut one, &mut inventory, [0.0, 63.0, 0.0], false));
+            far = one.remove(0);
+        }
+        assert_eq!(list[0].arrow.as_ref().unwrap().shake_time, 0);
+        assert!(local_pickup_arrows(&mut list, &mut inventory, [0.0, 63.0, 0.0], false));
+    }
+
+    #[test]
+    fn local_crossbow_load_and_fire_set_arrow_pickup_flags() {
+        let crossbow = LocalStack { item: "minecraft:crossbow".to_string(), count: 1, ..Default::default() };
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(crossbow.clone());
+        inv.slots[40] = Some(LocalStack { item: "minecraft:arrow".to_string(), count: 5, ..Default::default() });
+        assert!(local_crossbow_load(&mut inv, 0, false, true, false));
+        let charged = inv.slots[36].as_ref().unwrap().components.charged_projectiles.clone();
+        assert_eq!(charged.len(), 3);
+        assert_eq!((charged[0].intangible, charged[1].intangible, charged[2].intangible), (false, true, true));
+        assert_eq!(inv.slots[40].as_ref().map(|s| s.count), Some(4));
+        let mut rng = 0x1234u64;
+        let mut projectiles = Vec::new();
+        let (fired, broken, sounds) = local_crossbow_fire_charged(&mut inv, 0, [0.0, 64.0, 0.0], 0.0, 0.0, false, &mut rng, &mut projectiles);
+        assert!(fired && broken.is_none() && sounds.len() == 3);
+        assert!(inv.slots[36].as_ref().unwrap().components.charged_projectiles.is_empty());
+        assert_eq!(projectiles.len(), 3);
+        let pickups: Vec<u8> = projectiles.iter().map(|p| p.arrow.as_ref().unwrap().pickup).collect();
+        assert_eq!(pickups, vec![1, 2, 2]);
+        for p in &projectiles {
+            let a = p.arrow.as_ref().unwrap();
+            assert!(a.pickup_stack.as_ref().map_or(false, |s| s.item == "minecraft:arrow" && s.count == 1));
+            assert!(p.critical && p.damage == 2.0 && p.kind == 5);
+        }
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(crossbow);
+        assert!(local_crossbow_load(&mut inv, 0, true, false, false));
+        let charged = inv.slots[36].as_ref().unwrap().components.charged_projectiles.clone();
+        assert_eq!(charged.len(), 1);
+        assert!(charged[0].intangible);
+        let mut projectiles = Vec::new();
+        let (fired, _, _) = local_crossbow_fire_charged(&mut inv, 0, [0.0, 64.0, 0.0], 0.0, 0.0, true, &mut rng, &mut projectiles);
+        assert!(fired && projectiles.len() == 1);
+        assert_eq!(projectiles[0].arrow.as_ref().unwrap().pickup, 2);
+    }
+
+    #[test]
+    fn local_arrow_save_roundtrip_preserves_pickup_and_timers() {
+        let mut arrow = local_arrow_projectile_shot([1.5, 70.0, 2.5], 30.0, -10.0, 2.5, 5.0, 1.0, [0.2, 0.7, 0.4, 0.9, 0.1, 0.6], true, 0.4, Some([0.1, 0.2, 0.3]));
+        arrow.arrow = Some(LocalArrow {
+            stuck: true, stuck_cell: Some([2, 64, 3]), in_ground_time: 42, shake_time: 3, pickup: 1,
+            pickup_stack: Some(LocalStack { item: "minecraft:tipped_arrow".to_string(), state: 0, count: 1, damage: 0, components: LocalComponents { potion: Some("minecraft:poison".to_string()), ..Default::default() } }),
+        });
+        let saved = local_arrow_to_save(&arrow);
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: LocalArrowSave = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, saved);
+        let loaded = local_arrow_from_save(&parsed, &|item| if item == "minecraft:tipped_arrow" { 7 } else { 0 }).unwrap();
+        assert_eq!(loaded.kind, 5);
+        assert_eq!(loaded.pos, arrow.pos);
+        assert_eq!(loaded.velocity, arrow.velocity);
+        assert_eq!(loaded.age, arrow.age);
+        assert_eq!(loaded.damage, arrow.damage);
+        assert_eq!((loaded.critical, loaded.crit_roll), (arrow.critical, arrow.crit_roll));
+        let a = loaded.arrow.as_ref().unwrap();
+        assert!(a.stuck);
+        assert_eq!(a.stuck_cell, Some([2, 64, 3]));
+        assert_eq!((a.in_ground_time, a.shake_time, a.pickup), (42, 3, 1));
+        let s = a.pickup_stack.as_ref().unwrap();
+        assert_eq!(s.item, "minecraft:tipped_arrow");
+        assert_eq!(s.state, 7);
+        assert_eq!(s.components.potion.as_deref(), Some("minecraft:poison"));
+        let legacy: LocalArrowSave = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.stuck && legacy.pickup == 0 && legacy.pickup_stack.is_none());
+        let mut bad = saved.clone();
+        bad.pos[0] = f64::NAN;
+        assert!(local_arrow_from_save(&bad, &|_| 0).is_none());
+        let mut clamped = saved.clone();
+        clamped.pickup = 9;
+        assert_eq!(local_arrow_from_save(&clamped, &|_| 0).unwrap().arrow.unwrap().pickup, 2);
     }
 
     #[test]
