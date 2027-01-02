@@ -411,6 +411,9 @@ fn input_signal(world: &World, table: &BlockStateTable, pos: [i32; 3], state: u3
     let src = [pos[0] + f[0], pos[1] + f[1], pos[2] + f[2]];
     if table.block_name(state) == Some("minecraft:comparator") {
         let src_state = world.block_state(src[0], src[1], src[2]);
+        if table.block_name(src_state) == Some("minecraft:respawn_anchor") {
+            return crate::anchor::analog_signal(table, src_state);
+        }
         if table.block_name(src_state) == Some("minecraft:composter") {
             return crate::composter::level(table, src_state).unwrap_or(0).min(15) as i32;
         }

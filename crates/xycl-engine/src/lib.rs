@@ -67,6 +67,7 @@ mod boat;
 mod rail;
 mod minecart;
 mod armor_stand;
+mod anchor;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -12694,6 +12695,7 @@ fn run_local_loop(
                 let is_hopper = hit_name == Some("minecraft:hopper");
                 let is_shulker = hit_name.map(|n| n.ends_with("shulker_box")).unwrap_or(false);
                 let is_ender_chest = hit_name == Some("minecraft:ender_chest");
+                let is_respawn_anchor = hit_name == Some("minecraft:respawn_anchor");
                 let is_stonecutter = hit_name == Some("minecraft:stonecutter");
                 let is_smithing = hit_name == Some("minecraft:smithing_table");
                 let is_crafter = hit_name == Some("minecraft:crafter");
@@ -13593,6 +13595,90 @@ fn run_local_loop(
                             let event = item_frame::play_event(glow, "place");
                             play_local_sound(&mut sound_registry, &event, [tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5], eye, 1.0, 1.0);
                             uses += 1;
+                        }
+                    }
+                }
+                if !used_on_block && is_respawn_anchor {
+                    let state = world.block_state(hx, hy, hz);
+                    if let Some(current) = anchor::charge(&table, state) {
+                        let fuel = held_item.as_deref() == Some("minecraft:glowstone");
+                        let offhand_fuel = inventory.slots.get(45).and_then(|s| s.as_ref()).map_or(false, |s| s.item == "minecraft:glowstone");
+                        if fuel && current < anchor::MAX_CHARGE {
+                            if let Some(next) = anchor::state_with_charge(&table, state, current + 1) {
+                                if world.set_block_state(hx, hy, hz, next) {
+                                    record_edit(&mut edits, hx, hy, hz, next);
+                                    let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                                    let center = [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5];
+                                    play_local_sound(&mut sound_registry, "minecraft:block.respawn_anchor.charge", center, player.eye_position(), 1.0, 1.0);
+                                    if !local_creative { inventory.consume_held(local_held); }
+                                    used_on_block = true;
+                                    uses += 1;
+                                }
+                            }
+                        } else if current > 0 && !(offhand_fuel && current < anchor::MAX_CHARGE) {
+                            if world.set_block_state(hx, hy, hz, 0) {
+                                xycl_game::light::relight_region(&mut world, hx.div_euclid(16), hz.div_euclid(16), 1, &|s| local_light_props(s, &table, &solid_states));
+                                record_edit(&mut edits, hx, hy, hz, 0);
+                                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &[(hx, hy, hz)]);
+                                let center = [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5];
+                                let power = 5.0f32;
+                                let _ = local_tnt_explode_blocks_inner(&mut world, &table, &solid_states, &mut edits, &mut local_tnts, center, power, &mut local_tnt_rng, true);
+                                let anchor_eye = player.eye_position();
+                                play_local_sound(&mut sound_registry, "minecraft:entity.generic.explode", center, anchor_eye, 1.0, 1.0);
+                                for broken in local_armor_stand_explosion(&mut local_armor_stands, &mut local_drops, center, power) {
+                                    play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.break", broken, anchor_eye, 1.0, 1.0);
+                                }
+                                local_item_frame_explosion(&mut local_frames, &mut local_drops, center, power);
+                                local_particles.spawn_burst([center[0], center[1] + 0.5, center[2]], [0.95, 0.85, 0.6], 24, 2.0, Some("particle/poof"));
+                                let mut hits: Vec<(i32, f32)> = Vec::new();
+                                for (id, e) in local_mobs.entities.iter() {
+                                    let d = ((e.pos[0] - center[0]).powi(2) + (e.pos[1] + 0.9 - center[1]).powi(2) + (e.pos[2] - center[2]).powi(2)).sqrt();
+                                    let damage = local_tnt_damage(d, power);
+                                    if damage > 0.0 { hits.push((*id, damage)); }
+                                }
+                                for (id, damage) in hits {
+                                    if local_mobs.damage(id, damage) {
+                                        if let Some(entity) = local_mobs.entities.remove(&id) {
+                                            local_mobs.health.remove(&id);
+                                            let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                                            let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                                            if !local_creative {
+                                                local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, true);
+                                            }
+                                        }
+                                    }
+                                }
+                                if !player_dead && !local_creative {
+                                    let d = ((player.position[0] - center[0]).powi(2) + (player.position[1] + 0.9 - center[1]).powi(2) + (player.position[2] - center[2]).powi(2)).sqrt();
+                                    let blast = local_tnt_damage(d, power);
+                                    if blast > 0.0 {
+                                        let (reduced, broken) = local_player_armor_absorb(&mut inventory, blast, LocalDamageKind::Explosion, &local_effects);
+                                        for broken in broken {
+                                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                            while local_chat.len() > 50 { local_chat.remove(0); }
+                                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                        }
+                                        let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                                        local_food_damage_exhaustion(&mut local_food, remaining, local_creative, 0.1);
+                                        local_health = (local_health - remaining).max(0.0);
+                                        play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", anchor_eye, anchor_eye, 1.0, 1.0);
+                                        if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
+                                            player_dead = true;
+                                            respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                                            local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
+                                        }
+                                    }
+                                }
+                                if !player_dead {
+                                    if let Some(kb) = local_explosion_player_impulse(center, player.eye_position(), power, local_explosion_knockback_resistance(&inventory)) {
+                                        player.velocity[0] += kb[0];
+                                        player.velocity[1] += kb[1];
+                                        player.velocity[2] += kb[2];
+                                    }
+                                }
+                                used_on_block = true;
+                                uses += 1;
+                            }
                         }
                     }
                 }
@@ -17523,6 +17609,15 @@ fn local_dispense_core(
         true
     };
     if let Some(extra) = extra {
+        if item == "minecraft:glowstone" && t_name == Some("minecraft:respawn_anchor") {
+            let current = anchor::charge(table, t_state).unwrap_or(anchor::MAX_CHARGE);
+            if current >= anchor::MAX_CHARGE { return false; }
+            let Some(next) = anchor::state_with_charge(table, t_state, current + 1) else { return false; };
+            if !place_success(world, edits, target, next) { return false; }
+            play_local_sound(extra.sounds, "minecraft:block.respawn_anchor.charge", [target[0] as f64 + 0.5, target[1] as f64 + 0.5, target[2] as f64 + 0.5], extra.listener, 1.0, 1.0);
+            local_dispense_take_one(contents, idx);
+            return true;
+        }
         if item == "minecraft:honeycomb" {
             if let Some(name) = t_name {
                 if let Some((state, sound)) = copper::transform_state(table, "honeycomb", name, t_state) {
@@ -18926,6 +19021,20 @@ fn local_tnt_explode_blocks(
     power: f32,
     rng: &mut u64,
 ) -> usize {
+    local_tnt_explode_blocks_inner(world, table, solids, edits, tnts, center, power, rng, false)
+}
+
+fn local_tnt_explode_blocks_inner(
+    world: &mut xycl_game::world::World,
+    table: &xycl_render::blockstate::BlockStateTable,
+    solids: &[bool],
+    edits: &mut Vec<[i64; 4]>,
+    tnts: &mut Vec<LocalTntSave>,
+    center: [f64; 3],
+    power: f32,
+    rng: &mut u64,
+    fire: bool,
+) -> usize {
     let radius = (power as f64 * 1.5).min(LOCAL_TNT_BLOCK_RADIUS * 2.0).max(0.0);
     let cx = center[0].floor() as i32;
     let cy = center[1].floor() as i32;
@@ -18933,6 +19042,7 @@ fn local_tnt_explode_blocks(
     let r = radius.ceil() as i32;
     let mut destroyed = 0usize;
     let mut changes: Vec<(i32, i32, i32, u32)> = Vec::new();
+    let mut fire_changes: Vec<(i32, i32, i32, u32)> = Vec::new();
     let mut chunks: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     for x in cx - r..=cx + r {
         for y in (cy - r..=cy + r).filter(|y| (-64..=319).contains(y)) {
@@ -18967,11 +19077,25 @@ fn local_tnt_explode_blocks(
             }
         }
     }
+    if fire {
+        for &(x, y, z, _) in &changes {
+            if local_tnt_random(rng) % 3 != 0 { continue; }
+            if world.block_state(x, y, z) != 0 { continue; }
+            let Some(state) = fire::placement_state(world, table, solids, [x, y, z]) else { continue; };
+            if world.set_block_state(x, y, z, state) {
+                let delay = 30 + (local_tnt_random(rng) % 10) as u64;
+                fire::schedule(world, [x, y, z], delay);
+                fire_changes.push((x, y, z, state));
+                chunks.insert((x >> 4, z >> 4));
+            }
+        }
+    }
     merge_local_edits(edits, &changes);
+    merge_local_edits(edits, &fire_changes);
     for (cx, cz) in chunks {
         xycl_game::light::relight_region(world, cx, cz, 1, &|state| local_light_props(state, table, solids));
     }
-    let seeds: Vec<(i32, i32, i32)> = changes.iter().map(|&(x, y, z, _)| (x, y, z)).collect();
+    let seeds: Vec<(i32, i32, i32)> = changes.iter().chain(fire_changes.iter()).map(|&(x, y, z, _)| (x, y, z)).collect();
     let _ = local_redstone_refresh(world, table, solids, edits, &seeds);
     destroyed
 }
@@ -29638,4 +29762,99 @@ mod tests {
         fading.advance(0.5, Some(60));
         assert!((fading.intensity() - 0.5).abs() < 1e-4);
     }
+    #[test]
+    fn local_respawn_anchor_charge_levels_and_comparator_signal_follow_26_4() {
+        let (table, mut world, solids) = beacon_test_world();
+        let base = table.find_state("minecraft:respawn_anchor", &[("charges", "0")]).unwrap();
+        let mut states = vec![base];
+        for expected in 1..=4 {
+            let next = anchor::charged_state(&table, *states.last().unwrap()).unwrap();
+            assert_eq!(anchor::charge(&table, next), Some(expected));
+            states.push(next);
+        }
+        assert!(anchor::charged_state(&table, states[4]).is_none());
+        let signals: Vec<i32> = states.iter().map(|s| anchor::analog_signal(&table, *s)).collect();
+        assert_eq!(signals, vec![0, 3, 7, 11, 15]);
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        world.set_block_state(1, 70, 4, states[3]);
+        world.set_block_state(2, 70, 4, table.find_state("minecraft:comparator", &[("facing", "west"), ("mode", "compare"), ("powered", "false")]).unwrap());
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(1, 70, 4)]);
+        for _ in 0..2 { world.game_time += 1; let _ = redstone::update(&mut world, &table, &[]); }
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&11));
+        world.set_block_state(1, 70, 4, states[4]);
+        let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(1, 70, 4)]);
+        for _ in 0..2 { world.game_time += 1; let _ = redstone::update(&mut world, &table, &[]); }
+        assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&15));
+    }
+
+    #[test]
+    fn local_dispenser_charges_respawn_anchor_with_glowstone_and_keeps_it_when_full() {
+        let (table, mut world, solids) = beacon_test_world();
+        let dispenser = table.find_state("minecraft:dispenser", &[("facing", "east")]).unwrap();
+        world.set_block_state(2, 70, 2, dispenser);
+        world.set_block_state(3, 70, 2, table.find_state("minecraft:respawn_anchor", &[("charges", "0")]).unwrap());
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut projectiles: Vec<LocalProjectile> = Vec::new();
+        let mut tnts: Vec<LocalTntSave> = Vec::new();
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut rng = LocalDispenseRng { state: 3 };
+        let mut contents: Vec<Option<LocalStack>> = vec![None; 9];
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let mut hostiles = std::collections::HashSet::new();
+        let mut villagers = std::collections::HashMap::new();
+        let trade_data = villagers::TradeData::default();
+        let mut boats: Vec<boat::LocalBoat> = Vec::new();
+        let mut carts: Vec<minecart::LocalMinecart> = Vec::new();
+        let mut stands: Vec<armor_stand::LocalArmorStand> = Vec::new();
+        let mut nature_rng = nature::NatureRng::new(3);
+        let mut particles = xycl_game::ParticleSystem::new();
+        let mut sounds: Option<sound::SoundRegistry> = None;
+        let item_state = |item: &str| table.find_state(item, &[]).unwrap_or(0);
+        let mut call = |world: &mut xycl_game::world::World, contents: &mut Vec<Option<LocalStack>>| {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+            };
+            local_dispense_core(world, table, &solids, [2, 70, 2], contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        contents[0] = Some(LocalStack { item: "minecraft:glowstone".into(), count: 5, ..Default::default() });
+        for expected in 1..=4 {
+            assert!(call(&mut world, &mut contents));
+            assert_eq!(anchor::charge(&table, world.block_state(3, 70, 2)), Some(expected));
+            assert_eq!(contents[0].as_ref().map(|s| s.count), Some(5 - expected));
+        }
+        assert!(!call(&mut world, &mut contents));
+        assert_eq!(anchor::charge(&table, world.block_state(3, 70, 2)), Some(4));
+        assert_eq!(contents[0].as_ref().map(|s| s.count), Some(1));
+        world.set_block_state(3, 70, 2, table.find_state("minecraft:stone", &[]).unwrap());
+        assert!(call(&mut world, &mut contents));
+        assert!(contents[0].is_none());
+        drop(call);
+        assert_eq!(drops.entities.len(), 1);
+    }
+
+    #[test]
+    fn local_explosion_fire_generation_places_scheduled_fire() {
+        let (table, mut world, mut solids) = beacon_test_world();
+        let planks = table.find_state("minecraft:oak_planks", &[]).unwrap();
+        let obsidian = table.find_state("minecraft:obsidian", &[]).unwrap();
+        solids[obsidian as usize] = true;
+        for x in 1..=5 {
+            for z in 1..=5 {
+                world.set_block_state(x, 70, z, obsidian);
+                world.set_block_state(x, 71, z, planks);
+            }
+        }
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut tnts: Vec<LocalTntSave> = Vec::new();
+        let mut rng = 0x1234_5678u64;
+        let destroyed = local_tnt_explode_blocks_inner(&mut world, &table, &solids, &mut edits, &mut tnts, [3.5, 71.5, 3.5], 2.0, &mut rng, true);
+        assert!(destroyed > 0);
+        let fires = (1..=5).flat_map(|x| (1..=5).map(move |z| (x, 71, z))).filter(|&(x, y, z)| table.block_name(world.block_state(x, y, z)) == Some("minecraft:fire")).count();
+        assert!(fires > 0);
+        assert!(!world.scheduled_ticks.is_empty());
+    }
+
 }
