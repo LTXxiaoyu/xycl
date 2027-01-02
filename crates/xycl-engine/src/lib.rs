@@ -12689,7 +12689,7 @@ fn run_local_loop(
                     _ => None,
                 };
                 let is_furnace = cooking_station.is_some();
-                let is_chest = matches!(hit_name, Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel"));
+                let is_chest = matches!(hit_name, Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel")) || hit_name.is_some_and(|name| name.ends_with("copper_chest"));
                 let is_dispenser = matches!(hit_name, Some("minecraft:dispenser") | Some("minecraft:dropper"));
                 let is_hopper = hit_name == Some("minecraft:hopper");
                 let is_shulker = hit_name.map(|n| n.ends_with("shulker_box")).unwrap_or(false);
@@ -14703,16 +14703,8 @@ fn run_local_loop(
                                     local_drops.spawn("minecraft:bone_meal", state, 1, [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
                                 }
                             }
-                            if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:hopper") {
-                                if open_chest_pos != Some([hx, hy, hz]) {
-                                    if let Some(contents) = local_chests.remove(&[hx, hy, hz]) {
-                                        for stack in contents.into_iter().flatten() {
-                                            if stack.count > 0 {
-                                                local_drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components.clone(), [hx as f64 + 0.5, hy as f64 + 0.5, hz as f64 + 0.5], [0.0, 1.2, 0.0]);
-                                            }
-                                        }
-                                    }
-                                }
+                            if matches!(name, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:hopper") || name.ends_with("copper_chest") {
+                                local_drop_stored_container(&mut local_chests, &mut local_drops, [hx, hy, hz], open_chest_pos);
                             }
                             if name == "minecraft:crafter" {
                                 world.crafter_disabled.remove(&[hx, hy, hz]);
@@ -17938,6 +17930,7 @@ fn local_sync_lectern_signals(world: &mut xycl_game::world::World, lecterns: &st
 fn local_container_size(table: &xycl_render::blockstate::BlockStateTable, state: u32) -> Option<usize> {
     match table.block_name(state) {
         Some("minecraft:chest") | Some("minecraft:trapped_chest") | Some("minecraft:barrel") => Some(27),
+        Some(name) if name.ends_with("copper_chest") => Some(27),
         Some("minecraft:dispenser") | Some("minecraft:dropper") => Some(9),
         Some("minecraft:hopper") => Some(5),
         Some("minecraft:crafter") => Some(9),
@@ -18090,6 +18083,21 @@ fn local_shulker_drop_components(creative: bool, block_drops: bool, contents: &[
         Some(LocalComponents { container, ..Default::default() })
     } else {
         None
+    }
+}
+
+fn local_drop_stored_container(
+    chests: &mut std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>>,
+    drops: &mut xycl_game::drops::LocalDrops,
+    pos: [i32; 3],
+    open: Option<[i32; 3]>,
+) {
+    if open == Some(pos) { return; }
+    let Some(contents) = chests.remove(&pos) else { return; };
+    for stack in contents.into_iter().flatten() {
+        if stack.count > 0 {
+            drops.spawn_with_components(&stack.item, stack.state, stack.count, stack.damage, stack.components.clone(), [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], [0.0, 1.2, 0.0]);
+        }
     }
 }
 
@@ -22001,6 +22009,78 @@ mod tests {
         let contents = inv.take_chest().unwrap();
         assert!(!inv.chest_open());
         assert_eq!(contents[26].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:cobblestone", 12)));
+    }
+
+    #[test]
+    fn local_copper_chests_use_twenty_seven_slots_accept_hoppers_and_drop_contents() {
+        let (table, mut world, solids) = beacon_test_world();
+        for name in [
+            "minecraft:copper_chest",
+            "minecraft:exposed_copper_chest",
+            "minecraft:weathered_copper_chest",
+            "minecraft:oxidized_copper_chest",
+            "minecraft:waxed_copper_chest",
+            "minecraft:waxed_exposed_copper_chest",
+            "minecraft:waxed_weathered_copper_chest",
+            "minecraft:waxed_oxidized_copper_chest",
+        ] {
+            let state = table.find_state(name, &[]).unwrap();
+            assert_eq!(local_container_size(table, state), Some(27));
+        }
+        let chest = table.find_state("minecraft:waxed_oxidized_copper_chest", &[("facing", "south"), ("type", "single"), ("waterlogged", "false")]).unwrap();
+        let stone_state = table.find_state("minecraft:stone", &[]).unwrap();
+        let hopper = table.find_state("minecraft:hopper", &[("facing", "east"), ("enabled", "true")]).unwrap();
+        let hopper_down = table.find_state("minecraft:hopper", &[("facing", "down"), ("enabled", "true")]).unwrap();
+        let recipes = craft::Recipes::default();
+        let state_of = |_: &str| 0u32;
+        let mut inv = LocalInventory::new(&[]);
+        let mut contents = vec![None; 27];
+        contents[0] = Some(LocalStack { item: "minecraft:diamond".into(), count: 7, ..Default::default() });
+        inv.open_chest(contents, &recipes, &state_of);
+        assert_eq!(inv.chest_menu, 2);
+        assert_eq!(inv.chest_title, "container.chest");
+        assert_eq!(inv.chest.as_ref().unwrap().len(), 27);
+        inv.click_chest(0, 0);
+        inv.click_chest(27, 0);
+        assert!(inv.cursor.is_none());
+        assert_eq!(inv.slots[9].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:diamond", 7)));
+        let _ = inv.take_chest();
+        world.set_block_state(5, 70, 5, hopper);
+        world.set_block_state(6, 70, 5, chest);
+        world.set_block_state(6, 69, 5, hopper_down);
+        let mut chests: std::collections::HashMap<[i32; 3], Vec<Option<LocalStack>>> = std::collections::HashMap::new();
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut hopper_slots = vec![None; 5];
+        hopper_slots[0] = Some(LocalStack { item: "minecraft:stone".into(), state: stone_state, count: 4, ..Default::default() });
+        chests.insert([5, 70, 5], hopper_slots);
+        assert!(local_hopper_tick(&mut world, table, &solids, [5, 70, 5], &mut chests, &mut drops, None, &mut nature::NatureRng::new(1), &mut Vec::new()));
+        assert_eq!(chests.get(&[5, 70, 5]).unwrap()[0].as_ref().unwrap().count, 3);
+        assert_eq!(chests.get(&[6, 70, 5]).unwrap()[0].as_ref().map(|s| (s.item.as_str(), s.count)), Some(("minecraft:stone", 1)));
+        assert!(local_hopper_tick(&mut world, table, &solids, [6, 69, 5], &mut chests, &mut drops, None, &mut nature::NatureRng::new(1), &mut Vec::new()));
+        assert!(chests.get(&[6, 69, 5]).unwrap()[0].as_ref().is_some_and(|s| s.item == "minecraft:stone" && s.count == 1));
+        assert!(chests.get(&[6, 70, 5]).is_none());
+        let mut analog = vec![None; 27];
+        analog[3] = Some(LocalStack { item: "minecraft:stone".into(), count: 14, ..Default::default() });
+        chests.insert([6, 70, 5], analog);
+        let shelves = std::collections::HashMap::new();
+        let pots = std::collections::HashMap::new();
+        let seeds = local_sync_container_signals(&mut world, table, &chests, &shelves, &pots);
+        assert_eq!(world.container_signals.get(&[6, 70, 5]), Some(&1));
+        assert!(seeds.contains(&(6, 70, 5)));
+        let mut stored = vec![None; 27];
+        stored[1] = Some(LocalStack { item: "minecraft:redstone".into(), count: 5, ..Default::default() });
+        chests.insert([2, 70, 2], stored);
+        local_drop_stored_container(&mut chests, &mut drops, [2, 70, 2], None);
+        assert!(!chests.contains_key(&[2, 70, 2]));
+        assert_eq!(drops.entities.len(), 1);
+        let (item_id, count) = drops.entities.values().next().unwrap().item.unwrap();
+        assert_eq!((item_id, count), (xycl_game::builtin::item_id("minecraft:redstone").unwrap(), 5));
+        let mut kept = vec![None; 27];
+        kept[0] = Some(LocalStack { item: "minecraft:stone".into(), count: 1, ..Default::default() });
+        chests.insert([3, 70, 2], kept);
+        local_drop_stored_container(&mut chests, &mut drops, [3, 70, 2], Some([3, 70, 2]));
+        assert!(chests.contains_key(&[3, 70, 2]));
+        assert_eq!(drops.entities.len(), 1);
     }
 
     #[test]
