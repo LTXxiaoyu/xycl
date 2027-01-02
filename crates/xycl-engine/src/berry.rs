@@ -48,6 +48,35 @@ pub fn support_ok(table: &BlockStateTable, below_state: u32) -> bool {
     table.block_name(below_state).map(|name| SUPPORTS_VEGETATION.contains(&name)).unwrap_or(false)
 }
 
+pub fn bone_meal(
+    world: &mut World,
+    table: &BlockStateTable,
+    pos: [i32; 3],
+) -> Option<Vec<(i32, i32, i32, u32)>> {
+    let state = world.block_state(pos[0], pos[1], pos[2]);
+    let current = age(table, state)?;
+    if current >= MAX_AGE {
+        return None;
+    }
+    let next = state_with_age(table, state, current + 1)?;
+    if world.set_block_state(pos[0], pos[1], pos[2], next) {
+        Some(vec![(pos[0], pos[1], pos[2], next)])
+    } else {
+        None
+    }
+}
+
+pub fn shape(table: &BlockStateTable, state: u32) -> Option<([f64; 3], [f64; 3])> {
+    let current = age(table, state)?;
+    let (width, height) = match current {
+        0 => (10.0, 8.0),
+        3 => (16.0, 16.0),
+        _ => (14.0, 16.0),
+    };
+    let half = width / 32.0;
+    Some(([0.5 - half, 0.0, 0.5 - half], [0.5 + half, height / 16.0, 0.5 + half]))
+}
+
 /// Harvest/bush-break base count table (no Fortune): 0 below age 2,
 /// 1 + nextInt(2) at age 2 and 2 + nextInt(2) at age 3. `roll` is nextInt(2).
 pub fn harvest_count(age: i32, roll: u32) -> i32 {
@@ -226,5 +255,41 @@ mod tests {
         }
         assert!(grown);
         assert_eq!(age(&table, world.block_state(8, 70, 8)), Some(1));
+    }
+
+    #[test]
+    fn sweet_berry_bush_bone_meal_and_entity_shape_follow_26_4() {
+        let table = BlockStateTable::load();
+        let mut world = test_world(&table);
+        let base = table.find_state("minecraft:sweet_berry_bush", &[]).unwrap();
+        for age_value in 0..=MAX_AGE {
+            let state = state_with_age(&table, base, age_value).unwrap();
+            let (min, max) = shape(&table, state).unwrap();
+            match age_value {
+                0 => {
+                    assert_eq!(min, [0.1875, 0.0, 0.1875]);
+                    assert_eq!(max, [0.8125, 0.5, 0.8125]);
+                }
+                3 => {
+                    assert_eq!(min, [0.0, 0.0, 0.0]);
+                    assert_eq!(max, [1.0, 1.0, 1.0]);
+                }
+                _ => {
+                    assert_eq!(min, [0.0625, 0.0, 0.0625]);
+                    assert_eq!(max, [0.9375, 1.0, 0.9375]);
+                }
+            }
+        }
+        assert!(shape(&table, table.find_state("minecraft:dirt", &[]).unwrap()).is_none());
+        assert!(world.set_block_state(8, 70, 8, base));
+        let first = bone_meal(&mut world, &table, [8, 70, 8]).expect("bone meal grows");
+        assert_eq!(first.len(), 1);
+        assert_eq!(age(&table, first[0].3), Some(1));
+        let second = bone_meal(&mut world, &table, [8, 70, 8]).expect("second growth");
+        assert_eq!(age(&table, second[0].3), Some(2));
+        let third = bone_meal(&mut world, &table, [8, 70, 8]).expect("third growth");
+        assert_eq!(age(&table, third[0].3), Some(3));
+        assert!(bone_meal(&mut world, &table, [8, 70, 8]).is_none());
+        assert!(bone_meal(&mut world, &table, [7, 70, 8]).is_none());
     }
 }

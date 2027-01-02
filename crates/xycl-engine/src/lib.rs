@@ -8406,6 +8406,39 @@ fn local_mob_fire_immune(short: &str) -> bool {
     matches!(short, "blaze" | "ender_dragon" | "ghast" | "magma_cube" | "shulker" | "strider" | "vex" | "wither" | "wither_skeleton" | "zoglin" | "zombified_piglin")
 }
 
+fn local_berry_contact(world: &xycl_game::world::World, table: &xycl_render::blockstate::BlockStateTable, min: [f64; 3], max: [f64; 3]) -> Option<i32> {
+    if max[0] <= min[0] || max[1] <= min[1] || max[2] <= min[2] {
+        return None;
+    }
+    let x0 = (min[0] + 1.0e-7).floor() as i32;
+    let y0 = (min[1] + 1.0e-7).floor() as i32;
+    let z0 = (min[2] + 1.0e-7).floor() as i32;
+    let x1 = (max[0] - 1.0e-7).floor() as i32;
+    let y1 = (max[1] - 1.0e-7).floor() as i32;
+    let z1 = (max[2] - 1.0e-7).floor() as i32;
+    let mut highest: Option<i32> = None;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let state = world.block_state(x, y, z);
+                let Some((bmin, bmax)) = berry::shape(table, state) else { continue; };
+                if min[0] < x as f64 + bmax[0] && max[0] > x as f64 + bmin[0]
+                    && min[1] < y as f64 + bmax[1] && max[1] > y as f64 + bmin[1]
+                    && min[2] < z as f64 + bmax[2] && max[2] > z as f64 + bmin[2]
+                {
+                    let current = berry::age(table, state).unwrap_or(0);
+                    highest = Some(highest.map_or(current, |h: i32| h.max(current)));
+                }
+            }
+        }
+    }
+    highest
+}
+
+fn local_berry_moving_hits(age: i32, dx: f64, dz: f64) -> bool {
+    age != 0 && dx * dx + dz * dz > 0.0 && (dx.abs() >= 0.003 || dz.abs() >= 0.003)
+}
+
 fn local_looting_bonus(level: i32, roll: u64) -> i32 {
     if level <= 0 { 0 } else { (roll % (level.clamp(1, 255) as u64 + 1)) as i32 }
 }
@@ -9839,6 +9872,7 @@ fn run_local_loop(
     let mut local_food = LocalFoodData::new(save.food, save.food_saturation, save.food_tick_timer, save.food_exhaustion);
     let mut local_creative = save.creative;
     let mut local_gamerules = save.gamerules.clone();
+    let mut local_berry_hurt_ticks = 0.0f64;
     let mut local_xp = save.xp.max(0);
     let mut local_loot_roll: u64 = 0x1234_5678_9ABC_DEF0;
     let mut local_soul_rng: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -10852,6 +10886,35 @@ fn run_local_loop(
                 if distance > 0.0 { local_food.add_exhaustion((0.1 * distance * 0.01) as f32); }
             }
         }
+        local_berry_hurt_ticks = (local_berry_hurt_ticks - dt * 20.0).max(0.0);
+        let mut local_in_berry = false;
+        if let Some(berry_age) = local_berry_contact(&world, &table, [player.position[0] - 0.3, player.position[1], player.position[2] - 0.3], [player.position[0] + 0.3, player.position[1] + 1.8, player.position[2] + 0.3]) {
+            local_in_berry = true;
+            player.velocity[0] *= 0.8;
+            player.velocity[1] *= 0.75;
+            player.velocity[2] *= 0.8;
+            let mdx = player.position[0] - food_pos_before[0];
+            let mdz = player.position[2] - food_pos_before[2];
+            if !player_dead && !local_creative && local_berry_hurt_ticks <= 0.0 && local_berry_moving_hits(berry_age, mdx, mdz) {
+                local_berry_hurt_ticks = 10.0;
+                let (reduced, broken) = local_player_armor_absorb(&mut inventory, 1.0, LocalDamageKind::Generic, &local_effects);
+                for broken in broken {
+                    local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                    while local_chat.len() > 50 { local_chat.remove(0); }
+                    status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                }
+                let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                local_food_damage_exhaustion(&mut local_food, remaining, local_creative, 0.1);
+                local_health = (local_health - remaining).max(0.0);
+                let eye = player.eye_position();
+                play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", eye, eye, 1.0, 1.0);
+                if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
+                    player_dead = true;
+                    respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                    local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
+                }
+            }
+        }
 
         {
             let boots_level = local_armor_enchantment(&inventory, 8, "minecraft:frost_walker").clamp(0, 2);
@@ -11565,7 +11628,7 @@ fn run_local_loop(
             (feet, head)
         };
         let feet_fluid = feet_kind != 0;
-        if player_dead || feet_fluid || local_creative || local_slow_falling || local_levitation.is_some() || local_riding.is_some() || local_cart_riding.is_some() {
+        if player_dead || feet_fluid || local_creative || local_slow_falling || local_levitation.is_some() || local_riding.is_some() || local_cart_riding.is_some() || local_in_berry {
             fall_peak = None;
         } else if player.on_ground {
             if let Some(peak) = fall_peak.take() {
@@ -13034,6 +13097,8 @@ fn run_local_loop(
                             saplings::bone_meal(&mut world, &table, [hx, hy, hz], &mut local_nature_rng)
                         } else if cocoa::is_cocoa(clicked_name) {
                             cocoa::bone_meal(&mut world, &table, [hx, hy, hz])
+                        } else if berry::is_bush(clicked_name) {
+                            berry::bone_meal(&mut world, &table, [hx, hy, hz])
                         } else {
                             None
                         };
@@ -17585,6 +17650,8 @@ fn local_dispense_core(
                 saplings::bone_meal(world, table, target, extra.nature_rng)
             } else if cocoa::is_cocoa(clicked) {
                 cocoa::bone_meal(world, table, target)
+            } else if berry::is_bush(clicked) {
+                berry::bone_meal(world, table, target)
             } else {
                 None
             };
@@ -28647,6 +28714,48 @@ mod tests {
         assert!(seeds.contains(&(2, 71, 5)));
         assert!(edits.contains(&[2, 71, 5, 0]));
         assert!(!berries.contains(&[2, 71, 5]));
+    }
+
+    #[test]
+    fn local_sweet_berry_bush_contact_and_movement_thresholds_follow_26_4() {
+        use super::{local_berry_contact, local_berry_moving_hits};
+        let table = xycl_render::blockstate::BlockStateTable::load();
+        let mut world = xycl_game::world::World::default();
+        let bush0 = table.find_state("minecraft:sweet_berry_bush", &[("age", "0")]).unwrap();
+        let bush1 = berry::state_with_age(&table, bush0, 1).unwrap();
+        let bush3 = berry::state_with_age(&table, bush0, 3).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let sections = (0..24).map(|_| xycl_game::world::ChunkSection {
+            non_empty_blocks: 0,
+            fluid_count: 0,
+            states: xycl_game::world::PalettedContainer::from_values(&[0; 4096]),
+            biomes: xycl_game::world::PalettedContainer::from_values(&[0]),
+        }).collect();
+        world.insert_chunk(xycl_game::world::Chunk {
+            x: 0, z: 0, heightmaps: Default::default(), sections, block_entities: Vec::new(), light: None,
+            sky_light: vec![None; 24], block_light: vec![None; 24],
+        });
+        assert!(world.set_block_state(2, 71, 5, bush0));
+        let inside = [1.7, 71.0, 4.7];
+        let outside = [1.5, 71.0, 4.7];
+        let above = [1.7, 71.6, 4.7];
+        let contact = |world: &xycl_game::world::World, pos: [f64; 3]| local_berry_contact(world, &table, [pos[0], pos[1], pos[2]], [pos[0] + 0.6, pos[1] + 1.8, pos[2] + 0.6]);
+        assert_eq!(contact(&world, inside), Some(0));
+        assert_eq!(contact(&world, outside), None);
+        assert_eq!(contact(&world, above), None);
+        world.set_block_state(2, 71, 5, bush1);
+        assert_eq!(contact(&world, above), Some(1));
+        assert_eq!(contact(&world, outside), Some(1));
+        world.set_block_state(2, 71, 5, bush3);
+        assert_eq!(contact(&world, [2.0, 71.0, 4.7]), Some(3));
+        world.set_block_state(2, 71, 5, stone);
+        assert_eq!(contact(&world, inside), None);
+        assert!(!local_berry_moving_hits(0, 0.1, 0.1));
+        assert!(!local_berry_moving_hits(3, 0.0, 0.0));
+        assert!(!local_berry_moving_hits(3, 0.0029, 0.0));
+        assert!(local_berry_moving_hits(3, 0.003, 0.0));
+        assert!(local_berry_moving_hits(1, 0.0, -0.0031));
+        assert!(local_berry_moving_hits(2, 0.002, 0.01));
     }
 
     #[test]
