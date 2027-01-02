@@ -70,6 +70,7 @@ mod armor_stand;
 mod anchor;
 mod statue;
 mod speleothem;
+mod potent_sulfur;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -7515,6 +7516,7 @@ fn local_block_hardness(block: &str) -> f32 {
     }
     if matches!(s, "obsidian" | "crying_obsidian" | "respawn_anchor") { return 50.0; }
     if speleothem::is_speleothem(block) { return 1.5; }
+    if block == "minecraft:potent_sulfur" { return 1.5; }
     if signs::is_sign(block) { return 1.0; }
     if skulls::is_skull(block) { return 1.0; }
     if banners::is_banner(block) { return 1.0; }
@@ -7625,6 +7627,9 @@ fn local_block_tool(block: &str) -> &'static str {
     }
     if speleothem::is_speleothem(block) {
         return "";
+    }
+    if s == "potent_sulfur" {
+        return "pickaxe";
     }
     if s == "redstone_lamp" {
         return "pickaxe";
@@ -9826,6 +9831,9 @@ fn run_local_loop(
     let mut local_candle_scan: usize = 0;
     let mut local_beds: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| bed::is_bed(table.block_name(e[3] as u32).unwrap_or(""))).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
     let mut local_bed_scan: usize = 0;
+    let mut local_potent_sulfurs: std::collections::HashSet<[i32; 3]> = edits.iter().filter(|e| potent_sulfur::is_potent_sulfur(table.block_name(e[3] as u32).unwrap_or(""))).map(|e| [e[0] as i32, e[1] as i32, e[2] as i32]).collect();
+    let mut local_potent_scan: usize = 0;
+    let local_potent_seed: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() ^ ((d.subsec_nanos() as u64) << 32)).unwrap_or(0x5245_5300_0000_0001);
     let ores = OreIds {
         coal: table.find_state("minecraft:coal_ore", &[]).unwrap_or(0),
         iron: table.find_state("minecraft:iron_ore", &[]).unwrap_or(0),
@@ -13949,6 +13957,9 @@ fn run_local_loop(
                             let water = conduit::clicked_water_source(&world, &table, [tx, ty, tz]);
                             place_state = speleothem::placement_state(&world, &table, &solid_states, &st.item, [tx, ty, tz], pitch, input.sneak, water).unwrap_or(0);
                         }
+                        if st.item == "minecraft:potent_sulfur" {
+                            place_state = potent_sulfur::placement_state(&world, &table, [tx, ty, tz]).unwrap_or(0);
+                        }
                         if bed::is_bed(&st.item) {
                             // 26.4 AbstractBedBlock.getStateForPlacement：foot 在点击格，
                             // head 位于玩家水平朝向的一格，需可替换。
@@ -15392,6 +15403,13 @@ fn run_local_loop(
                     local_beds.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
                 }
             }
+            while local_potent_scan < edits.len() {
+                let edit = edits[local_potent_scan];
+                local_potent_scan += 1;
+                if potent_sulfur::is_potent_sulfur(table.block_name(edit[3] as u32).unwrap_or("")) {
+                    local_potent_sulfurs.insert([edit[0] as i32, edit[1] as i32, edit[2] as i32]);
+                }
+            }
             let bed_positions: Vec<[i32; 3]> = local_beds.iter().copied().collect();
             for pos in bed_positions {
                 if bed::clear_orphan(&mut world, &table, pos, &mut local_beds) {
@@ -15633,6 +15651,66 @@ fn run_local_loop(
                             player_dead = true;
                             respawn_at = Some(Instant::now() + Duration::from_millis(1500));
                             local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
+                        }
+                    }
+                }
+            }
+            let potent_now = world.game_time;
+            let potent_out = potent_sulfur::tick(&mut world, &table, &solid_states, &mut local_potent_sulfurs, potent_now, local_potent_seed);
+            if !potent_out.changes.is_empty() {
+                let mut changed_chunks: Vec<(i32, i32)> = Vec::new();
+                for &(pos, state) in potent_out.changes.iter() {
+                    record_edit(&mut edits, pos[0], pos[1], pos[2], state);
+                    let c = (pos[0].div_euclid(16), pos[2].div_euclid(16));
+                    if !changed_chunks.contains(&c) { changed_chunks.push(c); }
+                }
+                for (cx, cz) in changed_chunks {
+                    xycl_game::light::relight_region(&mut world, cx, cz, 1, &|s| local_light_props(s, &table, &solid_states));
+                }
+                let potent_seeds: Vec<(i32, i32, i32)> = potent_out.changes.iter().map(|(pos, _)| (pos[0], pos[1], pos[2])).collect();
+                let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &potent_seeds);
+            }
+            let potent_eye = player.eye_position();
+            for &(pos, name) in potent_out.sounds.iter() {
+                play_local_sound(&mut sound_registry, name, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], potent_eye, 1.0, 1.0);
+            }
+            if !player_dead && !local_creative && !local_flying && local_riding.is_none() && local_cart_riding.is_none() {
+                let pmin = [player.position[0] - 0.3, player.position[1], player.position[2] - 0.3];
+                let pmax = [player.position[0] + 0.3, player.position[1] + 1.8, player.position[2] + 0.3];
+                for launch in potent_out.launches.iter() {
+                    if pmin[0] < launch.max[0] && pmax[0] > launch.min[0] && pmin[1] < launch.max[1] && pmax[1] > launch.min[1] && pmin[2] < launch.max[2] && pmax[2] > launch.min[2] {
+                        if player.velocity[1] < potent_sulfur::launch_threshold(launch.water_blocks) * 20.0 {
+                            player.velocity[1] += 4.0;
+                        }
+                    }
+                }
+            }
+            if !potent_out.launches.is_empty() {
+                let mut impulses: Vec<i32> = Vec::new();
+                for (id, e) in local_mobs.entities.iter() {
+                    let (w, h) = xycl_game::mobs::mob_size(e.kind);
+                    let amin = [e.pos[0] - w * 0.5, e.pos[1], e.pos[2] - w * 0.5];
+                    let amax = [e.pos[0] + w * 0.5, e.pos[1] + h, e.pos[2] + w * 0.5];
+                    for launch in potent_out.launches.iter() {
+                        if amin[0] < launch.max[0] && amax[0] > launch.min[0] && amin[1] < launch.max[1] && amax[1] > launch.min[1] && amin[2] < launch.max[2] && amax[2] > launch.min[2] {
+                            impulses.push(*id);
+                            break;
+                        }
+                    }
+                }
+                for id in impulses {
+                    local_mobs.push(id, [0.0, 0.2, 0.0]);
+                }
+            }
+            if !potent_out.gas_sources.is_empty() {
+                let pmin = [player.position[0] - 0.3, player.position[1], player.position[2] - 0.3];
+                let pmax = [player.position[0] + 0.3, player.position[1] + 1.8, player.position[2] + 0.3];
+                for source in potent_out.gas_sources.iter() {
+                    let gmin = [source[0] as f64 - 2.5, source[1] as f64, source[2] as f64 - 2.5];
+                    let gmax = [source[0] as f64 + 3.5, source[1] as f64 + 1.0, source[2] as f64 + 3.5];
+                    if pmin[0] < gmax[0] && pmax[0] > gmin[0] && pmin[1] < gmax[1] && pmax[1] > gmin[1] && pmin[2] < gmax[2] && pmax[2] > gmin[2] {
+                        if potent_sulfur::can_be_reached(&world, &table, &solid_states, *source, potent_eye) {
+                            potion::apply(&mut local_effects, "nausea", 0, 80);
                         }
                     }
                 }
@@ -30217,6 +30295,90 @@ mod tests {
         assert_eq!(speleothem::stalagmite_fall_damage(3.0), 5.0);
         assert_eq!(speleothem::stalagmite_fall_damage(0.0), 0.0);
         assert_eq!(speleothem::stalagmite_fall_damage(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn local_potent_sulfur_states_countdown_and_eruption_follow_26_4() {
+        use potent_sulfur::Potent;
+        let (table, mut world, mut solids) = beacon_test_world();
+        let dry = potent_sulfur::state_for(table, Potent::Dry).unwrap();
+        let dormant = potent_sulfur::state_for(table, Potent::Dormant).unwrap();
+        let erupting = potent_sulfur::state_for(table, Potent::Erupting).unwrap();
+        let continuous = potent_sulfur::state_for(table, Potent::Continuous).unwrap();
+        let wet = potent_sulfur::state_for(table, Potent::Wet).unwrap();
+        let magma = table.find_state("minecraft:magma_block", &[]).unwrap();
+        let lava = table.find_state("minecraft:lava", &[("level", "0")]).unwrap();
+        let water = table.find_state("minecraft:water", &[("level", "0")]).unwrap();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let sulfur_state = table.find_state("minecraft:sulfur", &[]).unwrap();
+        solids[sulfur_state as usize] = true;
+        world.set_block_state(4, 70, 4, magma);
+        world.set_block_state(4, 72, 4, water);
+        world.set_block_state(4, 71, 4, dry);
+        assert_eq!(potent_sulfur::placement_state(&world, table, [4, 71, 4]), Some(dormant));
+        world.set_block_state(4, 71, 4, dormant);
+        let mut positions = std::collections::HashSet::new();
+        positions.insert([4, 71, 4]);
+        let out = potent_sulfur::tick(&mut world, table, &solids, &mut positions, 0, 12345);
+        assert!(out.gas_sources.contains(&[4, 73, 4]));
+        let countdown = world.potent_sulfur_countdown.get(&[4, 71, 4]).copied().unwrap();
+        assert!(countdown >= 14 && countdown <= 29);
+        assert_eq!(potent_sulfur::state_of(table, world.block_state(4, 71, 4)), Some(Potent::Dormant));
+        let mut now = 0u64;
+        let mut erupted = false;
+        for _ in 0..100 {
+            now += 20;
+            let out = potent_sulfur::tick(&mut world, table, &solids, &mut positions, now, 12345);
+            if potent_sulfur::state_of(table, world.block_state(4, 71, 4)) == Some(Potent::Erupting) {
+                erupted = true;
+                assert!(out.changes.iter().any(|(p, s)| *p == [4, 71, 4] && *s == erupting));
+                assert!(out.sounds.iter().any(|(_, n)| *n == "minecraft:block.potent_sulfur.geyser_eruption"));
+                break;
+            }
+        }
+        assert!(erupted);
+        let mut launch_positions = std::collections::HashSet::new();
+        launch_positions.insert([4, 71, 4]);
+        let out = potent_sulfur::tick(&mut world, table, &solids, &mut launch_positions, now + 1, 12345);
+        assert_eq!(out.launches.len(), 1);
+        assert_eq!(out.launches[0].min, [4.0, 72.0, 4.0]);
+        assert_eq!(out.launches[0].max, [5.0, 78.0, 5.0]);
+        assert_eq!(out.launches[0].water_blocks, 1);
+        assert!((potent_sulfur::launch_threshold(1) - 0.4).abs() < 1e-9);
+        assert!(potent_sulfur::can_be_reached(&world, table, &solids, [4, 73, 4], [4.5, 73.5, 4.5]));
+        assert!(!potent_sulfur::can_be_reached(&world, table, &solids, [4, 73, 4], [20.5, 73.5, 4.5]));
+        assert!(!potent_sulfur::can_be_reached(&world, table, &solids, [4, 73, 4], [4.5, 74.5, 4.5]));
+        world.set_block_state(5, 70, 4, lava);
+        world.set_block_state(5, 72, 4, water);
+        world.set_block_state(5, 71, 4, dry);
+        assert_eq!(potent_sulfur::placement_state(&world, table, [5, 71, 4]), Some(continuous));
+        world.set_block_state(5, 70, 4, magma);
+        assert_eq!(potent_sulfur::placement_state(&world, table, [5, 71, 4]), Some(dormant));
+        assert_eq!(potent_sulfur::classify(&world, table, [5, 71, 4], Potent::Erupting), (Potent::Erupting, false));
+        assert_eq!(potent_sulfur::classify(&world, table, [5, 71, 4], Potent::Wet), (Potent::Dormant, true));
+        assert_eq!(potent_sulfur::classify(&world, table, [5, 71, 4], Potent::Dormant), (Potent::Dormant, false));
+        world.set_block_state(5, 72, 4, 0);
+        assert_eq!(potent_sulfur::placement_state(&world, table, [5, 71, 4]), Some(dry));
+        world.set_block_state(5, 72, 4, water);
+        world.set_block_state(5, 70, 4, stone);
+        world.set_block_state(5, 71, 4, dry);
+        assert_eq!(potent_sulfur::placement_state(&world, table, [5, 71, 4]), Some(wet));
+    }
+
+    #[test]
+    fn local_potent_sulfur_placement_and_harvest_rules_follow_26_4() {
+        use potent_sulfur::Potent;
+        let (table, mut world, mut solids) = beacon_test_world();
+        let sulfur_state = table.find_state("minecraft:sulfur", &[]).unwrap();
+        solids[sulfur_state as usize] = true;
+        let water = table.find_state("minecraft:water", &[("level", "0")]).unwrap();
+        let dry = potent_sulfur::state_for(table, Potent::Dry).unwrap();
+        world.set_block_state(10, 70, 3, sulfur_state);
+        world.set_block_state(10, 72, 3, water);
+        world.set_block_state(10, 71, 3, dry);
+        assert_eq!(potent_sulfur::placement_state(&world, table, [10, 71, 3]), potent_sulfur::state_for(table, Potent::Wet));
+        assert_eq!(local_block_hardness("minecraft:potent_sulfur"), 1.5);
+        assert_eq!(local_block_tool("minecraft:potent_sulfur"), "pickaxe");
     }
 
 }

@@ -272,6 +272,8 @@ pub struct World {
     pub rail_detector_due: HashMap<[i32; 3], u64>,
     pub speleothem_due: Vec<[i32; 3]>,
     pub cauldron_due: Vec<[i32; 3]>,
+    pub potent_sulfur_countdown: HashMap<[i32; 3], i32>,
+    pub potent_sulfur_eruption: HashMap<[i32; 3], u64>,
 }
 
 impl Default for World {
@@ -321,6 +323,8 @@ impl Default for World {
             rail_detector_due: HashMap::new(),
             speleothem_due: Vec::new(),
             cauldron_due: Vec::new(),
+            potent_sulfur_countdown: HashMap::new(),
+            potent_sulfur_eruption: HashMap::new(),
         }
     }
 }
