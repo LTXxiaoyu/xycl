@@ -783,18 +783,18 @@ impl Launcher {
     }
 
     fn unlock_dev_mode(&self, password: &str) -> String {
-        // 具体口令由宿主在调用前校验；核心只维护解锁状态。空口令一律拒绝。
         if password.is_empty() {
             return "bad".to_string();
         }
-        if password == "xycl-dev" {
-            if let Ok(mut guard) = self.inner.lock() {
-                guard.dev_unlocked = true;
+        if let Some(expected) = option_env!("XYCL_DEV_PASSWORD") {
+            if password == expected {
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.dev_unlocked = true;
+                }
+                return "ok".to_string();
             }
-            "ok".to_string()
-        } else {
-            "bad".to_string()
         }
+        "bad".to_string()
     }
 }
 
