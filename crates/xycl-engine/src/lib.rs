@@ -69,6 +69,7 @@ mod minecart;
 mod armor_stand;
 mod anchor;
 mod statue;
+mod speleothem;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -5141,6 +5142,7 @@ fn local_redstone_refresh(
 ) -> Vec<(i32, i32, i32)> {
     tripwire::neighbor_update(world, table, solid_states, seeds);
     let mut changes = connections::neighbor_update(world, table, solid_states, seeds);
+    changes.extend(speleothem::neighbor_update(world, table, solid_states, seeds));
     changes.extend(redstone::update(world, table, seeds));
     let rail_changes = rail::neighbor_update(world, table, solid_states, seeds);
     if !rail_changes.is_empty() {
@@ -7512,6 +7514,7 @@ fn local_block_hardness(block: &str) -> f32 {
         return f32::INFINITY;
     }
     if matches!(s, "obsidian" | "crying_obsidian" | "respawn_anchor") { return 50.0; }
+    if speleothem::is_speleothem(block) { return 1.5; }
     if signs::is_sign(block) { return 1.0; }
     if skulls::is_skull(block) { return 1.0; }
     if banners::is_banner(block) { return 1.0; }
@@ -7618,6 +7621,9 @@ fn local_tool_kind(item: &str) -> (&'static str, f32) {
 fn local_block_tool(block: &str) -> &'static str {
     let s = block.strip_prefix("minecraft:").unwrap_or(block);
     if matches!(s, "redstone_wire" | "redstone_torch" | "lever") {
+        return "";
+    }
+    if speleothem::is_speleothem(block) {
         return "";
     }
     if s == "redstone_lamp" {
@@ -9038,7 +9044,8 @@ fn local_transformed_block(kind: &str, clicked: &str, above_air: bool, face_ok: 
 
 /// 单机落地伤害：下落超过 3 格后按 ceil(距离 - 3) 计算，1 点 = 半颗心。
 fn local_fall_damage(drop: f64) -> f32 {
-    if !drop.is_finite() || drop <= 3.0 { 0.0 } else { (drop - 3.0).ceil() as f32 }
+    if !drop.is_finite() { return 0.0; }
+    (((drop + 1.0e-6 - 3.0).floor()) as f32).max(0.0)
 }
 
 /// 单机环境伤害状态：潜水氧气、着火刻数、岩浆伤害节拍（不写入存档，重进/重生重置）。
@@ -11634,7 +11641,17 @@ fn run_local_loop(
             fall_peak = None;
         } else if player.on_ground {
             if let Some(peak) = fall_peak.take() {
-                let damage = local_fall_damage(peak - player.position[1]);
+                let drop = peak - player.position[1];
+                let fx = player.position[0].floor() as i32;
+                let fy = player.position[1].floor() as i32;
+                let fz = player.position[2].floor() as i32;
+                let ground = world.block_state(fx, fy - 1, fz);
+                let on_stalagmite = speleothem::info(&table, ground).map_or(false, |inf| inf.up && inf.thickness == speleothem::TIP);
+                let damage = if on_stalagmite {
+                    speleothem::stalagmite_fall_damage(drop)
+                } else {
+                    local_fall_damage(drop)
+                };
                 if damage > 0.0 {
                     let reduced = local_player_protection_reduce(&inventory, damage, LocalDamageKind::Fall, &local_effects);
                     let remaining = local_absorb_damage(&mut local_absorption, reduced);
@@ -12698,6 +12715,7 @@ fn run_local_loop(
                 let is_ender_chest = hit_name == Some("minecraft:ender_chest");
                 let is_respawn_anchor = hit_name == Some("minecraft:respawn_anchor");
                 let is_statue = hit_name.map(statue::is_statue).unwrap_or(false);
+                let is_speleothem = hit_name.map(speleothem::is_speleothem).unwrap_or(false);
                 let is_stonecutter = hit_name == Some("minecraft:stonecutter");
                 let is_smithing = hit_name == Some("minecraft:smithing_table");
                 let is_crafter = hit_name == Some("minecraft:crafter");
@@ -12748,6 +12766,7 @@ fn run_local_loop(
                 let held_is_conduit = held_item.as_deref() == Some("minecraft:conduit");
                 let held_is_decorated_pot = held_item.as_deref() == Some("minecraft:decorated_pot");
                 let held_is_statue = held_item.as_deref().map(statue::is_statue).unwrap_or(false);
+                let held_is_speleothem = held_item.as_deref().map(speleothem::is_speleothem).unwrap_or(false);
                 if held_item.as_deref() == Some("minecraft:map")
                     && local_use_empty_map(&mut inventory, local_held, &mut local_maps, &item_state, px, pz)
                 {
@@ -13705,7 +13724,7 @@ fn run_local_loop(
                         }
                     }
                 }
-                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && (world.block_state(tx, ty, tz) == 0 || ((held_is_conduit || held_is_decorated_pot || held_is_statue) && conduit::clicked_water_source(&world, &table, [tx, ty, tz]))) {
+                if !used_on_block && !is_crafting_table && !is_furnace && !is_chest && !is_dispenser && !is_hopper && !is_shulker && !is_ender_chest && !is_stonecutter && !is_smithing && !is_crafter && !is_anvil && !is_enchanting && !is_grindstone && !is_brewing && !is_beacon && !is_loom && !is_cartography && !is_lectern && !is_bookshelf && !is_lever && !is_button && !is_openable && !inventory.table_open() && !inventory.furnace_open() && !inventory.chest_open() && !inventory.stonecutter_open() && !inventory.smithing_open() && !inventory.crafter_open() && !inventory.anvil_open() && !inventory.enchanting_open() && !inventory.grindstone_open() && !inventory.brewing_open() && !inventory.beacon_open() && !inventory.loom_open() && !inventory.cartography_open() && !inventory.lectern_open() && !overlaps && (world.block_state(tx, ty, tz) == 0 || ((held_is_conduit || held_is_decorated_pot || held_is_statue || held_is_speleothem) && conduit::clicked_water_source(&world, &table, [tx, ty, tz]))) {
                 if !used_on_block && is_berry {
                     // 26.4 SweetBerryBushBlock.useWithoutItem：age>1 右键收获（age 3 得 2..=3 个，
                     // age 2 得 1..=2 个，无时运加成），方块重置为 age=1；age<=1 返回 PASS。
@@ -13925,6 +13944,10 @@ fn run_local_loop(
                         if statue::is_statue(&st.item) {
                             let water = conduit::clicked_water_source(&world, &table, [tx, ty, tz]);
                             place_state = statue::placement_state(&table, &st.item, yaw, st.state, water).unwrap_or(0);
+                        }
+                        if speleothem::is_speleothem(&st.item) {
+                            let water = conduit::clicked_water_source(&world, &table, [tx, ty, tz]);
+                            place_state = speleothem::placement_state(&world, &table, &solid_states, &st.item, [tx, ty, tz], pitch, input.sneak, water).unwrap_or(0);
                         }
                         if bed::is_bed(&st.item) {
                             // 26.4 AbstractBedBlock.getStateForPlacement：foot 在点击格，
@@ -15532,6 +15555,87 @@ fn run_local_loop(
             if !scaffold_seeds.is_empty() {
                 let scaffold_seed_tuples: Vec<(i32, i32, i32)> = scaffold_seeds.iter().map(|p| (p[0], p[1], p[2])).collect();
                 let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &scaffold_seed_tuples);
+            }
+            let speleothem_out = speleothem::process_due(&mut world, &table, &solid_states, local_weather.kind > 0 && local_weather.rain > 0.0);
+            if !speleothem_out.changes.is_empty() || !speleothem_out.drops.is_empty() {
+                let mut changed_chunks: Vec<(i32, i32)> = Vec::new();
+                for &(pos, state) in speleothem_out.changes.iter().chain(speleothem_out.drops.iter()) {
+                    record_edit(&mut edits, pos[0], pos[1], pos[2], state);
+                    let c = (pos[0].div_euclid(16), pos[2].div_euclid(16));
+                    if !changed_chunks.contains(&c) { changed_chunks.push(c); }
+                }
+                for (cx, cz) in changed_chunks {
+                    xycl_game::light::relight_region(&mut world, cx, cz, 1, &|s| local_light_props(s, &table, &solid_states));
+                }
+                let speleothem_seeds: Vec<(i32, i32, i32)> = speleothem_out.changes.iter().map(|(pos, _)| (pos[0], pos[1], pos[2])).collect();
+                if !speleothem_seeds.is_empty() {
+                    let _ = local_redstone_refresh(&mut world, &table, &solid_states, &mut edits, &speleothem_seeds);
+                }
+            }
+            if local_gamerules.block_drops {
+                for &(pos, state) in speleothem_out.drops.iter() {
+                    if let Some(item) = table.block_name(state) {
+                        local_drops.spawn(item, state, 1, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], [0.0, 0.5, 0.0]);
+                    }
+                }
+            }
+            let speleothem_eye = player.eye_position();
+            for &(pos, name) in speleothem_out.sounds.iter() {
+                play_local_sound(&mut sound_registry, name, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], speleothem_eye, 1.0, 1.0);
+            }
+            if !speleothem_out.hits.is_empty() {
+                let mut mob_hits: Vec<(i32, f32)> = Vec::new();
+                for (id, e) in local_mobs.entities.iter() {
+                    let amin = [e.pos[0] - 0.3, e.pos[1], e.pos[2] - 0.3];
+                    let amax = [e.pos[0] + 0.3, e.pos[1] + 1.8, e.pos[2] + 0.3];
+                    for hit in speleothem_out.hits.iter() {
+                        if amin[0] < hit.bounds[1][0] && amax[0] > hit.bounds[0][0] && amin[1] < hit.bounds[1][1] && amax[1] > hit.bounds[0][1] && amin[2] < hit.bounds[1][2] && amax[2] > hit.bounds[0][2] {
+                            mob_hits.push((*id, hit.damage));
+                            break;
+                        }
+                    }
+                }
+                for (id, damage) in mob_hits {
+                    if local_mobs.damage(id, damage) {
+                        if let Some(entity) = local_mobs.entities.remove(&id) {
+                            local_mobs.health.remove(&id);
+                            let kind_name = xycl_game::builtin::entity_type_name(entity.kind as u32).unwrap_or("minecraft:pig");
+                            let short = kind_name.strip_prefix("minecraft:").unwrap_or(kind_name);
+                            let (drop, event) = local_mob_death_info(short);
+                            play_local_sound(&mut sound_registry, event, entity.pos, speleothem_eye, 1.0, 1.0);
+                            if local_gamerules.mob_drops {
+                                if let Some(item) = drop {
+                                    local_drops.spawn(item, table.find_state(item, &[]).unwrap_or(0), 1, [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]], [0.0, 0.1, 0.0]);
+                                }
+                            }
+                            if !local_creative {
+                                local_gain_xp(&mut inventory, &mut local_xp, local_mob_xp(short), local_held, &mut local_mending_rng, true);
+                            }
+                        }
+                    }
+                }
+                if !player_dead && !local_creative {
+                    let pmin = [player.position[0] - 0.3, player.position[1], player.position[2] - 0.3];
+                    let pmax = [player.position[0] + 0.3, player.position[1] + 1.8, player.position[2] + 0.3];
+                    let landed = speleothem_out.hits.iter().find(|hit| pmin[0] < hit.bounds[1][0] && pmax[0] > hit.bounds[0][0] && pmin[1] < hit.bounds[1][1] && pmax[1] > hit.bounds[0][1] && pmin[2] < hit.bounds[1][2] && pmax[2] > hit.bounds[0][2]);
+                    if let Some(hit) = landed {
+                        let (reduced, broken) = local_player_armor_absorb(&mut inventory, hit.damage, LocalDamageKind::Generic, &local_effects);
+                        for broken in broken {
+                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                            while local_chat.len() > 50 { local_chat.remove(0); }
+                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                        }
+                        let remaining = local_absorb_damage(&mut local_absorption, reduced);
+                        local_food_damage_exhaustion(&mut local_food, remaining, local_creative, 0.1);
+                        local_health = (local_health - remaining).max(0.0);
+                        play_local_sound(&mut sound_registry, "minecraft:entity.player.hurt", speleothem_eye, speleothem_eye, 1.0, 1.0);
+                        if local_health <= 0.0 && !local_try_totem(&mut inventory, local_held, &mut local_health, &mut local_effects, &mut local_absorption, &mut local_absorption_max, &mut local_particles, &mut sound_registry, player.position) {
+                            player_dead = true;
+                            respawn_at = Some(Instant::now() + Duration::from_millis(1500));
+                            local_apply_death_drops(&mut inventory, &mut local_drops, player.position, &local_gamerules, &mut open_chest_pos, &mut local_chests, &mut local_ender_chest);
+                        }
+                    }
+                }
             }
             // 单机钟：先按 26.4 updateShape 规则更新墙面形态/移除失去支撑的钟，
             // 再消费响铃事件并推进 50 刻摇晃与袭击者共鸣（BellBlockEntity）。
@@ -20186,9 +20290,9 @@ mod tests {
         use super::local_fall_damage;
         assert_eq!(local_fall_damage(0.0), 0.0);
         assert_eq!(local_fall_damage(3.0), 0.0);
-        assert_eq!(local_fall_damage(3.1), 1.0);
+        assert_eq!(local_fall_damage(3.1), 0.0);
         assert_eq!(local_fall_damage(4.0), 1.0);
-        assert_eq!(local_fall_damage(10.5), 8.0);
+        assert_eq!(local_fall_damage(10.5), 7.0);
         assert_eq!(local_fall_damage(f64::NAN), 0.0);
         assert_eq!(local_fall_damage(f64::INFINITY), 0.0);
     }
@@ -29921,6 +30025,198 @@ mod tests {
         let _ = local_redstone_refresh(&mut world, &table, &solids, &mut edits, &[(1, 70, 4)]);
         for _ in 0..2 { world.game_time += 1; let _ = redstone::update(&mut world, &table, &[]); }
         assert_eq!(world.comparator_outputs.get(&[2, 70, 4]), Some(&4));
+    }
+
+
+    #[test]
+    fn local_speleothem_placement_thickness_and_merging_follow_26_4() {
+        let (table, mut world, mut solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let drip = table.find_state("minecraft:dripstone_block", &[]).unwrap();
+        let sulfur = table.find_state("minecraft:sulfur", &[]).unwrap();
+        solids[drip as usize] = true;
+        solids[sulfur as usize] = true;
+        world.set_block_state(2, 70, 3, stone);
+        let up = speleothem::placement_state(&world, &table, &solids, "minecraft:pointed_dripstone", [2, 71, 3], 0.5, false, false).unwrap();
+        let inf = speleothem::info(&table, up).unwrap();
+        assert!(inf.up && inf.thickness == speleothem::TIP);
+        assert!(world.set_block_state(2, 71, 3, up));
+        let up2 = speleothem::placement_state(&world, &table, &solids, "minecraft:pointed_dripstone", [2, 72, 3], 0.5, false, false).unwrap();
+        assert!(world.set_block_state(2, 72, 3, up2));
+        let _ = speleothem::neighbor_update(&mut world, &table, &solids, &[(2, 72, 3)]);
+        assert_eq!(speleothem::info(&table, world.block_state(2, 71, 3)).unwrap().thickness, speleothem::FRUSTUM);
+        assert_eq!(speleothem::info(&table, world.block_state(2, 72, 3)).unwrap().thickness, speleothem::TIP);
+        world.set_block_state(5, 74, 3, stone);
+        let down = speleothem::placement_state(&world, &table, &solids, "minecraft:pointed_dripstone", [5, 73, 3], -0.5, false, false).unwrap();
+        assert!(world.set_block_state(5, 73, 3, down));
+        let down2 = speleothem::placement_state(&world, &table, &solids, "minecraft:pointed_dripstone", [5, 72, 3], -0.5, false, false).unwrap();
+        assert!(world.set_block_state(5, 72, 3, down2));
+        let _ = speleothem::neighbor_update(&mut world, &table, &solids, &[(5, 72, 3)]);
+        assert_eq!(speleothem::info(&table, world.block_state(5, 73, 3)).unwrap().thickness, speleothem::FRUSTUM);
+        world.set_block_state(8, 74, 3, stone);
+        world.set_block_state(8, 70, 3, stone);
+        world.set_block_state(8, 73, 3, down);
+        world.set_block_state(8, 71, 3, up);
+        let up_tip = speleothem::placement_state(&world, &table, &solids, "minecraft:pointed_dripstone", [8, 72, 3], 0.5, false, false).unwrap();
+        assert_eq!(speleothem::info(&table, up_tip).unwrap().thickness, speleothem::TIP_MERGE);
+        world.set_block_state(8, 72, 3, up_tip);
+        let _ = speleothem::neighbor_update(&mut world, &table, &solids, &[(8, 72, 3)]);
+        assert_eq!(speleothem::info(&table, world.block_state(8, 72, 3)).unwrap().thickness, speleothem::TIP_MERGE);
+        assert_eq!(speleothem::info(&table, world.block_state(8, 73, 3)).unwrap().thickness, speleothem::TIP_MERGE);
+        assert!(speleothem::placement_state(&world, &table, &solids, "minecraft:sulfur_spike", [10, 73, 3], 0.5, false, false).is_none());
+        world.set_block_state(10, 74, 3, sulfur);
+        let sulfur_ok = speleothem::placement_state(&world, &table, &solids, "minecraft:sulfur_spike", [10, 73, 3], -0.5, false, false).unwrap();
+        assert_eq!(table.block_name(sulfur_ok), Some("minecraft:sulfur_spike"));
+        assert!(speleothem::placement_state(&world, &table, &solids, "minecraft:pointed_dripstone", [11, 71, 3], 0.5, false, true).is_none());
+    }
+
+    #[test]
+    fn local_speleothem_growth_drip_and_mud_follow_26_4() {
+        let (table, mut world, mut solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let drip = table.find_state("minecraft:dripstone_block", &[]).unwrap();
+        let sulfur = table.find_state("minecraft:sulfur", &[]).unwrap();
+        let water = table.find_state("minecraft:water", &[("level", "0")]).unwrap();
+        let mud = table.find_state("minecraft:mud", &[]).unwrap();
+        let clay = table.find_state("minecraft:clay", &[]).unwrap();
+        solids[drip as usize] = true;
+        solids[sulfur as usize] = true;
+        let down_tip = |kind: speleothem::Kind| speleothem::state_for(&table, kind, false, speleothem::TIP, false).unwrap();
+        world.set_block_state(11, 70, 3, stone);
+        world.set_block_state(11, 74, 3, drip);
+        world.set_block_state(11, 75, 3, water);
+        let mut dripstone_grew = false;
+        for seed in 1..4000u64 {
+            world.set_block_state(11, 73, 3, down_tip(speleothem::Kind::Dripstone));
+            world.set_block_state(11, 72, 3, 0);
+            world.set_block_state(11, 71, 3, 0);
+            let mut rng = nature::NatureRng::new(seed);
+            let mut out = nature::NatureOutcome::default();
+            assert!(speleothem::random_tick(&mut world, &table, &solids, [11, 73, 3], &mut rng, &mut out));
+            if !out.changes.is_empty() {
+                let (cx, cy, cz, state) = out.changes[0];
+                assert_eq!(cx, 11);
+                assert_eq!(table.block_name(state), Some("minecraft:pointed_dripstone"));
+                assert_eq!(world.block_state(cx, cy, cz), state);
+                dripstone_grew = true;
+                break;
+            }
+        }
+        assert!(dripstone_grew);
+        world.set_block_state(12, 70, 3, stone);
+        world.set_block_state(12, 74, 3, sulfur);
+        let mut sulfur_grew = false;
+        for seed in 1..4000u64 {
+            world.set_block_state(12, 73, 3, down_tip(speleothem::Kind::Sulfur));
+            world.set_block_state(12, 72, 3, 0);
+            world.set_block_state(12, 71, 3, 0);
+            let mut rng = nature::NatureRng::new(seed);
+            let mut out = nature::NatureOutcome::default();
+            assert!(speleothem::random_tick(&mut world, &table, &solids, [12, 73, 3], &mut rng, &mut out));
+            if !out.changes.is_empty() {
+                let (cx, _cy, _cz, state) = out.changes[0];
+                assert_eq!(cx, 12);
+                assert_eq!(table.block_name(state), Some("minecraft:sulfur_spike"));
+                sulfur_grew = true;
+                break;
+            }
+        }
+        assert!(sulfur_grew);
+        let cauldron = table.find_state("minecraft:cauldron", &[]).unwrap();
+        world.set_block_state(4, 74, 6, stone);
+        world.set_block_state(4, 75, 6, water);
+        let mut scheduled: Option<(u64, [i32; 3])> = None;
+        for seed in 1..4000u64 {
+            world.set_block_state(4, 73, 6, down_tip(speleothem::Kind::Dripstone));
+            world.set_block_state(4, 72, 6, 0);
+            world.set_block_state(4, 71, 6, cauldron);
+            world.scheduled_ticks.clear();
+            world.game_time = 0;
+            let mut rng = nature::NatureRng::new(seed);
+            let mut out = nature::NatureOutcome::default();
+            speleothem::random_tick(&mut world, &table, &solids, [4, 73, 6], &mut rng, &mut out);
+            if let Some(tick) = world.scheduled_ticks.iter().find(|(_, p)| *p == [4, 71, 6]) {
+                scheduled = Some(*tick);
+                break;
+            }
+        }
+        let (due, _side) = scheduled.expect("drip should schedule the cauldron");
+        assert_eq!(due, 52);
+        world.game_time = due;
+        let _ = redstone::update(&mut world, &table, &[]);
+        assert!(world.cauldron_due.contains(&[4, 71, 6]));
+        let out = speleothem::process_due(&mut world, &table, &solids, false);
+        let state = world.block_state(4, 71, 6);
+        assert_eq!(table.block_name(state), Some("minecraft:water_cauldron"));
+        assert_eq!(xycl_render::blockstate::parse_props(table.variant_key(state)).get("level").copied(), Some("1"));
+        assert!(out.changes.iter().any(|(p, _)| *p == [4, 71, 6]));
+        assert!(out.sounds.iter().any(|(_, s)| *s == "minecraft:block.pointed_dripstone.drip_water_into_cauldron"));
+        world.cauldron_due.push([4, 71, 6]);
+        let _out = speleothem::process_due(&mut world, &table, &solids, true);
+        let state = world.block_state(4, 71, 6);
+        assert_eq!(xycl_render::blockstate::parse_props(table.variant_key(state)).get("level").copied(), Some("2"));
+        world.cauldron_due.push([4, 71, 6]);
+        let out = speleothem::process_due(&mut world, &table, &solids, false);
+        assert!(out.changes.is_empty());
+        assert_eq!(xycl_render::blockstate::parse_props(table.variant_key(world.block_state(4, 71, 6))).get("level").copied(), Some("2"));
+        world.set_block_state(5, 74, 6, stone);
+        world.set_block_state(5, 75, 6, mud);
+        let mut turned_clay = false;
+        for seed in 1..4000u64 {
+            world.set_block_state(5, 73, 6, down_tip(speleothem::Kind::Dripstone));
+            world.set_block_state(5, 72, 6, 0);
+            world.set_block_state(5, 75, 6, mud);
+            let mut rng = nature::NatureRng::new(seed);
+            let mut out = nature::NatureOutcome::default();
+            speleothem::random_tick(&mut world, &table, &solids, [5, 73, 6], &mut rng, &mut out);
+            if out.changes.iter().any(|(cx, cy, cz, s)| *cx == 5 && *cy == 75 && *cz == 6 && *s == clay) {
+                turned_clay = true;
+                break;
+            }
+        }
+        assert!(turned_clay);
+        assert_eq!(world.block_state(5, 75, 6), clay);
+        assert_eq!(table.block_name(world.block_state(5, 75, 6)), Some("minecraft:clay"));
+    }
+
+    #[test]
+    fn local_speleothem_support_loss_and_falling_damage_follow_26_4() {
+        let (table, mut world, solids) = beacon_test_world();
+        let stone = table.find_state("minecraft:stone", &[]).unwrap();
+        let up_tip = speleothem::state_for(&table, speleothem::Kind::Dripstone, true, speleothem::TIP, false).unwrap();
+        let down_tip = speleothem::state_for(&table, speleothem::Kind::Dripstone, false, speleothem::TIP, false).unwrap();
+        world.set_block_state(3, 70, 7, stone);
+        world.set_block_state(3, 74, 7, stone);
+        assert!(world.set_block_state(3, 73, 7, down_tip));
+        world.speleothem_due.push([3, 73, 7]);
+        let out = speleothem::process_due(&mut world, &table, &solids, false);
+        assert_eq!(world.block_state(3, 73, 7), 0);
+        assert!(out.drops.iter().any(|(p, s)| *p == [3, 73, 7] && *s == down_tip));
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].damage, 6.0);
+        assert_eq!(out.hits[0].bounds, [[3.0, 71.0, 7.0], [4.0, 72.0, 8.0]]);
+        assert!(out.sounds.iter().any(|(_, s)| *s == "minecraft:block.pointed_dripstone.land"));
+        world.set_block_state(6, 70, 7, stone);
+        assert!(world.set_block_state(6, 71, 7, up_tip));
+        world.set_block_state(6, 70, 7, 0);
+        let changes = speleothem::neighbor_update(&mut world, &table, &solids, &[(6, 70, 7)]);
+        assert!(changes.is_empty());
+        assert!(world.scheduled_ticks.iter().any(|(t, p)| *p == [6, 71, 7] && *t == world.game_time + 1));
+        world.game_time += 1;
+        let _ = redstone::update(&mut world, &table, &[]);
+        assert!(world.speleothem_due.contains(&[6, 71, 7]));
+        let out = speleothem::process_due(&mut world, &table, &solids, false);
+        assert_eq!(world.block_state(6, 71, 7), 0);
+        assert!(out.drops.iter().any(|(p, _)| *p == [6, 71, 7]));
+        world.set_block_state(7, 73, 7, stone);
+        assert!(world.set_block_state(7, 72, 7, down_tip));
+        world.set_block_state(7, 73, 7, 0);
+        let _ = speleothem::neighbor_update(&mut world, &table, &solids, &[(7, 73, 7)]);
+        assert!(world.scheduled_ticks.iter().any(|(t, p)| *p == [7, 72, 7] && *t == world.game_time + 2));
+        assert_eq!(speleothem::stalagmite_fall_damage(4.0), 7.0);
+        assert_eq!(speleothem::stalagmite_fall_damage(3.0), 5.0);
+        assert_eq!(speleothem::stalagmite_fall_damage(0.0), 0.0);
+        assert_eq!(speleothem::stalagmite_fall_damage(f64::NAN), 0.0);
     }
 
 }

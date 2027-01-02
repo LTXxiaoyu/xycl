@@ -163,6 +163,9 @@ fn tick_block_inner(
     let state = world.block_state(x, y, z);
     let Some(name) = table.block_name(state) else { return; };
     if let Some(solids) = solids {
+        if crate::speleothem::random_tick(world, table, solids, pos, rng, out) {
+            return;
+        }
         if crate::plant::random_tick(world, table, solids, pos, rng, out) {
             return;
         }

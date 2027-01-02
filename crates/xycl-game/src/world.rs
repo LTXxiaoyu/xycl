@@ -270,6 +270,8 @@ pub struct World {
     pub rail_broken: Vec<([i32; 3], String)>,
     pub rail_detector_rails: HashSet<[i32; 3]>,
     pub rail_detector_due: HashMap<[i32; 3], u64>,
+    pub speleothem_due: Vec<[i32; 3]>,
+    pub cauldron_due: Vec<[i32; 3]>,
 }
 
 impl Default for World {
@@ -317,6 +319,8 @@ impl Default for World {
             rail_broken: Vec::new(),
             rail_detector_rails: HashSet::new(),
             rail_detector_due: HashMap::new(),
+            speleothem_due: Vec::new(),
+            cauldron_due: Vec::new(),
         }
     }
 }

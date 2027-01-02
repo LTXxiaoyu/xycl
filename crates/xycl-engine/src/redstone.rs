@@ -705,6 +705,14 @@ fn update_inner(world: &mut World, table: &BlockStateTable, seeds: &[(i32, i32, 
             world.scaffolding_due.push(p);
             continue;
         }
+        if crate::speleothem::is_speleothem(name) {
+            world.speleothem_due.push(p);
+            continue;
+        }
+        if crate::cauldron::is_cauldron(name) {
+            world.cauldron_due.push(p);
+            continue;
+        }
         if !is_diode_name(name) {
             continue;
         }
