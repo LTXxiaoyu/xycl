@@ -9849,6 +9849,8 @@ fn run_local_loop(
     let mut local_projectile_rng: u64 = 0x94D0_49BB_1331_11EB;
     let mut local_potion_clouds: Vec<LocalPotionCloud> = Vec::new();
     let mut local_charging: Option<(u8, Instant)> = None;
+    let mut local_crossbow_start_sound = false;
+    let mut local_crossbow_mid_sound = false;
     let mut local_trident_spin_ticks = 0.0f64;
     let mut local_trident_spin_hits: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut local_shield_using: Option<(usize, Instant)> = None;
@@ -11943,13 +11945,74 @@ fn run_local_loop(
         if player_dead || charge_weapon.is_none() {
             local_charging = None;
         } else if let Some(kind) = charge_weapon {
-            let can_hold = if kind == 3 { inventory.held(local_held).map_or(false, |s| s.damage + 1 < 250) } else { true };
-            if use_down && local_charging.is_none() && can_hold {
+            let crossbow_charged = kind == 2 && inventory.held(local_held).map_or(false, |s| !s.components.charged_projectiles.is_empty());
+            let can_hold = if kind == 3 {
+                inventory.held(local_held).map_or(false, |s| s.damage + 1 < 250)
+            } else if kind == 2 {
+                local_creative || crossbow_charged || local_crossbow_ammo_slot(&inventory).is_some()
+            } else {
+                true
+            };
+            if use_down && kind == 2 && crossbow_charged {
+                let fire_eye = player.eye_position();
+                let (fired, broken, sounds) = local_crossbow_fire_charged(&mut inventory, local_held, fire_eye, yaw, pitch, local_creative, &mut local_projectile_rng, &mut local_projectiles);
+                if fired {
+                    for (sound, pitch) in sounds { play_local_sound(&mut sound_registry, &sound, fire_eye, fire_eye, 1.0, pitch); }
+                    if let Some(broken) = broken {
+                        local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                        while local_chat.len() > 50 { local_chat.remove(0); }
+                        status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                    }
+                    local_charging = None;
+                    uses += 1;
+                }
+            } else if use_down && local_charging.is_none() && can_hold {
                 local_charging = Some((kind, Instant::now()));
+                local_crossbow_start_sound = false;
+                local_crossbow_mid_sound = false;
             }
             if let Some((started_kind, _)) = local_charging {
                 if started_kind != kind {
                     local_charging = Some((kind, Instant::now()));
+                    local_crossbow_start_sound = false;
+                    local_crossbow_mid_sound = false;
+                }
+            }
+            if kind == 2 && !crossbow_charged {
+                if let Some((_, started)) = local_charging {
+                    let quick = local_held_enchantment(&inventory, local_held, "minecraft:quick_charge").clamp(0, 3);
+                    let charge_ticks = local_crossbow_charge_ticks(quick);
+                    let elapsed_ticks = (started.elapsed().as_secs_f64() * 20.0).floor() as i32;
+                    let percent = elapsed_ticks as f32 / charge_ticks as f32;
+                    let load_eye = player.eye_position();
+                    if percent < 0.2 {
+                        local_crossbow_start_sound = false;
+                        local_crossbow_mid_sound = false;
+                    }
+                    if percent >= 0.2 && !local_crossbow_start_sound {
+                        local_crossbow_start_sound = true;
+                        if quick > 0 {
+                            let sound = format!("minecraft:item.crossbow.quick_charge_{}", quick);
+                            play_local_sound(&mut sound_registry, &sound, load_eye, load_eye, 0.5, 1.0);
+                        } else {
+                            play_local_sound(&mut sound_registry, "minecraft:item.crossbow.loading_start", load_eye, load_eye, 0.5, 1.0);
+                        }
+                    }
+                    if percent >= 0.5 && !local_crossbow_mid_sound {
+                        local_crossbow_mid_sound = true;
+                        if quick == 0 {
+                            play_local_sound(&mut sound_registry, "minecraft:item.crossbow.loading_middle", load_eye, load_eye, 0.5, 1.0);
+                        }
+                    }
+                    if percent >= 1.0 {
+                        let infinity = local_held_enchantment(&inventory, local_held, "minecraft:infinity") > 0;
+                        let multishot = local_held_enchantment(&inventory, local_held, "minecraft:multishot") > 0;
+                        if local_crossbow_load(&mut inventory, local_held, local_creative, multishot, infinity) {
+                            let roll = local_next_roll(&mut local_projectile_rng);
+                            let pitch = (1.0 / ((roll * 0.5 + 1.0) as f64) + 0.2) as f32;
+                            play_local_sound(&mut sound_registry, "minecraft:item.crossbow.loading_end", load_eye, load_eye, 1.0, pitch);
+                        }
+                    }
                 }
             }
         }
@@ -12065,33 +12128,17 @@ fn run_local_loop(
                                 }
                             }
                         }
-                    } else if let Some(st) = inventory.held(local_held).cloned() {
-                        if st.count > 0 {
-                            let elapsed = started.elapsed().as_secs_f64();
-                            let quick = local_held_enchantment(&inventory, local_held, "minecraft:quick_charge");
-                            let power_level = local_held_enchantment(&inventory, local_held, "minecraft:power");
-                            let infinity = local_held_enchantment(&inventory, local_held, "minecraft:infinity") > 0;
-                            let multishot = local_held_enchantment(&inventory, local_held, "minecraft:multishot") > 0;
-                            let flame = local_held_enchantment(&inventory, local_held, "minecraft:flame");
-                            let punch = local_held_enchantment(&inventory, local_held, "minecraft:punch");
-                            let piercing = local_held_enchantment(&inventory, local_held, "minecraft:piercing");
-                            let (power, speed, damage, ready) = match kind {
-                                1 => {
-                                    let power = local_bow_power((elapsed * 20.0) as f32) as f64;
-                                    (power, power * 3.0, local_bow_arrow_damage(power_level), power >= 0.1)
-                                }
-                                _ => {
-                                    let charge_seconds = local_crossbow_charge_seconds(quick);
-                                    let power = (elapsed / charge_seconds).min(1.0);
-                                    (power, 3.15, 2.0, elapsed >= charge_seconds)
-                                }
-                            };
-                            if ready {
-                                if let Some(slot) = local_arrow_slot(&inventory) {
-                                    let shots = if kind == 2 && multishot { 3 } else { 1 };
-                                    let critical = local_arrow_shot_is_critical(kind, power);
-                                    for shot in 0..shots {
-                                        let offset = if shots == 1 { 0.0 } else { (shot as f32 - 1.0) * 10.0 };
+                    } else if kind == 1 {
+                        if let Some(st) = inventory.held(local_held).cloned() {
+                            if st.count > 0 {
+                                let elapsed = started.elapsed().as_secs_f64();
+                                let power_level = local_held_enchantment(&inventory, local_held, "minecraft:power");
+                                let infinity = local_held_enchantment(&inventory, local_held, "minecraft:infinity") > 0;
+                                let flame = local_held_enchantment(&inventory, local_held, "minecraft:flame");
+                                let punch = local_held_enchantment(&inventory, local_held, "minecraft:punch");
+                                let power = local_bow_power((elapsed * 20.0) as f32) as f64;
+                                if power >= 0.1 {
+                                    if let Some(slot) = local_arrow_slot(&inventory) {
                                         let rolls = [
                                             local_next_roll(&mut local_projectile_rng),
                                             local_next_roll(&mut local_projectile_rng),
@@ -12101,32 +12148,26 @@ fn run_local_loop(
                                             local_next_roll(&mut local_projectile_rng),
                                         ];
                                         let crit_roll = local_next_roll(&mut local_projectile_rng);
-                                        let shooter_velocity = if kind == 1 {
-                                            Some([
-                                                player.velocity[0] / 20.0,
-                                                if player.on_ground { 0.0 } else { player.velocity[1] / 20.0 },
-                                                player.velocity[2] / 20.0,
-                                            ])
-                                        } else {
-                                            None
-                                        };
-                                        let mut arrow = local_arrow_projectile_shot(player.eye_position(), yaw + offset, pitch, speed, damage, 1.0, rolls, critical, crit_roll, shooter_velocity);
-                                        local_apply_bow_enchantments(&mut arrow, kind, flame, punch, piercing);
+                                        let shooter_velocity = Some([
+                                            player.velocity[0] / 20.0,
+                                            if player.on_ground { 0.0 } else { player.velocity[1] / 20.0 },
+                                            player.velocity[2] / 20.0,
+                                        ]);
+                                        let mut arrow = local_arrow_projectile_shot(player.eye_position(), yaw, pitch, power * 3.0, local_bow_arrow_damage(power_level), 1.0, rolls, power == 1.0, crit_roll, shooter_velocity);
+                                        local_apply_bow_enchantments(&mut arrow, 1, flame, punch, 0);
                                         local_projectiles.push(arrow);
-                                    }
-                                    local_consume_arrow(&mut inventory, slot, local_creative, kind == 1 && infinity);
-                                    if !local_creative {
-                                        if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
-                                            local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
-                                            while local_chat.len() > 50 { local_chat.remove(0); }
-                                            status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                        local_consume_arrow(&mut inventory, slot, local_creative, infinity);
+                                        if !local_creative {
+                                            if let Some(broken) = local_damage_held_tool(&mut inventory, local_held) {
+                                                local_chat.push(format!("{} 已损坏", broken.trim_start_matches("minecraft:")));
+                                                while local_chat.len() > 50 { local_chat.remove(0); }
+                                                status_with(|s| { s.chat = local_chat.iter().rev().take(6).rev().cloned().collect(); });
+                                            }
                                         }
+                                        let shot_eye = player.eye_position();
+                                        play_local_sound(&mut sound_registry, "minecraft:entity.arrow.shoot", shot_eye, shot_eye, 0.5, 1.0 + power as f32 * 0.5);
+                                        uses += 1;
                                     }
-                                    let sound = if kind == 1 { "minecraft:entity.arrow.shoot" } else { "minecraft:item.crossbow.shoot" };
-                                    let sound_pitch = if kind == 1 { 1.0 + power as f32 * 0.5 } else { 1.0 };
-                                    let shot_eye = player.eye_position();
-                                    play_local_sound(&mut sound_registry, sound, shot_eye, shot_eye, 0.5, sound_pitch);
-                                    uses += 1;
                                 }
                             }
                         }
@@ -16155,6 +16196,89 @@ fn local_bow_arrow_damage(power_level: i32) -> f32 {
 /// 26.4 弩蓄力时间：1.25 秒，`quick_charge` 每级 -0.25 秒，最低 0.25 秒。
 fn local_crossbow_charge_seconds(quick_charge: i32) -> f64 {
     (1.25 - 0.25 * quick_charge.clamp(0, 5) as f64).max(0.25)
+}
+
+fn local_crossbow_charge_ticks(quick_charge: i32) -> i32 {
+    (local_crossbow_charge_seconds(quick_charge) * 20.0).floor().max(1.0) as i32
+}
+
+fn local_crossbow_ammo_slot(inventory: &LocalInventory) -> Option<usize> {
+    let is_arrow = |i: usize| inventory.slots.get(i).and_then(|s| s.as_ref()).map_or(false, |s| matches!(s.item.as_str(), "minecraft:arrow" | "minecraft:tipped_arrow" | "minecraft:spectral_arrow"));
+    if is_arrow(45) { return Some(45); }
+    (36..=44).chain(9..=35).find(|&i| is_arrow(i))
+}
+
+fn local_crossbow_load(inventory: &mut LocalInventory, hotbar: i32, creative: bool, multishot: bool, infinity: bool) -> bool {
+    if !(0..9).contains(&hotbar) { return false; }
+    let index = 36 + hotbar as usize;
+    let can_load = inventory.slots.get(index).and_then(|s| s.as_ref()).map_or(false, |s| s.item == "minecraft:crossbow" && s.components.charged_projectiles.is_empty());
+    if !can_load { return false; }
+    let slot = local_crossbow_ammo_slot(inventory);
+    let (item, components) = match slot {
+        Some(i) => match inventory.slots.get(i).and_then(|s| s.as_ref()) {
+            Some(s) => (s.item.clone(), s.components.clone()),
+            None => return false,
+        },
+        None if creative => ("minecraft:arrow".to_string(), LocalComponents::default()),
+        None => return false,
+    };
+    let mut loaded = vec![xycl_game::drops::LocalChargedProjectile { item: item.clone(), components: components.clone() }];
+    if multishot {
+        for _ in 0..2 { loaded.push(xycl_game::drops::LocalChargedProjectile { item: item.clone(), components: components.clone() }); }
+    }
+    if let Some(i) = slot { local_consume_arrow(inventory, i, creative, infinity); }
+    match inventory.slots.get_mut(index).and_then(|s| s.as_mut()) {
+        Some(s) if s.item == "minecraft:crossbow" && s.components.charged_projectiles.is_empty() => {
+            s.components.charged_projectiles = loaded;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn local_crossbow_fire_charged(
+    inventory: &mut LocalInventory, hotbar: i32, eye: [f64; 3], yaw: f32, pitch: f32, creative: bool,
+    rng: &mut u64, projectiles: &mut Vec<LocalProjectile>,
+) -> (bool, Option<String>, Vec<(String, f32)>) {
+    if !(0..9).contains(&hotbar) { return (false, None, Vec::new()); }
+    let index = 36 + hotbar as usize;
+    let charged = match inventory.slots.get(index).and_then(|s| s.as_ref()) {
+        Some(s) if s.item == "minecraft:crossbow" && !s.components.charged_projectiles.is_empty() => s.components.charged_projectiles.clone(),
+        _ => return (false, None, Vec::new()),
+    };
+    if let Some(s) = inventory.slots.get_mut(index).and_then(|s| s.as_mut()) {
+        s.components.charged_projectiles.clear();
+    }
+    let power = if charged.iter().any(|p| p.item == "minecraft:firework_rocket") { 1.6f64 } else { 3.15f64 };
+    let max_angle = if charged.len() > 1 { 10.0f32 } else { 0.0f32 };
+    let angle_step = if charged.len() == 1 { 0.0 } else { 2.0 * max_angle / (charged.len() - 1) as f32 };
+    let angle_offset = ((charged.len() - 1) % 2) as f32 * angle_step / 2.0;
+    let mut direction = 1.0f32;
+    let piercing = local_held_enchantment(inventory, hotbar, "minecraft:piercing");
+    let mut sounds = Vec::new();
+    let mut broken = None;
+    let mut fired = false;
+    for (i, proj) in charged.iter().enumerate() {
+        if proj.item == "minecraft:firework_rocket" { direction = -direction; continue; }
+        let angle = angle_offset + direction * ((i + 1) / 2) as f32 * angle_step;
+        direction = -direction;
+        let rolls = [local_next_roll(rng), local_next_roll(rng), local_next_roll(rng), local_next_roll(rng), local_next_roll(rng), local_next_roll(rng)];
+        let crit_roll = local_next_roll(rng);
+        let mut arrow = local_arrow_projectile_shot(eye, yaw + angle, pitch, power, 2.0, 1.0, rolls, true, crit_roll, None);
+        local_apply_bow_enchantments(&mut arrow, 2, 0, 0, piercing);
+        projectiles.push(arrow);
+        fired = true;
+        let sound_pitch = if i == 0 { 1.0f32 } else {
+            let roll = local_next_roll(rng);
+            let range = if i % 2 == 1 { 0.63 } else { 0.43 };
+            (1.0 / (roll * 0.5 + 1.8) + range) as f32
+        };
+        sounds.push(("minecraft:item.crossbow.shoot".to_string(), sound_pitch));
+        if !creative {
+            if let Some(name) = local_damage_held_tool(inventory, hotbar) { broken = Some(name); break; }
+        }
+    }
+    (fired, broken, sounds)
 }
 
 /// 搜索背包（9..=45，含快捷栏与副手）中的箭，返回第一个匹配的槽位。
@@ -23343,6 +23467,123 @@ mod tests {
             }
         }
         assert_eq!(plain_damage, Some(6.0));
+    }
+
+    #[test]
+    fn local_crossbow_loads_multishot_arrows_and_charge_ticks_follow_26_4() {
+        assert_eq!(local_crossbow_charge_ticks(0), 25);
+        assert_eq!(local_crossbow_charge_ticks(1), 20);
+        assert_eq!(local_crossbow_charge_ticks(2), 15);
+        assert_eq!(local_crossbow_charge_ticks(3), 10);
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(LocalStack { item: "minecraft:crossbow".to_string(), count: 1, ..Default::default() });
+        inv.slots[45] = Some(LocalStack { item: "minecraft:arrow".to_string(), count: 5, ..Default::default() });
+        inv.slots[40] = Some(LocalStack { item: "minecraft:arrow".to_string(), count: 3, ..Default::default() });
+        inv.slots[20] = Some(LocalStack { item: "minecraft:arrow".to_string(), count: 2, ..Default::default() });
+        assert_eq!(local_crossbow_ammo_slot(&inv), Some(45));
+        inv.slots[45] = None;
+        assert_eq!(local_crossbow_ammo_slot(&inv), Some(40));
+        inv.slots[40] = None;
+        assert_eq!(local_crossbow_ammo_slot(&inv), Some(20));
+        inv.slots[20] = None;
+        assert_eq!(local_crossbow_ammo_slot(&inv), None);
+        inv.slots[45] = Some(LocalStack { item: "minecraft:arrow".to_string(), count: 5, ..Default::default() });
+        inv.slots[40] = Some(LocalStack { item: "minecraft:arrow".to_string(), count: 3, ..Default::default() });
+        assert!(local_crossbow_load(&mut inv, 0, false, true, false));
+        let charged = inv.slots[36].as_ref().unwrap().components.charged_projectiles.clone();
+        assert_eq!(charged.len(), 3);
+        assert!(charged.iter().all(|p| p.item == "minecraft:arrow"));
+        assert_eq!(inv.slots[45].as_ref().unwrap().count, 4);
+        assert_eq!(inv.slots[40].as_ref().unwrap().count, 3);
+        assert!(!local_crossbow_load(&mut inv, 0, false, false, false));
+        let mut tipping = LocalInventory::new(&[]);
+        tipping.slots[36] = Some(LocalStack { item: "minecraft:crossbow".to_string(), count: 1, ..Default::default() });
+        let mut arrow = LocalStack { item: "minecraft:tipped_arrow".to_string(), count: 2, ..Default::default() };
+        arrow.components.potion = Some("minecraft:healing".to_string());
+        tipping.slots[37] = Some(arrow);
+        assert!(local_crossbow_load(&mut tipping, 0, false, false, true));
+        let loaded = &tipping.slots[36].as_ref().unwrap().components.charged_projectiles;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].item, "minecraft:tipped_arrow");
+        assert_eq!(loaded[0].components.potion.as_deref(), Some("minecraft:healing"));
+        assert_eq!(tipping.slots[37].as_ref().unwrap().count, 1);
+        let mut infinite = LocalInventory::new(&[]);
+        infinite.slots[36] = Some(LocalStack { item: "minecraft:crossbow".to_string(), count: 1, ..Default::default() });
+        infinite.slots[37] = Some(LocalStack { item: "minecraft:arrow".to_string(), count: 1, ..Default::default() });
+        assert!(local_crossbow_load(&mut infinite, 0, false, false, true));
+        assert_eq!(infinite.slots[37].as_ref().unwrap().count, 1);
+        let mut creative = LocalInventory::new(&[]);
+        creative.slots[36] = Some(LocalStack { item: "minecraft:crossbow".to_string(), count: 1, ..Default::default() });
+        assert!(!local_crossbow_load(&mut creative, 0, false, false, false));
+        assert!(local_crossbow_load(&mut creative, 0, true, false, false));
+        let synthetic = creative.slots[36].as_ref().unwrap().components.charged_projectiles.clone();
+        assert_eq!(synthetic.len(), 1);
+        assert_eq!(synthetic[0].item, "minecraft:arrow");
+        let mut wrong = LocalInventory::new(&[]);
+        wrong.slots[36] = Some(LocalStack { item: "minecraft:stone".to_string(), count: 1, ..Default::default() });
+        wrong.slots[37] = Some(LocalStack { item: "minecraft:arrow".to_string(), count: 1, ..Default::default() });
+        assert!(!local_crossbow_load(&mut wrong, 0, false, false, false));
+        let comps = xycl_game::drops::LocalItemComponents {
+            charged_projectiles: vec![xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default() }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&comps).unwrap();
+        let back: xycl_game::drops::LocalItemComponents = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.charged_projectiles, comps.charged_projectiles);
+        let legacy: xycl_game::drops::LocalItemComponents = serde_json::from_str("{}").unwrap();
+        assert!(legacy.charged_projectiles.is_empty());
+    }
+
+    #[test]
+    fn local_crossbow_fires_charged_arrows_with_spread_durability_and_sounds() {
+        let mut inv = LocalInventory::new(&[]);
+        inv.slots[36] = Some(LocalStack { item: "minecraft:crossbow".to_string(), count: 1, ..Default::default() });
+        inv.slots[37] = Some(LocalStack { item: "minecraft:arrow".to_string(), count: 3, ..Default::default() });
+        assert!(local_crossbow_load(&mut inv, 0, false, true, false));
+        assert_eq!(inv.slots[37].as_ref().unwrap().count, 2);
+        let mut rng = 0x9876u64;
+        let mut projectiles = Vec::new();
+        let (fired, broken, sounds) = local_crossbow_fire_charged(&mut inv, 0, [0.5, 66.0, 0.5], 0.0, 0.0, false, &mut rng, &mut projectiles);
+        assert!(fired && broken.is_none());
+        assert_eq!(projectiles.len(), 3);
+        assert!(projectiles.iter().all(|p| p.kind == 5 && p.critical && p.damage == 2.0));
+        assert!(projectiles[0].velocity[0].abs() < 0.07);
+        assert!(projectiles[1].velocity[0] > 0.4);
+        assert!(projectiles[2].velocity[0] < -0.4);
+        assert!(projectiles.iter().all(|p| p.velocity[2] > 3.0));
+        assert_eq!(inv.slots[36].as_ref().unwrap().damage, 3);
+        assert!(inv.slots[36].as_ref().unwrap().components.charged_projectiles.is_empty());
+        assert_eq!(sounds.len(), 3);
+        assert!(sounds.iter().all(|(name, _)| name == "minecraft:item.crossbow.shoot"));
+        assert_eq!(sounds[0].1, 1.0);
+        let (again, _, _) = local_crossbow_fire_charged(&mut inv, 0, [0.5, 66.0, 0.5], 0.0, 0.0, false, &mut rng, &mut projectiles);
+        assert!(!again);
+        assert_eq!(projectiles.len(), 3);
+        let mut piercing = LocalInventory::new(&[]);
+        let mut crossbow = LocalStack { item: "minecraft:crossbow".to_string(), count: 1, ..Default::default() };
+        crossbow.components.enchantments.push(("minecraft:piercing".to_string(), 2));
+        crossbow.components.charged_projectiles.push(xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default() });
+        piercing.slots[36] = Some(crossbow);
+        let mut no_ammo = Vec::new();
+        let (fired, _, _) = local_crossbow_fire_charged(&mut piercing, 0, [0.5, 66.0, 0.5], 0.0, 0.0, false, &mut rng, &mut no_ammo);
+        assert!(fired);
+        assert_eq!(no_ammo.len(), 1);
+        assert_eq!(no_ammo[0].pierce, 2);
+        let mut breaking = LocalInventory::new(&[]);
+        let mut crossbow = LocalStack { item: "minecraft:crossbow".to_string(), count: 1, damage: 464, ..Default::default() };
+        crossbow.components.charged_projectiles = vec![
+            xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default() },
+            xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default() },
+            xycl_game::drops::LocalChargedProjectile { item: "minecraft:arrow".to_string(), components: Default::default() },
+        ];
+        breaking.slots[36] = Some(crossbow);
+        let mut broken_arrows = Vec::new();
+        let (fired, broken, sounds) = local_crossbow_fire_charged(&mut breaking, 0, [0.5, 66.0, 0.5], 0.0, 0.0, false, &mut rng, &mut broken_arrows);
+        assert!(fired);
+        assert_eq!(broken.as_deref(), Some("minecraft:crossbow"));
+        assert_eq!(broken_arrows.len(), 1);
+        assert_eq!(sounds.len(), 1);
+        assert!(breaking.slots[36].is_none());
     }
 
     #[test]

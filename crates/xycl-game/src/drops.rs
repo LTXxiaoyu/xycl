@@ -52,6 +52,16 @@ pub struct LocalItemComponents {
     pub armor_trim: Option<LocalArmorTrim>,
     #[serde(default)]
     pub container: Vec<LocalContainerStack>,
+    #[serde(default)]
+    pub charged_projectiles: Vec<LocalChargedProjectile>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct LocalChargedProjectile {
+    #[serde(default)]
+    pub item: String,
+    #[serde(default)]
+    pub components: LocalItemComponents,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
