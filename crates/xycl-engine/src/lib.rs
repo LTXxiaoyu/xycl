@@ -10910,6 +10910,9 @@ fn run_local_loop(
                             }
                         }
                     }
+                    for broken in local_armor_stand_explosion(&mut local_armor_stands, &mut local_drops, center, LOCAL_FIREWORK_EXPLOSION_POWER) {
+                        play_local_sound(&mut sound_registry, "minecraft:entity.armor_stand.break", broken, player.eye_position(), 1.0, 1.0);
+                    }
                 }
             }
         }
@@ -16190,6 +16193,7 @@ const LOCAL_TNT_BLOCK_RADIUS: f64 = 6.0;
 /// 单机爬行者：引信 30 刻（1.5 秒）与爆炸半径 3（26.4 `maxSwell` / `explosionRadius`）。
 const LOCAL_CREEPER_MAX_SWELL: i32 = 30;
 const LOCAL_CREEPER_EXPLOSION_RADIUS: f32 = 3.0;
+const LOCAL_FIREWORK_EXPLOSION_POWER: f32 = 2.5;
 
 /// 26.4 SwellGoal：目标在 3 格内开始膨胀；已膨胀后 7 格内且视线可达才继续，否则消退。
 fn local_creeper_swell_dir(dist_sq: f64, has_los: bool, swell: i32) -> i32 {
@@ -25650,6 +25654,21 @@ mod tests {
         let broken_charged = local_armor_stand_explosion(&mut stands, &mut drops, [5.5, 70.5, 2.5], 6.0);
         assert_eq!(broken_charged.len(), 1);
         assert_eq!(stands.len(), 2);
+    }
+
+    #[test]
+    fn local_firework_explosion_breaks_armor_stands_within_five_blocks() {
+        let mut stands = vec![
+            armor_stand::LocalArmorStand::new(4.9, 70.0, 0.0, 0.0),
+            armor_stand::LocalArmorStand::new(5.1, 70.0, 0.0, 0.0),
+        ];
+        stands[0].equipment[armor_stand::SLOT_HEAD] = Some(LocalStack { item: "minecraft:iron_helmet".into(), count: 1, ..Default::default() });
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let broken = local_armor_stand_explosion(&mut stands, &mut drops, [0.0, 70.5, 0.0], LOCAL_FIREWORK_EXPLOSION_POWER);
+        assert_eq!(broken.len(), 1);
+        assert_eq!(stands.len(), 1);
+        assert!((stands[0].x - 5.1).abs() < 1e-9);
+        assert_eq!(drops.entities.len(), 1);
     }
 
     #[test]
