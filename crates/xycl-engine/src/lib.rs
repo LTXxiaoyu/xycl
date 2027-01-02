@@ -17523,6 +17523,17 @@ fn local_dispense_core(
         true
     };
     if let Some(extra) = extra {
+        if item == "minecraft:honeycomb" {
+            if let Some(name) = t_name {
+                if let Some((state, sound)) = copper::transform_state(table, "honeycomb", name, t_state) {
+                    if !place_success(world, edits, target, state) { return false; }
+                    play_local_sound(extra.sounds, sound, [target[0] as f64 + 0.5, target[1] as f64 + 0.5, target[2] as f64 + 0.5], extra.listener, 1.0, 1.0);
+                    extra.particles.spawn_burst([target[0] as f64 + 0.5, target[1] as f64 + 0.5, target[2] as f64 + 0.5], [0.5, 0.6, 0.9], 5, 0.0, Some("particle/generic_0"));
+                    local_dispense_take_one(contents, idx);
+                    return true;
+                }
+            }
+        }
         if item == "minecraft:shears" {
             let mut success = false;
             if let Some(name) = t_name {
@@ -26202,6 +26213,85 @@ mod tests {
         assert_eq!(stands.len(), 1);
         assert!((stands[0].x - 5.1).abs() < 1e-9);
         assert_eq!(drops.entities.len(), 1);
+    }
+
+    #[test]
+    fn local_dispenser_waxes_copper_blocks_with_honeycomb() {
+        let (table, mut world, solids) = beacon_test_world();
+        let dispenser = table.find_state("minecraft:dispenser", &[("facing", "east")]).unwrap();
+        world.set_block_state(2, 70, 2, dispenser);
+        let mut drops = xycl_game::drops::LocalDrops::new();
+        let mut projectiles: Vec<LocalProjectile> = Vec::new();
+        let mut tnts: Vec<LocalTntSave> = Vec::new();
+        let mut edits: Vec<[i64; 4]> = Vec::new();
+        let mut rng = LocalDispenseRng { state: 3 };
+        let mut contents: Vec<Option<LocalStack>> = vec![None; 9];
+        let mut mobs = xycl_game::mobs::LocalMobs::spawn([0.0, 64.0, 0.0], &[], 0, 1);
+        let mut hostiles = std::collections::HashSet::new();
+        let mut villagers = std::collections::HashMap::new();
+        let trade_data = villagers::TradeData::default();
+        let mut boats: Vec<boat::LocalBoat> = Vec::new();
+        let mut carts: Vec<minecart::LocalMinecart> = Vec::new();
+        let mut stands: Vec<armor_stand::LocalArmorStand> = Vec::new();
+        let mut nature_rng = nature::NatureRng::new(3);
+        let mut particles = xycl_game::ParticleSystem::new();
+        let mut sounds: Option<sound::SoundRegistry> = None;
+        let item_state = |item: &str| table.find_state(item, &[]).unwrap_or(0);
+        let mut call = |world: &mut xycl_game::world::World, contents: &mut Vec<Option<LocalStack>>| {
+            let mut extra = LocalDispenseExtra {
+                mobs: &mut mobs, summoned_hostiles: &mut hostiles, villagers: &mut villagers,
+                trade_data: &trade_data, boats: &mut boats, minecarts: &mut carts,
+                nature_rng: &mut nature_rng, particles: &mut particles, sounds: &mut sounds,
+                listener: [0.0; 3], item_state: &item_state, armor_stands: &mut stands,
+            };
+            local_dispense_core(world, table, &solids, [2, 70, 2], contents, &mut drops, &mut projectiles, &mut tnts, &mut edits, &mut rng, Some(&mut extra))
+        };
+        let trigger = [3, 70, 2];
+        let copper = table.find_state("minecraft:copper_block", &[]).unwrap();
+        world.set_block_state(trigger[0], trigger[1], trigger[2], copper);
+        contents[0] = Some(LocalStack { item: "minecraft:honeycomb".into(), count: 2, ..Default::default() });
+        assert!(call(&mut world, &mut contents));
+        assert_eq!(table.block_name(world.block_state(trigger[0], trigger[1], trigger[2])), Some("minecraft:waxed_copper_block"));
+        assert_eq!(contents[0].as_ref().map(|s| s.count), Some(1));
+        let waxed_blocks = [
+            ("minecraft:exposed_copper", "minecraft:waxed_exposed_copper"),
+            ("minecraft:weathered_cut_copper_stairs", "minecraft:waxed_weathered_cut_copper_stairs"),
+            ("minecraft:oxidized_cut_copper_slab", "minecraft:waxed_oxidized_cut_copper_slab"),
+            ("minecraft:copper_grate", "minecraft:waxed_copper_grate"),
+            ("minecraft:copper_bulb", "minecraft:waxed_copper_bulb"),
+            ("minecraft:lightning_rod", "minecraft:waxed_lightning_rod"),
+            ("minecraft:copper_door", "minecraft:waxed_copper_door"),
+            ("minecraft:copper_trapdoor", "minecraft:waxed_copper_trapdoor"),
+        ];
+        for (from, to) in waxed_blocks {
+            let state = table.find_state(from, &[]).unwrap();
+            assert_ne!(state, 0, "missing state for {from}");
+            world.set_block_state(trigger[0], trigger[1], trigger[2], state);
+            contents[0] = Some(LocalStack { item: "minecraft:honeycomb".into(), count: 1, ..Default::default() });
+            assert!(call(&mut world, &mut contents));
+            assert_eq!(table.block_name(world.block_state(trigger[0], trigger[1], trigger[2])), Some(to), "waxing {from}");
+            assert!(contents[0].is_none());
+        }
+        let chest_state = table.find_state("minecraft:copper_chest", &[]).unwrap();
+        world.set_block_state(trigger[0], trigger[1], trigger[2], chest_state);
+        contents[0] = Some(LocalStack { item: "minecraft:honeycomb".into(), count: 1, ..Default::default() });
+        assert!(call(&mut world, &mut contents));
+        assert_eq!(table.block_name(world.block_state(trigger[0], trigger[1], trigger[2])), Some("minecraft:waxed_copper_chest"));
+        assert!(contents[0].is_none());
+        world.set_block_state(trigger[0], trigger[1], trigger[2], table.find_state("minecraft:waxed_copper_block", &[]).unwrap());
+        contents[0] = Some(LocalStack { item: "minecraft:honeycomb".into(), count: 2, ..Default::default() });
+        assert!(call(&mut world, &mut contents));
+        assert_eq!(contents[0].as_ref().map(|s| s.count), Some(1));
+        assert_eq!(table.block_name(world.block_state(trigger[0], trigger[1], trigger[2])), Some("minecraft:waxed_copper_block"));
+        world.set_block_state(trigger[0], trigger[1], trigger[2], table.find_state("minecraft:stone", &[]).unwrap());
+        contents[0] = Some(LocalStack { item: "minecraft:honeycomb".into(), count: 2, ..Default::default() });
+        assert!(call(&mut world, &mut contents));
+        assert_eq!(contents[0].as_ref().map(|s| s.count), Some(1));
+        assert_eq!(table.block_name(world.block_state(trigger[0], trigger[1], trigger[2])), Some("minecraft:stone"));
+        drop(call);
+        assert_eq!(drops.entities.len(), 2);
+        assert_eq!(particles.len(), 50);
+        assert!(edits.iter().any(|e| e[0] == 3 && e[1] == 70 && e[2] == 2 && e[3] == table.find_state("minecraft:waxed_copper_chest", &[]).unwrap() as i64));
     }
 
     #[test]
